@@ -1,0 +1,70 @@
+# d3-s4b2-fyl2xp1-singular.patch -- S4b2: fyl2xp1's singular branch puts
+# y*(-inf) in a scratch local of its own
+# (docs/x64lang-direct-d3-plan.md §9f.4.3: the row-847 caveat and its fix).
+#
+# Baseline: lifter `main` `51efc9f` + the twenty-one-patch chain d3-s1-libs,
+# d3-s2-modules, d3-s3-relocs, d3-s4-xadd, d3-s4a-f2xm1, d3-s4a-fix-tests,
+# d5-s0-data-carve, d5-s1-memory, d5-s2-code-chunks, d5-s2-block-pool,
+# d5-s3-plan, d3-s5a-tcb, d3-s4c-fpatan, d5-s5-heap-ownership,
+# d3-s4a2-frndint, d3-s5b-lea-reach, d3-s5c-loader-seed,
+# d3-s5d-relative-reach, d3-s5e-tcb-rest, d3-s4b-fyl2x, d3-s5f-push-mem.
+# Applies with `patch -p1` from the repo root after d3-s5f-push-mem.patch --
+# and after d3-s4a2-exact.patch / d3-s5g-cmov-width.patch when those land, for
+# which it is still the last one in the chain. One path, +6/-2:
+#   src/x64/wasm/lower.c6      xb_fyl2xp1's `x == -1` branch only, +6/-2
+# Nothing else: not the shared kernel, not xl_ret_inf/xl_ret_zero/xl_store_ret,
+# not xb_fyl2x, not xb_f2xm1/xb_fpatan/xb_frndint, not module.c6/blocks.c6/
+# encode.c6, not lift/*, not the corpus (tools/x64lang/x87-golden.json is the
+# oracle and already pins the right answer), no tool, no other document.
+#
+# WHAT WAS WRONG (measured, docs/x64lang-direct-d3-plan.md §9f.4.3)
+#   xb_fyl2xp1's `x == -1` branch computes the sign of y * log2(0) as
+#   `1 ^ YSG` and, before this patch, left it in XT_T4 and passed XT_T4 to
+#   xl_ret_inf as the sign. xl_ret_inf builds its own exponent word in that
+#   same local (lower.c6: `xw_k(0x7fff); xw_s(XT_T4)`), so the passed sign had
+#   already become 0x7fff by the time xl_store_ret read it: `sign << 15` is
+#   0x3fff8000, `| 0x7fff` is 0x3fffffff, and the exponent word written at
+#   [dst+8] is 0xffff -- the sign bit is 1 whatever y was signed, so the branch
+#   returned -inf for every finite y and only looked right for y > 0.
+#   Corpus row 847 (fyl2xp1's 247th row, `x = -1, y = -2`) pins the correct
+#   +inf and caught it. The two branches that pass a plain operand local
+#   (XA_YSG) or the free XT_T3 were always right, which is why fyl2x's exactly
+#   isomorphic `x == 0` branch never showed the bug.
+#
+# THE FIX
+#   The flipped sign rides in XT_T5 -- a local xl_ret_inf does not touch -- and
+#   that is the whole change: the same `1 ^ YSG`, the same xl_ret_inf(sign, ZE),
+#   the same ZE (#Z) exception bits, the same rounding and control-word
+#   discipline (none: this branch never reaches XF_ROUND, exactly as before).
+#   The comment above the store names the trap so the next edit of this branch
+#   does not reintroduce it.
+#
+# NUMBERS (this tree; the corpus fixture is /tmp/fyx/edge + tools/x64lang)
+#   fyl2xp1 corpus 276 rows    before 275/1 (row 847: expected +inf, got -inf)
+#                             after  276/0
+#   singular edge set 22 rows  before 20/2 (x=-1 with y=-1 and y=-2)
+#                             after  22/0
+#   f2xm1 200/0, fyl2x 200/0, fyl2xp1 276/0, fpatan 200/0, fyl2x edge 35/0
+#   static artifact unchanged: 42,202,113 B, sha256 7a6530ed...920e (the static
+#   program contains no fyl2xp1, so wl_xt_helpers never emits this body)
+#   wasm sizes unchanged: corpus fixture 119,483 B, edge fixture 114,403 B
+--- a/src/x64/wasm/lower.c6
++++ b/src/x64/wasm/lower.c6
+@@ -10602,11 +10602,15 @@
+     try xw_ifc(m, XT_T2);
+     try xl_ret_invalid(m, l);
+     try xw_end(m);
++    /* y * -inf, one sign flip: the sign has to ride in a local xl_ret_inf does
++     * not use for its own scratch -- it builds the exponent word in XT_T4, so a
++     * sign left there arrives as 0x7fff and the result comes out -inf for every
++     * y. XT_T5 is free here. */
+     try xw_k(m, 1);
+     try xw_i(m, XA_YSG);
+     try xw_o(m, WOP_I64_XOR);
+-    try xw_s(m, XT_T4);
+-    try xl_ret_inf(m, l, XT_T4, 4);
++    try xw_s(m, XT_T5);
++    try xl_ret_inf(m, l, XT_T5, 4);
+     try xw_end(m);
+     try xw_end(m);
+     /* x == +inf: 1+x is +inf, so the answer is the sign of y times infinity
