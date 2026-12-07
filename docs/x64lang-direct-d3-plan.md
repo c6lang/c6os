@@ -924,6 +924,100 @@ x64lang 侧要修的问题，不是 c6c 的分配器错。
   宿主 x87 在这 404 条上逐位相同——`frndint` 是"正确舍入 = 硬件"的那一类，与超越函数的
   ±1 ulp 口径要分开记。
 
+### 9f S4b（`fyl2x`/`fyl2xp1`）实测
+
+补丁是 `tools/x64lang/patches/d3-s4b-fyl2x.patch`，基线 `51efc9f` 加上 `d3-s1-libs` →
+`d3-s2-modules` → `d3-s3-relocs` → `d3-s4-xadd` → `d3-s4a-f2xm1` → `d3-s4a-fix-tests` →
+`d5-s0-data-carve` → `d5-s1-memory` → `d5-s2-code-chunks` → `d5-s2-block-pool` → `d5-s3-plan` →
+`d3-s5a-tcb` → `d3-s4c-fpatan` → `d5-s5-heap-ownership` → `d3-s5b-lea-reach` 十五张，即
+`patch -p1` 链上紧跟 `d3-s5b-lea-reach.patch` 的那一张（本补丁 10 个 hunk 全部干净贴入，
+无 fuzz）。它只动 `lower.c6`（+723/−3，6 个 hunk）与 `module.c6`（+12/−8，4 个 hunk），
+不碰 `lift/`、`blocks.c6`、`encode.c6`、`flags.c6`、`alu.c6`、`tools/` 与任何既有补丁。
+新增的函数全是新名字（`xb_fyl2x`、`xb_fyl2xp1`、`xl_log2_nd`、`xl_log2_mn`、
+`xl_reduce_payload`、`xl_normalise_dd`、`xl_split_y`、`xl_mul_round`、`xl_store_ret`、
+`xl_ret_zero`/`xl_ret_inf`/`xl_ret_invalid`、`xl_nan_unnormal`），既有文本只改了
+`XTransHelper` 枚举尾、`xw_x87_trans` 里两处 member 判断、`wl_xt_helpers` 的调用表——
+所以同一区域落地的其它切片（`f2xm1`/`fpatan`/`frndint` 的助手、`XT_*` 常量表）按 offset
+集成，而不是冲突。
+
+#### 9f.1 做了什么（两条指令，一个核）
+
+- **参考标准照旧**：80-bit 扩展精度、64-bit 尾数、正确舍入（RNE），全指数范围。这**不是**
+  "和硬件逐位相同"（SDM 对这两条只承诺 ~1 ulp）：200 条已提交行里各有 **11 条**与本机 x87
+  不同，差的是硬件那一侧，模型给的是正确舍入值。
+- **归约**：`x = M·2^(E−16446)` 先规约成 `m ∈ [1/√2, √2)` 加二进制指数 `n`，于是
+  `log2(x) = n + log2(m)`；`log2(m) = (2/ln2)·atanh(t)`，`t = (m−1)/(m+1) ∈ (−0.172, 0.172]`，
+  幂级数 `Σ t^(2j+1)/(2j+1)` 收敛到 2^-106 只需 25 项。系数 `1/(2j+1)` 以 double-double
+  成对存放、**全正**，Horner 求和不会相消；`2/ln2` 与 `1/ln2` 也各存成一对。
+- **最后一次乘法也走 double-double**：`y` 的尾数拆成 `YH + YL`（`XL_YH/XL_YL`，
+  **不能**复用 `XT_MH/XT_ML`——对数核要拿那两个槽当暂存，第一版这么写直接踩
+  `float unrepresentable in integer range`），`y·log2` 一次 `xt_dmul` 成 106 位，
+  再交给 S4a 的 `xt_round128` + `XF_ROUND` **只舍入一次**（`XL_NY` 折进指数）。
+  两条指令的差别只在这里：`fyl2x` 是 `y·log2(x)`，`fyl2xp1` 是 `y·log2(1+x)`。
+- **`fyl2xp1` 必须有自己的小 `|x|` 路径**，因为 `1+x` 在 `|x| < 2^-53` 时根本进不了
+  double-double 的 106 位窗口（`1+x` 的高位字把 `x` 整个吞掉）。所以分三段：
+  1. `1+x` 落在 `[1/√2, √2)` 时核拿到的是 **`num = x`（payload 精确拆出的 dd）与
+     `den = x+2`**，`n = 0`——这正是把 `xl_log2` 拆成 `xl_log2_nd`/`xl_log2_mn` 两份的原因；
+  2. `|x| < 2^-80`：`log2(1+x) = x·log2(e)·(1 − x/2 + …)`，修正量低于 2^-81 相对误差，
+     答案就是**精确舍入的 `x·log2(e)`**（注意这里用的是 `1/ln2`，不是 `2/ln2`——
+     那个 ×2 已经在把 `x` 规约成 64 位尾数时花掉了）；
+  3. `|x| ≥ 2^854`：`1+x` 与 `x` 的相对差 < 2^-854，比"结果 ≥ 854 时的半个 ulp"低五百多
+     位，所以 `log2(1+x)` 与 `log2(x)` 舍入到同一个值；这一段走 **payload 规约器**
+     （`xl_reduce_payload` + `xl_log2_mn`），因为 f64 到 2^1024 就顶住了，而这里的 `x` 最大
+     到 2^16383。
+- **边角口径（与已提交黄金一致，逐条实测）**：`fyl2x` 的 `x = 0` → `−inf` 且 `y = 0` 时是
+  `0·inf` → invalid；`x < 0`/`−inf` → invalid（indefinite）；`x = +inf` → `±inf`（按 `y` 的
+  符号）；`y` 无限 → `±inf`（按 `y·log2(x)` 的符号，`x = 1` 时是 `0·inf` → invalid）。
+  结果为**精确零**的那些行按已提交口径写 **+0**（`fyl2x` 的 `x = 1`、`fyl2xp1` 的 `x = 0`），
+  其余 `y = 0` 的行按 `sign(y) xor (log2 < 0)` 给 `±0`。`fyl2xp1` 的 `x = −1` 是 `log2(0)` →
+  `−inf` 且置 #Z，`x < −1` → invalid，`x ∈ (−1, 0)` 是正常负数、走通用路径。
+- **四处实现级的坑（都实测踩到，记给后面同组的成员）**：
+  1. **f64 位型只有正数才按数值排序**。第一版窗口判断用 `WOP_I64_GE_S` 直接比
+     `XT_XH` 与 `√2−1` 的位型，负数全部判错（`x < 0` 一路走成"窗口内"）。改成
+     `|1+x|` 的窗口判断：`AND 0x7fff…` 取高字、`GE_U` 比 `ROOTHI`、`GT_U` 比 `ROOTMAG`
+     再与符号与、最后 `OR`。
+  2. **`xl_normalise_dd` 不能无条件减指数**：精确 2 的幂的 dd 是 `(2^k, 0)`，对零低字减
+     指数会把符号位"发明"成一个巨大数值（首轮 13 条失配就是这么来的），两个减法都要
+     `xw_cmpk(EQ, XT_XL, 0)` + `xw_sel` 兜住。
+  3. **常量要用 `xw_bink`，不是 `xw_bin`**：`xw_bin` 的第 3/4 个参数是本地槽、第四个是
+     槽号；把常量 `0x0010000000000000` 当槽传进去，编译器不报错、运行时读到别的槽——
+     换 `xw_bink` 后那 13 条失配全消。
+  4. **`1+x` 在 f64 里装不下就别装**：`fyl2xp1` 的通用路径用 `xt_dadd(1, x)` 建 `1+x`，
+     而 `x ≥ 2^1024` 的 payload 压根没法变成 f64（第一版对 `x = 2^16383` 输出
+     `log2(1.5)` 这种胡话，边角集一眼看穿）。这就是上面第 3 段 payload 路径的由来。
+
+#### 9f.2 验收
+
+| 验收 | 命令 / 事实 |
+|---|---|
+| **仓库里已提交的 200 条 `fyl2x` 行 0 失配** | `/tmp/s4b/fix/fyl2x.c`（`fldt y` / `fldt x` / `fyl2x` / `fstpt` 十条一组循环，200 行，`-mstackrealign -nostdlib -static -ffreestanding`，宿主 `/usr/lib/llvm-19/bin/clang`）→ `x64lang fix/fyl2x.elf -o fix/fyl2x.f4.wasm` 直出 **115,683 B** wasm，`node tests/direct_host.mjs … --expect-exit 0 --save-out fix/fyl2x.f4.txt` 退出 0，`node tools/x64lang/x87-golden.mjs check --vectors fix/fyl2x.vec.json --got fix/fyl2x.f4.txt` → **`N=200 mismatches=0`**（`fyl2x.vec.json` 由同一份 200 条黄金行转成 vector 格式，`op/in/out/note` 原样） |
+| **仓库里已提交的 200 条 `fyl2xp1` 行 0 失配** | 同一套 fixture/harness 的 `fyl2xp1` 版 → **115,683 B** wasm → **`N=200 mismatches=0`** |
+| **硬件差 11/200**（口径证据） | 两个 fixture 的裸 ELF 直接在本机执行（`./fyl2x.elf` / `./fyl2xp1.elf`，`-nostdlib -static`）与黄金 `out` 逐条比：各 **11 条不同**，且不同处就是硬件差 1 ulp 的那些行；模型 200/200 全等于黄金。所以"模型 = 正确舍入"、"硬件 = ±1 ulp"，两者要分开记 |
+| **边角集 `fyl2x` N=35 0 失配** | `/tmp/s4b/edge/fyl2x.*`：`x` 极接近 1（`1±2^-63/2^-64`、`1±2^-11`）、denormal（最小/3 倍/`3·2^-16446`）、最小 normal、`2^16383`、`±0`、`x<0`、`−inf`、QNaN/sNaN、`y = ±0`（含 `x<1` 翻符号）、`y = ±inf`、`y = 2^±16383`、`2^16383·2^16383` 溢出。期望值：17 条来自**独立参考**（Decimal 90 位算 `log2`、乘 `y`、一次 64-bit RNE 舍入——含 denormal/溢出全范围），18 条由 SDM 固定的走宿主探针；`node tools/x64lang/x87-golden.mjs check --vectors fyl2x.vec.json --got fyl2x.f4.txt` → **`N=35 mismatches=0`** |
+| **边角集 `fyl2xp1` N=33 0 失配** | 同一口径：21 条独立参考 + 12 条探针。覆盖 `x = ±0`、`x = ±2^-64`（走 `num/den` 直通路径）、`x = ±2^-70`（深小路径）、最小 denormal、`x = 1−2^-64`/`1−2^-63`、`x = √2−1` 与 `(√2−1)−2^-63`（窗口边界）、`x = 1`、`x = −0.5`、`x = −1+2^-63`、`0.5`、最小 normal、`2^16383`、溢出、`±inf`、QNaN/sNaN、`x = −1`/`−1.5`/`−2`、`y = ±0`、`y = +inf`。→ **`N=33 mismatches=0`** |
+| **与硬件不同处逐条有解释** | `fyl2x` 差 **1** 条：`x=1, y=−0`——已提交口径把"精确零乘积"写成 **+0**，本机 x87 给 −0（黄金行 35 的 `x=3, y=+0` 也是同一条口径）。`fyl2xp1` 差 **6** 条：`x=−0, y=1` 与 `x=+0, y=−0` 同上（口径写 +0，硬件 −0）；`x=1−2^-63` 是 **1 ulp** 舍入差；`x=−1`/`x=−1.5`/`x=−2` 是 **SDM 与这台机器不一致**——SDM 说 `−1` 给 `−inf` 且置 #Z、`< −1` 给 indefinite，本机 x87 却把操作数原样留在 `ST(0)`（`0xbfff8…`/`0xc000c…`/`0xc0008…`，实测三条都是"输入即输出"），模型按 SDM 走 |
+| **补丁前：同一 fixture 根本 lift 不出来** | 基线链上 `x64lang fyl2x.elf -o …` → `0x0000000000401061 [d9 f1] x87 unsupported by the direct backend`，没有产物（`fyl2xp1` 版同理，`[d9 f9]`） |
+| **`--survey` 的 x87 桶 9 → 7** | 基线（十五张链，`before` 树）：`survey backend=direct plan=1916 reached=1815 emitted=1916 functions=1921 blocks=19988 structured=1597 dispatcher=310 cfgs_irreducible=258 cfgs_indirect=39 refused=9 instructions=80313 syscalls=503 blocks_model=19988 lifter_blocks=18113 first_refusal=0x000000001105422b`、`survey refusal_first 0x11054a7a [d9 fa]`、`survey refusal x87=9`。加本切片：**`refused=7`**、**`x87=7`**，`blocks_model=19992`（+4）、`structured=1599`（+2）、`instructions=80321`（+8），其余一字不动（`first_refusal`/`refusal_first` 也不动）。**−2 而不是 −5 的原因**：统计单位是 **function**（`st.nfn_refused`），而镜像里 5 个站点只落在 4 个函数——`objdump` 全镜像：`fyl2x` 4 处（`log10l@549c1`、`log1pl@549e1`、`log2l@549ea`、`logl@549f3`）、`fyl2xp1` 1 处（`log1pl@549da`）。**`log10l` 与 `log2l` 根本不在这个 plan 里**（实测：把 `log1pl` 的两个站点也中和掉，`before` 的下一条拒绝是 `0x00000000110549f3 [d9 f1]`，也就是 `logl`，而 `0x549ea` 的 `log2l` 没先冒出来），所以真正被清掉的是 **`log1pl`（`fyl2x`+`fyl2xp1` 各一处）与 `logl`（`fyl2x`）**，正好 2 个 function |
+| **墙：原镜像不动，中性化后整块过去** | 同一镜像直出（`--stats -o`）：补丁前后**都是** `x64lang: stats backend=direct modules=2 relocs=1540 copies=7 plts=7` 之后 `/tmp/dynroot/bin/busybox: 0x000000001105428a [d9 fd] x87 unsupported by the direct backend`（`d9 fd` = `fscale`，`exp2l` 体内，属 S4d；它在 `0x5428a`，比 4 个 log 函数（`0x549bb` 起）**更靠前**，所以发射顺序上先撞它）。把 libc 里 8 个 S4d 站点（`fsqrt`×3、`fscale`×2、`fprem`、`fprem1`×2）原位换成 `d9 ee`（`fldz`，同长度、不增删指令）后：补丁前新墙是 **`/tmp/dynroot/bin/busybox: 0x00000000110549da [d9 f9] x87 unsupported by the direct backend`**（正是 `log1pl` 的 `fyl2xp1`），补丁后**整对镜像发射完成**：`x64lang: wrote /tmp/xa.wasm (9691746 bytes of wasm)`、`direct_functions=1815 direct_insns=76180 unsupported_insns=0`。即 S4b 之后这对镜像的 x87 拒绝只剩 S4d 那一组 |
+| 静态单模块逐字节不变 | `x64lang /tmp/bb/busybox --argv busybox,--list --soft-mmu -o …` → **42,202,113 B / sha256 `fb2f5fa33b1fd79e0e181c15371109a57f12c087dbc82aa82077ee7cdd1549b7`**，与补丁前逐字节相同（该程序不含 `fyl2x`/`fyl2xp1`，扫描不声明 helper，一条都不多发） |
+| 单元测试不动 | `c6c -I src -test src/x64/wasm/module.c6` → **`186 test(s), 0 failure(s)`**；另 `wasm/lower` **4/0**、`wasm/blocks` **13/0**、`wasm/encode` **4/0**、`wasm/flags` **9/0**、`wasm/alu` **23/0** |
+| 既有语料回归 | `f2xm1` 200 条 → **`N=200 mismatches=0`**；`fpatan` 200 条 → **`N=200 mismatches=0`**；`frndint` 200 条（`/tmp/frnd/fix/v200.json`）→ **`N=200 mismatches=0`** |
+| 补丁本身 | 全新副本贴完十五张后再 `patch -p1` 本补丁：`patching file src/x64/wasm/lower.c6` / `patching file src/x64/wasm/module.c6`，`diff -r src` 与施工树**完全相同**；`sh build.sh` → **22,800,621 B / 64,649 符号**。用这份新构建重跑：200+200 条 `mismatches=0`、边角集 35/33 条 `mismatches=0`（与施工树逐字节同输出）、静态产物仍 42,202,113 B / 同 sha、`--survey` 仍 `refused=7 x87=7` |
+
+#### 9f.3 剩下的
+
+- **新墙还是 `d9 fd`（`fscale`，`0x1105428a`）**，属 S4d；`x87` 桶剩的 7 个 function 全部来自
+  S4d 那组指令（`fsqrt` 仍在 `refusal_first 0x11054a7a` 挡着 `acosl`/`asinl`，另有 `fscale`、
+  `fprem`、`fprem1`）。S4d 一落地这段就整块通过——上面的中性化实验已经把"只剩 S4d"证到位。
+- **已提交语料有个覆盖缺口**：`fyl2xp1` 的 200 条里 `x` 的指数字段最大只到 `16447`
+  （`|x| < 4`），`2^854 ≤ |x|` 那一段（包括 f64 顶不住的 `|x| ≥ 2^1024`）**一条都没有**——
+  本切片的第 3 段 payload 路径就是被自建边角集逼出来的（第一版对 `x = 2^16383` 输出
+  `log2(1.5)`）。补语料时该把 `x = 2^1024`、`2^2048`、`2^16383` 各补几条。
+- **三处口径要一直分开记**：(1) 已提交黄金对"精确零乘积"写 +0（`fyl2x` 的 `x=1`、
+  `fyl2xp1` 的 `x=0`），与本机硬件的 `±0` 不同；(2) 本机 x87 对 `fyl2xp1` 的 `x ≤ −1`
+  把操作数原样留在栈顶，SDM 说 `−inf`(#Z)/indefinite(#IA)，模型按 SDM；(3) 其余差异是
+  ±1 ulp 的舍入差。三者在 §9f.2 的"与硬件不同处逐条有解释"一行里各自点名。
+
 ## 10. D5 step 0 实测（`tools/x64lang/patches/d5-s0-data-carve.patch`，基线 `51efc9f` + S1 + S2 + S3 + S4 + S4a）
 
 编号照 §2.2 的优化清单：本节就是那份清单的**第 0 项**——"data 段不重发 `.text`"。

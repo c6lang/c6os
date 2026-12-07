@@ -1,0 +1,922 @@
+# d3-s4b-fyl2x.patch -- D3 S4b: the two x87 logarithms, `fyl2x` (d9 f1) and
+# `fyl2xp1` (d9 f9), leave the refusal list. They are one kernel used twice:
+# log2(1+x) is reduced to m in [1/sqrt2, sqrt2) plus a binary exponent n, the
+# quotient (m-1)/(m+1) is atanh's argument, and log2(m) = (2/ln2)*atanh(t) comes
+# from a Taylor series over double-double coefficients; the answer is a
+# double-double, rounded ONCE to the 64-bit significand through the S4a
+# split-and-round tail. fyl2x multiplies that by ST(1); fyl2xp1's own first step
+# is the same multiplication, so y's mantissa rides along and both instructions
+# end in one double-double product. fyl2xp1 additionally needs its own small-|x|
+# path, because 1+x is not representable to 106 bits for |x| < 2^-53: when 1+x
+# stays inside the reducer's window the kernel is handed x and x+2 directly
+# (num exact from the payload), for |x| < 2^-80 log2(1+x) is x*log2(e) to
+# better than 2^-81 relative, and for |x| >= 2^854 log2(1+x) rounds as log2(x)
+# does, which the payload reducer carries over the whole 80-bit range.
+#
+# Baseline: lifter `main` `51efc9f` + d3-s1-libs.patch + d3-s2-modules.patch +
+# d3-s3-relocs.patch + d3-s4-xadd.patch + d3-s4a-f2xm1.patch +
+# d3-s4a-fix-tests.patch + d5-s0-data-carve.patch + d5-s1-memory.patch +
+# d5-s2-code-chunks.patch + d5-s2-block-pool.patch + d5-s3-plan.patch +
+# d3-s5a-tcb.patch + d3-s4c-fpatan.patch + d5-s5-heap-ownership.patch +
+# d3-s5b-lea-reach.patch, so it applies with `patch -p1` from the repo root
+# immediately AFTER d3-s5b-lea-reach.patch (paths below are a/ and b/ style, one
+# -p strip). It touches only src/x64/wasm/lower.c6 and src/x64/wasm/module.c6:
+# no file under src/x64/lift/, no blocks.c6, encode.c6, flags.c6 or alu.c6, no
+# tool, no existing patch. Every function it adds is new (xb_fyl2x, xb_fyl2xp1,
+# xl_log2_nd, xl_log2_mn, xl_reduce_payload, xl_normalise_dd, xl_split_y,
+# xl_mul_round, xl_store_ret, xl_ret_zero/inf/invalid, xl_nan_unnormal) and the
+# only existing text it rewrites is the XTransHelper enum's tail, the two
+# dispatch checks in xw_x87_trans, and wl_xt_helpers' call list -- so a slice
+# that lands in the same region (the f2xm1/fpatan/frndint helpers, the XT_*
+# constants) integrates as an offset, not a conflict.
+#
+# Reference standard: correctly rounded to a 64-bit significand, round-to-
+# nearest-even, over the whole 80-bit range. That is NOT "bit-identical to the
+# hardware" (the SDM promises fyl2x/fyl2xp1 within ~1 ulp): of the 200 committed
+# rows, 11 differ from this host's x87 for each instruction, and the model is the
+# one that is right there -- the committed golden is the rounded reference.
+#
+# What it changes:
+#
+#   src/x64/wasm/lower.c6
+#     enum XTransHelper gains XT_FYL2X = 3 and XT_FYL2XP1 = 4 (XT_NHELP 3 -> 5,
+#     in both copies of the enum), so a module that contains neither instruction
+#     declares no helper and emits the same bytes it did before.
+#     The WX87_TRANS_REG dispatcher accepts members 1 and 9 (and keeps refusing
+#     every other member by name), calling XT_FYL2X/XT_FYL2XP1 through
+#     xw_callxt, then writing the status word and popping: both instructions are
+#     `fstp st(0)`-shaped.
+#     wl_xt_helpers emits the two new bodies.
+#     enum XLogLocal (XL_*: the reducer's n/m, y's padded mantissa, and the
+#     double-double scratch), the log coefficients (1/(2j+1) for j <= 24 as
+#     double-double pairs, all positive so the Horner sum never cancels), 2/ln2
+#     and 1/ln2, sqrt(2), the two window bounds, 2 and 1, and the three range
+#     thresholds XT_LOG_SMALL_EF / XT_LOG_HUGE_EF.
+#     xb_fyl2x: x == 0 -> -inf or the invalid/NaN rules, x < 0 and NaN/Inf, then
+#     the payload reducer and the kernel, then y*log2(x).
+#     xb_fyl2xp1: the same frame plus the three range paths above and its own
+#     -1/-inf/invalid edges.
+#     xl_log2_nd / xl_log2_mn: the shared kernel, split so fyl2xp1 can hand it
+#     num/den computed from x itself; xl_reduce_payload: m in [1/sqrt2, sqrt2)
+#     plus n; xl_normalise_dd: the same for a double-double; xl_mul_round,
+#     xl_split_y and the leaf helpers.
+#
+#   src/x64/wasm/module.c6
+#     wm_scan_trans_fn's byte filter also looks for `d9 f1` and `d9 f9`, and the
+#     decoder confirmation accepts group members 1 and 9. The two comments that
+#     listed the group now name all five members.
+#
+# Measured (see docs/x64lang-direct-d3-plan.md S9f for the tables):
+#
+#   200 committed fyl2x rows through a lifted fldt/fyl2x/fstpt fixture and 200
+#   committed fyl2xp1 rows the same way: mismatches=0 both (raw hardware differs
+#   from the golden on 11 rows each).
+#   Edge set (x very close to 1, denormals, 0, negative, NaN/Inf, huge and tiny
+#   y, y = 0): fyl2x N=35 and fyl2xp1 N=33, each against an independent
+#   reference (Decimal at 90 digits, one round to 64 bits, RNE, over the whole
+#   range) with the architecturally fixed rows from the hardware probe:
+#   mismatches=0 both. Raw hardware differs on 1 row (fyl2x) and 6 (fyl2xp1),
+#   and every one of those is explained in the doc: the committed standard
+#   writes the exactly-zero product +0, `fyl2xp1` x <= -1 is the SDM's
+#   -inf/indefinite where this host leaves the operand, plus one 1-ulp case.
+#   The dynamic image pair (alpine:3.22 busybox + libc.musl-x86_64.so.1):
+#   --survey refused=9 -> 7 and `survey refusal x87=9` -> 7, i.e. the two
+#   emitted bodies that carried fyl2x/fyl2xp1 now lower, while blocks_model
+#   19988 -> 19992 and instructions 80313 -> 80321 move with them. The emit wall
+#   does not move (it is exp2l's [d9 fd] fscale, an S4d instruction, at a lower
+#   address); with the eight S4d sites in libc neutralised the same command's
+#   wall is `0x110549da [d9 f9]` before and the whole pair emits after
+#   (unsupported_insns=0, 9,691,746 B of wasm).
+#   Static single-module control (`x64lang /tmp/bb/busybox --argv
+#   busybox,--list --soft-mmu`): 42,202,113 B, sha256
+#   fb2f5fa33b1fd79e0e181c15371109a57f12c087dbc82aa82077ee7cdd1549b7, unchanged:
+#   that program contains neither instruction, so the scan declares no helper
+#   and the artifact is byte-identical.
+#   Unit tests: wasm/module 186/0, wasm/lower 4/0, wasm/blocks 13/0,
+#   wasm/encode 4/0, wasm/flags 9/0, wasm/alu 23/0.
+#   Earlier corpora still 0 mismatches: f2xm1 200, fpatan 200, frndint 200.
+#
+--- a/src/x64/wasm/lower.c6
++++ b/src/x64/wasm/lower.c6
+@@ -6198,7 +6198,9 @@
+     XT_F2XM1 = 0,
+     XT_FPATAN = 1,
+     XT_FRNDINT = 2,
+-    XT_NHELP = 3,
++    XT_FYL2X = 3,
++    XT_FYL2XP1 = 4,
++    XT_NHELP = 5,
+ };
+ 
+ /* How many transcendental helper functions the module reserves. */
+@@ -8658,7 +8660,8 @@
+          * and fincstp are unmodelled, with no approximation and no opt-in
+          * flag. */
+         u32 member = (u32)(aux & 0x0fu);
+-        if (member != 0 && member != 3 && member != 12)
++        if (member != 0 && member != 1 && member != 3 && member != 9
++                && member != 12)
+             return err(UNSUPPORTED, wl_unsupported(ins));
+         l->uses_trans = 1;
+         if (member == 0) {
+@@ -8685,6 +8688,23 @@
+             try xw_s(m, (u32)WL_X0);
+             return xw_swfin(m, l, (u32)WL_X0);
+         }
++        if (member == 1 || member == 9) {
++            /* fyl2x (d9 f1) and fyl2xp1 (d9 f9): ST(1) = ST(1) * log2(ST(0))
++             * (resp. log2(1 + ST(0))), then a pop. Same call shape as fpatan:
++             * the destination is the slot ST(1) occupies and ST(0) only
++             * supplies the logarithm's argument. */
++            try xw_physk(m, l, 0, WL_X1);
++            try xw_physk(m, l, 1, WL_X2);
++            try xw_i(m, (u32)WL_X2);
++            try xw_i(m, (u32)WL_X1);
++            if (member == 1)
++                try xw_callxt(m, l, (u32)XT_FYL2X);
++            else
++                try xw_callxt(m, l, (u32)XT_FYL2XP1);
++            try xw_s(m, (u32)WL_X2);
++            try xw_swfin(m, l, (u32)WL_X2);
++            return xw_pop(m, l);
++        }
+         /* fpatan: ST(1) = atan2(ST(1), ST(0)) and then a pop, so the answer lands
+          * in the slot ST(1) occupied and ST(0) is only the second operand. The
+          * helper is given (dst, src) like every other x87 helper. */
+@@ -8787,7 +8807,9 @@
+     XT_F2XM1 = 0,
+     XT_FPATAN = 1,
+     XT_FRNDINT = 2,
+-    XT_NHELP = 3,
++    XT_FYL2X = 3,
++    XT_FYL2XP1 = 4,
++    XT_NHELP = 5,
+ };
+ 
+ /* The local frame shared by every transcendental helper: two i64 parameters
+@@ -10012,6 +10034,702 @@
+     try xw_i(m, XT_T0);
+     return w_end_body(m);
+ }
++
++/* ---- S4b: fyl2x and fyl2xp1, the two logarithms -------------------------- */
++
++/* Both instructions compute y * log2(v) and round once:
++ *
++ *   fyl2x    v = x            (ST(0), which must be positive)
++ *   fyl2xp1  v = 1 + x        (ST(0), the log1p form)
++ *
++ * The reference standard is the same as S4a's: correctly rounded to a 64-bit
++ * significand with round-to-nearest-even over the whole 15-bit exponent range,
++ * not "bit-identical to the hardware" (SDM promises about one unit in the last
++ * place and the silicon is not correctly rounded). The golden vectors are
++ * x87-golden.json's 200 rows per instruction, and the fixtures compare all 80
++ * bits.
++ *
++ * The kernel is double-double throughout (~106 significant bits, which is what
++ * makes the single rounding at the end correct):
++ *
++ *   v  = m * 2^n,            m in [1/sqrt2, sqrt2)      (exponent reduction)
++ *   log2(v) = n + (2/ln2) * atanh(t),  t = (m-1)/(m+1), |t| <= 0.1716
++ *   atanh(t) = t * P(t^2),   P = sum_{j=0..24} t^(2j)/(2j+1)
++ *
++ * The atanh form is what the reduction buys: (m-1) is the cancellation the
++ * double-double exists for (its two-sum is exact), every coefficient of P is
++ * positive so the Horner accumulation has no cancellation, and |t| <= 0.1716
++ * makes the first omitted term 2^-129 relative -- three orders of magnitude
++ * below the 2^-106 the arithmetic itself carries.
++ *
++ * y is never materialised as a number: its mantissa travels as a double-double
++ * in [1,2) and 2^16380 travels as the integer XL_NY, folded into XF_ROUND's
++ * exponent argument at the very end. Without that split no f64 could hold the
++ * operand (2^16380 is 16000 binades above the largest f64) -- the same reason
++ * f2xm1's tiny path carries its scale in the exponent instead of in the value.
++ *
++ * The division t = (m-1)/(m+1) is f64 double-double, and every input that
++ * reaches it has |v| >= 2^-80 in fyl2xp1 (below that the log1p series is
++ * linear, see the small path) and |v| = x > 0 for fyl2x with the clz
++ * normalisation, so both words of every pair stay inside the f64 range.
++ *
++ * Correct rounding of the *product* is what the double-double multiply plus
++ * XF_ROUND's single rounding gives. The one case where that could be lost is
++ * an exact tie, and a tie can only happen when log2(v) is rational -- which
++ * happens exactly when v is a power of two (Gelfond-Schneider: v^q = 2^p for a
++ * dyadic rational v forces v = 2^k). There the kernel's L is the exact integer
++ * n and the multiply is exact: y's mantissa is 64 bits and |n| <= 16446 is 15
++ * bits, so the product is at most 79 bits, and xt_dmul reproduces it exactly
++ * (the cross terms and their sums are all below 2^-53 of the leading product,
++ * and each is representable), so xt_round128 sees the whole 128-bit
++ * significand and its tie-to-even is the correctly rounded answer. */
++
++/* The locals both logarithms need, above the fpatan frame: the operands'
++ * fields come from the XA_* slots fpatan already defines, and these carry the
++ * exponent reduction and y's split. */
++enum XLogLocal {
++    XL_N = XA_NLOCALS,  /* the argument's binary exponent, exact */
++    XL_M,               /* the argument's 64-bit significand, as stored */
++    XL_M2,              /* the same after the clz normalisation */
++    XL_ML,              /* its low 11 bits */
++    XL_NY,              /* y's exponent, folded in at the last step */
++    XL_YH, XL_YL,       /* y's mantissa in [1,2), exact */
++    XL_LT1,             /* v < 1: the sign log2(v) has */
++    XL_T0, XL_T1, XL_T2, XL_T3, XL_T4, XL_T5,
++    XL_NLOCALS,
++};
++
++/* 2^-52, 2^-53, 2^-54, 2^-63, 2^-64, 2^-65: the exact scales the significand
++ * splits use. Each is a power of two and each product is exact. */
++static const u64 XT_2M52_BITS = 0x3cb0000000000000ull;
++static const u64 XT_2M63_BITS = 0x3c00000000000000ull;
++static const u64 XT_2M54_BITS = 0x3c90000000000000ull;
++static const u64 XT_2M65_BITS = 0x3be0000000000000ull;
++static const u64 XT_MINUS_ONE_BITS = 0xbff0000000000000ull;
++
++/* atanh(t) = t * sum_{j=0..24} t^(2j)/(2j+1): every coefficient is a
++ * double-double, so the polynomial is as accurate as the arithmetic that
++ * consumes it. The reduction below keeps |t| <= (sqrt2-1)/(sqrt2+1) = 0.1716,
++ * where the first omitted term (j = 25) is 2^-129 relative to the sum -- an
++ * order of magnitude below the 2^-106 the double-double layer itself carries,
++ * so the series never decides a rounding the arithmetic could not. All
++ * coefficients are positive and t^2 >= 0, so the Horner accumulation has no
++ * cancellation at all. */
++static const u64 XT_LOG_COEF_HI[25] = {
++    0x3ff0000000000000ull, 0x3fd5555555555555ull, 0x3fc999999999999aull,
++    0x3fc2492492492492ull, 0x3fbc71c71c71c71cull, 0x3fb745d1745d1746ull,
++    0x3fb3b13b13b13b14ull, 0x3fb1111111111111ull, 0x3fae1e1e1e1e1e1eull,
++    0x3faaf286bca1af28ull, 0x3fa8618618618618ull, 0x3fa642c8590b2164ull,
++    0x3fa47ae147ae147bull, 0x3fa2f684bda12f68ull, 0x3fa1a7b9611a7b96ull,
++    0x3fa0842108421084ull, 0x3f9f07c1f07c1f08ull, 0x3f9d41d41d41d41dull,
++    0x3f9bacf914c1bad0ull, 0x3f9a41a41a41a41aull, 0x3f98f9c18f9c18faull,
++    0x3f97d05f417d05f4ull, 0x3f96c16c16c16c17ull, 0x3f95c9882b931057ull,
++    0x3f94e5e0a72f0539ull,
++};
++static const u64 XT_LOG_COEF_LO[25] = {
++    0x0000000000000000ull, 0x3c75555555555555ull, 0xbc6999999999999aull,
++    0x3c62492492492492ull, 0x3c5c71c71c71c71cull, 0xbc4745d1745d1746ull,
++    0xbc53b13b13b13b14ull, 0x3c31111111111111ull, 0x3c2e1e1e1e1e1e1eull,
++    0x3c4af286bca1af28ull, 0x3c48618618618618ull, 0x3c3642c8590b2164ull,
++    0xbc2eb851eb851eb8ull, 0x3c42f684bda12f68ull, 0x3c21a7b9611a7b96ull,
++    0x3c30842108421084ull, 0xbc2f07c1f07c1f08ull, 0x3c30750750750750ull,
++    0xbc3bacf914c1bad0ull, 0x3c30690690690690ull, 0xbc2f3831f3831f38ull,
++    0x3c17d05f417d05f4ull, 0xbc2f49f49f49f49full, 0x3c2310572620ae4cull,
++    0x3c3e0a72f0539783ull,
++};
++
++/* 2/ln2 = 2*log2(e), the factor that turns atanh into log2: log2(m) =
++ * (2/ln2) * atanh((m-1)/(m+1)); and sqrt(2), the upper end of the reduction
++ * range with the 64-bit integer threshold that picks its half (the exact
++ * value sits at ...6484.59, so the smallest integer in the upper half is
++ * ...6485). */
++static const u64 XT_2LOG2E_HI = 0x40071547652b82feull;
++static const u64 XT_2LOG2E_LO = 0x3c8777d0ffda0d24ull;
++/* log2(e) = 1/ln2, for the small-|x| path: there the factor 2 in 2/ln2 is
++ * already spent shifting x up to a 64-bit significand, so the plain constant
++ * is the one that turns atanh into log2. */
++static const u64 XT_LOG2E_HI = 0x3ff71547652b82feull;
++static const u64 XT_LOG2E_LO = 0x3c7777d0ffda0d24ull;
++static const u64 XT_SQRT2_BITS = 0x3ff6a09e667f3bcdull;
++/* The window of x for which 1+x stays inside the reducer's range without a
++ * shift: sqrt(2)-1 above and -(1-1/sqrt(2)) below, as magnitude patterns.
++ * An f64's bit pattern sorts like the number only while the number is
++ * positive -- a negative one's pattern grows as the number falls -- so the
++ * window is tested on |x| with one unsigned compare each side and the sign
++ * folded into the lower bound. Both bounds are f64 roundings, and a value
++ * landing on the wrong side of one is harmless: |atanh's argument| is the same
++ * 0.1716 from either side. */
++static const u64 XT_ROOTHI_BITS = 0x3fda827999fcef34ull;
++static const u64 XT_ROOTMAG_BITS = 0x3fd2bec333018868ull;
++static const u64 XT_TWO_BITS = 0x4000000000000000ull;
++static const u64 XT_SQRT2_M63 = 0xb504f333f9de6485ull;
++/* fyl2xp1's small-|x| threshold: below 2^-80 log2(1+x) = x*log2(e) to better
++ * than 2^-81 relative, and the series correction cannot decide a rounding. */
++static const u64 XT_LOG_SMALL_EF = 16303;   /* |x| < 2^-80 */
++static const u64 XT_LOG_HUGE_EF = 17300;    /* |x| >= 2^854 */
++/* Above 2^80, 1+x and x agree to better than 2^-85 relative, so fyl2xp1 reuses
++ * fyl2x's kernel on the payload instead of forming the sum. */
++static const u64 XT_LOG_LARGE_EF = 16463;
++
++/* Store the payload `hi` with sign `sign` and exponent `exp` at the
++ * destination, keep the tag word honest, and return `bits` from the helper. */
++static void!error xl_store_ret(WModule *m, WLower *l, u32 sign, u32 exp, u32 hi,
++                               u32 bits)
++{
++    try xw_st(m, XT_DST, 0, hi);
++    try xw_bink(m, WOP_I64_SHL, XT_T1, sign, 15);
++    try xw_bin(m, WOP_I64_OR, XT_T1, XT_T1, exp);
++    try xw_st(m, XT_DST, 8, XT_T1);
++    try xw_retag(m, l, XT_DST, XA_T0, XA_T1, XT_TW, XA_T2, XA_T3, XT_T4);
++    try xw_i(m, bits);
++    return xw_ret(m);
++}
++
++/* The result is a zero with the given sign. */
++static void!error xl_ret_zero(WModule *m, WLower *l, u32 sign)
++{
++    try xw_zero(m, XT_T0);
++    try xw_zero(m, XT_T4);
++    try xw_zero(m, XT_T2);
++    return xl_store_ret(m, l, sign, XT_T4, XT_T0, XT_T2);
++}
++
++/* The result is an infinity with the given sign, and `bits` are the exception
++ * bits (ZE for a zero operand, nothing for an infinite one). */
++static void!error xl_ret_inf(WModule *m, WLower *l, u32 sign, i64 bits)
++{
++    try xw_k(m, (i64)0x8000000000000000ull);
++    try xw_s(m, XT_T0);
++    try xw_k(m, 0x7fff);
++    try xw_s(m, XT_T4);
++    try xw_k(m, bits);
++    try xw_s(m, XT_T2);
++    return xl_store_ret(m, l, sign, XT_T4, XT_T0, XT_T2);
++}
++
++/* The invalid operation both instructions end in when the logarithm has no
++ * finite answer: the real indefinite, IE, and C0..C3 set -- the #IA shape
++ * S4a' pinned for the rest of the group. */
++static void!error xl_ret_invalid(WModule *m, WLower *l)
++{
++    try xw_k(m, (i64)0xc000000000000000ull);
++    try xw_s(m, XT_T0);
++    try xw_k(m, 0xffff);
++    try xw_s(m, XT_T4);
++    try xw_k(m, (i64)0x4701);
++    try xw_s(m, XT_T2);
++    try xw_zero(m, XT_T3);
++    return xl_store_ret(m, l, XT_T3, XT_T4, XT_T0, XT_T2);
++}
++
++/* A NaN on either side comes back with its payload quieted and IE when it was
++ * signaling; an unnormal encoding is not a number at all and turns into the
++ * indefinite. Returns from the helper when either applies, so the caller's
++ * remaining code sees two numbers. The operands' fields are in the XA_* slots. */
++static void!error xl_nan_unnormal(WModule *m, WLower *l)
++{
++    try xw_cmpk(m, WOP_I64_EQ, XA_T0, XA_XCL, (i64)XC_UNDEF);
++    try xw_cmpk(m, WOP_I64_EQ, XA_T1, XA_YCL, (i64)XC_UNDEF);
++    try xw_bin(m, WOP_I64_OR, XA_T0, XA_T0, XA_T1);
++    try xw_cmpk(m, WOP_I64_EQ, XA_T1, XA_XCL, (i64)XC_NAN);
++    try xw_cmpk(m, WOP_I64_EQ, XA_T2, XA_YCL, (i64)XC_NAN);
++    try xw_bin(m, WOP_I64_OR, XA_T1, XA_T1, XA_T2);
++    try xw_bin(m, WOP_I64_OR, XA_T0, XA_T0, XA_T1);
++    try xw_ifc(m, XA_T0);
++    /* the unnormal first: it is not a number, so the answer is the indefinite */
++    try xw_cmpk(m, WOP_I64_EQ, XA_T0, XA_XCL, (i64)XC_UNDEF);
++    try xw_cmpk(m, WOP_I64_EQ, XA_T1, XA_YCL, (i64)XC_UNDEF);
++    try xw_bin(m, WOP_I64_OR, XA_T0, XA_T0, XA_T1);
++    try xw_ifc(m, XA_T0);
++    try xl_ret_invalid(m, l);
++    try xw_end(m);
++    /* then the NaN: ST(0)'s payload when it is the NaN (log2's operand), ST(1)'s
++     * otherwise -- the model's rule for the two-NaN case, which the hardware
++     * settles by preferring the quiet operand and then the larger payload. */
++    try xw_cmpk(m, WOP_I64_EQ, XA_T0, XA_XCL, (i64)XC_NAN);
++    try xw_sel(m, XT_T0, XA_T0, XA_XM, XA_YM);
++    try xw_sel(m, XT_T1, XA_T0, XA_XSE, XA_YSE);
++    try xw_bink(m, WOP_I64_AND, XT_T4, XT_T0, 0x4000000000000000);
++    try xw_cmpk(m, WOP_I64_EQ, XT_T3, XT_T4, 0);
++    try xw_selkk(m, XT_T2, XT_T3, (i64)XS_IE, 0);
++    try xw_bink(m, WOP_I64_OR, XT_T0, XT_T0, 0x4000000000000000);
++    try xw_st(m, XT_DST, 0, XT_T0);
++    try xw_st(m, XT_DST, 8, XT_T1);
++    try xw_retag(m, l, XT_DST, XA_T0, XA_T1, XT_TW, XA_T2, XA_T3, XT_T5);
++    try xw_i(m, XT_T2);
++    try xw_ret(m);
++    return xw_end(m);
++}
++
++/* Reduce the argument's 64-bit significand to m in [1/sqrt2, sqrt2) and carry
++ * the exponent. On entry XL_M is the significand and XL_N the binary exponent,
++ * so the value is XL_M * 2^XL_N; on exit (XT_XH, XT_XL) is the exact
++ * double-double of m and XL_N is n with value = m * 2^n. */
++static void!error xl_reduce_payload(WModule *m)
++{
++    try xw_i(m, XL_M);
++    try xw_o(m, WOP_I64_CLZ);
++    try xw_s(m, XL_T0);                       /* c */
++    try xw_bin(m, WOP_I64_SHL, XL_M2, XL_M, XL_T0);
++    /* the sqrt2 threshold picks the half: m = M2 * 2^-63 or M2 * 2^-64 */
++    try xw_cmpk(m, WOP_I64_LT_U, XL_T1, XL_M2, (i64)XT_SQRT2_M63);
++    try xw_selkk(m, XL_T2, XL_T1, 63, 64);
++    try xw_bin(m, WOP_I64_SUB, XL_N, XL_N, XL_T0);
++    try xw_bin(m, WOP_I64_ADD, XL_N, XL_N, XL_T2);
++    /* hi = (f64)(M2 >> 11) * 2^(11-S): the leading 53 bits, exact; lo = the
++     * 11-bit remainder at the same scale, also exact. */
++    try xw_bink(m, WOP_I64_SHR_U, XL_T3, XL_M2, 11);
++    try xw_bink(m, WOP_I64_AND, XL_ML, XL_M2, 0x7ff);
++    try xw_selkk(m, XL_T4, XL_T1, (i64)XT_2M52_BITS, (i64)XT_2M53_BITS);
++    try xt_scale(m, XT_XH, XL_T3, 0, XL_T4);
++    try xw_selkk(m, XL_T4, XL_T1, (i64)XT_2M63_BITS, (i64)XT_2M64_BITS);
++    return xt_scale(m, XT_XL, XL_ML, 0, XL_T4);
++}
++
++/* Normalise the double-double in (XT_XH, XT_XL) -- a finite positive value in
++ * the f64 range -- to m in [1/sqrt2, sqrt2), with n in XL_N. Both words are
++ * scaled by the same power of two, which is exact: the pair is balanced to
++ * within 64 bits (it is either a payload's split significand or a two-sum). */
++static void!error xl_normalise_dd(WModule *m)
++{
++    try xw_mov(m, XL_T0, XT_XH);
++    try xw_bink(m, WOP_I64_SHR_U, XL_T0, XL_T0, 52);
++    try xw_bink(m, WOP_I64_AND, XL_T0, XL_T0, 0x7ff);
++    try xw_addk(m, XL_N, XL_T0, -1023);       /* n is the unbiased exponent */
++    try xw_addk(m, XL_T1, XL_T0, -1023);
++    try xw_bink(m, WOP_I64_SHL, XL_T1, XL_T1, 52);
++    try xw_bin(m, WOP_I64_SUB, XT_XH, XT_XH, XL_T1);
++    /* The high word is a magnitude whose pattern carries an exponent, so
++     * subtracting the exponent divides it. The low word does not: its pattern
++     * is all mantissa, and when the pair is an exact power of two it is zero,
++     * where the same subtraction would invent a huge value out of the sign
++     * bit. So the low word is shifted only while it is non-zero. */
++    try xw_bin(m, WOP_I64_SUB, XL_T2, XT_XL, XL_T1);
++    try xw_cmpk(m, WOP_I64_EQ, XL_T3, XT_XL, 0);
++    try xw_sel(m, XT_XL, XL_T3, XT_XL, XL_T2);
++    /* the upper half of the range is halved, which is a one-off exponent shift
++     * on both words and one more power of two in n -- again with the low word
++     * left alone when it is zero */
++    try xw_cmpk(m, WOP_I64_GE_U, XL_T2, XT_XH, (i64)XT_SQRT2_BITS);
++    try xw_ifc(m, XL_T2);
++    try xw_bink(m, WOP_I64_SUB, XT_XH, XT_XH, 0x0010000000000000ull);
++    try xw_bink(m, WOP_I64_SUB, XL_T3, XT_XL, 0x0010000000000000ull);
++    try xw_cmpk(m, WOP_I64_EQ, XL_T4, XT_XL, 0);
++    try xw_sel(m, XT_XL, XL_T4, XT_XL, XL_T3);
++    try xw_addk(m, XL_N, XL_N, 1);
++    return xw_end(m);
++}
++
++/* log2(V * 2^XL_N) from V's exact (V-1, V+1): num in (nh, nl), den in (dh, dl).
++ * Their quotient is atanh's argument; the series turns it into log2(V) and the
++ * exponent rides in exactly at the end. The two callers differ in where num and
++ * den come from, which is the whole point of the split: the fyl2xp1 path cannot
++ * always afford to build 1+x first (see xb_fyl2xp1). */
++static void!error xl_log2_nd(WModule *m, u32 nh, u32 nl, u32 dh, u32 dl)
++{
++    u32 j = 0;
++    try xt_ddiv(m, XT_UH, XT_UL, nh, nl, dh, dl);
++    try xt_dmul(m, XT_SH, XT_SL, XT_UH, XT_UL, XT_UH, XT_UL);
++    /* P(z) = sum_{j<=24} z^j/(2j+1), Horner over the double-double
++     * coefficients; all of them are positive, so nothing cancels. */
++    try xw_k(m, (i64)XT_LOG_COEF_HI[24]);
++    try xw_s(m, XT_EH);
++    try xw_k(m, (i64)XT_LOG_COEF_LO[24]);
++    try xw_s(m, XT_EL);
++    j = 24;
++    while (j > 0) {
++        j = j - 1;
++        try xt_dmul(m, XT_CH, XT_CL, XT_EH, XT_EL, XT_SH, XT_SL);
++        try xw_k(m, (i64)XT_LOG_COEF_HI[j]);
++        try xw_s(m, XT_MH);
++        try xw_k(m, (i64)XT_LOG_COEF_LO[j]);
++        try xw_s(m, XT_ML);
++        try xt_dadd(m, XT_EH, XT_EL, XT_CH, XT_CL, XT_MH, XT_ML);
++    }
++    /* atanh(t) = t*P, then log2(m) = atanh(t) * (2/ln2) */
++    try xt_dmul(m, XT_MH, XT_ML, XT_UH, XT_UL, XT_EH, XT_EL);
++    try xw_k(m, (i64)XT_2LOG2E_HI);
++    try xw_s(m, XT_CH);
++    try xw_k(m, (i64)XT_2LOG2E_LO);
++    try xw_s(m, XT_CL);
++    try xt_dmul(m, XT_UH, XT_UL, XT_MH, XT_ML, XT_CH, XT_CL);
++    /* plus the exponent, exactly: |n| <= 16446 is an f64 integer, so the pair
++     * (n, 0) is exact and two_sum keeps every bit of the low word. */
++    try xw_i(m, XL_N);
++    try xw_o(m, WOP_F64_CONVERT_I64_S);
++    try xw_o(m, WOP_I64_REINTERPRET_F64);
++    try xw_s(m, XL_T3);
++    return xt_dadd(m, XT_NLH, XT_NLL, XT_UH, XT_UL, XL_T3, XL_T5);
++}
++
++/* log2 of m * 2^n, with m's exact double-double in (XT_XH, XT_XL) and n in
++ * XL_N: the answer as a double-double goes to (XT_NLH, XT_NLL). */
++static void!error xl_log2_mn(WModule *m)
++{
++    try xw_k(m, (i64)XT_ONE_BITS);
++    try xw_s(m, XL_T3);
++    try xw_k(m, (i64)XT_MINUS_ONE_BITS);
++    try xw_s(m, XL_T4);
++    try xw_zero(m, XL_T5);
++    /* num = m - 1 and den = m + 1, both exact in the double-double: the
++     * leading two-sum is exact, and the low words are below ulp/2 of it. */
++    try xt_dadd(m, XT_AH, XT_AL, XT_XH, XT_XL, XL_T4, XL_T5);
++    try xt_dadd(m, XT_BH, XT_BL, XT_XH, XT_XL, XL_T3, XL_T5);
++    return xl_log2_nd(m, XT_AH, XT_AL, XT_BH, XT_BL);
++}
++
++/* y's mantissa in [1,2) as an exact double-double in (XL_YH, XL_YL), with its
++ * binary exponent in XL_NY -- so y = (XL_YH + XL_YL) * 2^XL_NY. The pair has
++ * locals of its own because the log2 kernel uses the shared XT_* words as
++ * scratch and would otherwise overwrite it. */
++static void!error xl_split_y(WModule *m)
++{
++    try xw_cmpk(m, WOP_I64_EQ, XL_T0, XA_YEF, 0);
++    try xw_selk(m, XL_T1, XL_T0, 1, XA_YEF);      /* a denormal's 0 reads as 1 */
++    try xw_i(m, XA_YM);
++    try xw_o(m, WOP_I64_CLZ);
++    try xw_s(m, XL_T0);
++    try xw_bin(m, WOP_I64_SHL, XL_M2, XA_YM, XL_T0);
++    try xw_addk(m, XL_NY, XL_T1, -16383);
++    try xw_bin(m, WOP_I64_SUB, XL_NY, XL_NY, XL_T0);
++    try xw_bink(m, WOP_I64_SHR_U, XL_T3, XL_M2, 11);
++    try xw_bink(m, WOP_I64_AND, XL_ML, XL_M2, 0x7ff);
++    try xw_k(m, (i64)XT_2M52_BITS);
++    try xw_s(m, XL_T4);
++    try xt_scale(m, XL_YH, XL_T3, 0, XL_T4);
++    try xw_k(m, (i64)XT_2M63_BITS);
++    try xw_s(m, XL_T4);
++    try xt_scale(m, XL_YL, XL_ML, 0, XL_T4);
++    /* y's sign rides on the mantissa's leading word: the product's sign is
++     * then XF_ROUND's, like every other multiply. */
++    try xw_bink(m, WOP_I64_SHL, XL_T4, XA_YSG, 63);
++    try xw_bin(m, WOP_I64_XOR, XL_YH, XL_YH, XL_T4);
++    return xw_bin(m, WOP_I64_XOR, XL_YL, XL_YL, XL_T4);
++}
++
++/* y * log2(v), one rounding: y's mantissa in (XL_YH, XL_YL) with exponent
++ * XL_NY, log2(v) as the double-double (XT_NLH, XT_NLL). `extra` adds XL_N to
++ * y's exponent -- zero, or the small path's scale for fyl2xp1. Leaves the
++ * exception bits on the value stack. */
++static void!error xl_mul_round(WModule *m, WLower *l, bool extra)
++{
++    try xt_dmul(m, XT_RH, XT_RL, XL_YH, XL_YL, XT_NLH, XT_NLL);
++    if (extra) {
++        try xw_bin(m, WOP_I64_ADD, XT_E, XL_NY, XL_N);
++        try xw_addk(m, XT_E, XT_E, 16383);
++    } else {
++        try xw_addk(m, XT_E, XL_NY, 16383);
++    }
++    return xt_round128(m, l);
++}
++
++/* ---- fyl2x: dst = ST(1) * log2(ST(0)) ----------------------------------- */
++
++static void!error xb_fyl2x(WModule *m, WLower *l, u32 fn)
++{
++    WLocal locs[1] = {0};
++    locs[0].count = (u32)XL_NLOCALS - 2;
++    locs[0].type = WT_I64;
++    try w_begin_body(m, fn, locs, 1);
++    /* dst is ST(1) (y, and where the product lands) and src is ST(0) (x). The
++     * underflow guard reads its two operand addresses from locals 1 and 2, so
++     * local 2 is parked at dst -- ST(1) is the second register this
++     * instruction reads (same shape as fpatan). */
++    try xw_mov(m, XT_MANT, XT_DST);
++    try xw_empty_guard(m, l, XT_TW, XT_DST, XA_T0, XA_T1, XA_T2, XA_T3,
++                       XT_T0, XT_T1);
++    try xw_ld(m, XT_DST, 0, XA_YM);
++    try xw_ldse(m, XT_DST, XA_YSE);
++    try xw_bink(m, WOP_I64_SHR_U, XA_YSG, XA_YSE, 15);
++    try xw_bink(m, WOP_I64_AND, XA_YSG, XA_YSG, 1);
++    try xw_bink(m, WOP_I64_AND, XA_YEF, XA_YSE, 0x7fff);
++    try xw_ld(m, XT_SRC, 0, XA_XM);
++    try xw_ldse(m, XT_SRC, XA_XSE);
++    try xw_bink(m, WOP_I64_SHR_U, XA_XSG, XA_XSE, 15);
++    try xw_bink(m, WOP_I64_AND, XA_XSG, XA_XSG, 1);
++    try xw_bink(m, WOP_I64_AND, XA_XEF, XA_XSE, 0x7fff);
++    try xw_class(m, l, XT_DST, XA_YCL);
++    try xw_class(m, l, XT_SRC, XA_XCL);
++    try xl_nan_unnormal(m, l);
++    /* x < 1 (the sign log2(x) has) and x == 1, from the exponent word and the
++     * significand: 1.0 is the only payload with ef 16383 and the integer bit
++     * set and nothing else. */
++    try xw_cmpk(m, WOP_I64_LT_U, XA_T0, XA_XEF, 16383);
++    try xw_cmpk(m, WOP_I64_EQ, XA_T1, XA_XEF, 16383);
++    try xw_cmpk(m, WOP_I64_LT_U, XA_T2, XA_XM, (i64)0x8000000000000000ull);
++    try xw_bin(m, WOP_I64_AND, XA_T1, XA_T1, XA_T2);
++    try xw_bin(m, WOP_I64_OR, XL_LT1, XA_T0, XA_T1);
++    try xw_cmpk(m, WOP_I64_EQ, XA_T0, XA_XEF, 16383);
++    try xw_cmpk(m, WOP_I64_EQ, XA_T1, XA_XM, (i64)0x8000000000000000ull);
++    try xw_bin(m, WOP_I64_AND, XA_T0, XA_T0, XA_T1);    /* x is exactly 1 */
++    /* x == 0: log2(0) is -inf, so the answer is -inf for y > 0 and +inf for
++     * y < 0 (ZE); with y == 0 too it is 0 * inf, an invalid operation. */
++    try xw_cmpk(m, WOP_I64_EQ, XA_T1, XA_XCL, (i64)XC_ZERO);
++    try xw_ifc(m, XA_T1);
++    try xw_cmpk(m, WOP_I64_EQ, XA_T1, XA_YCL, (i64)XC_ZERO);
++    try xw_ifc(m, XA_T1);
++    try xl_ret_invalid(m, l);
++    try xw_end(m);
++    try xw_k(m, 1);
++    try xw_i(m, XA_YSG);
++    try xw_o(m, WOP_I64_XOR);
++    try xw_s(m, XT_T3);
++    try xl_ret_inf(m, l, XT_T3, 4);
++    try xw_end(m);
++    /* x < 0: the logarithm of a negative is the invalid operation. (-inf falls
++     * in here too, and so does every negative significand.) */
++    try xw_ifc(m, XA_XSG);
++    try xl_ret_invalid(m, l);
++    try xw_end(m);
++    /* x == +inf: log2 is +inf, so the answer is the sign of y times infinity;
++     * with y == 0 that is 0 * inf, invalid. */
++    try xw_cmpk(m, WOP_I64_EQ, XA_T1, XA_XCL, (i64)XC_INF);
++    try xw_ifc(m, XA_T1);
++    try xw_cmpk(m, WOP_I64_EQ, XA_T1, XA_YCL, (i64)XC_ZERO);
++    try xw_ifc(m, XA_T1);
++    try xl_ret_invalid(m, l);
++    try xw_end(m);
++    try xl_ret_inf(m, l, XA_YSG, 0);
++    try xw_end(m);
++    /* An infinite y times a finite logarithm: the answer is +-infinity with
++     * the sign of y * log2(x), except that x == 1 makes the product 0 * inf,
++     * which is invalid. */
++    try xw_cmpk(m, WOP_I64_EQ, XA_T1, XA_YCL, (i64)XC_INF);
++    try xw_ifc(m, XA_T1);
++    try xw_ifc(m, XA_T0);
++    try xl_ret_invalid(m, l);
++    try xw_end(m);
++    try xw_bin(m, WOP_I64_XOR, XT_T3, XA_YSG, XL_LT1);
++    try xl_ret_inf(m, l, XT_T3, 0);
++    try xw_end(m);
++    /* y == 0: an exact zero product, which the committed standard encodes as
++     * +0 when log2(x) is exactly zero (x == 1) and as the sign of
++     * y * log2(x) otherwise -- the same rule XF_ROUND applies to a product
++     * that underflows, so the sign of a zero here and there agrees. */
++    try xw_cmpk(m, WOP_I64_EQ, XA_T1, XA_YCL, (i64)XC_ZERO);
++    try xw_ifc(m, XA_T1);
++    try xw_bin(m, WOP_I64_XOR, XT_T3, XA_YSG, XL_LT1);
++    try xw_selk(m, XT_T3, XA_T0, 0, XT_T3);
++    try xl_ret_zero(m, l, XT_T3);
++    try xw_end(m);
++    /* x == 1: log2(x) is exactly zero, and the committed standard writes that
++     * as +0 (the exact value of the product is zero, not a signed zero). */
++    try xw_ifc(m, XA_T0);
++    try xw_zero(m, XT_T3);
++    try xl_ret_zero(m, l, XT_T3);
++    try xw_end(m);
++    /* the general case: log2 of the payload, then y * log2(x), one rounding */
++    try xw_mov(m, XL_M, XA_XM);
++    try xw_cmpk(m, WOP_I64_EQ, XL_T0, XA_XEF, 0);
++    try xw_selk(m, XL_T1, XL_T0, 1, XA_XEF);
++    try xw_addk(m, XL_N, XL_T1, -16446);              /* x = M * 2^q */
++    try xl_reduce_payload(m);
++    try xl_log2_mn(m);
++    try xl_split_y(m);
++    try xl_mul_round(m, l, 0);
++    return w_end_body(m);
++}
++
++/* ---- fyl2xp1: dst = ST(1) * log2(1 + ST(0)) ------------------------------ */
++
++static void!error xb_fyl2xp1(WModule *m, WLower *l, u32 fn)
++{
++    WLocal locs[1] = {0};
++    locs[0].count = (u32)XL_NLOCALS - 2;
++    locs[0].type = WT_I64;
++    try w_begin_body(m, fn, locs, 1);
++    try xw_mov(m, XT_MANT, XT_DST);
++    try xw_empty_guard(m, l, XT_TW, XT_DST, XA_T0, XA_T1, XA_T2, XA_T3,
++                       XT_T0, XT_T1);
++    try xw_ld(m, XT_DST, 0, XA_YM);
++    try xw_ldse(m, XT_DST, XA_YSE);
++    try xw_bink(m, WOP_I64_SHR_U, XA_YSG, XA_YSE, 15);
++    try xw_bink(m, WOP_I64_AND, XA_YSG, XA_YSG, 1);
++    try xw_bink(m, WOP_I64_AND, XA_YEF, XA_YSE, 0x7fff);
++    try xw_ld(m, XT_SRC, 0, XA_XM);
++    try xw_ldse(m, XT_SRC, XA_XSE);
++    try xw_bink(m, WOP_I64_SHR_U, XA_XSG, XA_XSE, 15);
++    try xw_bink(m, WOP_I64_AND, XA_XSG, XA_XSG, 1);
++    try xw_bink(m, WOP_I64_AND, XA_XEF, XA_XSE, 0x7fff);
++    try xw_class(m, l, XT_DST, XA_YCL);
++    try xw_class(m, l, XT_SRC, XA_XCL);
++    try xl_nan_unnormal(m, l);
++    /* The sign of log2(1+x) is the sign of x, and x == -1 makes 1+x exactly
++     * zero, so log2 is -inf. */
++    try xw_cmpk(m, WOP_I64_EQ, XT_T3, XA_XEF, 16383);
++    try xw_cmpk(m, WOP_I64_EQ, XT_T4, XA_XM, (i64)0x8000000000000000ull);
++    try xw_bin(m, WOP_I64_AND, XT_T3, XT_T3, XT_T4);    /* x == -1 exactly */
++    try xw_cmpk(m, WOP_I64_EQ, XT_T2, XA_XCL, (i64)XC_ZERO);
++    try xw_ifc(m, XT_T2);
++    /* x == +-0: 1+x is exactly 1, so log2 is exactly zero, and the committed
++     * standard writes the exact zero product as +0 -- unless y is infinite,
++     * which makes it 0 * inf and therefore invalid. */
++    try xw_cmpk(m, WOP_I64_EQ, XT_T2, XA_YCL, (i64)XC_INF);
++    try xw_ifc(m, XT_T2);
++    try xl_ret_invalid(m, l);
++    try xw_end(m);
++    try xw_zero(m, XT_T5);
++    try xl_ret_zero(m, l, XT_T5);
++    try xw_end(m);
++    /* x < 0 (a zero is gone): below -1 the sum 1+x is negative and the
++     * logarithm is the invalid operation; at exactly -1 the sum is zero, so the
++     * logarithm is -inf and the answer is y * -inf; between -1 and 0 the
++     * logarithm is a perfectly good negative number and the general path below
++     * takes it. */
++    try xw_ifc(m, XA_XSG);
++    try xw_cmpk(m, WOP_I64_GT_U, XT_T4, XA_XEF, 16383);
++    try xw_cmpk(m, WOP_I64_EQ, XT_T4, XA_XEF, 16383);
++    try xw_cmpk(m, WOP_I64_GT_U, XT_T5, XA_XM, (i64)0x8000000000000000ull);
++    try xw_bin(m, WOP_I64_AND, XT_T4, XT_T4, XT_T5);
++    try xw_cmpk(m, WOP_I64_GT_U, XT_T5, XA_XEF, 16383);
++    try xw_bin(m, WOP_I64_OR, XT_T4, XT_T4, XT_T5);      /* |x| > 1 */
++    try xw_ifc(m, XT_T4);
++    try xl_ret_invalid(m, l);
++    try xw_end(m);
++    try xw_ifc(m, XT_T3);
++    try xw_cmpk(m, WOP_I64_EQ, XT_T2, XA_YCL, (i64)XC_ZERO);
++    try xw_ifc(m, XT_T2);
++    try xl_ret_invalid(m, l);
++    try xw_end(m);
++    try xw_k(m, 1);
++    try xw_i(m, XA_YSG);
++    try xw_o(m, WOP_I64_XOR);
++    try xw_s(m, XT_T4);
++    try xl_ret_inf(m, l, XT_T4, 4);
++    try xw_end(m);
++    try xw_end(m);
++    /* x == +inf: 1+x is +inf, so the answer is the sign of y times infinity
++     * (0 * inf is invalid). */
++    try xw_cmpk(m, WOP_I64_EQ, XT_T2, XA_XCL, (i64)XC_INF);
++    try xw_ifc(m, XT_T2);
++    try xw_cmpk(m, WOP_I64_EQ, XT_T2, XA_YCL, (i64)XC_ZERO);
++    try xw_ifc(m, XT_T2);
++    try xl_ret_invalid(m, l);
++    try xw_end(m);
++    try xl_ret_inf(m, l, XA_YSG, 0);
++    try xw_end(m);
++    /* an infinite y: the product is +-infinity with the sign of y*log2(1+x),
++     * whose sign is y's xor x's (x is neither 0 nor -1 here) */
++    try xw_cmpk(m, WOP_I64_EQ, XT_T2, XA_YCL, (i64)XC_INF);
++    try xw_ifc(m, XT_T2);
++    try xw_bin(m, WOP_I64_XOR, XT_T3, XA_YSG, XA_XSG);
++    try xl_ret_inf(m, l, XT_T3, 0);
++    try xw_end(m);
++    /* y == 0: the exact zero product, +0 when log2(1+x) is exactly zero (x
++     * == 0, gone above) and the sign of the product otherwise */
++    try xw_cmpk(m, WOP_I64_EQ, XT_T2, XA_YCL, (i64)XC_ZERO);
++    try xw_ifc(m, XT_T2);
++    try xw_bin(m, WOP_I64_XOR, XT_T3, XA_YSG, XA_XSG);
++    try xl_ret_zero(m, l, XT_T3);
++    try xw_end(m);
++    try xl_split_y(m);
++    /* |x| >= 2^854: 1 + x differs from x by less than 2^-854 relative, which is
++     * some five hundred bits below the half-ulp of a result that is at least
++     * 854 in magnitude, so log2(1+x) rounds exactly as log2(x) does -- and
++     * log2(x) is never a rounding tie unless x is a power of two, where the
++     * positive correction only confirms the rounding down. The payload reducer
++     * carries the whole range; a double-double of x would not, since f64 tops
++     * out at 2^1024 and the largest x here is 2^16383. */
++    try xw_cmpk(m, WOP_I64_GE_U, XL_T0, XA_XEF, (i64)XT_LOG_HUGE_EF);
++    try xw_ifc(m, XL_T0);
++    try xw_mov(m, XL_M, XA_XM);
++    try xw_cmpk(m, WOP_I64_EQ, XL_T1, XA_XEF, 0);
++    try xw_selk(m, XL_T1, XL_T1, 1, XA_XEF);
++    try xw_addk(m, XL_N, XL_T1, -16446);
++    try xl_reduce_payload(m);
++    try xl_log2_mn(m);
++    try xl_mul_round(m, l, 0);
++    try xw_ret(m);
++    try xw_end(m);
++    /* |x| < 2^-80: log2(1+x) = x*log2(e)*(1 - x/2 + ...) and the correction is
++     * below 2^-81 relative, far under the 2^-65 the rounding resolves, so the
++     * answer is the exactly rounded x*log2(e). x's significand is scaled into
++     * [0.25, 0.5) and its exponent carried in XL_N, so the f64 arithmetic
++     * covers the whole 80-bit range (an 80-bit denormal is 2^-16445, sixteen
++     * thousand binades below the smallest f64) -- the same trick f2xm1's tiny
++     * path uses. */
++    try xw_cmpk(m, WOP_I64_LT_U, XL_T0, XA_XEF, (i64)XT_LOG_SMALL_EF);
++    try xw_ifc(m, XL_T0);
++    try xw_i(m, XA_XM);
++    try xw_o(m, WOP_I64_CLZ);
++    try xw_s(m, XL_T0);
++    try xw_bin(m, WOP_I64_SHL, XL_M2, XA_XM, XL_T0);
++    try xw_cmpk(m, WOP_I64_EQ, XL_T1, XA_XEF, 0);
++    try xw_selk(m, XL_T1, XL_T1, 1, XA_XEF);
++    try xw_addk(m, XL_N, XL_T1, -16446);
++    try xw_bin(m, WOP_I64_SUB, XL_N, XL_N, XL_T0);
++    try xw_addk(m, XL_N, XL_N, 65);
++    try xw_bink(m, WOP_I64_SHR_U, XL_T3, XL_M2, 11);
++    try xw_bink(m, WOP_I64_AND, XL_ML, XL_M2, 0x7ff);
++    try xw_k(m, (i64)XT_2M54_BITS);
++    try xw_s(m, XL_T4);
++    try xt_scale(m, XT_XH, XL_T3, 0, XL_T4);
++    try xw_k(m, (i64)XT_2M65_BITS);
++    try xw_s(m, XL_T4);
++    try xt_scale(m, XT_XL, XL_ML, 0, XL_T4);
++    try xw_bink(m, WOP_I64_SHL, XL_T0, XA_XSG, 63);
++    try xw_bin(m, WOP_I64_XOR, XT_XH, XT_XH, XL_T0);
++    try xw_bin(m, WOP_I64_XOR, XT_XL, XT_XL, XL_T0);
++    try xw_k(m, (i64)XT_LOG2E_HI);
++    try xw_s(m, XL_T3);
++    try xw_k(m, (i64)XT_LOG2E_LO);
++    try xw_s(m, XL_T4);
++    try xt_dmul(m, XT_NLH, XT_NLL, XT_XH, XT_XL, XL_T3, XL_T4);
++    try xl_mul_round(m, l, 1);
++    try xw_ret(m);
++    try xw_end(m);
++    /* 2^-80 <= |x|: x's exact double-double straight from the payload -- the
++     * leading 53 bits and the 11-bit remainder, each scaled by a power of two,
++     * so neither word rounds -- with the sign folded into its leading word. */
++    try xw_cmpk(m, WOP_I64_EQ, XL_T0, XA_XEF, 0);
++    try xw_selk(m, XL_T1, XL_T0, 1, XA_XEF);
++    try xw_addk(m, XL_T0, XL_T1, -15412);
++    try xw_bink(m, WOP_I64_SHL, XL_T2, XL_T0, 52);
++    try xw_bink(m, WOP_I64_SHR_U, XL_T3, XA_XM, 11);
++    try xt_scale(m, XT_XH, XL_T3, 0, XL_T2);
++    try xw_addk(m, XL_T0, XL_T1, -15423);
++    try xw_bink(m, WOP_I64_SHL, XL_T2, XL_T0, 52);
++    try xw_bink(m, WOP_I64_AND, XL_ML, XA_XM, 0x7ff);
++    try xt_scale(m, XT_XL, XL_ML, 0, XL_T2);
++    try xw_bink(m, WOP_I64_SHL, XL_T0, XA_XSG, 63);
++    try xw_bin(m, WOP_I64_XOR, XT_XH, XT_XH, XL_T0);
++    try xw_bin(m, WOP_I64_XOR, XT_XL, XT_XL, XL_T0);
++    /* Two ranges, because a double-double of 1+x cannot always hold x: for
++     * |x| < 2^-53 the sum (1, x)'s leading word swallows the rest, and the
++     * logarithm would then lose everything below 2^-53 relative -- fatal when
++     * the answer is itself about x. So whenever 1+x lands in [1/sqrt2, sqrt2),
++     * where the reducer would only add n = 0, the kernel is handed x and x+2
++     * directly: num comes out of the payload exact and den is 2+x to 2^-106
++     * relative, which is all the quotient needs. Outside that window 1+x is at
++     * least a factor of sqrt2 away from 1, its double-double carries every bit
++     * the logarithm needs, and the ordinary reducer does the work. */
++    try xw_bink(m, WOP_I64_AND, XL_T2, XT_XH, 0x7fffffffffffffff);
++    try xw_cmpk(m, WOP_I64_GE_U, XL_T3, XL_T2, (i64)XT_ROOTHI_BITS);
++    try xw_cmpk(m, WOP_I64_GT_U, XL_T4, XL_T2, (i64)XT_ROOTMAG_BITS);
++    try xw_cmpk(m, WOP_I64_EQ, XL_T5, XA_XSG, 1);
++    try xw_bin(m, WOP_I64_AND, XL_T4, XL_T4, XL_T5);
++    try xw_bin(m, WOP_I64_OR, XL_T3, XL_T3, XL_T4);
++    try xw_ifc(m, XL_T3);
++    try xw_k(m, (i64)XT_ONE_BITS);
++    try xw_s(m, XL_T3);
++    try xw_zero(m, XL_T4);
++    try xt_dadd(m, XT_XH, XT_XL, XT_XH, XT_XL, XL_T3, XL_T4);
++    try xl_normalise_dd(m);
++    try xl_log2_mn(m);
++    try xl_mul_round(m, l, 0);
++    try xw_ret(m);
++    try xw_end(m);
++    /* 1+x in [1/sqrt2, sqrt2): n is zero, num is x and den is x+2 */
++    try xw_zero(m, XL_N);
++    try xw_k(m, (i64)XT_TWO_BITS);
++    try xw_s(m, XL_T3);
++    try xw_zero(m, XL_T4);
++    try xt_dadd(m, XT_BH, XT_BL, XT_XH, XT_XL, XL_T3, XL_T4);
++    try xl_log2_nd(m, XT_XH, XT_XL, XT_BH, XT_BL);
++    try xl_mul_round(m, l, 0);
++    return w_end_body(m);
++}
++
+ /* Emit the transcendental helpers' bodies, in declaration order. module.c6
+  * declares the functions (and fixes l->trans_fn) only when the image contains
+  * one of them, and calls this right after the x87 helpers' bodies -- so the code
+@@ -10022,6 +10740,8 @@
+     try xb_f2xm1(m, l, l->trans_fn + (u32)XT_F2XM1);
+     try xb_fpatan(m, l, l->trans_fn + (u32)XT_FPATAN);
+     try xb_frndint(m, l, l->trans_fn + (u32)XT_FRNDINT);
++    try xb_fyl2x(m, l, l->trans_fn + (u32)XT_FYL2X);
++    try xb_fyl2xp1(m, l, l->trans_fn + (u32)XT_FYL2XP1);
+     return 0;
+ }
+ 
+--- a/src/x64/wasm/module.c6
++++ b/src/x64/wasm/module.c6
+@@ -834,8 +834,9 @@
+  * group existed -- the static artifact's sha256 is a byte-for-byte control --
+  * so the question has to be answered up front.
+  *
+- * The scan is over the raw bytes and looks for the `d9 f0`, `d9 f3` and `d9 fc`
+- * opcode pairs. None of the three mnemonics has another encoding (a redundant
++ * The scan is over the raw bytes and looks for the `d9 f0`, `d9 f1`, `d9 f3`,
++ * `d9 f9` and `d9 fc` opcode pairs (f2xm1, fyl2x, fpatan, fyl2xp1, frndint).
++ * None of the five mnemonics has another encoding (a redundant
+  * prefix leaves the pair in place), and a
+  * false positive -- a data byte that happens to be the pair -- only declares one
+  * more function and gives it an `unreachable` body: it can cost bytes, never a
+@@ -847,13 +848,15 @@
+     wm_bytes(img, f->mod, f->addr, f->size, &code) catch ex {
+         return 0;
+     };
+-    /* The cheap filter first: `d9 f0` is f2xm1, `d9 f3` is fpatan and `d9 fc`
+-     * is frndint, and no other instruction is any of the three pairs. */
++    /* The cheap filter first: `d9 f0` is f2xm1, `d9 f1` fyl2x, `d9 f3` fpatan,
++     * `d9 f9` fyl2xp1 and `d9 fc` frndint, and no other instruction is any of
++     * the five pairs. */
+     bool maybe = 0;
+     u64 k = 0;
+     while (k + 1 < (u64)code.len) {
+         if (code.data[k] == 0xd9
+-                && (code.data[k + 1] == 0xf0 || code.data[k + 1] == 0xf3
++                && (code.data[k + 1] == 0xf0 || code.data[k + 1] == 0xf1
++                    || code.data[k + 1] == 0xf3 || code.data[k + 1] == 0xf9
+                     || code.data[k + 1] == 0xfc)) {
+             maybe = 1;
+             break;
+@@ -864,8 +867,8 @@
+         return 0;
+     /* The pair can also be data inside the function, so confirm it with the
+      * decoder: only a real instruction of the transcendental group with member 0,
+-     * 3 or 12 counts. A function the decoder refuses has no body, so it cannot
+-     * contain a call either. */
++     * 1, 3, 9 or 12 counts. A function the decoder refuses has no body, so it
++     * cannot contain a call either. */
+     char msg[192] = {0};
+     if (wm_try_decode(img, f, msg, sizeof(msg)) != 0)
+         return 0;
+@@ -876,7 +879,8 @@
+         i++;
+         if ((u32)in->x87_op == (u32)WX87_TRANS_REG) {
+             u32 member = (u32)in->aux.imm & 0x0fu;
+-            if (member == 0 || member == 3 || member == 12)
++            if (member == 0 || member == 1 || member == 3 || member == 9
++                    || member == 12)
+                 found = 1;
+         }
+     }
