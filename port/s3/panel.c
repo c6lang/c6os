@@ -965,6 +965,13 @@ static void blit_rect_cpu(const u16 *fb, u32 fb_w, u32 x, u32 y, u32 w, u32 h)
 #define SYS_PERIP_RST_EN1 (*(volatile u32 *)0x600C0024u)
 #define SPI_DMA_CONF     (*(volatile u32 *)(SPI2_BASE + 0x30u))
 #define SPI_DMA_TX_ENA   (1u << 28)
+/* DMA 通路的状态位（IDF spi_reg.h / dma_reg.h 对齐）。这几条随 dsh 分支
+ * bb1bcce / 9f323da 的 DMA 修复一起折入，只在 lcd_dma_flush 里用。 */
+#define SPI2_INT_CLR            (*(volatile u32 *)(SPI2_BASE + 0x38u))   /* DMA_INT_CLR */
+#define SPI_DMA_AFIFO_RST       (1u << 31)   /* WT: 复位 DMA TX AFIFO */
+#define SPI_OUTFIFO_EMPTY_ERR   (1u << 1)    /* DMA_INT 的 outfifo_empty_err */
+#define SPI_TX_AFIFO_REMPTY_ERR (1u << 18)   /* DMA_INT 的 mst_tx_afifo_rempty_err */
+#define SPI_TRANS_DONE          (1u << 12)   /* DMA_INT 的 trans_done（IDF 以它判完成） */
 
 /* GDMA 的 OUT_LINK 地址字段是**相对 DRAM 基址 0x3FC00000 的偏移**（20 位），
  * 不是"描述符地址的低 20 位"。用 IDF 参考工程实测拿到真值：
@@ -1036,6 +1043,18 @@ static void lcd_dma_flush(u32 bytes)
     body = bytes;
     lcd_dma_setup(body);
     dlen = body * 8u - 1u;
+    /* ①② 折入 dsh 分支 bb1bcce / 9f323da 的 DMA 侧修复（照 IDF
+     * s_spi_dma_prepare_data 的顺序）：武装链表前先复位 SPI 的 DMA TX AFIFO，
+     * 并清掉 outfifo_empty_err / tx_afifo_rempty_err；描述符写完后补一条 memw，
+     * 保证链表已经落到 DRAM 才让 GDMA 去取。分支实测少了这两步就是
+     * "单拍能出、多拍全黑"。
+     * 分支 9f323da 为此把默认改回 CPU（LCD_USE_DMA=0）保画面；main 已经用运行期
+     * g_dma_on 开关 + blit_rect_cpu 兜底取代了那个编译期开关，所以合并时保留
+     * main 的结构、CPU 通路一行不动，只把上面两条 DMA 侧的修复折进来。 */
+    SPI2_DMA_CONF = SPI2_DMA_CONF | SPI_DMA_AFIFO_RST;      /* DMA TX AFIFO 复位 */
+    SPI2_DMA_CONF = SPI2_DMA_CONF & ~SPI_DMA_AFIFO_RST;
+    SPI2_INT_CLR = SPI_OUTFIFO_EMPTY_ERR | SPI_TX_AFIFO_REMPTY_ERR | SPI_TRANS_DONE;
+    __asm__ volatile ("memw" ::: "memory");   /* 描述符必须落到 DRAM 再让 GDMA 取 */
     /* **每拍都同步一次配置**（不走"DLEN 没变就跳过 UPDATE"的优化）：
      * 整屏 115200 字节要 8 拍，其中 7 拍长度相同；实测跳过 UPDATE 时从第 2 拍
      * 起数据就发不出去（整屏不更新，只有第一拍的 34 行有内容）。每拍一次同步
