@@ -3410,6 +3410,14 @@ export class Runtime {
 		/* Block until one descriptor is readable/writable.  'skip' means this
 		 * runtime has no frame source (standalone syscall harness): the caller
 		 * then reports -EAGAIN, which is the honest answer there. */
+		/* Is this descriptor one end of a pty pair?  See the read loop's pty
+		 * exclusion (a terminal's blocking policy is not this loop's).  Same
+		 * shape and scope as isSocketFd, which sits further down. */
+		function isPtyFd(fd) {
+			return !!(self.fs && typeof self.fs.ptyFor === 'function' &&
+				self.fs.ptyFor(fd));
+		}
+
 		function waitForFd(fdRaw, events, kind) {
 			const fd = Number(BigInt.asIntN(32, BigInt(fdRaw)));
 			return self._schedWaitReady(self.currentProc, () => {
@@ -3503,11 +3511,16 @@ export class Runtime {
 				self._pumpStdinFeed() > 0) {
 				ret = Number(kernelCall(0, fd, S_DATA, want));
 			}
-			/* An empty pipe (or a terminal with nothing queued) answers EAGAIN;
-			 * Linux blocks until data arrives or the last writer closes (then
-			 * the read is a normal EOF).  See _schedWaitReady. */
-			for (let tries = 0; ret === E.EAGAIN && tries < 4 && !isSocketFd(fdN);
-				tries += 1) {
+			/* An empty pipe answers EAGAIN; Linux blocks until data arrives or
+			 * the last writer closes (then the read is a normal EOF).  See
+			 * _schedWaitReady.  A *pty end* is deliberately excluded: its
+			 * blocking policy is already implemented by c6_wasm_fs_read /
+			 * _ptySlaveWait (a slave blocks only while a frame source exists,
+			 * a master never blocks here).  Re-blocking in this generic loop
+			 * ignored both -- with no idle hook it burned the 120 s budget and
+			 * stepped unrelated guest processes instead of answering -EAGAIN. */
+			for (let tries = 0; ret === E.EAGAIN && tries < 4 &&
+				!isSocketFd(fdN) && !isPtyFd(fdN); tries += 1) {
 				const w = waitForFd(fd, POLLIN, 'read');
 				if (w === 'intr') return BigInt(E.EINTR);
 				if (w !== 'ready') break;

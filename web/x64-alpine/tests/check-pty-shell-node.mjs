@@ -258,11 +258,18 @@ if (process.argv[2] === '--case') {
 			lastStep = step;
 			lastStepAt = Date.now();
 		} else if (Date.now() - lastStepAt > 25000) {
-			/* A step whose output never arrives would otherwise idle until the
-			 * parent's timeout; say which one and dump the pane instead. */
-			throw new Error(`script stalled on "${script[step] ? script[step].name : '-'}" ` +
-				`after ${step}/${script.length} steps; pane tail: ` +
-				JSON.stringify(plain(pane).slice(-400)));
+			/* A step whose output never arrives would otherwise spin here until
+			 * the parent's kill: record which step stalled and leave at once.
+			 * Throwing alone is not enough -- the adapter catches an idle-hook
+			 * throw and simply calls the hook again (see _idleOnce), so the
+			 * pane would keep spinning with nothing printed. */
+			fs.writeSync(2, '@@STALL@@' + JSON.stringify({
+				step, of: script.length,
+				name: script[step] ? script[step].name : '-',
+				waited: Date.now() - lastStepAt,
+				paneTail: plain(pane).slice(-300),
+			}) + '\n');
+			process.exit(3);
 		}
 		if (process.env.TRACE && (frames.count % 100 === 1 || frames.count < 5)) {
 			fs.writeSync(2, `[frame ${frames.count}] step=${step}` +
@@ -428,8 +435,34 @@ const elapsed = Date.now() - started;
 const text = (res.stdout || '') + (res.stderr || '');
 const line = text.split('\n').find((l) => l.startsWith('@@CASE@@'));
 
+/* The child's own stall guard (see frame()): it records which script step made
+ * no progress and then leaves, because the adapter swallows an idle-hook throw
+ * and would just call the hook again.  A stall is a FAIL with a cause, never a
+ * silent 90 s kill. */
+function stallOf(all) {
+	const lines = String(all || '').split('\n').filter((l) => l.startsWith('@@STALL@@'));
+	if (!lines.length) return null;
+	try {
+		return JSON.parse(lines[lines.length - 1].slice('@@STALL@@'.length));
+	} catch {
+		return null;
+	}
+}
+const stalled = stallOf(text);
+if (stalled) {
+	console.log(`FAIL: the pane shell stalled on script step ${stalled.step + 1}/` +
+		`${stalled.of} "${stalled.name}": no pane output for ${stalled.waited} ms; ` +
+		`pane tail: ${JSON.stringify(stalled.paneTail)}`);
+	console.log('[check-pty-shell] the master stopped draining. A host read on a pty fd that ' +
+		'answered -EAGAIN was re-blocked by the adapter\'s generic retry loop ' +
+		'(web/x64-alpine/web/adapter.mjs, sysRead -> waitForFd/_schedWaitReady) instead of ' +
+		'being left to the pty blocking policy in c6_wasm_fs_read/_ptySlaveWait; the pane ' +
+		'condition then never advances. See docs/x64lang-page-pty.md, section "2026-12-07".');
+	process.exit(1);
+}
 if (res.error && res.error.code === 'ETIMEDOUT') {
-	console.log(`FAIL: a shell on a pty slave did not finish within ${CASE_TIMEOUT_MS} ms`);
+	console.log(`FAIL: a shell on a pty slave did not finish within ${CASE_TIMEOUT_MS} ms ` +
+		'(and its own stall guard never fired)');
 	console.log(text.slice(-2000));
 	process.exit(1);
 }

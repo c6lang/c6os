@@ -262,6 +262,124 @@ harness 把真实产品栈（`web/x64-alpine/web/*` + `build/uya-agent-tui.wasm.
 自身不会这样（帧里不发 guest 系统调用），所以这是 harness 的约束；顺带的
 加固 hunk 已列在交付说明里，交给 `adapter.mjs` 的所有者。
 
+## 2026-12-07：`check-pty-node.mjs` 为什么会红（卡在一条 `read(2)` 上）
+
+症状：`pty` 是 Node gate 里唯一的红套件，`[check-pty] pty: TIMED OUT`，
+harness 在 45 s 把子进程杀掉；跨多个集成都被当成"老问题"。实测（HEAD
+6665fac）确认**不是套件过期，是真的没有返回**：
+
+```
+node web/x64-alpine/tests/check-pty-node.mjs
+  ...
+  ok   devfs: ...（devfs case 正常，437ms）
+  [check-pty] pty: TIMED OUT
+  [check-pty] FAIL: pty: child killed after 45000 ms        # real 0m45.6s
+```
+
+定位（只在 `--case pty` 内加临时 `stderr` 追踪，已撤）：`pty` case 是纯
+dispatch 驱动（`rt._guestDispatch`，不跑 guest），第 31 条断言
+`readText(mfd, 16)`（"empty master read is -EAGAIN"）进去就再也没回来。宿主侧
+VFS 的答案是对的：
+
+```
+T call nr=0 a=3,<buf>,16                     # read(master, 16)
+T host fs.ptyRead(...) -> -11                # vfs.mjs: master 空环 = EAGAIN，正确
+T host fs.read(...)      -> -11
+T host fs.ptyPoll(3)     -> 4                # 之后只剩 POLLOUT，永远不 POLLIN
+T host fs.getcwd(...) / open("/etc/profile.d/c6os-curl.sh")   # ← 跑到别的地方去了
+```
+
+即 `vfs.mjs` 按文档表格正确回了 `-EAGAIN`（`read 空 master → -EAGAIN`，
+本文件"已落地：B"），但 **adapter 的 `sysRead` 把它重新阻塞了**：
+`web/x64-alpine/web/adapter.mjs` 里 969a858（2026-12-06，管道阻塞那轮）加的
+通用重试
+
+```js
+for (let tries = 0; ret === E.EAGAIN && tries < 4 && !isSocketFd(fdN); tries += 1) {
+    const w = waitForFd(fd, POLLIN, 'read');   // -> _schedWaitReady
+```
+
+没有排除终端 fd。这个 harness 没有 `idle`/帧源，`ready()` 永远假，于是
+`_schedWaitReady` 一路空转到 `PAIR_BLOCK_MS = 120000`；中途
+`_stepRunnablePeers()` 还会把 case 根本没用过的 pid 1（它只是个
+`{pid:1,...}` 替身，不是 adapter 真进程表里的那份）当成"可运行的对端"步进，
+把 BusyBox 启动起来（上面那行 `open /etc/profile.d/c6os-curl.sh`），再卡在
+空的控制台环上——这就是 45 s 被杀的现场。本文件"验收"一节记的
+`pty 118ms` 是 969a858 之前的数，之后没再绿过。
+
+**为什么是代码错、不是套件过期**：除本文件 B 段表格外，
+`check-tty-nested-node.mjs` 的 pane 读循环本身也依赖"空 master 读回
+`-EAGAIN`、先 poll 再 read"，而 pty 的阻塞策略已经在宿主导入里实现完了
+（`c6_wasm_fs_read` → `_ptySlaveWait`：slave 有帧源才阻塞、无帧源回
+`-EAGAIN`；master 一律不阻塞）。`sysRead` 里这层重试对终端 fd 是多余的，
+而且用错了策略（它不知道角色，也没有帧源概念）。
+
+修法（一行条件 + 一个 helper，交给 `adapter.mjs` 的所有者；本仓库约定见上一节
+末尾"顺带的加固 hunk 已列在交付说明里"）：
+
+```js
+// 判据与 isSocketFd 同级（adapter.mjs 内，isSocketFd 定义处附近）
+function isPtyFd(fd) {
+    return !!(self.fs && typeof self.fs.ptyFor === 'function' && self.fs.ptyFor(fd));
+}
+// sysRead：终端 fd 的阻塞策略属于 c6_wasm_fs_read / _ptySlaveWait
+for (let tries = 0; ret === E.EAGAIN && tries < 4 &&
+    !isSocketFd(fdN) && !isPtyFd(fdN); tries += 1) {
+```
+
+实测（隔离副本，只加这两处）：`--case pty` **123 ms、141 条断言 0 失败**，
+`check-pty-node.mjs` 整体 PASS（pty 129 ms / devfs 429 ms），
+`check-pty-shell-node.mjs`、`check-tty-nested-node.mjs` 仍 PASS。
+`ptyWrite` 不会回 `EAGAIN`（`vfs.mjs` 全收），所以写方向不需要同样处理。
+
+### 同一个 hunk 修的是**两个**套件（bisect 实测）
+
+先以为是 `pty` 一个套件红，bisect 之后是两套：`check-pty-shell-node.mjs`
+在 HEAD 上也是红的（90 s 超时），只是它不在 `tools/ci/run-node-suites.mjs`
+的 gate 列表里（gate 只有 id `pty` → `check-pty-node.mjs`），所以 gate 只报
+一条。每个点都是隔离副本（`web/`、`tests/` 用工作树，`adapter.mjs` 与
+`c6os.wasm` 取自对应提交，`image/`、`build/` 是符号链接）：
+
+| 树 | `check-pty-node.mjs` | `check-pty-shell-node.mjs` |
+| --- | --- | --- |
+| 969a858 的父提交 2a421b1 | pty 125 ms / devfs 437 ms **PASS** | **PASS** 310 ms |
+| 969a858 | 卡在 read(2)，45 s 被杀 | 卡住，90 s 超时 |
+| HEAD 6665fac | 同上 | 同上 |
+| HEAD + 上面两处 hunk | **PASS** pty 127 ms / devfs 428 ms | **PASS** 301 ms |
+
+`969a858` 是"parity: general native-vs-wasm harness and the syscall/ABI fixes
+it found"，它给 `sysRead`/`sysWrite` 加通用 `EAGAIN` 阻塞重试时没排除终端 fd
+（pty 的阻塞语义那轮之前已经做在宿主导入里了）。shell 套件的现场是同一个
+环路在**有帧源**时的样子：不会回 `-EAGAIN`，而是每帧 `read(3) = -11` →
+`poll(...) = 0` 无限重复（`TRACE_LOG=1` 20 s 里 54 次），pane 永远排不空，
+脚本停在第一步 —— 所以它也是"同一处代码"，不是第二个缺陷。
+
+shell 套件更糟的一点：`drainMaster()` 是在 `frame()`（= `idle` 钩子）里调的，
+所以那次阻塞重试会**再进一次** `frame()`（`_schedWaitReady` →
+`_stepRunnablePeers`/`_idleOnce` → 钩子），钩子里的 throw 又被 adapter 的
+`_idleOnce` 吞掉，于是不打印任何东西、100% CPU 空转到 90 s 被杀（实测
+`real 90 s / user 90 s`）。两个套件的 harness 都改成"说清楚再走"：
+
+- `check-pty-shell-node.mjs` 的停顿守卫现在写一条 `@@STALL@@`（第几步、等了多少
+  毫秒、pane 尾巴）然后 `process.exit(3)`（throw 会被吞，不能只 throw）。HEAD
+  上现在的输出是 25 s、指名道姓：
+  `FAIL: the pane shell stalled on script step 4/9 "SIGWINCH reached the
+  foreground group": no pane output for 25001 ms; pane tail: "# echo READY=42…"`。
+
+**harness 不再把卡死藏起来**：`check-pty-node.mjs` 的子进程现在按断言流
+`@@PROGRESS@@`，并预告即将进入的系统调用；被打断时报的是证据而不是
+"TIMED OUT"，例如：
+
+```
+FAIL pty: wedged: stopped inside call(nr=0, fd=3, len=16), which ran for
+  "slave st_rdev is 136,0" (last syscall that returned: call(nr=5, fd=4) -> 0);
+  30 assertion(s) and 0 failure(s) had been recorded; killed at the 15000 ms backstop
+[check-pty] pty: a read(2) never returned. This harness passes no idle/frame hook, ...
+```
+
+`pty` case 的 backstop 因此从 45 s 收到 15 s（它实测 ~130 ms），`devfs`
+（要启真 ash）保持 45 s。
+
 ## 仍然缺的
 
 - **D1：agent 模块没有 fork 桥**（asyncify + `__x64_host_fork/wait4/execve`，

@@ -50,6 +50,19 @@
  * is skipped with a note when it does not exist (the pty case needs the module
  * too, because createRuntime instantiates the guest image -- it just never runs
  * it).
+ *
+ * A WEDGE IS A FAIL, NOT A KILL
+ *   Both cases are synchronous: the only place they can stop answering is
+ *   inside a syscall (`rt._guestDispatch`) or inside `rt.run()`.  Killing the
+ *   child at a wall-clock limit and printing "TIMED OUT" hides which assertion
+ *   broke, which is how a genuine regression in the read(2) path stayed red
+ *   here for several integrations.  So the child streams one `@@PROGRESS@@`
+ *   line per completed assertion and announces the syscall it is about to
+ *   enter; on a wedged case the parent names the pending call and the
+ *   assertion that preceded it, plus what a non-returning call means in this
+ *   harness (see WEDGE_HINTS).  The limits below are only a backstop: case
+ *   `pty` is pure dispatch and measures ~130 ms, `devfs` boots a real BusyBox
+ *   ash and measures ~440 ms.
  */
 import fs from 'node:fs';
 import path from 'node:path';
@@ -64,6 +77,28 @@ const GUEST = process.env.GUEST
 const C6OS = path.join(BASE, 'c6os', 'build', 'wasm-load', 'c6os.wasm');
 const IMAGE_DIR = path.join(BASE, 'image');
 const CASE_TIMEOUT_MS = Number(process.env.CASE_TIMEOUT_MS || 45000);
+/* Per-case backstop.  `pty` drives the exported dispatch only (no guest is
+ * run): its measured cost is ~130 ms, so 15 s is still two orders of
+ * magnitude of headroom while a wedge gets reported in seconds instead of at
+ * an unexplained 45 s kill.  `devfs` runs a real BusyBox ash (and the host
+ * boot can be slow on a loaded machine), so it keeps CASE_TIMEOUT_MS. */
+const CASE_BUDGET_MS = { pty: Number(process.env.PTY_CASE_TIMEOUT_MS || 15000) };
+const budgetOf = (name) => CASE_BUDGET_MS[name] || CASE_TIMEOUT_MS;
+/* What a non-returning call means here.  Keyed by the pending call the child
+ * announced: in this harness there is no `idle`/frame hook, so nothing can
+ * ever make a terminal readable and every read(2) that blocks is a defect. */
+const WEDGE_HINTS = [{
+	re: /call\(nr=0\b/,
+	hint: 'a read(2) never returned. This harness passes no idle/frame hook, so ' +
+		'nobody can produce bytes while the read is pending: an empty terminal ' +
+		'read must answer -EAGAIN (docs/x64lang-page-pty.md, section "-EAGAIN ' +
+		'的独立 harness 语义"). A dispatch-level read(2) that blocks means the ' +
+		'adapter re-blocked a pty fd in its generic EAGAIN retry loop ' +
+		'(web/x64-alpine/web/adapter.mjs, sysRead -> _schedWaitReady, PAIR_BLOCK_MS ' +
+		'budget) even though the pty blocking policy already lives in ' +
+		'c6_wasm_fs_read / _ptySlaveWait, which answers -EAGAIN without a frame ' +
+		'source (a master read never blocks there at all).',
+}];
 const ANSI = /\x1b\[[0-9;?]*[ -/]*[@-~]/g;
 
 /** Terminal output without ANSI escapes (the ash prompt/TUI colour codes). */
@@ -143,16 +178,31 @@ if (process.argv[2] === '--case') {
 	const t0 = Date.now();
 	const checks = [];
 	const fail = [];
+	/* A case that stops answering must be attributable without a debugger: the
+	 * last completed assertion plus the syscall the child was entering when it
+	 * stopped (the parent reads these; see @@PROGRESS@@). */
+	let at = '';
+	let lastCall = '';
+	function progress(pendingCall) {
+		const rec = { at, lastCall, done: checks.length, failed: fail.length };
+		if (pendingCall !== undefined) rec.pending = pendingCall;
+		fs.writeSync(2, '@@PROGRESS@@' + JSON.stringify(rec) + '\n');
+	}
+	function pendingCall(what) { progress(what); }
 	function want(label, got, expected) {
 		const ok = got === expected;
 		checks.push({ label, ok, got: JSON.stringify(got), expected: JSON.stringify(expected) });
 		if (!ok) fail.push(`${label}: got ${JSON.stringify(got)}, want ${JSON.stringify(expected)}`);
+		at = label;
+		progress();
 		return ok;
 	}
 	function wantTrue(label, cond, detail) {
 		const ok = !!cond;
 		checks.push({ label, ok, detail: detail === undefined ? '' : String(detail) });
 		if (!ok) fail.push(`${label}${detail ? ' (' + detail + ')' : ''}`);
+		at = label;
+		progress();
 		return ok;
 	}
 	function eqBytes(label, bytes, text) {
@@ -251,6 +301,9 @@ if (process.argv[2] === '--case') {
 		/* ---- Phase A through the real BusyBox ash ----------------------- */
 		tty.pump();                 /* the probe script is already typed */
 		try {
+			/* The guest runs synchronously inside run(); announcing it makes a
+			 * wedge here report as "rt.run()" rather than as a bare kill. */
+			pendingCall('rt.run()');
 			rc = rt.run().exitCode;
 		} catch (err) {
 			trap = String((err && err.message) || err);
@@ -311,8 +364,18 @@ if (process.argv[2] === '--case') {
 		const G_PFD = size - 3220;         /* struct pollfd (8) */
 		const bytes = () => new Uint8Array(rt.guestMemory.buffer);
 		const view = () => new DataView(rt.guestMemory.buffer);
-		const call = (nr, ...a) => Number(rt._guestDispatch(
-			BigInt(nr), ...[0, 1, 2, 3, 4, 5].map((i) => BigInt(a[i] ?? 0))));
+		const call = (nr, ...a) => {
+			/* Announce the syscall before entering it: it is the only thing in
+			 * this case that can run without returning, and the parent turns a
+			 * missing result into "<pending>, after <lastCall> during <at>" (see
+			 * WEDGE_HINTS). */
+			pendingCall('call(nr=' + nr + ', fd=' + (a[0] ?? '') + ', len=' + (a[2] ?? '') + ')');
+			const r = Number(rt._guestDispatch(
+				BigInt(nr), ...[0, 1, 2, 3, 4, 5].map((i) => BigInt(a[i] ?? 0))));
+			lastCall = 'call(nr=' + nr + ', fd=' + (a[0] ?? '') + ') -> ' + r;
+			progress();
+			return r;
+		};
 		const cstr = (p) => {
 			const b = new TextEncoder().encode(p + '\0');
 			bytes().set(b, G_PATH);
@@ -691,10 +754,43 @@ function tailOf(text) {
 const failures = [];
 const notes = [];
 
+/* The child's last @@PROGRESS@@ record: which assertion completed, which
+ * syscall returned, and (when it stopped answering) the call it was in. */
+function progressOf(stderr) {
+	const lines = String(stderr || '').split('\n')
+		.filter((l) => l.startsWith('@@PROGRESS@@'));
+	if (!lines.length) return null;
+	try {
+		return JSON.parse(lines[lines.length - 1].slice('@@PROGRESS@@'.length));
+	} catch {
+		return null;
+	}
+}
+
+/** One line naming exactly where a case stopped answering. */
+function wedgeReport(last) {
+	if (!last) return 'the child never reported a single assertion';
+	const where = last.pending
+		? `stopped inside ${last.pending}`
+		: `stopped after "${last.at}"`;
+	const after = last.lastCall ? ` (last syscall that returned: ${last.lastCall})` : '';
+	const during = last.at && last.pending ? `, which ran for "${last.at}"` : '';
+	return `${where}${during}${after}; ${last.done} assertion(s) and ` +
+		`${last.failed} failure(s) had been recorded`;
+}
+
+function hintFor(last) {
+	if (!last) return '';
+	const pendingCall = String(last.pending || '');
+	const hit = WEDGE_HINTS.find((h) => h.re.test(pendingCall));
+	return hit ? hit.hint : '';
+}
+
 function runCase(name) {
 	const started = Date.now();
+	const budget = budgetOf(name);
 	const res = spawnSync(process.execPath, [fileURLToPath(import.meta.url), '--case', name], {
-		timeout: CASE_TIMEOUT_MS,
+		timeout: budget,
 		encoding: 'utf8',
 		env: { ...process.env, GUEST },
 		maxBuffer: 32 * 1024 * 1024,
@@ -703,7 +799,9 @@ function runCase(name) {
 	const text = (res.stdout || '') + (res.stderr || '');
 	const line = text.split('\n').find((l) => l.startsWith('@@CASE@@'));
 	if (res.error && res.error.code === 'ETIMEDOUT') {
-		return { name, elapsed, timedOut: true, error: `child killed after ${CASE_TIMEOUT_MS} ms` };
+		const last = progressOf(res.stderr);
+		return { name, elapsed, timedOut: true, last,
+			error: `wedged: ${wedgeReport(last)}; killed at the ${budget} ms backstop` };
 	}
 	if (!line) {
 		return { name, elapsed, error: 'no case result (rc=' + res.status + '): ' + text.slice(-1200) };
@@ -726,9 +824,14 @@ if (!fs.existsSync(GUEST)) {
 
 for (const name of ['pty', 'devfs']) {
 	const r = runCase(name);
-	notes.push(`${name}: ${r.timedOut ? 'TIMED OUT' : (r.elapsed + 'ms')}`);
+	notes.push(`${name}: ${r.timedOut ? 'WEDGED' : (r.elapsed + 'ms')}`);
 	if (r.timedOut || r.error) {
 		failures.push(`${name}: ${r.error || 'timed out'}`);
+		if (r.timedOut) {
+			console.log(`FAIL ${name}: ${r.error}`);
+			const hint = hintFor(r.last);
+			if (hint) console.log(`[check-pty] ${name}: ${hint}`);
+		}
 		continue;
 	}
 	for (const c of r.checks || []) {
