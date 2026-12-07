@@ -95,6 +95,44 @@ is written to the Origin Private File System (`web/image-cache.mjs`, directory
 Tests: `node --test web/x64-alpine/tests/image-cache.test.mjs` (in-memory fake
 OPFS, no browser, no guest wasm).
 
+## uya-agent asset cache (OPFS)
+
+`build/uya-agent-tui.wasm.gz` is 15.7 MB on the wire and 172.9 MB inflated, and
+the bytes are deterministic for a given asset — so inflating them again on
+every page refresh was pure waste (the loader showed `解压 uya-agent (inflate)
+164.9 MB · 430 MB/s` on a reload).  `web/agent-cache.mjs` keeps the
+**inflated** module in OPFS (directory `c6os-agents/`, `agent-<key>.wasm` plus
+an `index.json` written last), and `adapter.mjs` (`lookupCachedGzip` /
+`storeCachedGzip`, used by both `loadWasmAsset` and `worker.js`) makes the
+delivery cache-first:
+
+- the cache is consulted **before** the network: the index is read first, and
+  only if a row exists is the asset HEADed once (a few hundred bytes) and the
+  stored `etag` / `last-modified` / gzip length compared with the live ones.
+  A match means **no 15.7 MB body fetch and no inflate** — the module is read
+  back from disk.  A cold cache sends no HEAD at all;
+- the delivery URL is not content-addressed (`./build/uya-agent-tui.wasm.gz`),
+  so a changed asset — a deploy — is a **miss**: the row records the gzip
+  bytes' SHA-256 and length plus the HTTP validators, and a mismatch can never
+  serve a stale agent.  The gzip body keeps `cache: 'no-store'` for the same
+  reason; the HEAD uses `cache: 'no-cache'` so it revalidates;
+- the first load of a deploy is fetched + inflated exactly once and stored
+  best-effort; with OPFS unavailable or full the module is never written and
+  every load behaves exactly as before (the page must still boot).  The write
+  is deliberately not awaited (the boot must not wait on ~173 MB of disk), so
+  a reload within ~1 s of a cold visit can still miss; later reloads hit;
+- the newest row only (`maxEntries = 1`: one 172.9 MB module is the whole
+  point), and an `AGENT_CACHE_VERSION` bump evicts old rows instead of loading
+  them.
+
+`wasmAssetLoad` reports the accounting: `gzipCacheHits`, `gzipFetchSkipped`,
+`gzipCacheBytes`, `gzipInflateSavedMs` (what a refresh saved) against
+`gzipInflates`, `gzipInflateMs`, `gzipBytes` (what it really cost);
+`gzipCacheMisses` / `gzipCacheErrors` explain a cache that never hits.
+
+Tests: `node web/x64-alpine/tests/check-agent-cache-node.mjs` (fake OPFS +
+fake `fetch` with per-method counts, no browser, no guest wasm).
+
 ## Software MMU
 
 Both shipped guests are x64lang **software-MMU** builds: the lift uses

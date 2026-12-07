@@ -26,7 +26,14 @@ import {
 	attachTtyViews,
 	createTtySab,
 } from './tty-layout.mjs';
-import { LOAD_ASSETS, LoadProgressUi, streamFetchBytes } from './load-progress.mjs';
+import {
+	INTERRUPT_ACTION,
+	LOAD_ASSETS,
+	LOAD_INTERRUPT_NOTICE,
+	LoadProgressUi,
+	decideInterrupt,
+	streamFetchBytes,
+} from './load-progress.mjs';
 import { parseFirmwareContainerAny } from './image-firmware.mjs';
 import { createImageCache } from './image-cache.mjs';
 import {
@@ -155,6 +162,10 @@ import { HostFsExecutor } from './hostdir-executor.mjs';
 	 * when the terminal has something real in it, and keystrokes are refused
 	 * until then. */
 	let bootDone = false;
+	/* One loading-screen `^C` notice per boot: the same keystroke pressed
+	 * repeatedly must say one thing once (decideInterrupt's `noticed` input,
+	 * reset in startWorker for the next boot). */
+	let loadInterruptNoticed = false;
 	let shellStartedAt = 0;
 
 	function retryAsset(id) {
@@ -267,6 +278,11 @@ import { HostFsExecutor } from './hostdir-executor.mjs';
 		 * spinning guest (no syscall, so no host hook can run) and the only
 		 * honest recovery is a restart. */
 		recovery: null,
+		/* Non-null once a `^C` was refused because the page was still loading:
+		 * { at, dropped, source }.  There is no restart and no queued byte
+		 * behind it (see decideInterrupt / checkLiveness); this is the honest
+		 * record of the keystroke the user pressed and what happened to it. */
+		loadInterrupt: null,
 		/* What the supervisor Worker (its own thread) measured: the last
 		 * event, a bounded history, and whether it asked for a restart while
 		 * this thread could not run.  Filled from `supervisor-event`
@@ -300,7 +316,22 @@ import { HostFsExecutor } from './hostdir-executor.mjs';
 		convertEol: false,
 		fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", monospace',
 		fontSize: 14,
-		lineHeight: 1.0,
+		/* lineHeight is a CLIPPING decision, not a spacing one.  xterm sizes a
+		 * cell as floor(charHeight * lineHeight) and the DOM renderer gives every
+		 * row `height: <cell>px; line-height: <cell>px; overflow: hidden`, so any
+		 * glyph ink below the cell is deleted.  DejaVu Sans Mono is the only
+		 * family in this stack that exists on Linux, and at 14px its normal line
+		 * box is 16px with '_' drawn from 2.76 to 3.30px BELOW the baseline (glyph
+		 * yMin -483 / yMax -403 of 2048 units - the bar's bottom edge sits exactly
+		 * on the hhea descent line).  At 1.0 that is a 16px cell, the baseline
+		 * lands at 13px and the underscore's one painted device-pixel row is
+		 * [16,17) - wholly below the row, so every '_' rendered as a blank space
+		 * while letters and box drawing were fine.  1.2 makes a 19px cell
+		 * (baseline 14px, underscore ink [17,18)) with a pixel to spare; 1.1875 is
+		 * the exact floor for that pixel, and a bare 1.15 (cell 18px) leaves zero
+		 * margin.  No vertical padding is added to the glyphs: the cell is the
+		 * only thing that moves.  Pinned by tests/check-term-lineheight-node.mjs. */
+		lineHeight: 1.2,
 		theme: {
 			background: '#0b0e13',
 			foreground: '#d7dce5',
@@ -831,7 +862,20 @@ import { HostFsExecutor } from './hostdir-executor.mjs';
 	 * owns the screen and these bytes are dropped instead of queueing up for
 	 * a guest that has not started. */
 	term.onData((data) => {
-		if (!bootDone) return;
+		if (!bootDone) {
+			/* The loader owns the screen: keystrokes are refused, not queued
+			 * (see the comment above).  A `^C` is the one case worth saying out
+			 * loud, because it is a request the page cannot honour without
+			 * throwing away the boot the user is watching — before this, a
+			 * queued `^C` plus the loader's legitimately frozen worker
+			 * heartbeat was misread as a wedged guest and *restarted* the
+			 * boot.  It is dropped, with one notice per boot. */
+			if (!loadInterruptNoticed && String(data).indexOf('\x03') >= 0) {
+				loadInterruptNoticed = true;
+				reportLoadInterrupt({ dropped: 0, source: 'input-gate' });
+			}
+			return;
+		}
 		const n = pushBytes(enc.encode(String(data)));
 		if (n) status.lastInputBytes = n;
 	});
@@ -877,6 +921,80 @@ import { HostFsExecutor } from './hostdir-executor.mjs';
 	 * reach the next host poll point after the key was pressed. */
 	let interruptSeenAt = 0;
 
+	/* Is the page still loading — i.e. is there no interactive prompt yet?
+	 *
+	 * Derived from the state machine the page already has, not from a new
+	 * ad-hoc flag, and deliberately true for *every* boot:
+	 *   - before the first start (pageReady) or without a Worker there is
+	 *     nothing to type at;
+	 *   - `bootDone` is set by the first guest byte (the ash prompt/banner),
+	 *     and startWorker() resets it, so it covers the window after the guest
+	 *     begins running but before it has anything to read at;
+	 *   - the Worker's own `stage` messages walk prepare → fetch →
+	 *     instantiate → running, so a restart is loading again even though the
+	 *     overlay (a one-shot, web/load-progress.mjs) has already been
+	 *     dismissed.  'exited' is not loading: the guest ran and is gone, and
+	 *     a queued byte then has no reader for a different (already reported)
+	 *     reason. */
+	function loadingPhase() {
+		if (!pageReady || !worker) return true;
+		if (!bootDone) return true;
+		return status.stage !== 'running' && status.stage !== 'exited';
+	}
+
+	/* Drop everything still queued in the IN ring.  During a load nothing
+	 * legitimate can be there — the input gate in term.onData is closed until
+	 * the prompt — so this is the same "refused, not queued" rule the first
+	 * boot has always had.  It exists as its own step because a byte can still
+	 * reach the ring through `__C6OS.type()`/`pushBytes` (the acceptance API
+	 * does not go through the gate), and leaving it there would hand the shell
+	 * a surprise SIGINT the moment it starts reading.  The tail is advanced
+	 * with a compare-exchange, so it can never move backwards across a
+	 * concurrent consume by the Worker. */
+	function dropQueuedInput() {
+		if (!ctrl) return 0;
+		let dropped = 0;
+		for (;;) {
+			const head = Atomics.load(ctrl, I.IN_HEAD);
+			const tail = Atomics.load(ctrl, I.IN_TAIL);
+			const n = Math.max(0, head - tail);
+			if (n === 0) break;
+			if (Atomics.compareExchange(ctrl, I.IN_TAIL, tail, head) === tail) {
+				dropped += n;
+				Atomics.notify(ctrl, I.IN_TAIL);
+				break;
+			}
+		}
+		return dropped;
+	}
+
+	/* The one honest statement about a `^C` pressed while the page is loading:
+	 * refused, dropped, nothing restarted, and the download the user watched is
+	 * still there.  It is said where the user is looking — the overlay while it
+	 * is up, the terminal stream otherwise (a restart boots with the overlay
+	 * already dismissed) — and recorded in the page log either way. */
+	function reportLoadInterrupt(detail) {
+		const dropped = Math.max(0, Number(detail && detail.dropped) || 0);
+		const quiet = !!(detail && detail.quiet);
+		status.loadInterrupt = {
+			at: Date.now(),
+			dropped,
+			source: String((detail && detail.source) || 'liveness'),
+		};
+		/* The log line is per event (it carries the byte count that was
+		 * actually thrown away); only the user-facing notice is throttled to
+		 * one per boot by `quiet`. */
+		note('^C during load (' + status.loadInterrupt.source + '): refused' +
+			(dropped ? ', ' + dropped + ' B dropped' : '') + '; no restart');
+		if (quiet) return;
+		if (loadUi && loadUi.visible && typeof loadUi.notice === 'function') {
+			loadUi.notice(LOAD_INTERRUPT_NOTICE);
+		} else {
+			hostNotice(LOAD_INTERRUPT_NOTICE);
+		}
+		renderHud();
+	}
+
 	/* Is an unconsumed VINTR (0x03) still sitting in the IN ring?  Read-only:
 	 * the line discipline lives in the Worker, and the page only needs to know
 	 * whether the byte is still queued.  Cost: two Atomics.loads when the ring
@@ -917,7 +1035,12 @@ import { HostFsExecutor } from './hostdir-executor.mjs';
 	 * on the two working paths, so a pending byte is never stolen from a guest
 	 * that is about to read it. */
 	function escalateInterrupt(queued, quietMs) {
-		if (!pageReady || !worker) return false;
+		/* Never while loading: the frozen beat of a worker that is fetching,
+		 * inflating or instantiating is the loader working, not a guest that
+		 * refuses to read, and a restart there would throw away the boot the
+		 * user is watching (decideInterrupt() already refuses it, this is the
+		 * second lock on the same door). */
+		if (!pageReady || !worker || loadingPhase()) return false;
 		const at = Date.now();
 		status.recovery = {
 			kind: 'interrupt-undeliverable',
@@ -958,8 +1081,33 @@ import { HostFsExecutor } from './hostdir-executor.mjs';
 		const interruptQueuedNow = queued > 0 && queuedInterrupt();
 		if (!interruptQueuedNow) interruptSeenAt = 0;
 		if (interruptQueuedNow && !interruptSeenAt) interruptSeenAt = now;
-		if (interruptQueuedNow && guestRunning &&
-			now - Math.max(lastBeatAt, interruptSeenAt) >= INTERRUPT_GRACE_MS) {
+		/* One decision, two phases (decideInterrupt in load-progress.mjs):
+		 * while the loader still owns the screen a queued `^C` belongs to
+		 * nobody -- it is swallowed with one notice instead of restarting the
+		 * boot the user is watching -- and once the prompt exists the rule
+		 * above is unchanged. */
+		const decision = decideInterrupt({
+			loading: loadingPhase(),
+			ready: pageReady && !!worker,
+			interruptQueued: interruptQueuedNow,
+			guestRunning,
+			waitedMs: now - Math.max(lastBeatAt, interruptSeenAt),
+			graceMs: INTERRUPT_GRACE_MS,
+			noticed: loadInterruptNoticed,
+		});
+		if (decision.action === INTERRUPT_ACTION.SWALLOW) {
+			const dropped = dropQueuedInput();
+			interruptSeenAt = 0;
+			/* A refused keystroke is not a stall: the loader is working. */
+			if (status.wedge) {
+				status.wedge = null;
+				renderHud();
+			}
+			if (decision.notice) loadInterruptNoticed = true;
+			reportLoadInterrupt({ dropped, source: 'liveness', quiet: decision.notice === null });
+			return;
+		}
+		if (decision.action === INTERRUPT_ACTION.RESTART) {
 			if (escalateInterrupt(queued, quietMs)) return;
 		}
 		/* A ^C is in flight but the guest has not taken it (yet): either it is
@@ -1433,6 +1581,15 @@ import { HostFsExecutor } from './hostdir-executor.mjs';
 
 	function startWorker() {
 		const sab = createTtySab();
+		/* A new boot has no prompt: close the input gate again and re-arm the
+		 * one loading-screen `^C` notice.  Without this the gate stayed open
+		 * across a restart (it is the same page, only the guest is new), so a
+		 * `^C` pressed during the next boot queued in the ring with a
+		 * legitimately frozen worker heartbeat — and checkLiveness() read that
+		 * as "undeliverable interrupt" and restarted the boot. */
+		bootDone = false;
+		loadInterruptNoticed = false;
+		status.loadInterrupt = null;
 		/* The host-directory channel SAB outlives a Worker reboot: the page
 		 * keeps granting/holding the directory, only the guest VFS is rebuilt. */
 		const channel = ensureHostChannel();
@@ -2099,6 +2256,12 @@ import { HostFsExecutor } from './hostdir-executor.mjs';
 			out.wedge = status.wedge ? JSON.parse(JSON.stringify(status.wedge)) : null;
 			out.guestFault = status.guestFault ? JSON.parse(JSON.stringify(status.guestFault)) : null;
 			out.recovery = status.recovery ? JSON.parse(JSON.stringify(status.recovery)) : null;
+			/* Is the page still loading (no interactive prompt yet), and what
+			 * did it do with a `^C` pressed there?  These are the two facts a
+			 * reader needs to tell "the loading screen ignored ^C" from "the
+			 * guest was restarted by ^C". */
+			out.loading = loadingPhase();
+			out.loadInterrupt = status.loadInterrupt ? JSON.parse(JSON.stringify(status.loadInterrupt)) : null;
 			out.supervisor = JSON.parse(JSON.stringify(status.supervisor));
 			out.pumpMode = 'worker-tty-out';
 			return out;

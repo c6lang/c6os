@@ -25,10 +25,24 @@
  *
  * Both Node and the Worker call createRuntime()/run() from this file; there is
  * no second guest execution path in the page.
+ *
+ * Wasm delivery assets (`loadWasmAsset`): the INFLATED uya-agent module is
+ * cached in OPFS (`agent-cache.mjs`) and restored from disk on a reload
+ * instead of re-downloading 15.7 MB and re-inflating 172.9 MB.  The "Wasm
+ * delivery assets" block below owns that policy, including the HEAD
+ * revalidation that makes a deploy a cache miss (a stale agent is never
+ * loaded); `lookupCachedGzip`/`storeCachedGzip` there are shared with
+ * worker.js, which streams its own progress.
  */
 
 import { SocketHost } from './net-host.mjs';
 import { createProcfs } from './procfs.mjs';
+import { createAgentCache, agentCacheKey, sha256Hex, now as agentNow } from './agent-cache.mjs';
+/* The SAB control-block indices: the page and this Worker already share one
+ * tty-layout.mjs, and the window-geometry host imports below read COLS/ROWS/
+ * RESIZE_SEQ out of it.  A hardcoded 14 would silently drift from the page on
+ * the next layout change. */
+import { TTY_INDEX } from './tty-layout.mjs';
 
 const PAGE_SIZE = 65536;
 /* Phase D2: one host idle slice while a blocking wait4() has no runnable
@@ -444,24 +458,235 @@ const IF_IOCTLS = new Set([
 /* -------------------------------------------------------------------------
  * Wasm delivery assets.
  *
- * The uya-agent module is delivered gz-only: its raw form is 115.7 MB, above
- * GitHub's 100 MB per-file limit, so it is never published.  The repo and the
- * deployed page carry just `uya-agent-tui.wasm.gz` (magic 1f 8b, ~11.3 MB):
- * GitHub Pages has no content-encoding negotiation, so `fetch()` downloads the
- * .gz as an ordinary application/gzip file and the page inflates it with the
- * platform DecompressionStream('gzip') (Node >= 18 and Chromium).  A raw URL
- * or in-memory `bytes` source is still accepted as a fallback, but with none
- * configured a gzip failure is a hard error that names the fetch/inflate
- * problem instead of silently loading nothing.
+ * The uya-agent module is delivered gz-only: its raw form is 172,940,902 B
+ * (165 MiB), above GitHub's 100 MB per-file limit, so it is never published.
+ * The repo and the deployed page carry just `uya-agent-tui.wasm.gz` (magic
+ * 1f 8b, 15,769,072 B): GitHub Pages has no content-encoding negotiation, so
+ * `fetch()` downloads the .gz as an ordinary application/gzip file and the
+ * page inflates it with the platform DecompressionStream('gzip') (Node >= 18
+ * and Chromium).  A raw URL or in-memory `bytes` source is still accepted as
+ * a fallback, but with none configured a gzip failure is a hard error that
+ * names the fetch/inflate problem instead of silently loading nothing.
+ *
+ * DEFLATE ONCE, NOT EVERY RELOAD
+ * ------------------------------
+ * The gzip bytes are deterministic for a given asset, so re-transferring
+ * 15.7 MB and re-inflating it to 172.9 MB on every page load is pure waste
+ * (the loader used to show `解压 uya-agent (inflate) 164.9 MB ... 430 MB/s`
+ * on a plain refresh).  `agent-cache.mjs` keeps the INFLATED module in OPFS
+ * (the same shape `image-cache.mjs` uses for uploaded firmware); this block
+ * owns the delivery-side policy:
+ *
+ *   - the cache is consulted BEFORE the network: `lookupCachedGzip()` reads
+ *     the tiny index, and only when a row exists does it HEAD the asset once
+ *     (a few hundred bytes) to compare the stored `etag`/`lastModified`/
+ *     `content-length` with the live ones.  On a match the body fetch and the
+ *     inflate are both skipped; a changed asset is a MISS, so a stale module
+ *     can never be loaded after a deploy;
+ *   - on a miss the bytes are fetched + inflated exactly as before and the
+ *     inflated result is stored best-effort.  Every cache path swallows its
+ *     own errors: with OPFS unavailable (or full, or the write failing) the
+ *     behaviour is byte-for-byte the pre-cache behaviour and the page boots;
+ *   - the asset URL is NOT content-addressed (`./build/uya-agent-tui.wasm.gz`),
+ *     so the gzip fetch keeps `cache: 'no-store'`: a browser-cached body could
+ *     belong to an older deploy, and the OPFS row (revalidated by ETag) is
+ *     what makes a reload fast.  `no-store` on the *revalidation* would defeat
+ *     it, so the HEAD uses `cache: 'no-cache'` (revalidate, allow a 304).
+ *
+ * The counters below are what the loader can report: `gzipCacheHits` +
+ * `gzipInflateSavedMs` say how much the cache saved, `gzipInflates` +
+ * `gzipInflateMs` how much was really spent, `gzipFetchSkipped` how many body
+ * downloads were avoided.
  * ---------------------------------------------------------------------- */
 export const wasmAssetLoad = {
 	gzipAttempts: 0,
 	gzipHits: 0,
+	/* Gzip bytes actually transferred (a cache hit transfers none). */
 	gzipBytes: 0,
 	gzipErrors: [],
+	/* Real inflates performed, and their measured cost. */
+	gzipInflates: 0,
+	gzipInflateMs: 0,
+	/* OPFS cache: hits/misses of the lookup, and the cost avoided. */
+	gzipCacheHits: 0,
+	gzipCacheMisses: 0,
+	gzipCacheErrors: [],
+	gzipFetchSkipped: 0,
+	gzipCacheBytes: 0,
+	gzipInflateSavedMs: 0,
+	/* Time spent writing the inflated bytes to OPFS (misses only). */
+	gzipCacheStoreMs: 0,
 	rawHits: 0,
 	rawBytes: 0,
 };
+
+/* The page-wide cache handle.  `navigator.storage` is read lazily on first
+ * use (not at import: this module is also imported by Node harnesses that
+ * have no OPFS).  `undefined` = use the default, `null` = caching disabled. */
+let defaultAgentCache = null;
+let agentCacheOverride;
+
+/** Replace the cache handle (tests: pass a fake, or null to disable). */
+export function setWasmAgentCache(cache) {
+	agentCacheOverride = cache === undefined ? undefined : cache;
+}
+
+/** The cache handle in use, or null when OPFS is not available. */
+export function wasmAgentCache() {
+	if (agentCacheOverride !== undefined) return agentCacheOverride;
+	if (!defaultAgentCache) {
+		defaultAgentCache = createAgentCache();
+		if (!defaultAgentCache) return null;
+	}
+	return defaultAgentCache;
+}
+
+/**
+ * HEAD the gzip asset and return the validators the cache re-validates with.
+ * Null when the host exposes nothing usable — an asset we cannot prove
+ * unchanged is never served from the cache.
+ */
+export async function probeGzipAsset(url) {
+	try {
+		const res = await fetch(url, { method: 'HEAD', cache: 'no-cache' });
+		if (!res.ok) return null;
+		const etag = res.headers.get('etag') || '';
+		const lastModified = res.headers.get('last-modified') || '';
+		const header = res.headers.get('content-length');
+		const gzBytes = header && /^\d+$/.test(String(header).trim())
+			? Number(String(header).trim())
+			: 0;
+		if (!etag && !lastModified && !(gzBytes > 0)) return null;
+		return { etag, lastModified, gzBytes };
+	} catch {
+		return null;
+	}
+}
+
+/**
+ * Look the asset up in the OPFS cache.  Returns `{ bytes, meta, restoreMs,
+ * key }` on a hit, null on a miss — never throws.
+ *
+ * `source.gzBytes` (in-memory, Node) makes the gzip bytes themselves the
+ * identity: a changed asset hashes differently and is a natural miss.
+ * `source.url` (page/Worker) keys the delivery slot and revalidates with one
+ * HEAD request; when nothing is cached the HEAD is skipped entirely.
+ */
+export async function lookupCachedGzip(source = {}, label = 'wasm') {
+	const cache = wasmAgentCache();
+	if (!cache) return null;
+	try {
+		const url = typeof source.url === 'string' ? source.url : '';
+		const gzBytes = source.gzBytes ? new Uint8Array(source.gzBytes) : null;
+		let key;
+		let expect;
+		if (gzBytes && isGzipBytes(gzBytes)) {
+			const gzSha256 = await sha256Hex(gzBytes);
+			key = await agentCacheKey({ gzSha256 });
+			expect = { gzSha256, gzBytes: gzBytes.byteLength };
+		} else if (url) {
+			key = await agentCacheKey({ url });
+			if (!key || !(await cache.has(key))) {
+				wasmAssetLoad.gzipCacheMisses += 1;
+				return null;
+			}
+			const validators = await probeGzipAsset(url);
+			if (!validators) {
+				wasmAssetLoad.gzipCacheMisses += 1;
+				return null;
+			}
+			/* ETag/Last-Modified are the authoritative validators.  Only when
+			 * the host sends neither do we fall back to the declared length —
+			 * a body delivered with Content-Encoding: gzip would not match its
+			 * own content-length, and that must not turn every load into a
+			 * miss (or, worse, a bogus hit). */
+			expect = { url, etag: validators.etag, lastModified: validators.lastModified };
+			if (!validators.etag && !validators.lastModified) expect.gzBytes = validators.gzBytes;
+		} else {
+			return null;
+		}
+		if (!key) return null;
+		const startedAt = agentNow();
+		const hit = await cache.get(key, expect);
+		if (!hit) {
+			wasmAssetLoad.gzipCacheMisses += 1;
+			return null;
+		}
+		const restoreMs = Math.max(0, agentNow() - startedAt);
+		wasmAssetLoad.gzipCacheHits += 1;
+		wasmAssetLoad.gzipFetchSkipped += 1;
+		wasmAssetLoad.gzipCacheBytes += hit.bytes.byteLength;
+		wasmAssetLoad.gzipInflateSavedMs += hit.meta.inflateMs;
+		return { bytes: hit.bytes, meta: hit.meta, restoreMs, key };
+	} catch (err) {
+		wasmAssetLoad.gzipCacheErrors.push(label + ': ' + ((err && err.message) || err));
+		return null;
+	}
+}
+
+/**
+ * Store the inflated asset in the OPFS cache.  Best-effort: returns the row on
+ * success, null on any failure, and never throws (a failed cache write must
+ * not fail a boot that already has the bytes).
+ */
+export async function storeCachedGzip(source = {}, details = {}) {
+	const cache = wasmAgentCache();
+	if (!cache) return null;
+	try {
+		const bytes = details.bytes;
+		if (!bytes || !bytes.byteLength) return null;
+		const url = typeof source.url === 'string' ? source.url : '';
+		const gzBytes = details.gzBytes || null;
+		const gzSha256 = gzBytes
+			? await sha256Hex(gzBytes)
+			: (typeof details.gzSha256 === 'string' ? details.gzSha256 : '');
+		const validators = details.validators || null;
+		const startedAt = agentNow();
+		const row = await cache.put({
+			url,
+			label: details.label || '',
+			bytes,
+			gzBytes: gzBytes || undefined,
+			gzSha256,
+			inflateMs: details.inflateMs,
+			etag: validators ? validators.etag : (details.etag || ''),
+			lastModified: validators ? validators.lastModified : (details.lastModified || ''),
+		});
+		wasmAssetLoad.gzipCacheStoreMs += Math.max(0, agentNow() - startedAt);
+		if (!row) wasmAssetLoad.gzipCacheErrors.push((details.label || 'wasm') + ': cache write');
+		return row;
+	} catch (err) {
+		wasmAssetLoad.gzipCacheErrors.push((details.label || 'wasm') + ': ' +
+			((err && err.message) || err));
+		return null;
+	}
+}
+
+/** Inflate once, counting the real cost (a cache hit never reaches this). */
+async function inflateGzipMeasured(gzBytes) {
+	const startedAt = agentNow();
+	const bytes = await gunzipBytes(gzBytes);
+	const inflateMs = Math.max(0, agentNow() - startedAt);
+	wasmAssetLoad.gzipInflates += 1;
+	wasmAssetLoad.gzipInflateMs += inflateMs;
+	return { bytes, inflateMs };
+}
+
+/** The loadWasmAsset() result for a cache hit: no transfer, no inflate. */
+function cachedGzipResult(hit, label) {
+	return {
+		bytes: hit.bytes,
+		encoding: 'gzip',
+		/* The gz size of the asset, i.e. what a miss would have transferred.
+		 * `cached: true` is what says nothing actually crossed the network. */
+		transferBytes: hit.meta.gzBytes || 0,
+		label,
+		cached: true,
+		restoreMs: hit.restoreMs,
+		inflateMs: hit.meta.inflateMs,
+		gzSha256: hit.meta.gzSha256,
+	};
+}
 
 export function isGzipBytes(bytes) {
 	return !!bytes && bytes.length > 2 && bytes[0] === 0x1f && bytes[1] === 0x8b;
@@ -486,7 +711,13 @@ export async function gunzipBytes(bytes) {
 /* Load one wasm asset, preferring gzip.
  *   { gzBytes, bytes }  in-memory sources (Node)
  *   { gzUrl, url }      URL sources (browser Worker / page)
- * Returns { bytes, encoding: 'gzip'|'raw', transferBytes, label }.
+ * Returns { bytes, encoding: 'gzip'|'raw', transferBytes, label } plus, on the
+ * gzip path, `cached` (restored from OPFS: no body fetch, no inflate),
+ * `restoreMs` and `inflateMs` (the cost a hit avoided).
+ *
+ * On the gzip path the OPFS cache is consulted first (see the block comment
+ * above): a hit never fetches the body and never inflates.  A miss behaves
+ * exactly like the pre-cache code, then stores the inflated bytes best-effort.
  */
 export async function loadWasmAsset(source, label = 'wasm') {
 	source = source || {};
@@ -494,11 +725,22 @@ export async function loadWasmAsset(source, label = 'wasm') {
 	if (gzBytes) {
 		wasmAssetLoad.gzipAttempts += 1;
 		try {
-			const bytes = await gunzipBytes(gzBytes);
+			const hit = await lookupCachedGzip({ gzBytes }, label);
+			if (hit) {
+				wasmAssetLoad.gzipHits += 1;
+				return cachedGzipResult(hit, label);
+			}
+			const inflated = await inflateGzipMeasured(gzBytes);
+			const bytes = inflated.bytes;
 			if (!bytes.length) throw new Error('decompressed to 0 B');
 			wasmAssetLoad.gzipHits += 1;
 			wasmAssetLoad.gzipBytes += gzBytes.length;
-			return { bytes, encoding: 'gzip', transferBytes: gzBytes.length, label };
+			/* No URL here: the cache keys on the gzip bytes' SHA-256. */
+			await storeCachedGzip({}, { label, bytes, gzBytes, inflateMs: inflated.inflateMs });
+			return {
+				bytes, encoding: 'gzip', transferBytes: gzBytes.length, label,
+				cached: false, inflateMs: inflated.inflateMs,
+			};
 		} catch (err) {
 			wasmAssetLoad.gzipErrors.push(label + ': ' + ((err && err.message) || err));
 		}
@@ -506,14 +748,36 @@ export async function loadWasmAsset(source, label = 'wasm') {
 	if (source.gzUrl) {
 		wasmAssetLoad.gzipAttempts += 1;
 		try {
+			const hit = await lookupCachedGzip({ url: source.gzUrl }, label);
+			if (hit) {
+				wasmAssetLoad.gzipHits += 1;
+				return cachedGzipResult(hit, label);
+			}
+			/* `no-store`: the URL is not content-addressed, so a body served
+			 * from the browser HTTP cache could belong to an older deploy.
+			 * The OPFS row (revalidated by ETag/Last-Modified above) is what
+			 * makes a reload cheap; a deploy always produces a miss here. */
 			const res = await fetch(source.gzUrl, { cache: 'no-store' });
 			if (!res.ok) throw new Error('fetch ' + source.gzUrl + ': HTTP ' + res.status);
+			const validators = {
+				etag: res.headers.get('etag') || '',
+				lastModified: res.headers.get('last-modified') || '',
+			};
+			/* Read the body before trusting its headers: `content-length` on a
+			 * compressed/chunked response is not the gz byte count. */
 			gzBytes = new Uint8Array(await res.arrayBuffer());
-			const bytes = await gunzipBytes(gzBytes);
+			const inflated = await inflateGzipMeasured(gzBytes);
+			const bytes = inflated.bytes;
 			if (!bytes.length) throw new Error('decompressed to 0 B');
 			wasmAssetLoad.gzipHits += 1;
 			wasmAssetLoad.gzipBytes += gzBytes.length;
-			return { bytes, encoding: 'gzip', transferBytes: gzBytes.length, label };
+			await storeCachedGzip({ url: source.gzUrl }, {
+				label, bytes, gzBytes, inflateMs: inflated.inflateMs, validators,
+			});
+			return {
+				bytes, encoding: 'gzip', transferBytes: gzBytes.length, label,
+				cached: false, inflateMs: inflated.inflateMs,
+			};
 		} catch (err) {
 			wasmAssetLoad.gzipErrors.push(label + ': ' + ((err && err.message) || err));
 		}
@@ -1151,7 +1415,11 @@ export class Runtime {
 			dropped: 0,     /* no kernel export / no target: honest no-op */
 			hostTakes: 0,   /* ^C bytes turned into a signal at a host poll point */
 			hostSends: 0,   /* ...of those, delivered to the running process */
+			winch: 0,       /* SAB RESIZE_SEQ moves turned into SIGWINCH */
 		};
+		/* Last SAB RESIZE_SEQ this adapter acted on (undefined = no baseline
+		 * yet: the page's pre-boot fit is not a resize event). */
+		this._resizeSeq = undefined;
 		this.lastSignal = 0;
 		/* ---- per-process interval timers (ITIMER_REAL, see _fireDueTimers) --
 		 * BusyBox ping sends probe #1 inline and arms setitimer(ITIMER_REAL) so
@@ -2116,8 +2384,15 @@ export class Runtime {
 		return stepped;
 	}
 
-	/* Block until `ready()` is true, a signal interrupts, or PAIR_BLOCK_MS of
+	/* Block until `ready()` is true, a signal interrupts, or the budget of
 	 * wall clock passes.  Returns 'ready' | 'intr' | 'timeout' | 'nested'.
+	 *
+	 * `maxWaitMs` is the caller's own deadline when it has one.  poll(2) must
+	 * not outlive the timeout it was given: musl's resolver reads
+	 * CLOCK_MONOTONIC against that timeout to decide when to give up, and a
+	 * wait that ignores it makes the deadline unreachable (see the socket
+	 * branch of sysPoll).  Without a caller deadline the historical
+	 * PAIR_BLOCK_MS bound applies.
 	 *
 	 * The wait is cooperative: every round first re-tests readiness, then runs
 	 * the current process's runnable children (the peer that produces the
@@ -2179,12 +2454,15 @@ export class Runtime {
 	 * that will never become ready cannot wedge the worker.
 	 *
 	 * Returns 'ready' | 'intr' | 'timeout' | 'nested'. */
-	_schedWaitReady(proc, ready, kind) {
+	_schedWaitReady(proc, ready, kind, maxWaitMs) {
 		if (proc && proc.schedWait) return 'nested';
 		if (proc) proc.schedWait = kind || 1;
 		try {
 			if (ready()) return 'ready';
-			const deadline = Date.now() + PAIR_BLOCK_MS;
+			const budget = Number.isFinite(maxWaitMs) && maxWaitMs > 0
+				? Math.min(maxWaitMs, PAIR_BLOCK_MS)
+				: PAIR_BLOCK_MS;
+			const deadline = Date.now() + budget;
 			for (;;) {
 				if (ready()) return 'ready';
 				this._checkInterrupt(`sched-${kind || 'io'}`);
@@ -2286,6 +2564,9 @@ export class Runtime {
 		 * must not depend on a tty being present (a page can have no
 		 * terminal, and a timer still has to fire). */
 		this._fireDueTimers(where);
+		/* A page resize is the tty's other asynchronous event (SIGWINCH); it
+		 * shares these poll points so nothing has to poll the SAB. */
+		this._raiseWinchIfResized(where);
 		const tty = this.tty;
 		if (!tty || typeof tty.peekInterrupt !== 'function') return false;
 		if (this._takingInterrupt) return false;
@@ -2339,6 +2620,83 @@ export class Runtime {
 	_signalWantsEintr() {
 		if (!this.currentProc) return false;
 		return this._signalPending(this.currentProc) !== 0n;
+	}
+
+	/* ---- window geometry (the page's SAB is the only source of truth) ----
+	 * c6os.wasm used to answer TIOCGWINSZ with a compiled-in 24x80, so a TUI
+	 * sized its box for 80 columns while the renderer's grid had the page's
+	 * real width and every frame came out ragged (the dialog borders in the
+	 * 2026-12-07 report).  The kernel now asks these three host imports
+	 * instead; they are the SAB words page.js already maintains
+	 * (COLS/ROWS/RESIZE_SEQ), so no new state is invented here.
+	 *
+	 * 0 means "this host has no terminal" (Node smoke tests, a page without
+	 * cross-origin isolation) and the kernel falls back to its documented
+	 * 80x24 -- it never sees a 0x0 winsize and never traps. */
+	_winSize() {
+		const tty = this.tty;
+		if (tty && typeof tty.windowSize === 'function') {
+			try {
+				const ws = tty.windowSize();
+				if (ws && ws.cols > 0 && ws.rows > 0) {
+					return {
+						rows: Math.min(ws.rows, 0xffff),
+						cols: Math.min(ws.cols, 0xffff),
+					};
+				}
+			} catch { /* a broken tty must never break a syscall */ }
+		}
+		return { rows: 0, cols: 0 };
+	}
+
+	_winSizeSeq() {
+		const tty = this.tty;
+		if (!tty || !tty.ctrl) return 0;
+		try {
+			return Atomics.load(tty.ctrl, TTY_INDEX.RESIZE_SEQ) | 0;
+		} catch {
+			return 0;
+		}
+	}
+
+	/* A resize is a tty event, and Linux's notification for it is SIGWINCH to
+	 * the terminal's foreground process group (what tiocswinsz(2) does).  The
+	 * page bumps SAB RESIZE_SEQ; this runs at the same host poll points as ^C
+	 * (guest syscall entry, the runtime's signal take/pending probes), so the
+	 * cost is one Atomics.load per syscall -- no timer, no polling loop, and a
+	 * page that resizes ten times only raises the signal ten times.
+	 *
+	 * The shipped uya-agent TUI imports no signal services yet, so the queued
+	 * SIGWINCH simply stays pending for it: the box still re-lays-out because
+	 * its next TIOCGWINSZ reads the new geometry. */
+	_raiseWinchIfResized(where) {
+		const tty = this.tty;
+		if (!tty || !tty.ctrl) return false;
+		let seq = 0;
+		try {
+			seq = Atomics.load(tty.ctrl, TTY_INDEX.RESIZE_SEQ) | 0;
+		} catch {
+			return false;
+		}
+		if (!(seq > 0)) return false;
+		if (this._resizeSeq === undefined) {
+			this._resizeSeq = seq;        /* baseline: pre-boot fit is not a resize */
+			return false;
+		}
+		if (seq === this._resizeSeq) return false;
+		this._resizeSeq = seq;
+		this.signalStats.winch += 1;
+		const slot = this._procSlot();
+		if (slot >= 0 && this._signalSend(slot, 28 /* SIGWINCH */)) {
+			this.signalStats.slotSends += 1;
+			this.signalStats.hostSends += 1;
+			if (this.options.trace) {
+				this.log(`[signal] SIGWINCH at ${where || 'host point'} -> slot ${slot} (resize seq ${seq})`);
+			}
+			return true;
+		}
+		this.signalStats.dropped += 1;
+		return false;
 	}
 
 	/* The per-fd name record used by bind/getsockname/getpeername.  Created
@@ -2524,6 +2882,16 @@ export class Runtime {
 				}
 				return 0x5; /* POLLIN|POLLOUT */
 			},
+
+			/* ---- window geometry: the SAB is the page's terminal -------------
+			 * The kernel (abi/wasm-linux/wasm_syscall.c6) asks these instead of
+			 * answering TIOCGWINSZ with a compiled-in 24x80; 0 = "this host has
+			 * no terminal", and the kernel then uses its documented 80x24. */
+			c6_wasm_winsize_rows: () => self._winSize().rows,
+			c6_wasm_winsize_cols: () => self._winSize().cols,
+			/* Monotonic resize counter (the page bumps it in term.onResize);
+			 * the kernel compares it once per guest syscall. */
+			c6_wasm_winsize_seq: () => self._winSizeSeq(),
 
 			c6_wasm_module_load: (namePtr, nameLen, bytesPtr, bytesLen) =>
 				self._moduleHostLoad(namePtr, nameLen, bytesPtr, bytesLen),
@@ -3042,6 +3410,14 @@ export class Runtime {
 		/* Block until one descriptor is readable/writable.  'skip' means this
 		 * runtime has no frame source (standalone syscall harness): the caller
 		 * then reports -EAGAIN, which is the honest answer there. */
+		/* Is this descriptor one end of a pty pair?  See the read loop's pty
+		 * exclusion (a terminal's blocking policy is not this loop's).  Same
+		 * shape and scope as isSocketFd, which sits further down. */
+		function isPtyFd(fd) {
+			return !!(self.fs && typeof self.fs.ptyFor === 'function' &&
+				self.fs.ptyFor(fd));
+		}
+
 		function waitForFd(fdRaw, events, kind) {
 			const fd = Number(BigInt.asIntN(32, BigInt(fdRaw)));
 			return self._schedWaitReady(self.currentProc, () => {
@@ -3135,11 +3511,16 @@ export class Runtime {
 				self._pumpStdinFeed() > 0) {
 				ret = Number(kernelCall(0, fd, S_DATA, want));
 			}
-			/* An empty pipe (or a terminal with nothing queued) answers EAGAIN;
-			 * Linux blocks until data arrives or the last writer closes (then
-			 * the read is a normal EOF).  See _schedWaitReady. */
-			for (let tries = 0; ret === E.EAGAIN && tries < 4 && !isSocketFd(fdN);
-				tries += 1) {
+			/* An empty pipe answers EAGAIN; Linux blocks until data arrives or
+			 * the last writer closes (then the read is a normal EOF).  See
+			 * _schedWaitReady.  A *pty end* is deliberately excluded: its
+			 * blocking policy is already implemented by c6_wasm_fs_read /
+			 * _ptySlaveWait (a slave blocks only while a frame source exists,
+			 * a master never blocks here).  Re-blocking in this generic loop
+			 * ignored both -- with no idle hook it burned the 120 s budget and
+			 * stepped unrelated guest processes instead of answering -EAGAIN. */
+			for (let tries = 0; ret === E.EAGAIN && tries < 4 &&
+				!isSocketFd(fdN) && !isPtyFd(fdN); tries += 1) {
 				const w = waitForFd(fd, POLLIN, 'read');
 				if (w === 'intr') return BigInt(E.EINTR);
 				if (w !== 'ready') break;
@@ -4029,43 +4410,73 @@ export class Runtime {
 			}
 			let ret = kernelCall(45, fd, S_DATA, Math.min(len, S_DATA_CAP), flagsRaw,
 				lenp ? S_SOCKADDR : 0, lenp ? S_SOCKLEN : 0);
-			/* ---- a blocking recvfrom that a timer interrupts ----------------
+			/* ---- a blocking recvfrom never reports EAGAIN -------------------
 			 * A browser socket has no blocking read: the net worker waits its
-			 * own bounded time (ICMP_RAW_RECV_WAIT_MS) and reports -EAGAIN.
-			 * Linux's blocking recvfrom instead sleeps until data arrives *or a
-			 * signal interrupts it*, returning -EINTR.  BusyBox ping depends on
-			 * that difference: it prints "recvfrom: Resource temporarily
-			 * unavailable" for anything but EINTR (networking/ping.c), so
-			 * -EAGAIN in the one-second gap between probes is a diagnostic the
-			 * user should never see.
+			 * own bounded time (ICMP_RAW_RECV_WAIT_MS, 5 s) and then reports
+			 * -EAGAIN.  Linux's blocking recvfrom instead sleeps until data
+			 * arrives *or a signal interrupts it*, and the signal case is
+			 * -EINTR.  BusyBox ping depends on that difference: it prints
+			 * "recvfrom: Resource temporarily unavailable" for anything but
+			 * EINTR (networking/ping.c), so -EAGAIN in the gap between probes
+			 * is a diagnostic the user must never see.
 			 *
-			 * So: when this process has an armed ITIMER_REAL, keep waiting in
-			 * the same bounded rounds the worker uses, raising the timer at each
-			 * round, and report -EINTR once it fires (the runtime then runs the
-			 * guest's SIGALRM handler, exactly as it does for ^C).  Without an
-			 * armed timer nothing changes -- one bounded wait, then the same
-			 * -EAGAIN a non-blocking or timer-less caller already gets, so this
-			 * can never turn a poll-driven loop into a spin.
+			 * The errno contract implemented here, which is the same one the
+			 * e1000 path states in linux/socket.c (lx_net_spin_/_lx_sock_recvfrom,
+			 * *intr -> -EINTR "because busybox ping would print EAGAIN"):
+			 *
+			 *   MSG_DONTWAIT / O_NONBLOCK  -> -EAGAIN immediately, always
+			 *   a pending or later signal -> -EINTR, never -EAGAIN
+			 *   an armed ITIMER_REAL       -> keep waiting until it fires,
+			 *                                 then let the signal path take over
+			 *   nothing armed, no signal   -> the worker's bounded wait, then
+			 *                                 the same -EAGAIN (this host cannot
+			 *                                 hold the thread forever)
+			 *
+			 * The old condition asked `_timerRemainingMs(proc) > 0`, which is
+			 * 0 for a timer whose deadline has *already* passed but which has
+			 * not been raised yet -- and that is precisely the state the wait
+			 * comes back in when the worker's bounded wait is longer than the
+			 * timer interval (5 s worker vs. ping's 1 s).  The due SIGALRM was
+			 * then never raised and its expiry leaked out as -EAGAIN: one
+			 * "recvfrom: Resource temporarily unavailable" per probe on the
+			 * deployed page.  `deadline !== 0` says "armed or already due", so
+			 * the loop now fires it (via _checkInterrupt, the same host poll
+			 * point ^C uses) and answers -EINTR.
+			 *
+			 * Waiting happens in the adapter's idle slot, not by re-entering
+			 * the worker: a reply can only arrive after the probe that the
+			 * pending signal will send, and a late reply stays queued for the
+			 * next recvfrom.  So this cannot spin, and the probe cadence is the
+			 * timer's own interval instead of the worker's bounded wait.
 			 */
-			if (ret === E.EAGAIN && self._timerRemainingMs(self.currentProc) > 0) {
-				const timer = self._timerOf(self.currentProc);
-				const now = Date.now();
-				const guard = Math.min(now + MAX_TIMED_RECV_MS, timer.deadline + 1000);
-				for (;;) {
-					self._checkInterrupt('recvfrom');
-					if (self._signalWantsEintr()) {
-						ret = E.EINTR;
-						self.timerStats.interrupted += 1;
-						break;
+			if (ret === E.EAGAIN) {
+				const flags = Number(BigInt.asIntN(32, BigInt(flagsRaw))) | 0;
+				/* O_NONBLOCK is per open file description in the kernel's own
+				 * object row, so ask it instead of assuming (F_GETFL = 3).  A
+				 * negative answer is an errno and must not be read as flags
+				 * (bit 11 of -EBADF is set), and F_GETFL legitimately returns 0
+				 * for O_RDONLY: only a positive value can carry O_NONBLOCK. */
+				const oflags = Number(kernelCall(72, fd, 3n, 0n)) | 0;
+				const nonblock = (flags & 0x40) !== 0 || (oflags > 0 && (oflags & 0x800) !== 0);
+				if (!nonblock) {
+					const timer = self._timerOf(self.currentProc);
+					const guard = Date.now() + MAX_TIMED_RECV_MS;
+					for (;;) {
+						self._checkInterrupt('recvfrom');
+						if (self._signalWantsEintr()) {
+							ret = E.EINTR;
+							self.timerStats.interrupted += 1;
+							break;
+						}
+						/* Disarmed (a one-shot that fired and could not be
+						 * delivered, or exit) -> nothing left to interrupt
+						 * this wait with; the worker's own -EAGAIN stands. */
+						if (!timer || timer.deadline === 0) break;
+						/* Bound: an armed timer that somehow never becomes a
+						 * signal must not hold the worker forever. */
+						if (Date.now() >= guard) break;
+						self._idleOnce();
 					}
-					/* One-shot expiry (or a disarm) ends the wait: with
-					 * nothing left to interrupt it, the honest answer is the
-					 * worker's own EAGAIN. */
-					if (!(self._timerRemainingMs(self.currentProc) > 0)) break;
-					if (Date.now() >= guard) break;
-					ret = kernelCall(45, fd, S_DATA, Math.min(len, S_DATA_CAP), flagsRaw,
-						lenp ? S_SOCKADDR : 0, lenp ? S_SOCKLEN : 0);
-					if (ret !== E.EAGAIN) break;
 				}
 			}
 			if (ret > 0) {
@@ -4712,6 +5123,10 @@ export class Runtime {
 			const pairTimeoutMs = Number(BigInt.asIntN(32, BigInt(timeoutRaw)));
 			const kernelRows = live - pairRows.length;
 			let ret;
+			/* When the kernel-side poll was entered, so the cooperative
+			 * re-probe loop below can be given only what is left of the
+			 * caller's timeout (the relay wait really consumes wall clock). */
+			let pollKernelWaitStart = 0;
 			if (kernelRows === 0 && pairRows.length > 0) {
 				/* Nothing but pair ends: this is BusyBox's TLS copier waiting
 				 * for the other side of its pipe, so run the peer and retry
@@ -4737,6 +5152,7 @@ export class Runtime {
 					nfds,
 					timeout: pairTimeoutMs,
 				};
+				pollKernelWaitStart = Date.now();
 				try {
 					/* A ready pair row means the wait is already over: ask the
 					 * kernel for a 0 ms readiness probe over its own rows. */
@@ -4757,13 +5173,32 @@ export class Runtime {
 				const tmo = Number(BigInt.asIntN(32, BigInt(timeoutRaw)));
 				if (tmo !== 0) {
 					let readyNow = false;
+					/* The wait must end at the caller's deadline, not at
+					 * PAIR_BLOCK_MS: musl's resolver loops
+					 *     for (; t2-t0 < timeout; t2 = mtime())
+					 *         if (poll(pfd, n, t1+retry_interval-t2) <= 0) continue;
+					 * with mtime() = CLOCK_MONOTONIC, the *virtual* clock this
+					 * build only advances when the guest asks the kernel to
+					 * wait.  The kernel's forwarded poll above already spent
+					 * part of that real time on the relay (net-bridge ->
+					 * net-worker, which sleeps up to the timeout), so only the
+					 * remainder goes to the cooperative re-probe loop -- and
+					 * the virtual charge below stays exactly one `tmo`.
+					 * Waiting the full PAIR_BLOCK_MS here (120 s) is what made
+					 * `ping -c 1 qq.com` against a relay that answers SERVFAIL
+					 * or never answers at all hang past its own deadline: the
+					 * inner wait outlived the case, and the deadline the guest
+					 * was checking could not be reached. */
+					const left = tmo > 0 && pollKernelWaitStart
+						? Math.max(1, tmo - (Date.now() - pollKernelWaitStart))
+						: undefined;
 					const waited = self._schedWaitReady(self.currentProc, () => {
 						if (kernelCall(7, fds === 0 ? 0 : S_DATA, nfds, 0n) > 0) {
 							readyNow = true;
 							return true;
 						}
 						return false;
-					}, 'poll');
+					}, 'poll', left);
 					if (readyNow) {
 						ret = Number(kernelCall(7, fds === 0 ? 0 : S_DATA, nfds, 0n));
 					} else if (waited === 'timeout' || waited === 'ready') {
@@ -7318,11 +7753,26 @@ export class Runtime {
 	 * the whole endpoint group (--base-url/--api-key/--model), so
 	 * `uya-agent --base-url …` and `UYA_AGENT_BASE_URL=… uya-agent` reach
 	 * the TUI instead of being shadowed by the baked defaults; user argv is
-	 * appended last, which is also how the CLI resolves duplicates. */
+	 * appended last, which is also how the CLI resolves duplicates.
+	 *
+	 * TLS is pinned to `tofu` *explicitly*, not left to the build's default:
+	 * `chain` can never verify the endpoints this page is used with (a
+	 * private CA such as `CN=Freeshare Internal CA` is not in the Alpine
+	 * bundle, the server sends only the leaf and the leaf carries no
+	 * caIssuers/AIA, so no CA file can be supplied at all), and a future
+	 * default change must not silently downgrade verification to `none`.
+	 * TOFU is a real trust decision here: the leaf is pinned into
+	 * /root/.uya-agent/tls_pins by the agent-home below, the same leaf is
+	 * trusted on later requests, and a rotated leaf fails closed with that
+	 * path printed.  A user can still override with `--tls-verify=chain
+	 * --ca-bundle <pem>` (tested: web/x64-alpine/tests/
+	 * check-agent-tls-policy-node.mjs) or make an explicit, deliberate
+	 * `--tls-verify=none` choice. */
 	_agentModuleArgv(userArgv, envp) {
 		const base = [
 			'uya-agent', '--tui', '--no-save', '--no-dsh-config', '--no-mcp',
 			'--no-sandbox', '--no-worktree', '--agent-home', '/root/.uya-agent',
+			'--tls-verify=tofu',
 			'--base-url', 'http://127.0.0.1:9/v1', '--api-key',
 			'sk-c6os-x4b-offline', '--model', 'deepseek-chat',
 			'--api-retry-max', '0', '--turn-retry-max', '0', '--color=256',
