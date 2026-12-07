@@ -321,6 +321,119 @@ only measured values.  `ping -c 1` therefore prints a real RTT; probes 2..N of
 `ping -c N` need `setitimer`/SIGALRM in the guest runtime, which is still
 missing (see `docs/c6os-wasm-ping-raw-socket.md`).
 
+## writev(2): the syscall musl stdio writes through
+
+### What was missing
+
+`writev(2)` is x86-64 syscall 20, and until this fix **nobody implemented it**:
+the c6os wasm ABI's `wasm_syscall_impl` has no row for 20 (it ends in
+`-ENOSYS`), and `web/adapter.mjs` only carried the *name* — `20: 'writev'` in
+the name map, plus an `nrBig === 20n` clause in `kernelCall()`'s console-split
+tagging that could never fire — with no `case 20:` in `dispatchInner`'s switch
+and no `sysWritev` anywhere.
+
+The consequence was not a visible error but **silence**.  musl's
+`__stdio_write()` (`src/stdio/__stdio_write.c`) treats `cnt < 0` as "throw the
+buffer away": it clears `wbase`/`wpos`/`wend`, sets `F_ERR` and returns 0, and
+no applet checks `printf`'s return value.  So every applet that prints through
+stdio wrote into a hole and exited 0:
+
+| command | mechanism | before (page path, alpine:3.22 pair) |
+| --- | --- | --- |
+| `cat /etc/os-release`, `echo hello`, `busybox --list` | `write(2)` | real bytes (188 B / 6 B / 2031 B) |
+| `ls /`, `uname -a`, `df -h` | `writev(2)` | **0 B, exit 0** — `writev×1` in `stats().syscalls`, no bytes |
+
+`docs/x64lang-s5-tcb-argv-plan.md` §5.6.4 has the full profile that separates
+the two groups; `writev` was exactly the dividing line.
+
+### What the adapter now implements
+
+`sysWritev(fd, iov, iovcnt)` sits next to `sysWrite()` and is dispatched by
+`case 20:`; the ABI is `man 2 writev`, the reference implementation is Linux
+`fs/read_write.c` (`do_writev()` → `vfs_writev()` → `import_iovec()` /
+`do_iter_writev()`):
+
+- **fd first, then the vector.**  `fdget()` runs before `vfs_writev()`, so a bad
+  fd is `-EBADF` even when the vector is malformed, and not one byte moves.
+  The descriptor question is answered by `fdIsOpenForWrite()`: the three
+  descriptor kinds the adapter owns itself (socketpair ends, no-relay control
+  sockets, relay sockets) have no kernel row, everything else (files, pipes,
+  ptys, the console) is the same `fstat(2)` probe `lowestFdOf()` documents.  The
+  probe goes through `kernelProbe()`, i.e. it is *not* counted into
+  `stats().syscalls`: the guest asked for a writev, not for an fstat.
+- **`iovcnt`.** 64-bit compare: `< 0` or `> IOV_MAX` (`UIO_MAXIOV` = 1024) is
+  `-EINVAL` (so a `2^32` argument is refused instead of wrapping to 0), `0` is
+  success with 0 — after the fd check, as in Linux.
+- **The vector.** `struct iovec { void *iov_base; size_t iov_len; }`
+  (`include/uapi/linux/uio.h`), 16 bytes per entry on x86-64, read out of guest
+  memory; an array that does not fit there, an `iov_base`/`iov_len` past the end
+  of guest memory, or a length past 4 GiB are `-EFAULT` — the host never faults
+  on a guest address.
+- **Order and partials.** Segments are written in order and the loop stops at
+  the first error, answering the bytes already written when there are any
+  (Linux accumulates `tot_len` and returns it), and a short write ends the call
+  the way a short `vfs_write` does.  Zero-length segments are skipped.
+- **One write implementation, not two.**  Each segment is handed to
+  `sysWrite()` unchanged, so the console-byte tagging (`consoleSplit` /
+  `_splitFd`), the `EAGAIN` blocking path, the SIGPIPE-then-EPIPE order and the
+  socketpair-end path are literally the same code `write(2)` uses.  A writev to
+  a console fd produces the same tagged output as the equivalent sequence of
+  writes — pinned by the test, both for fd 1 and fd 2.
+- **Pointers.** 20 is not in x64lang's `WM_SYS_PTR` table, so the emitter hands
+  over guest addresses (the array and every `iov_base`); `ptrOf()` translates
+  them through the module's window rows exactly as it does for `write(2)`, and
+  passing the raw base to `sysWrite()` keeps that one translation path.
+
+`stats().syscalls` shows both halves of the truth for a writev: the guest's ask
+(`writev`) and the kernel writes it turned into (`write`) — `df -h` is
+`writev×1, write×2, open, fstat×3, read×2, close, exit_group`.
+
+### Tests
+
+`web/x64-alpine/tests/check-writev-node.mjs` (registered as the `writev` suite in
+`tools/ci/run-node-suites.mjs`; 39 assertions):
+
+- **dispatch leg** (through `rt._guestDispatch`, the closure wired as the guest's
+  `linux.syscall` import): one iovec == the same `write(2)` (count, bytes and
+  console tagging); several iovecs concatenate in program order across buffers;
+  `iovcnt` 0 → 0; `-1` / `1025` / `2^32` → `-EINVAL`; a bad fd → `-EBADF` with
+  nothing written, and `-EBADF` outranks a malformed vector; out-of-range
+  `iov_base`, an `iov_len` past 4 GiB and an iovec array that does not fit →
+  `-EFAULT`; a fault on a later segment → the partial count with only the prefix
+  written; zero-length segments skipped; the fd probe not charged to the guest
+  profile; fd 2 tagging identical for `write` and `writev`.
+- **boot leg** (runs when `WRITEV_GUEST=` or `/tmp/all_df.wasm` exists): the real
+  direct `busybox df -h` guest boots through the page path
+  (`ImageFs` + `createRuntime`, the construction
+  `tools/x64lang/s5-four-commands.mjs` uses) and prints its header.
+
+### `df -h` before / after (same artifact, page path)
+
+```
+before:  rc=0  bytes=0   syscalls writev×1, open, fstat×3, read×2, close, exit_group
+after:   rc=0  bytes=67  syscalls writev×1, write×2, open, fstat×3, read×2, close, exit_group
+         Filesystem                Size      Used Available Use% Mounted on
+```
+
+The 67-byte header is byte-identical to the one the native `alpine:3.22`
+container prints (`docker run --rm alpine:3.22 /bin/busybox df -h`).  The same
+fix gives `ls /` its 283 B back (the length the plan doc records for native) and
+`uname -a` 57 B — its content is the guest's own `utsname`, which §5.2 of the
+plan doc already compares as `uname-fields`, not as bytes.
+
+### What `df` still needs (not a syscall)
+
+The row after the header is missing because of the **mount table**, not because
+of a missing syscall: `/proc/mounts` is one line, `rootfs / rootfs rw,relatime 0
+0` (`web/procfs.mjs`'s `mountsText()`, plus whatever `fs.procMounts()` reports),
+and busybox `df` prints only the header from it — `df /` answers `df: /: can't
+find mount point`.  Appending the container-shaped line `overlay / overlay
+rw,relatime 0 0` through the documented `fs.procMounts()` hook makes the same
+guest print a real row and call `statfs(137)`, so the next owner is the
+`/proc/mounts` content (and the numeric columns still come from different
+filesystems — `docs/x64lang-s5-tcb-argv-plan.md` §5.6.7 already says not to
+compare them byte for byte).
+
 ## Alternate full-feature route: `/c6os/full/`
 
 The build also stages the committed `web/alpine/` page under `full/`: the
@@ -363,6 +476,12 @@ node web/x64-alpine/tests/check-top-ifconfig-node.mjs
 # Guest software-MMU capability: shipped guest reports 'soft' + API names,
 # a non-MMU module reports 'none', requireSoftMmu:true rejects it cleanly.
 node web/x64-alpine/tests/check-mmu-capability-node.mjs
+
+# writev(2) (nr 20), the syscall musl stdio writes through: every iovec in
+# order through write(2)'s own path, -EBADF/-EINVAL/-EFAULT, partial writes,
+# console tagging, plus the real `busybox df -h` guest when WRITEV_GUEST=
+# (or /tmp/all_df.wasm) is present.
+node web/x64-alpine/tests/check-writev-node.mjs
 
 # Headless Chromium against http://127.0.0.1:<port>/c6os/ (GitHub Pages
 # semantics: no COOP/COEP headers; isolation comes from coi-serviceworker).

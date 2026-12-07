@@ -1443,6 +1443,91 @@ scratch 行（kind 0）的 guest base 与 stack 行（最大的 kind 2）的顶�
    `ls /` 比的是两个文件系统。这一条不是归一化，是前置条件；不满足就是 FAILED，
    不是 SKIP。
 
+### 5.3.2 df -h 的列
+
+§5.3 第 1 条在代码里叫 §5.3.1（`tools/x64lang/s5-four-commands.mjs` 的
+`EXCLUSIONS`，判定行 `PASS via §5.3.1`）；本节是 §5.6.8 第 5 点要求的第 2 条，
+代码里叫 **§5.3.2**。实现：`tools/x64lang/s5-df-columns.mjs`（闸门）+
+`tools/x64lang/s5-df-columns.test.mjs`（纯 Node，已进 `check-node-suites` 的
+`df-columns` 行）。闸门**不重写**判定通道：它用两条 `--argv`（`df -h`、
+`cat /proc/mounts`）驱动 `s5-four-commands.mjs`，只对那一次捕获到的字节补上本节
+的比较——没有第二次 boot、没有第二次 docker。
+
+**`df` 到底读什么**（在 guest 里实测，不是猜）。busybox 1.37 的 `df`（无参数）
+用 getmntent(3) 顺序读 `/proc/mounts`，跳过 `mnt_type == "rootfs"` 的行（与
+util-linux 一致），对留下的每一行各做一次 statfs(2)。guest 的 `/proc/mounts` 是
+运行时合成的 procfs（`web/x64-alpine/web/procfs.mjs` 的 `mountsText()`），今天
+只有一行 `rootfs / rootfs rw,relatime 0 0`（32 B）。于是 df 跳过它、
+**statfs(2) 调用 0 次**、只打印 67 B 表头；那一次 boot 在 adapter 里的 profile 是
+`{writev:1, write:2, open:1, fstat:3, read:2, close:1, exit_group:1}`——一次 open、
+两次 read（32 B 读完再 EOF），没有 getdents64、没有 statfs。同一个通道加一条
+非 `rootfs` 的行（host 目录挂载就是这么加的），profile 立刻出现 `statfs:1`，并打出
+真行 `12.3M 6.2M 6.2M 50% /`：statfs 与 `-h` 的格式化都是通的，被过滤掉的只有挂载
+表那一项。
+
+**guest 今天答什么**。`busybox df -h` → 67 B，正好是 native 的 67 B 表头
+（`Filesystem … Mounted on\n`），0 行；`busybox df -h /` 甚至 rc=1
+`df: /: can't find mount point`——显式路径也要先在挂载表里找到 `/`，而 `rootfs`
+行被跳过。这不是缺一块实现：c6os 的 `/` 确实是没有块设备的镜像文件系统，procfs
+报 `rootfs` 是诚实的，df 跳过 dummy `rootfs` 也是对的。
+
+**为什么不能逐字节**。native 侧是 `docker run --rm … alpine:3.22 /bin/busybox df -h`：
+它的 65 行是**容器的挂载命名空间**——docker 的 `/` overlay 建在宿主盘上（本机
+110.0G/88.6G），host 的 tmpfs，daemon 的三个 bind mount，还带出宿主自己的
+systemd/udev 行，行数随宿主变。每行 Size/Used/Available/Use% 是那个挂载的
+statfs(2)。要字节相同就得让 guest 知道 110.0G、31.3G、`/dev/nvme0n1p3` 这些它
+无法知道的值，那是造数据，所以不做。
+
+**比什么、排除什么**（`DF_EXCLUSION`：每次运行原样打印，也写进 `--json`）。
+
+| 字段 | 处理 | 理由 |
+|---|---|---|
+| 表头整条（含换行 67 B） | **逐字节比** | 这是 `-h` 这个决定的字节：没有 `-h` 的 busybox 打 usage、writev 丢了打 0 B，都在这条 FAIL |
+| exit code（低 8 位） | 比 | §5.1 |
+| wasm 行 × guest 自己的 `/proc/mounts` | 比（只在本腿内，不跨腿） | 挂载点必须在表里、Filesystem 必须等于该行声明的 device；**没有挂载背书的行是 FAIL，不是被豁免** |
+| `Filesystem`、`Size`、`Used`、`Available`、`Use%` 的值 | **排除** | 容器挂载命名空间 + 各挂载的 statfs(2)（见上），guest 不知道 |
+| 行集合（行数与顺序） | **排除** | 同上；本机 65 行，换一台宿主行数就变 |
+
+判定行永远是 **`PASS via §5.3.2: …`**，不会是裸 `PASS`；字节真的一样时才打印
+`PASS: the merged bytes are identical — no exclusion was needed`（`viaExclusion`
+记在 JSON 里）。
+
+**前后判定行**。before 是 `s5-four-commands.mjs` 的原始字节行（今天仍是它：显式
+`--argv` 行按设计只有 `compare: 'bytes'`，不会继承 §5.3.2 的列定义）：
+
+```
+1  df -h   FAIL   67 B   0   first difference at byte 67; lengths 6023 B (native) vs 67 B (wasm); native @67: 20 4d 6f 75 6e 74 65 64 20 6f 6e 0a 6f 76 65 72 6c 61 79 | wasm @67: 20 4d 6f 75 6e 74 65 64 20 6f 6e 0a
+```
+
+after 是同一份字节上的 §5.3.2 判定：
+
+```
+ok   header                67 B identical (line + newline): "Filesystem                Size      Used Available Use% Mounted on"
+ok   header-labels         Filesystem | Size | Used | Available | Use% Mounted on on both legs
+ok   native-shape          65 row(s), every one six -h columns, one for /
+ok   guest-row-provenance  0 row(s) — …; the guest's /proc/mounts declares 1 mount(s): rootfs / rootfs
+raw merged bytes: FAIL — the value columns are the runtime's statfs, not a lift result
+verdict: PASS via §5.3.2: the header is identical and every difference is in the excluded columns
+```
+
+**负例**（`--self-test` 的 12 组合成对，每条只差一处；这几条是"不许豁免"）：
+`/data` 行没有挂载背书 → FAIL；Filesystem 与 device 不等 → FAIL；5 列行 → FAIL；
+usage 文本 → FAIL；0 B → FAIL；表头差一字节 → FAIL；`-P` 表头
+（`1024-blocks`/`Capacity`）→ FAIL；native 0 行 → FAIL；native 缺 `/` 行 → FAIL；
+exit code 不同 → FAIL。正例：今天这份形状（65 行 vs 67 B 表头）→ PASS via §5.3.2；
+guest 打出一行且被自己的挂载表背书 → PASS via §5.3.2；字节完全相同 → 裸 `PASS`。
+
+```
+node tools/x64lang/s5-df-columns.mjs --self-test
+node tools/x64lang/s5-df-columns.mjs --guest <wasm> [--firmware <c6img>] [--image alpine:3.22] [--json <file>]
+node tools/ci/run-node-suites.mjs --only df-columns
+```
+
+退出码：0 PASS（可能带 §5.3.2）、1 FAIL/BLOCKED（guest 没跑起来是 BLOCKED，不是
+字节差）、2 用法/环境错误。**边界**：这是"表头与形状过了、数值列不做假"的证书，
+不是"df 能逐字节复现容器"的证书；将来 guest 把 `/` 报成非 `rootfs` 类型或挂上
+host 目录时，df 会打出真行，闸门按"行必须被自己的挂载表背书"继续判，不需要改。
+
 ### 5.4 负验收（防"为了过四条命令把别处弄坏"）
 
 | 守卫 | 断言 |
@@ -1897,7 +1982,7 @@ adapter 通道上逐条是：
 | `echo hello` | **绿**：6 B `hello\n`（native 6 B），`write×1` | 无 | — |
 | `busybox --list` | **绿**：2031 B / 304 行（native 同），`dup2 + write×608` | 无 | — |
 | `sh -c 'echo hi'` | 3 B `hi\n` 之后 reason 4 @ `0x10047ed9`，rc 132 | `longjmp` 续点没被命名（§5.6.5）：setjmp 的身份识别只认直接 `call rel32` | lifter 发现期（`scan.c6::lf_setjmp_call`） |
-| `df -h` | 0 B，rc 0（`writev×1`） | ① `writev(2)` 无人实现（§5.6.4）；② 修完 writev 才会露出 `df` 本身的问题——IR 参考实现记的是 libc `mbsrtowcs` 里的空指针访问（rc 134，`README.md:626`），直出侧**未测**；③ `df` 打印的是 statfs 的容量/占用，wasm 侧 `/` 是 ImageFs、容器侧是 overlay，**数值不同源**，字节比对前必须先按 §5.3 定"排除数值列/只比形状" | adapter（writev）、lifter（`mbsrtowcs` 那次 null）、§5.3 的定义 |
+| `df -h` | 0 B，rc 0（`writev×1`） | ① `writev(2)` 无人实现（§5.6.4）；② 修完 writev 才会露出 `df` 本身的问题——IR 参考实现记的是 libc `mbsrtowcs` 里的空指针访问（rc 134，`README.md:626`），直出侧**未测**；③ `df` 打印的是 statfs 的容量/占用，wasm 侧 `/` 是 ImageFs、容器侧是 overlay，**数值不同源**，字节比对前必须先按 §5.3 定"排除数值列/只比形状" | adapter（writev）、lifter（`mbsrtowcs` 那次 null）、§5.3 的定义（**已落 §5.3.2**：`tools/x64lang/s5-df-columns.mjs`；writev 落地后同一次 boot 的 stdout 是 67 B 表头 + 0 行，见 `web/x64-alpine/tests/check-writev-node.mjs`） |
 
 **能不能用今天的验收通道表达这四条？** 分两层：
 
@@ -1946,7 +2031,8 @@ adapter 通道上逐条是：
 5. **`df -h` 先定定义再谈字节**：数值来自 statfs，wasm 侧 `/` 是 ImageFs、容器侧是 overlay，
    按 §5.3 的同一逻辑这是**前置条件**（排除数值列、只比表头与行/列形状），不是归一化；
    `mbsrtowcs` 那次 null 访问是修完 writev 之后的下一个未知，直出侧未测，写进 §6 而不是在这里
-   下结论。
+   下结论。→ **定义与闸门已落 §5.3.2**：`tools/x64lang/s5-df-columns.mjs`（结论行
+   `PASS via §5.3.2`），今天的形状是 67 B 表头 + 0 行 vs native 6023 B / 65 行。
 
 ## 6. 未测量（每条给原因）
 

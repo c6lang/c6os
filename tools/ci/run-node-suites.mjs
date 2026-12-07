@@ -210,6 +210,16 @@ const SUITES = [
 		why: 'native-vs-wasm byte parity (stdout/stderr/rc) for the §6.4 corpus: corpus schema, first-diff formatting, normalization policy, the fixture legs, the default direct backend with its window-table host, and per-case backend declarations',
 	},
 	{
+		id: 'df-columns',
+		file: 'tools/x64lang/s5-df-columns.test.mjs',
+		args: [],
+		why: 'the §5.3.2 exclusion for `df -h` (§5.3 item 5): the 67-byte header is compared ' +
+			'byte-for-byte while the statfs value columns and the mount-namespace row set are ' +
+			'excluded with a reason, every guest row must be backed by the guest\'s own ' +
+			'/proc/mounts (a row no mount declares FAILS, it is never waived), and the verdict ' +
+			'line always says "PASS via §5.3.2" (no docker, no guest)',
+	},
+	{
 		id: 'shell-netfs',
 		file: 'web/x64-alpine/tests/check-shell-netfs-node.mjs',
 		args: [],
