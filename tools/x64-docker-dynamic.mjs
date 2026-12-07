@@ -7,9 +7,23 @@
  * the ELF reader, the rootfs SONAME index and the module plan the lifter will
  * feed to x64lang.  It is a *pure library*: no docker, no wasm toolchain, no
  * network, no child process, no host filesystem — every byte comes from the
- * caller's `fsLike` ({ readFile(path), listDir(path), exists(path) }, all
- * synchronous), so the whole resolver runs against an in-memory rootfs in a
- * unit test.
+ * caller's `fsLike` ({ readFile(path), listDir(path), exists(path) }, plus the
+ * optional readlink(path)/realpath(path) that decide module identity), so the
+ * whole resolver runs against an in-memory rootfs in a unit test.
+ *
+ * MODULE IDENTITY IS THE REAL PATH
+ *   One file is one module window, whatever name reached it.  Alpine ships
+ *   /lib/ld-musl-x86_64.so.1 as a symlink to libc.musl-x86_64.so.1, so the
+ *   interpreter and the `libc.musl-x86_64.so.1` DT_NEEDED are the SAME 646 KiB
+ *   libc: the plan has two modules, and the libc row carries
+ *   `roles: ['interp','needed']`.  Lifting it twice would waste a window,
+ *   duplicate its globals and break inter-module symbol resolution.
+ *   `fsLike.realpath(path)` (a real rootfs, or the image manifest's
+ *   kind:'symlink' + target) decides identity; when it is absent the resolver
+ *   resolves the chain component-wise with `fsLike.readlink(path)`; when
+ *   neither exists it falls back to path identity and says so in `notes`.
+ *   `indexRootfs` records every symlink it sees in `symlinks` (guest path ->
+ *   target) so a manifest-backed adapter can answer `readlink` from it.
  *
  * WHAT IT DOES
  *   1. `readElfInfo(buffer)` parses one ELF64 image: the header (class, data,
@@ -29,11 +43,14 @@
  *      /lib/libc.musl-x86_64.so.1 over the /lib/ld-musl-x86_64.so.1 alias);
  *      otherwise the first in search order wins.  Every loser is recorded in
  *      `conflicts` and stays readable through `byPath`, so the plan is stable
- *      and the choice is never silent.
+ *      and the choice is never silent.  Symlinks seen during the walk are
+ *      recorded in `symlinks` (path -> target).
  *   3. `resolveDynamicModules(fsLike, exePath, options)` builds the plan:
  *      module 0 is the main program, module 1 is its PT_INTERP (the lifter
  *      wants the interpreter next to it), then every DT_NEEDED depth-first,
- *      deduplicated by resolved guest path, cycle-safe, in walk order.
+ *      deduplicated by *real* guest path (symlinks resolved), cycle-safe, in
+ *      walk order.  A row keeps every role that reached it (`roles`), the
+ *      canonical path plus the aliases (`paths`) and its first SONAME.
  *      A DT_NEEDED is matched by SONAME.  Never by file name: a zig-built
  *      binary needs `libc.so`, and an Alpine file `libc.musl-x86_64.so.1`
  *      whose SONAME is `libc.musl-x86_64.so.1` is NOT that library — the
@@ -69,11 +86,12 @@
  *
  * ALPINE 3.22 /bin/busybox IS THE CANONICAL CASE
  *   ET_DYN PIE, PT_INTERP = /lib/ld-musl-x86_64.so.1,
- *   DT_NEEDED = libc.musl-x86_64.so.1, and the interpreter is itself a DSO
- *   whose DT_SONAME is libc.musl-x86_64.so.1.  The plan is
- *   [exe /bin/busybox, interp /lib/ld-musl-x86_64.so.1, needed /lib/libc.musl-x86_64.so.1]
- *   (the two libc paths are distinct guest paths; when the rootfs carries them
- *   as the same bytes the plan says so in `notes`).
+ *   DT_NEEDED = libc.musl-x86_64.so.1, and /lib/ld-musl-x86_64.so.1 is a
+ *   symlink to /lib/libc.musl-x86_64.so.1.  The plan is TWO modules:
+ *     [0] exe             /bin/busybox            roles ['exe']
+ *     [1] interp+needed   /lib/libc.musl-x86_64.so.1
+ *   with module 1's `paths` listing the loader alias and one window, one set of
+ *   globals, one module for the libc.
  */
 
 /* ---------- ELF constants (just the ones this resolver reads) ---------- */
@@ -249,6 +267,70 @@ function resolveGuestPath(guestPath) {
 		parts.push(part);
 	}
 	return '/' + parts.join('/');
+}
+
+const MAX_SYMLINK_HOPS = 40;
+
+/**
+ * Resolve a guest path to the one file it names.  `fsLike.realpath()` wins
+ * when the adapter has it (a real rootfs, or an image manifest that knows its
+ * kind:'symlink' entries); otherwise the chain is resolved component by
+ * component with `fsLike.readlink()`; otherwise the path is already the
+ * identity.  Never touches the host filesystem.
+ */
+function realPathOf(fsLike, guestPath) {
+	const normalized = resolveGuestPath(guestPath);
+	if (typeof fsLike.realpath === 'function') {
+		try {
+			const resolved = fsLike.realpath(normalized);
+			if (typeof resolved === 'string' && resolved.startsWith('/')) return resolveGuestPath(resolved);
+		} catch {
+			/* fall through to readlink / path identity */
+		}
+	}
+	if (typeof fsLike.readlink === 'function') {
+		try {
+			return realpathViaReadlink(fsLike, normalized);
+		} catch {
+			/* a symlink loop or an unreadable component: keep the path */
+		}
+	}
+	return normalized;
+}
+
+/** Component-wise symlink resolution using only readlink(); `..` and absolute
+ * targets are handled in guest space.  Throws on a loop (ELOOP). */
+function realpathViaReadlink(fsLike, guestPath) {
+	const pending = resolveGuestPath(guestPath).split('/').filter((part) => part.length > 0);
+	const out = [];
+	let hops = 0;
+	while (pending.length > 0) {
+		const part = pending.shift();
+		if (part === '.') continue;
+		if (part === '..') {
+			out.pop();
+			continue;
+		}
+		const candidate = '/' + [...out, part].join('/');
+		let target = null;
+		try {
+			target = fsLike.readlink(candidate);
+		} catch {
+			target = null;
+		}
+		if (typeof target === 'string' && target.length > 0) {
+			hops += 1;
+			if (hops > MAX_SYMLINK_HOPS) {
+				throw new Error(`ELOOP: more than ${MAX_SYMLINK_HOPS} symbolic links while resolving ${guestPath}`);
+			}
+			const targetParts = target.split('/').filter((p) => p.length > 0);
+			if (target.startsWith('/')) out.length = 0;
+			pending.unshift(...targetParts);
+			continue;
+		}
+		out.push(part);
+	}
+	return '/' + out.join('/');
 }
 
 function uniqueDirs(list) {
@@ -544,31 +626,36 @@ function readMuslPathDirs(fsLike) {
 /**
  * Index every ELF under the library search dirs of `fsLike`.
  *
- * @param {{readFile: Function, listDir: Function, exists?: Function}} fsLike
+ * @param {{readFile: Function, listDir: Function, exists?: Function,
+ *          readlink?: Function, realpath?: Function}} fsLike
  *   synchronous guest-rooted filesystem: `readFile(path)` returns a Buffer /
  *   Uint8Array (throws or returns null for a directory / missing path),
  *   `listDir(path)` returns child names (throws or returns null for a file /
- *   missing path).  `exists(path)` is accepted for adapters that also answer
- *   existence queries; the index only needs readFile + listDir.
+ *   missing path), `readlink(path)` returns a symlink's target (throws for a
+ *   regular file) and `realpath(path)` returns the resolved guest path.  The
+ *   last two are optional: with neither, module identity is the path itself.
  * @param {{dirs?: string[]}} [options]  override the search dirs; the dirs of
  *   /etc/ld-musl-x86_64.path are always appended when the file exists.
  * @returns {{
  *   bySoname: Map<string, string>, byPath: Map<string, object>,
- *   dirs: string[], pathFileDirs: string[], conflicts: object[],
- *   unreadable: object[], scanned: number, truncated: boolean,
+ *   dirs: string[], pathFileDirs: string[], symlinks: Map<string, string>,
+ *   conflicts: object[], unreadable: object[], scanned: number,
+ *   truncated: boolean,
  * }}
  *   `bySoname` maps DT_SONAME -> guest path (the canonical file name wins over
  *   a loader alias, else the first in walk order), `byPath` maps guest path ->
- *   readElfInfo() result plus `.path`.
+ *   readElfInfo() result plus `.path` (a symlink is indexed under its path and
+ *   under its resolved path), `symlinks` maps guest path -> raw link target.
  */
 export function indexRootfs(fsLike, options = {}) {
 	if (!fsLike || typeof fsLike.readFile !== 'function' || typeof fsLike.listDir !== 'function') {
-		throw new TypeError('indexRootfs(fsLike) needs { readFile(path), listDir(path), exists(path) }');
+		throw new TypeError('indexRootfs(fsLike) needs { readFile(path), listDir(path) } (optional readlink/realpath decide symlink identity)');
 	}
 	const pathFileDirs = readMuslPathDirs(fsLike);
 	const dirs = uniqueDirs([...(options.dirs ?? DEFAULT_LIB_DIRS), ...pathFileDirs]);
 	const bySoname = new Map();
 	const byPath = new Map();
+	const symlinks = new Map();
 	const conflicts = [];
 	const unreadable = [];
 	const visited = new Set();
@@ -578,8 +665,11 @@ export function indexRootfs(fsLike, options = {}) {
 
 	while (queue.length > 0) {
 		const { dir, depth } = queue.shift();
-		if (visited.has(dir) || depth > MAX_WALK_DEPTH) continue;
-		visited.add(dir);
+		/* A symlinked library directory (/lib64 -> /usr/lib64) must be walked
+		 * once, and a symlink loop must not spin. */
+		const dirKey = realPathOf(fsLike, dir);
+		if (visited.has(dirKey) || depth > MAX_WALK_DEPTH) continue;
+		visited.add(dirKey);
 		let names = null;
 		try {
 			names = fsLike.listDir(dir);
@@ -594,9 +684,24 @@ export function indexRootfs(fsLike, options = {}) {
 		for (const name of sorted) {
 			if (typeof name !== 'string' || name === '' || name === '.' || name === '..' || name.includes('/')) continue;
 			const child = joinGuest(dir, name);
-			const buf = readGuestFile(fsLike, child);
+			let linkTarget = null;
+			if (typeof fsLike.readlink === 'function') {
+				try {
+					linkTarget = fsLike.readlink(child);
+				} catch {
+					linkTarget = null;
+				}
+			}
+			const isLink = typeof linkTarget === 'string' && linkTarget.length > 0;
+			if (isLink) symlinks.set(child, linkTarget);
+			const realChild = isLink ? realPathOf(fsLike, child) : child;
+			/* readFile follows symlinks on a real rootfs; a manifest-backed
+			 * adapter has no bytes for a symlink entry, so read the target. */
+			let buf = readGuestFile(fsLike, child);
+			if (!buf && realChild !== child) buf = readGuestFile(fsLike, realChild);
 			if (!buf) {
 				queue.push({ dir: child, depth: depth + 1 });
+				if (realChild !== child) queue.push({ dir: realChild, depth: depth + 1 });
 				continue;
 			}
 			if (scanned >= MAX_INDEX_FILES) {
@@ -614,6 +719,7 @@ export function indexRootfs(fsLike, options = {}) {
 			}
 			info.path = child;
 			byPath.set(child, info);
+			if (realChild !== child && !byPath.has(realChild)) byPath.set(realChild, { ...info, path: realChild });
 			if (!info.soname) continue;
 			const kept = bySoname.get(info.soname);
 			if (kept === undefined) {
@@ -639,7 +745,7 @@ export function indexRootfs(fsLike, options = {}) {
 		if (truncated) break;
 	}
 
-	return { bySoname, byPath, dirs, pathFileDirs, conflicts, unreadable, scanned, truncated };
+	return { bySoname, byPath, dirs, pathFileDirs, symlinks, conflicts, unreadable, scanned, truncated };
 }
 
 /* ---------- module plan ---------- */
@@ -648,27 +754,33 @@ export function indexRootfs(fsLike, options = {}) {
  * Build the deterministic module plan for `exePath`.
  *
  * Module order is fixed: [0] the main program, [1] its interpreter (when it
- * has one), then every DT_NEEDED depth-first in the order the ELF lists them,
- * deduplicated by resolved guest path.  Reaching a module again through a
- * cycle stops at the already-seen path, so `A needs B, B needs A` terminates.
+ * has one), then every DT_NEEDED depth-first in the order the ELF lists them.
+ * Rows are deduplicated by the *real* path (symlinks resolved), so the alpine
+ * `ld-musl-x86_64.so.1 -> libc.musl-x86_64.so.1` pair is ONE module with
+ * `roles: ['interp','needed']`; reaching a row again keeps its position and
+ * appends the role.  Cycles therefore terminate on the already-seen real path.
  *
- * @param {{readFile: Function, listDir: Function, exists: Function}} fsLike
+ * @param {{readFile: Function, listDir: Function,
+ *          readlink?: Function, realpath?: Function}} fsLike
  * @param {string} exePath  absolute guest path of the main program, e.g. /bin/busybox
  * @param {{
- *   maxModules?: number,       // default 16
+ *   maxModules?: number,       // default 16 (counts deduplicated modules)
  *   maxModuleBytes?: number,   // default 16 MiB
  *   extraLibDirs?: string[],   // LD_LIBRARY_PATH-style, searched before /lib ...
  *   allowGlibc?: boolean,      // default false: refuse ld-linux / libc.so.6
  * }} [options]
  * @returns {{
  *   ok: boolean, exePath: string, interp: string|null, interpGuestPath: string|null,
- *   modules: Array<{role:'exe'|'interp'|'needed', guestPath:string,
- *                   soname:string|null, needed:string[], sizeBytes:number}>,
+ *   modules: Array<{role:'exe'|'interp'|'needed', roles:string[],
+ *                   guestPath:string, paths:string[], soname:string|null,
+ *                   needed:string[], sizeBytes:number}>,
  *   missing: Array<{from:string, soname:string, nameMatch:string|null}>,
  *   overLimit: Array<object>, glibc: Array<object>, notes: string[],
  *   errors: DynamicResolveError[], limits: {maxModules:number, maxModuleBytes:number},
  *   searchedDirs: string[],
  * }}
+ *   `guestPath` is the canonical (symlink-free) file, `paths[0]` is that same
+ *   path and the rest are the aliases that reached it; `role` is `roles[0]`.
  *   `modules` is EMPTY whenever `ok` is false: the diagnosis is complete
  *   (missing / overLimit / glibc / notes / errors) but there is no partial
  *   plan to lift.  For a missing interpreter the `soname` field of the row
@@ -678,7 +790,7 @@ export function indexRootfs(fsLike, options = {}) {
  */
 export function resolveDynamicModules(fsLike, exePath, options = {}) {
 	if (!fsLike || typeof fsLike.readFile !== 'function' || typeof fsLike.listDir !== 'function') {
-		throw new TypeError('resolveDynamicModules(fsLike) needs { readFile(path), listDir(path), exists(path) }');
+		throw new TypeError('resolveDynamicModules(fsLike) needs { readFile(path), listDir(path) } (optional readlink/realpath decide symlink identity)');
 	}
 	const normalizedExe = normalizeDir(exePath);
 	if (!normalizedExe) throw new TypeError(`exePath must be an absolute guest path, got ${JSON.stringify(exePath)}`);
@@ -687,9 +799,13 @@ export function resolveDynamicModules(fsLike, exePath, options = {}) {
 	const maxModuleBytes = Number.isFinite(options.maxModuleBytes) && options.maxModuleBytes > 0 ? options.maxModuleBytes : MODULE_BYTES_LIMIT;
 	const allowGlibc = options.allowGlibc === true;
 	const extraLibDirs = uniqueDirs(options.extraLibDirs ?? []);
+	const hasRealpath = typeof fsLike.realpath === 'function';
+	const hasReadlink = typeof fsLike.readlink === 'function';
 	const index = indexRootfs(fsLike, { dirs: [...extraLibDirs, ...DEFAULT_LIB_DIRS] });
 
-	const exeBuf = readGuestFile(fsLike, normalizedExe);
+	const exeReal = realPathOf(fsLike, normalizedExe);
+	let exeBuf = readGuestFile(fsLike, normalizedExe);
+	if (!exeBuf && exeReal !== normalizedExe) exeBuf = readGuestFile(fsLike, exeReal);
 	if (!exeBuf) {
 		throw new ExeNotFoundError(`main program is not readable from the rootfs: ${normalizedExe}`, { guestPath: normalizedExe });
 	}
@@ -702,13 +818,20 @@ export function resolveDynamicModules(fsLike, exePath, options = {}) {
 	}
 
 	const modules = [];
-	const seen = new Set();
+	const byGuest = new Map();
 	const buffers = new Map();
 	const missing = [];
 	const overLimit = [];
 	const glibc = [];
 	const notes = [];
 	const errors = [];
+
+	/* Module identity is the real path; say which capability decided it. */
+	if (!hasRealpath) {
+		notes.push(hasReadlink
+			? 'fsLike has no realpath(); symlinks are resolved with readlink(), so an aliased loader still folds into one module'
+			: 'fsLike has no realpath()/readlink(): module identity is the guest path, so a symlinked interpreter/libc stays a separate module (e.g. /lib/ld-musl-x86_64.so.1 and /lib/libc.musl-x86_64.so.1 are counted twice)');
+	}
 
 	/* A refused plan must not silently omit the reason it refused. */
 	const unreadableNoteCount = Math.min(index.unreadable.length, 5);
@@ -742,21 +865,36 @@ export function resolveDynamicModules(fsLike, exePath, options = {}) {
 		return null;
 	}
 
-	function addModule(role, guestPath, info, buf) {
-		if (seen.has(guestPath)) return null;
-		seen.add(guestPath);
+	/** Add `role` to the row whose real path is `guestPath`, creating the row at
+	 * the next position when it is new.  Returns { module, added }. */
+	function addModule(role, guestPath, info, buf, requestedPath) {
+		if (byGuest.has(guestPath)) {
+			const existing = byGuest.get(guestPath);
+			if (existing) {
+				if (!existing.roles.includes(role)) existing.roles.push(role);
+				if (requestedPath && requestedPath !== guestPath && !existing.paths.includes(requestedPath)) {
+					existing.paths.push(requestedPath);
+				}
+			}
+			return { module: existing ?? null, added: false };
+		}
 		if (modules.length >= maxModules) {
+			/* Mark the path seen so one over-limit file is one row. */
+			byGuest.set(guestPath, null);
 			overLimit.push({ guestPath, soname: info.soname ?? null, role, reason: 'too-many-modules', index: modules.length });
-			return null;
+			return { module: null, added: false };
 		}
 		const module = {
 			role,
+			roles: [role],
 			guestPath,
+			paths: requestedPath && requestedPath !== guestPath ? [guestPath, requestedPath] : [guestPath],
 			soname: info.soname ?? null,
 			needed: [...info.needed],
 			sizeBytes: buf.length,
 		};
 		modules.push(module);
+		byGuest.set(guestPath, module);
 		buffers.set(guestPath, buf);
 		if (buf.length > maxModuleBytes) {
 			overLimit.push({
@@ -770,23 +908,28 @@ export function resolveDynamicModules(fsLike, exePath, options = {}) {
 		}
 		const g = classifyGlibc(info, buf, guestPath, role);
 		if (g) glibc.push({ ...g, guestPath, soname: info.soname ?? null, role });
-		return module;
+		return { module, added: true };
 	}
 
-	function readAt(guestPath) {
-		const buf = readGuestFile(fsLike, guestPath);
+	/** Read + parse one guest path, resolving symlinks for module identity. */
+	function readAt(candidate) {
+		const guestPath = realPathOf(fsLike, candidate);
+		let buf = readGuestFile(fsLike, candidate);
+		if (!buf && guestPath !== candidate) buf = readGuestFile(fsLike, guestPath);
 		if (!buf) return null;
+		let info;
 		try {
-			return { path: guestPath, info: readElfInfo(buf), buf };
+			info = readElfInfo(buf);
 		} catch (err) {
-			notes.push(`ignored unreadable ELF ${guestPath}: ${err instanceof Error ? err.message : String(err)}`);
+			notes.push(`ignored unreadable ELF ${candidate}: ${err instanceof Error ? err.message : String(err)}`);
 			return null;
 		}
+		return { guestPath, requested: candidate, info, buf };
 	}
 
 	/* The main program is module 0: the lifter wants it first, whatever the
 	 * interpreter order is. */
-	addModule('exe', normalizedExe, exeInfo, exeBuf);
+	addModule('exe', exeReal, exeInfo, exeBuf, normalizedExe);
 
 	/* Then the interpreter: the loader the kernel would hand control to. */
 	let interpGuestPath = null;
@@ -794,9 +937,7 @@ export function resolveDynamicModules(fsLike, exePath, options = {}) {
 	let interpAdded = false;
 	if (exeInfo.interp) {
 		interpHit = readAt(exeInfo.interp);
-		if (interpHit) {
-			interpGuestPath = interpHit.path;
-		} else {
+		if (!interpHit) {
 			/* A rootfs adapter may present the loader under a library dir; a
 			 * basename hit is worth a note, never a silent substitution. */
 			const wanted = basename(exeInfo.interp);
@@ -805,8 +946,7 @@ export function resolveDynamicModules(fsLike, exePath, options = {}) {
 				const hit = readAt(candidate);
 				if (!hit) continue;
 				interpHit = hit;
-				interpGuestPath = candidate;
-				notes.push(`PT_INTERP ${exeInfo.interp} is absent; using ${candidate} because it has the same file name`);
+				notes.push(`PT_INTERP ${exeInfo.interp} is absent; using ${hit.guestPath} because it has the same file name`);
 				break;
 			}
 		}
@@ -814,7 +954,8 @@ export function resolveDynamicModules(fsLike, exePath, options = {}) {
 			missing.push({ from: normalizedExe, soname: exeInfo.interp, nameMatch: null });
 			notes.push(`PT_INTERP ${exeInfo.interp} from ${normalizedExe}: no such file in the rootfs`);
 		} else {
-			interpAdded = addModule('interp', interpHit.path, interpHit.info, interpHit.buf) !== null;
+			interpGuestPath = interpHit.guestPath;
+			interpAdded = addModule('interp', interpHit.guestPath, interpHit.info, interpHit.buf, interpHit.requested).module !== null;
 		}
 	}
 
@@ -876,20 +1017,29 @@ export function resolveDynamicModules(fsLike, exePath, options = {}) {
 				}
 				continue;
 			}
-			if (seen.has(hit.path)) continue;
-			const added = addModule('needed', hit.path, hit.info, hit.buf);
-			if (added) resolveNeeded(hit.path, hit.info);
+			const added = addModule('needed', hit.guestPath, hit.info, hit.buf, hit.requested).added;
+			if (added) resolveNeeded(hit.guestPath, hit.info);
 		}
 	}
 
 	if (modules.length > 0) resolveNeeded(normalizedExe, exeInfo);
-	/* The interpreter's own DT_NEEDED is part of the closure; dedupe by path
-	 * makes this a no-op for anything already reached from the main program. */
-	if (interpAdded && interpHit) resolveNeeded(interpHit.path, interpHit.info);
+	/* The interpreter's own DT_NEEDED is part of the closure; dedupe by real
+	 * path makes this a no-op for anything already reached from the main
+	 * program. */
+	if (interpAdded && interpHit) resolveNeeded(interpHit.guestPath, interpHit.info);
 
-	/* Byte-identical modules are legal (alpine's /lib/ld-musl-x86_64.so.1 is a
-	 * symlink to libc.musl-x86_64.so.1 and an export can carry the same bytes
-	 * twice); the lifter wants to know it is not paying twice. */
+	/* One file reached under several names is one module; say which names so
+	 * the lifter knows the import list must carry them all. */
+	for (let i = 0; i < modules.length; i += 1) {
+		const module = modules[i];
+		if (module.paths.length > 1) {
+			notes.push(`module ${i} (${module.guestPath}) is one file reached as ${module.paths.slice(1).join(', ')}; roles: ${module.roles.join(', ')}`);
+		}
+	}
+
+	/* Byte-identical modules are still legal when the rootfs carries two real
+	 * copies (an export instead of a symlink); the lifter wants to know it is
+	 * not paying twice. */
 	for (let i = 0; i < modules.length; i += 1) {
 		for (let j = i + 1; j < modules.length; j += 1) {
 			const a = buffers.get(modules[i].guestPath);
@@ -969,8 +1119,10 @@ export function describePlan(plan) {
 		for (let i = 0; i < plan.modules.length; i += 1) {
 			const m = plan.modules[i];
 			total += m.sizeBytes;
-			lines.push('  [' + i + '] ' + String(m.role).padEnd(6) + ' ' + m.guestPath.padEnd(32) +
-				' soname=' + String(m.soname ?? '-').padEnd(24) + ' ' + formatBytes(m.sizeBytes).padStart(9));
+			const roles = Array.isArray(m.roles) && m.roles.length > 0 ? m.roles.join('+') : String(m.role);
+			const aliases = Array.isArray(m.paths) && m.paths.length > 1 ? '  also=' + m.paths.slice(1).join(',') : '';
+			lines.push('  [' + i + '] ' + roles.padEnd(16) + ' ' + m.guestPath.padEnd(32) +
+				' soname=' + String(m.soname ?? '-').padEnd(24) + ' ' + formatBytes(m.sizeBytes).padStart(9) + aliases);
 		}
 		lines.push('  total: ' + formatBytes(total) + ' in ' + plan.modules.length + ' module(s)');
 		lines.push(limitLine);

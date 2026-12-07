@@ -17,16 +17,20 @@
  *      ET_REL, non-x86-64 and truncated images;
  *   2. indexRootfs: bySoname + byPath, recursive dirs, first-in-order wins
  *      with the loser in conflicts, non-ELF and broken ELFs skipped / listed,
+ *      symlinks recorded (path -> target) and indexed under both names,
  *      /etc/ld-musl-x86_64.path dirs appended, explicit dirs honoured;
  *   3. resolveDynamicModules: static exe (interp null, no needed), the
- *      alpine:3.22 /bin/busybox shape (exe, interp, needed), needs-of-needs
- *      order, SONAME match when the file name differs, the exact missing row,
- *      the zig `libc.so` vs musl SONAME near-miss (never matched by name),
- *      >16 modules, a >16 MiB module, a glibc interpreter/libc refused and
- *      allowed with allowGlibc, a NEEDED cycle, RUNPATH/$ORIGIN/extraLibDirs,
- *      dedupe by resolved path and the byte-identical note;
- *   4. describePlan: module lines, the total, the 16 modules x 16 MiB hard
- *      limit line, and the refused-plan form.
+ *      alpine:3.22 /bin/busybox shape as TWO modules (the symlinked loader and
+ *      libc.musl-x86_64.so.1 are one file with roles ['interp','needed']),
+ *      needs-of-needs order, one module for a NEEDED reached through different
+ *      symlinks, an exe that is itself a symlink, the no-realpath()/readlink()
+ *      fallback note, SONAME match when the file name differs, the exact
+ *      missing row, the zig `libc.so` vs musl SONAME near-miss (never matched
+ *      by name), >16 modules, a >16 MiB module, a glibc interpreter/libc
+ *      refused and allowed with allowGlibc, a NEEDED cycle,
+ *      RUNPATH/$ORIGIN/extraLibDirs, and the byte-identical note;
+ *   4. describePlan: role lists (interp+needed) with the alias, the total, the
+ *      16 modules x 16 MiB hard limit line, and the refused-plan form.
  *
  * Run: node tools/x64-docker-dynamic.test.mjs
  */
@@ -53,9 +57,12 @@ import {
 
 /* ------------------------------------------------------------------ *
  * In-memory rootfs: the documented fsLike interface, nothing else.
+ * `links` is a path -> target map (a relative target resolves against the
+ * link's directory, like a real rootfs); readFile/listDir follow them,
+ * readlink/realpath answer like the kernel.
  * ------------------------------------------------------------------ */
 
-function makeRootfs(files) {
+function makeRootfs(files, links = {}) {
 	const nodes = new Map();
 	const ensureDir = (dirPath) => {
 		if (nodes.has(dirPath)) return;
@@ -66,32 +73,84 @@ function makeRootfs(files) {
 		ensureDir(parent);
 		nodes.get(parent).names.add(dirPath.slice(at + 1));
 	};
-	ensureDir('/');
-	for (const [guestPath, value] of Object.entries(files)) {
+	const addEntry = (guestPath, node) => {
 		const at = guestPath.lastIndexOf('/');
 		const parent = at <= 0 ? '/' : guestPath.slice(0, at);
 		ensureDir(parent);
-		nodes.set(guestPath, {
-			kind: 'file',
-			bytes: Buffer.isBuffer(value) ? value : Buffer.from(value),
-		});
+		nodes.set(guestPath, node);
 		nodes.get(parent).names.add(guestPath.slice(at + 1));
+	};
+	ensureDir('/');
+	for (const [guestPath, value] of Object.entries(files)) {
+		addEntry(guestPath, { kind: 'file', bytes: Buffer.isBuffer(value) ? value : Buffer.from(value) });
 	}
+	for (const [guestPath, target] of Object.entries(links)) {
+		addEntry(guestPath, { kind: 'symlink', target });
+	}
+
+	/** Component-wise resolution, exactly what realpath(2) would do. */
+	const realpath = (guestPath) => {
+		const pending = guestPath.split('/').filter((part) => part.length > 0);
+		const out = [];
+		let hops = 0;
+		while (pending.length > 0) {
+			const part = pending.shift();
+			if (part === '.') continue;
+			if (part === '..') {
+				out.pop();
+				continue;
+			}
+			const candidate = '/' + [...out, part].join('/');
+			const node = nodes.get(candidate);
+			if (node && node.kind === 'symlink') {
+				hops += 1;
+				if (hops > 40) throw new Error(`ELOOP: ${guestPath}`);
+				const parts = node.target.split('/').filter((p) => p.length > 0);
+				if (node.target.startsWith('/')) out.length = 0;
+				pending.unshift(...parts);
+				continue;
+			}
+			out.push(part);
+		}
+		const resolved = '/' + out.join('/');
+		if (!nodes.has(resolved)) throw new Error(`ENOENT: ${guestPath}`);
+		return resolved;
+	};
+
 	return {
 		readFile(guestPath) {
-			const node = nodes.get(guestPath);
-			if (!node) throw new Error(`ENOENT: ${guestPath}`);
-			if (node.kind !== 'file') throw new Error(`EISDIR: ${guestPath}`);
+			const node = nodes.get(realpath(guestPath));
+			if (!node || node.kind !== 'file') throw new Error(`EISDIR: ${guestPath}`);
 			return node.bytes;
 		},
 		listDir(guestPath) {
-			const node = nodes.get(guestPath);
+			const node = nodes.get(realpath(guestPath));
 			if (!node || node.kind !== 'dir') throw new Error(`ENOTDIR: ${guestPath}`);
 			return [...node.names];
 		},
+		readlink(guestPath) {
+			const node = nodes.get(guestPath);
+			if (!node || node.kind !== 'symlink') throw new Error(`EINVAL: ${guestPath}`);
+			return node.target;
+		},
+		realpath,
 		exists(guestPath) {
 			return nodes.has(guestPath);
 		},
+	};
+}
+
+/** The same rootfs with the symlink capabilities removed, to pin the fallback. */
+function withoutLinks(rootfs) {
+	return { readFile: rootfs.readFile, listDir: rootfs.listDir, exists: rootfs.exists };
+}
+
+function withoutRealpath(rootfs) {
+	return {
+		readFile: rootfs.readFile,
+		listDir: rootfs.listDir,
+		readlink: rootfs.readlink,
+		exists: rootfs.exists,
 	};
 }
 
@@ -305,12 +364,22 @@ test('indexRootfs: bySoname + byPath, recursive dirs, conflicts, non-ELF skipped
 		'/usr/lib/README': Buffer.from('not an elf'),
 		'/lib/libbroken.so': Buffer.from([0x7f, 0x45, 0x4c, 0x46, 2, 1, 1, 0]),
 		'/opt/musl/lib/libm.so.3': buildElf({ soname: 'libm.so.3' }),
+		'/opt/priv/libx.so.1': buildElf({ soname: 'libx.so.1' }),
+		'/lib/notes.txt': Buffer.from('notes'),
 		'/etc/ld-musl-x86_64.path': Buffer.from('/opt/musl/lib\n'),
+	}, {
+		'/lib/libx.so.1': '/opt/priv/libx.so.1',
+		'/lib/notes-link.txt': 'notes.txt',
 	});
 	const index = indexRootfs(root);
 	assert.equal(index.bySoname.get('liba.so.1'), '/lib/liba.so.1');
 	assert.equal(index.bySoname.get('libb.so.2'), '/lib/sub/libb.so.2');
 	assert.equal(index.bySoname.get('libm.so.3'), '/opt/musl/lib/libm.so.3');
+	assert.equal(index.bySoname.get('libx.so.1'), '/lib/libx.so.1');
+	assert.equal(index.symlinks.get('/lib/libx.so.1'), '/opt/priv/libx.so.1');
+	assert.equal(index.symlinks.get('/lib/notes-link.txt'), 'notes.txt');
+	assert.equal(index.byPath.get('/lib/libx.so.1').soname, 'libx.so.1');
+	assert.equal(index.byPath.get('/opt/priv/libx.so.1').soname, 'libx.so.1');
 	assert.deepEqual(index.pathFileDirs, ['/opt/musl/lib']);
 	assert.ok(index.dirs.includes('/opt/musl/lib'));
 	assert.equal(index.conflicts.length, 1);
@@ -351,7 +420,9 @@ test('static executable: interp null, one module, no missing rows', () => {
 	assert.equal(plan.modules.length, 1);
 	assert.deepEqual(plan.modules[0], {
 		role: 'exe',
+		roles: ['exe'],
 		guestPath: '/bin/static',
+		paths: ['/bin/static'],
 		soname: null,
 		needed: [],
 		sizeBytes: exe.length,
@@ -362,30 +433,109 @@ test('static executable: interp null, one module, no missing rows', () => {
 	assert.equal(plan.limits.maxModuleBytes, MODULE_BYTES_LIMIT);
 });
 
-test('alpine:3.22 /bin/busybox shape: exe, interpreter, libc.musl-x86_64.so.1 by SONAME', () => {
+test('alpine:3.22 /bin/busybox: the symlinked loader folds into ONE libc module', () => {
+	/* The real shape: /lib/ld-musl-x86_64.so.1 -> libc.musl-x86_64.so.1, so
+	 * PT_INTERP and the DT_NEEDED name the same 646 KiB file. */
 	const exe = buildElf({ type: ET_DYN, interp: '/lib/ld-musl-x86_64.so.1', needed: ['libc.musl-x86_64.so.1'] });
-	const interp = buildElf({ type: ET_DYN, entry: 0x1010, soname: 'libc.musl-x86_64.so.1' });
-	const libc = buildElf({ type: ET_DYN, entry: 0x1020, soname: 'libc.musl-x86_64.so.1' });
+	const libc = buildElf({ type: ET_DYN, entry: 0x1010, soname: 'libc.musl-x86_64.so.1' });
 	const root = makeRootfs({
 		'/bin/busybox': exe,
-		'/lib/ld-musl-x86_64.so.1': interp,
 		'/lib/libc.musl-x86_64.so.1': libc,
+	}, {
+		'/lib/ld-musl-x86_64.so.1': 'libc.musl-x86_64.so.1',
 	});
 	const plan = resolveDynamicModules(root, '/bin/busybox');
 	assert.equal(plan.ok, true);
 	assert.equal(plan.interp, '/lib/ld-musl-x86_64.so.1');
-	assert.equal(plan.interpGuestPath, '/lib/ld-musl-x86_64.so.1');
-	assert.deepEqual(plan.modules.map((m) => m.role), ['exe', 'interp', 'needed']);
+	assert.equal(plan.interpGuestPath, '/lib/libc.musl-x86_64.so.1');
+	assert.equal(plan.modules.length, 2);
+	assert.deepEqual(plan.modules[0].roles, ['exe']);
+	assert.equal(plan.modules[0].guestPath, '/bin/busybox');
+	assert.deepEqual(plan.modules[0].paths, ['/bin/busybox']);
+	assert.deepEqual(plan.modules[0].needed, ['libc.musl-x86_64.so.1']);
+	assert.equal(plan.modules[1].guestPath, '/lib/libc.musl-x86_64.so.1');
+	assert.deepEqual(plan.modules[1].roles, ['interp', 'needed']);
+	assert.equal(plan.modules[1].role, 'interp');
+	assert.deepEqual(plan.modules[1].paths, ['/lib/libc.musl-x86_64.so.1', '/lib/ld-musl-x86_64.so.1']);
+	assert.equal(plan.modules[1].soname, 'libc.musl-x86_64.so.1');
+	assert.equal(plan.modules[1].sizeBytes, libc.length);
+	assert.match(plan.notes.join('\n'), /module 1 \(.*\) is one file reached as \/lib\/ld-musl-x86_64\.so\.1; roles: interp, needed/);
+	assert.equal(plan.errors.length, 0);
+});
+
+test('a NEEDED reached twice through different symlinks is still one module', () => {
+	const root = makeRootfs({
+		'/opt/app/app': buildElf({ type: ET_EXEC, needed: ['libb.so', 'libc.so'] }),
+		'/lib/libb.so': buildElf({ type: ET_DYN, soname: 'libb.so', needed: ['libc.so'], runpath: '/opt/sym' }),
+		'/lib/libc-1.0.so': buildElf({ type: ET_DYN, soname: 'libc.so' }),
+	}, {
+		'/lib/libc.so': 'libc-1.0.so',
+		'/opt/sym/libc.so': '/lib/libc-1.0.so',
+	});
+	const plan = resolveDynamicModules(root, '/opt/app/app');
+	assert.equal(plan.ok, true);
+	assert.deepEqual(plan.modules.map((m) => m.guestPath), [
+		'/opt/app/app',
+		'/lib/libb.so',
+		'/lib/libc-1.0.so',
+	]);
+	assert.deepEqual(plan.modules[2].roles, ['needed']);
+	/* Reached through libb.so's RUNPATH first, then through the SONAME index. */
+	assert.deepEqual(plan.modules[2].paths, ['/lib/libc-1.0.so', '/opt/sym/libc.so', '/lib/libc.so']);
+	assert.equal(plan.missing.length, 0);
+});
+
+test('an exe that is itself a symlink plans the target as module 0 with aliases', () => {
+	const exe = buildElf({ type: ET_EXEC });
+	const root = makeRootfs({ '/bin/busybox': exe }, { '/bin/sh': 'busybox' });
+	const plan = resolveDynamicModules(root, '/bin/sh');
+	assert.equal(plan.ok, true);
+	assert.equal(plan.exePath, '/bin/sh');
+	assert.equal(plan.modules.length, 1);
+	assert.equal(plan.modules[0].guestPath, '/bin/busybox');
+	assert.deepEqual(plan.modules[0].roles, ['exe']);
+	assert.deepEqual(plan.modules[0].paths, ['/bin/busybox', '/bin/sh']);
+	const text = describePlan(plan).join('\n');
+	assert.match(text, /\[0\] exe\s+\/bin\/busybox/);
+	assert.match(text, /also=\/bin\/sh/);
+});
+
+test('no realpath()/readlink(): path identity, the alpine pair counts twice, and a note', () => {
+	const exe = buildElf({ type: ET_DYN, interp: '/lib/ld-musl-x86_64.so.1', needed: ['libc.musl-x86_64.so.1'] });
+	const libc = buildElf({ type: ET_DYN, soname: 'libc.musl-x86_64.so.1' });
+	const root = makeRootfs({
+		'/bin/busybox': exe,
+		'/lib/libc.musl-x86_64.so.1': libc,
+	}, {
+		'/lib/ld-musl-x86_64.so.1': 'libc.musl-x86_64.so.1',
+	});
+	const plan = resolveDynamicModules(withoutLinks(root), '/bin/busybox');
+	assert.equal(plan.ok, true);
+	assert.equal(plan.modules.length, 3);
 	assert.deepEqual(plan.modules.map((m) => m.guestPath), [
 		'/bin/busybox',
 		'/lib/ld-musl-x86_64.so.1',
 		'/lib/libc.musl-x86_64.so.1',
 	]);
-	assert.equal(plan.modules[0].soname, null);
-	assert.equal(plan.modules[1].soname, 'libc.musl-x86_64.so.1');
-	assert.deepEqual(plan.modules[0].needed, ['libc.musl-x86_64.so.1']);
-	assert.equal(plan.modules[2].sizeBytes, libc.length);
-	assert.equal(plan.errors.length, 0);
+	const notes = plan.notes.join('\n');
+	assert.match(notes, /no realpath\(\)\/readlink\(\)/);
+	assert.match(notes, /counted twice/);
+});
+
+test('readlink-only fs: symlinks still fold into one module and the note says how', () => {
+	const exe = buildElf({ type: ET_DYN, interp: '/lib/ld-musl-x86_64.so.1', needed: ['libc.musl-x86_64.so.1'] });
+	const libc = buildElf({ type: ET_DYN, soname: 'libc.musl-x86_64.so.1' });
+	const root = makeRootfs({
+		'/bin/busybox': exe,
+		'/lib/libc.musl-x86_64.so.1': libc,
+	}, {
+		'/lib/ld-musl-x86_64.so.1': 'libc.musl-x86_64.so.1',
+	});
+	const plan = resolveDynamicModules(withoutRealpath(root), '/bin/busybox');
+	assert.equal(plan.ok, true);
+	assert.equal(plan.modules.length, 2);
+	assert.deepEqual(plan.modules[1].roles, ['interp', 'needed']);
+	assert.match(plan.notes.join('\n'), /no realpath\(\); symlinks are resolved with readlink\(\)/);
 });
 
 test('needs-of-needs is depth-first after the interpreter', () => {
@@ -642,20 +792,22 @@ test('readElfInfo rejects malformed and non-x86-64 images with a clear ElfFormat
  * 5. describePlan
  * ------------------------------------------------------------------ */
 
-test('describePlan prints module lines, the total and the 16 modules x 16 MiB hard limit', () => {
+test('describePlan prints role lists, the total and the 16 modules x 16 MiB hard limit', () => {
 	const root = makeRootfs({
 		'/bin/busybox': buildElf({ interp: '/lib/ld-musl-x86_64.so.1', needed: ['libc.musl-x86_64.so.1'] }),
-		'/lib/ld-musl-x86_64.so.1': buildElf({ soname: 'libc.musl-x86_64.so.1' }),
 		'/lib/libc.musl-x86_64.so.1': buildElf({ soname: 'libc.musl-x86_64.so.1', entry: 0x1020 }),
+	}, {
+		'/lib/ld-musl-x86_64.so.1': 'libc.musl-x86_64.so.1',
 	});
 	const plan = resolveDynamicModules(root, '/bin/busybox');
 	const lines = describePlan(plan);
 	assert.match(lines[0], /^dynamic plan: \/bin\/busybox/);
-	assert.ok(lines.some((line) => line === 'modules: 3/16'), lines.join('\n'));
+	assert.ok(lines.some((line) => line === 'modules: 2/16'), lines.join('\n'));
 	assert.ok(lines.some((line) => /\[0\] exe\s+\/bin\/busybox/.test(line)));
-	assert.ok(lines.some((line) => /\[1\] interp\s+\/lib\/ld-musl-x86_64\.so\.1/.test(line)));
+	assert.ok(lines.some((line) => /\[1\] interp\+needed\s+\/lib\/libc\.musl-x86_64\.so\.1/.test(line)), lines.join('\n'));
 	assert.ok(lines.some((line) => /soname=libc\.musl-x86_64\.so\.1/.test(line)));
-	assert.ok(lines.some((line) => /^\s+total: .* in 3 module\(s\)/.test(line)));
+	assert.ok(lines.some((line) => /also=\/lib\/ld-musl-x86_64\.so\.1/.test(line)), lines.join('\n'));
+	assert.ok(lines.some((line) => /^\s+total: .* in 2 module\(s\)/.test(line)));
 	const limits = lines.find((line) => line.startsWith('hard limits:'));
 	assert.ok(limits, 'no hard-limit line: ' + lines.join('\n'));
 	assert.match(limits, /16 modules/);
