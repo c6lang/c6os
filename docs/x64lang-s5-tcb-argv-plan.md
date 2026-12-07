@@ -566,6 +566,150 @@ plan=1916`，那是"一律成边"的树（且无 D5）；本链落地的是控�
   既定事实一致。**不要**顺手在 wrapper 里把各模块的 DT_INIT 真跑一遍：直出的
   guest 自己会走初始化器遍历（libc+0x6acac），两边都跑就是执行两次。
 
+### 4.3b S5c 实测（loader 域数据种子）
+
+**落地形态**：`tools/x64lang/patches/d3-s5c-loader-seed.patch`（`patch -p1`，接在
+§0 的十六张补丁之后），`src/x64/wasm/module.c6` **+325/−0**：一个文件、纯增量，
+没有一行落在 `src/x64/lift/`、`lower.c6`、`blocks.c6`、`encode.c6`、`link/`、
+`main.c6` 里。新增的十个函数都是本文件 `static` 的：`wm_seed_u32`、
+`wm_seed_riprel`、`wm_seed_in_bss`、`wm_seed_raw_ok`、`wm_seed_published`、
+`wm_seed_walks`、`wm_seed_array`、`wm_seed_is_musl`、`wm_seed_dso`、
+`wm_body_loader_seed`；唯一被改的既有函数是 `wm_body_wrapper`（在
+`wm_body_load_time` 之后多一句 `if (wm_nmod(img) > 1) try
+wm_body_loader_seed(m, img, mem);`）。
+
+**与 §4.3 字面写法的三处不同**（理由逐条）：
+
+| §4.3 写的 | 实测怎么写 | 为什么 |
+|---|---|---|
+| 把 `loader-seed-musl-dso-list.patch` 的四个 hunk 原样带过来：新增 `src/x64/link/seed.c6` + 改 `src/x64/lift/relocs.c6` | 一个 hunk 也不带；种子在 `module.c6` 里**发一条 store** | `src/x64/lift/relocs.c6` 本轮属于别的施工者（§4.4 也要动它）；而且 `lf_collect_rows` 产出的是**链接器**的行，这个字是 loader 的 |
+| `--stats` 的 `relocs= 1540 → 1541` | `relocs=1540` **不动**，产物 **+14 B** | 同上：种子不进 `Plan.reloc_rows`，计数自然不变。IR 侧那张补丁确实会到 1541，直出侧不需要借行表 |
+| 种子用 `#define LK_SEED_MUSL_DSO_LIST 0xa4f08` / `..._ARRAY 0xa4800` 两个常量 | 两个偏移都**从镜像自己的字节里读**，本补丁里 `0xa4f08`/`0xa4800` 一次都没出现 | 任务约束：硬编码 libc 偏移只有"发射期从镜像读出"才可接受；而且读法能反过来证明这两个数就是镜像自己的语义（见下第 3 条） |
+
+**怎么推出来的（读镜像，不是常量）**。musl 1.2 的 libc 里，这两个数各有唯一一处
+"自己的代码在说它是什么"：
+
+1. **槽**：`__cstart`（libc+0x4142b，`_start` 的 `lea __cstart(%rip),%rax;
+   jmp *%rax` 的目标）第一步 `call libc+0x6acac`，而 0x6acac 里
+   `mov rdi,0xa4f08(%rip)` **紧接一个 `call`**（`48 8b 3d d32 e8`）——把"待初始化
+   dso 链表头"交给遍历函数（libc+0x37c20，它第一条就是 `mov (%r14),%rbx`）。
+2. **它是 loader 写的**：同一镜像里还有 `mov 0xa4f08(%rip),%rax`（`48 89 05`），
+   即 `__dls3` 末尾那次 publish。
+3. **值**：紧邻处 `lea rax,0xa4800(%rip); cmp rdi,rax`（`48 8d 05 d32 48 39 c7`）——
+   遍历返回后 libc 拿头和 `&builtin_dsos` 比，**不等就 `call free`**。也就是说值
+   必须正好是 0xa4800，否则 guest 会对一个 loader 没分配过的地址调 `free()`
+   （`poison` 一条走的就是这个分支）。
+
+扫描规则（`wm_seed_dso`）：只在模块**可执行** `PT_LOAD` 的字节里找上面三条，并要求
+①槽与值都落在某个可写段 **`p_filesz` 之后的零尾**（镜像文件里没有字节描述它，也没有
+重定位行覆盖它）、②值 < 槽、③三条各只命中一次。命中 0 或 >1 → **不写**
+（fail-closed）。gate 是 `e->type == ET_DYN` + `DT_SONAME` 含 `musl` + 上面的范围
+检查，所以另一份 libc、静态镜像、没有 SONAME 的 DSO 都拿不到种子：指针保持 0，由
+guest 自己的诊断报出来，与打补丁前一样。
+
+**发出去的字节**（`wasm-dis` 的 `_start` 体；`i32.const 5816072` = 0x58bf08 =
+module1 host 0x4e7000+0xa4f08，`i64.const 285886464` = 0x110a4800 = module1 guest
+base 0x11000000+0xa4800）：
+
+```
+(i64.store
+ (i32.const 5816072)
+ (i64.const 285886464)
+)
+(call $8)
+```
+
+**现象：墙往前挪两格**（`node tests/direct_host.mjs <产物> --expect-exit 0`）
+
+| 累计状态 | 产物 | 运行时诊断（精确） | 退出 |
+|---|---|---|---|
+| 十六张补丁（S5b 之后） | 9,615,015 B | `bad guest address 0x0000000000000000 width 8` | 134 |
+| **+S5c** | **9,615,029 B（+14 B）** | **`guest trap at 0x0000000011041453 reason 4 (unknown control-flow target)`** | **132** |
+
+`--stats` 其余行逐字不动：`funcs=1820 blocks=18970 instructions=76180 syscalls=453
+reachable=1815 plan=1916 direct_insns=76180 unsupported_insns=0`、`coverage=83`、
+`soft_mmu=1 windows=8 mem_pages=489 mem_bytes=32047104`、`data_bytes=1138378
+dropped_code_bytes=319113 data_segments=660`、`modules=2 relocs=1540 copies=7 plts=7`。
+**新墙是 `__cstart` 的 `call *%r12`**（libc+0x41453，`%r12` = `_start` 传进来的
+`main`）：即 0x6acac 这次**正常返回了**（遍历走空表、`cmp` 保住了头），程序第一次
+要"间接调用 busybox 的 `main`"。这不是 S5c 的墙（见末节第 1 条）。§4.3 里记的下一
+堵墙 `0x100071ba` 与这里不同：那一条是 IR 侧/另一条树的实测，本链（含 D5 的
+`data-carve`）实测落在 `0x11041453`；两处指的都是"过完种子之后的第一处 reason 4"，
+本片以本树的实测为准。
+
+**poison A/B（证明 guest 真的读了这一格）**：把发射值改成 `base+value+8`
+（0x110a4808），同一条命令得到 `guest trap at 0x0000000011045a51 reason 5
+(privileged instruction)`（132）——0x45a51 是 musl 的 `a_crash`（`hlt`），走的正是
+上表第 3 条 `cmp rdi,rax; jne → call free()` 的分支：`free()` 判 `0x110a4808` 不是
+堆指针就崩。**值只差 8 字节，程序就从"继续跑"变成"在 free 里崩"**，所以这一格确实
+被 guest 读走并比较过，不是"少崩一次"。
+
+> 为什么不能"跑完读宿主内存"来证：guest 自己在 libc+0x6acde 把这个头清零
+> （`movq $0,0xa4f08(%rip)`，遍历之后的清理），trap 之后 dump 到的一定是 0，种子与
+> 清零不可分辨。可分辨的是三条：产物里的那条 store、poison A/B 的分叉、以及墙的
+> 位置（fault 从 `__init_ssp` 的 `%fs:0` 一路过到 `call *%r12`）。
+
+**负验收 1：静态单模块逐字节不变**：`/tmp/bb/busybox --argv busybox,--list
+--soft-mmu` → **42,202,113 B**、sha256 `fb2f5fa33b1fd79e0e181c15371109a57f12
+c087dbc82aa82077ee7cdd1549b7`，S5c 前后**同一 sha**；`soft_mmu=1 windows=7
+mem_pages=484 mem_bytes=31719424`、`modules=1 relocs=0 copies=0 plts=0`、
+`data_bytes=294227 dropped_code_bytes=840248 data_segments=264` 全部不变。机制上它是
+恒等的：gate 是 `wm_nmod(img) > 1`，单模块程序一个字节都不发。
+
+**负验收 2：S3 fixture 行为不变**：`/tmp/s5a/fix/fixmain --lib
+/tmp/s5a/fix/libdso.so --soft-mmu` → 宿主 exit 7、stdout `42\n`，产物与 S5c 之前
+`cmp` 相同（libdso.so 的 SONAME 不带 `musl`，gate 不放行）。
+
+**S5a 的验收不回退**：`soft_mmu=1 windows=8 mem_pages=489 mem_bytes=32047104`
+逐字相同（§4.1b 那一行），TLS 仍是第 8 行；`%fs:0` 自指针照旧先由 wrapper 写。
+
+**单元测试**：`wasm/module` **186/0**、`lift` **512/0**、`link` **52/0**、
+`decode` **129/0**、`elf` **20/0**、`wasm/blocks` 13/0、`wasm/lower` 4/0、
+`wasm/encode` 4/0（S5c 没加测试；`wm_body_wrapper` 的既有断言一条都没改）。
+
+**补丁本身**：全新 `51efc9f` 副本依次 `patch -p1` 十七张补丁全部干净（S5c 这张
+零 offset/零 fuzz），`diff -r src` 与施工树完全相同，`sh build.sh` 通过
+（22,571,811 B / 64,473 符号），新构建的二进制重出的动态产物 `cmp` 相同
+（sha256 `241515bacf29356bd604ddb8b50ba39e628680de96e97556c51cb2305d03dd93`）、
+静态产物 `cmp` 相同。
+
+**硬编码假设（逐条，全部显式）**
+
+1. **两个偏移都不是常量**：0xa4f08/0xa4800 在补丁里一次都不出现，发射期从镜像字节
+   读出；产物里的 0x58bf08/0x110a4800 是"link 期 base + 镜像期偏移"，与
+   `wm_body_load_time` 发一条重定位行同形。
+2. **假设的是形状，不是数字**：`48 8b 3d d32 e8`（走 + 紧邻 call）、`48 89 05 d32`
+   （publish）、`48 8d 05 d32 48 39 c7`（lea + cmp 保住头）三条，以及 ±64 字节的
+   窗口（musl 1.2 实测 29 字节）。任一不成立 → 不写。这是**编译器形状依赖**：换
+   编译器版本很可能拿不到种子，那时行为退回 S5b（同样的 `bad guest address 0x0`），
+   不是写错值。
+3. **假设 `DT_SONAME` 含 `musl`**：musl 的 libc/loader 都带这个名字，别的 libc 都不带；
+   没有 SONAME 的镜像（busybox）直接跳过。
+4. **假设两个数都在可写段 `p_filesz` 之后**：musl 1.2 的 `.bss` 就是这样。这既是范围
+   检查也是语义检查——只有 loader 会写字这里。
+5. **没假设 `.symtab`**：两份镜像都 stripped，扫描只用字节。
+6. **没假设 IR 侧那张补丁会同步**：直出侧是发射的 store，IR 侧是
+   `loader-seed-musl-dso-list.patch` 的行表，两边不共享代码。
+
+**给 S5e/下一片留下的缺口（诚实清单）**
+
+1. **新墙是 `call *%r12`（main）**：0x11041453，`%r12` 由 `_start` 传进 `__cstart`，
+   值 = busybox 的 `main`；它今天不在发射集里 / 不可达，所以 reason 4。这条**不是
+   S5c 能修的**：要么补一条"immediate 命名的入口"可达性（S5b 形状的姊妹），要么等
+   S5d 把 `.data.rel.ro`/RELR 槽的入口命名进来（§4.4）。谁先落地谁推倒它。
+2. **初始化器仍然一次都没跑**：直出一侧不解 DT_INIT，S5c 只是让遍历**不再崩**
+   （空表 + `cmp` 保住头）。"谁跑、跑一次"仍是 S5e/D5 的决定。
+3. **TCB 仍只写 `%fs:0`**：0x20/0x30/0x38/0x88/0xa8 全 0（§4.1b 清单不变）；
+   `AT_BASE` 仍硬编码 0。
+4. **405 applet 对拍这一轮没有重跑**：本片施工时这棵树是**与别的施工者共用**的
+   （`build/parity/` 里的 guest 是 20:13 由 `/tmp/s5d/work/build/x64lang` 出的），而
+   构建那个 guest 的 `tools/x64-docker-guest.mjs` 此刻正被改到一半（与 shared
+   checkout 里的同名片 sha 不同，`node --check` 在本树报 `SyntaxError:
+   Unexpected identifier 'carries'`，在 shared checkout 里则干净），`tools/**` 又不在
+   本片的边界内。对拍的输入只有静态单模块产物，而它与 S5b 记录**逐字节相同**（同一
+   sha，见负验收 1），所以结论与 S5b 那次的 `applets 405, cases 405, byte-identical
+   405, mismatched 0, excluded 184` 相同；这里写"未重跑"，不是"复跑通过"。
+
 ### 4.4 S5d — 动态镜像的指针槽：发现期读 RELATIVE/RELR addend
 
 - **改哪些文件**：`src/x64/lift/discover.c6::lf_seed_stripped_pointers`（:2055）。
