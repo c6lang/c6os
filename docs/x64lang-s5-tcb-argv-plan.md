@@ -1,0 +1,610 @@
+# 直出后端 S5（动态程序的 TCB 与启动链）施工计划
+
+**目标**：让直出 wasm32 后端（`--backend=direct`）能启动**镜像自己的动态
+busybox**——`%fs:0` 的 TCB 自指针、`_start → __libc_start_main → init/fini →
+main` 的启动链、argv/envp/auxv 的落位、以及 loader 在 `_start` 之前必须写好的
+那几个字——跑通 `docs/x64lang-direct-d3-plan.md` §8.3 记下的 D3 剩余形态。S5 的
+交付不是"四条命令全绿"，是"每一片把当前的墙往前推一格，且静态产物逐字节不变"。
+
+**为什么现在做**：S1–S4a + D5-s0 之后动态对已经能进直出后端（`modules=2
+relocs=1540 copies=7 plts=7`），但卡在两处：x87 的 9 个站点（S4b）和**本文的
+TCB/启动链**。x87 一旦关掉，第一个运行期失败就是 `%fs:0`——直出模块里既没有
+TLS 行，也没有人写自指针。
+
+## 结论先行
+
+- 今天的字面墙**不是** TCB：动态对被 x87 `fpatan` 拒在 `0x00000000110541e7
+  [d9 f3]`（exit 1、无产物），那是 S4b 剩的 9 个站点。
+- 把 libc 的 24 个 x87 站点全换成 `87 c0` 后，直出能发射能跑（9,923,276 B、
+  `windows=7 mem_pages=473`），第一步死在 `%fs:0`：
+  `bad guest address 0x0000000000000000 width 8`（libc+0x41523 的
+  `mov %fs:0x0,%rax`）。
+- 直出模块里 `arch_prctl` 只从 `WG_FS_BASE` 取值、`WG_FS_BASE` 初值 0；
+  补一条 wrapper prologue 的 `i64.store(tls_host, TP)` + `global.set` 后墙移到
+  `guest trap at 0x000000001104142b reason 4`（`__cstart` 只被 `lea`+`jmp *`
+  命名，可达性看不见）。
+- 再补可达性（RIP-relative 的 `disp` 是增量不是绝对地址）和 loader 种子
+  （`libc+0xa4f08 ← libc+0xa4800`）后墙移到 `0x00000000100071ba`（busybox 的
+  指针表间接调用）；把动态镜像的 RELATIVE/RELR addend 也喂给发现期，后墙又移到
+  栈行 host 尾部附近（`bad guest address 0x1e8dd18` / `0x1e8dde8`，随 argv 变）
+  ——**这一条本轮没有定位**（§6）。
+- 所以 S5 是 5 个可独立落地的切片（S5a–S5e），不是一处补丁；四条验收命令要在
+  S5d 之后再追一层，`--argv` 的运行时改写通道已经存在（`web/x64-alpine/web/
+  adapter.mjs` 的 `directProcessImage`），S5 不改烘焙模型。
+
+## 0. 现状锚点（lifter `main` `51efc9f` + S1–S4a + D5-s0）
+
+| 事项 | 实测 |
+|---|---|
+| 构建 | `C6C=/home/winger/.local/bin/c6c PATH=/usr/bin:/bin sh build.sh` → `built build/x64lang`，**1.3 s**，零 clang |
+| 镜像对 | `/tmp/dynroot/bin/busybox` **808,712 B** sha256 `6dcd5f0190e8f4b055c2823b3d97660704b97d70c60cd3d3cf9805922fde1302`；`/tmp/dynroot/lib/libc.musl-x86_64.so.1` **662,120 B** sha256 `6600020aec4ea506e4310a4f48ce8a998e85885d90863bade0e7344dcb067552`（`sha256sum <two paths>`） |
+| 两 ELF 的类型 | busybox 是 **ET_DYN (PIE)**、`PT_INTERP=/lib/ld-musl-x86_64.so.1`；libc 也是 ET_DYN（`readelf -hW` / `readelf -lW`）。所以两块镜像都靠**重定位**填指针槽，不是烧死的绝对地址 |
+| 今天的字面拒绝 | 命令 C2 → `stats backend=direct modules=2 relocs=1540 copies=7 plts=7`，然后 `/tmp/dynroot/bin/busybox: 0x00000000110541e7 [d9 f3] x87 unsupported by the direct backend`，**exit 1，不写产物** |
+| x87 账 | 全 libc **24 个站点 / 17 个 body**（`docs/x64lang-direct-d3-plan.md` §8.4）：`f2xm1` 4、`fyl2x` 4、`fpatan` 4、`fyl2xp1` 1 是超越函数；S4a 只关了 `f2xm1`，今天拒的是 `0x541e7`（`d9 f3` = `fpatan`，4 个 `fpatan` 站点之一，按发射顺序轮到的第一个） |
+| 中和探针 | `/tmp/s5probe/libc.musl-x86_64.so.1`：把 **24 个** `d9 f0..ff` 站点逐字节换成 `87 c0`（`xchg %eax,%eax`，不碰 x87、不碰栈），其余字节不动 → **662,120 B** sha256 `d30843e067851f82c2a60981764b05ebf2c227f02dead0409b4fe23ecd54662f`；同样命令 `--survey` → `refused=0`，`busybox plan=78 refused=0`、`libc plan=1838 refused=0`（C3） |
+| 中和后的直出 | 命令 C4 → `coverage=83 opcodes`、`soft_mmu=1 windows=7 mem_pages=473 mem_bytes=30998528`、`modules=2 relocs=1540 copies=7 plts=7`、**9,923,276 B** |
+| 中和后的运行 | `node tests/direct_host.mjs /tmp/s5-base-x87off.wasm --expect-exit 0` → `x64lang: bad guest address 0x0000000000000000 width 8`，**exit 134** |
+| IR 链的同一堵墙 | `tools/x64lang/patches/tls-tcb.patch` 头注释：同一 image、`pc 0x000000001104151c`（`__init_ssp` 的 `%fs:0`）——IR 侧已用 `x64_tls_setup` 关掉，直出侧还没有对偶 |
+| `%fs:` 总量 | libc **90** 次（89×`%fs:0x0` + 1×`%fs:0x8`）；busybox **1521** 次，**全部** `%fs:0x28`（命令 C5）。busybox 自己不碰 TCB 自指针，只有 canary；启动链上所有段基址访问都在 libc |
+| 窗口行 | 动态对今天 **7 行**（scratch + 2 image + stack/heap/mmap/rt）；加 TLS 行后 **8 行**、`mem_pages=489`、`mem_bytes=32047104`（+1 MiB）。`W_WIN_MAX_ROWS=16`、`W_WIN_MAX=16`，都还有余量 |
+| 直出的 import | 只有 `linux.syscall`、`env.__x64_bad_addr`、`env.__x64_trap`；没有 `__x64_host_arg*`，所以 host 不能给 guest 递 argv（§4.6） |
+| 冻结行 | `stats backend=direct funcs=… blocks=… instructions=… syscalls=… bytes=… structured=… dispatcher=… reachable=… plan=… direct_functions=… direct_insns=… unsupported_insns=…` 被 `tests/run.sh` 用 `$` 锚定（`src/main.c6::print_model_stats` 的注释），S5 不允许改它的字段 |
+
+## 1. TCB 在直出模块里的位置、谁写 `%fs:0`、什么时候
+
+### 1.1 位置
+
+`x64.link` 的静态 TLS 布局是 S5 唯一的地址来源（`src/x64/link.c6:85`–`91`）：
+`TLS_BASE=0x20000000`、`TLS_SIZE=1 MiB`、`TLS_TCB_SIZE=256`；TP 在
+`TLS_BASE + (各模块 block 的对齐和)`，TCB 是 `[TP, TP+256)`。这两张 ELF
+**都没有 `PT_TLS`**（`readelf -lW <elf> | grep -c TLS` 两份都是 **0**），所以
+`src/x64/link/tls.c6::link_assign_tls` 在 `if (!lk->tls_any) return 0;`（:121）
+就早退了——`tls_used`/`tls_tp` 都是 0，`src/main.c6::direct_soft_windows`（:1352）
+的 `if (lk != 0 && lk->tls_any)` 因此**永远不加 TLS 行**，直出模块的 `%fs:`
+访问无处可落。
+
+S5a 之后：TLS 行是窗口表的第 8 行（kind 2 = `W_WIN_KIND_RAM`，栈/rt/TLS 共用），
+guest base `0x20000000`、size 1 MiB、host 偏移**实测 0x58d000**（8 行布局：
+scratch 0x0、heap 0x10000、rt 0x410000、mod0 0x420000、mod1 0x4e7000、TLS
+0x58d000、mmap 0x68d000、stack 0x168d000——`tests/direct_host.mjs` 的
+`loadWindows()` 读 `__w_win_table` 打印）。TP = `0x20000000`，TCB 就是
+host `0x58d000` 起的 256 B；`%fs:0x28`（canary）= host `0x58d028`。
+
+> 与 IR 链的对应：IR 是 `link_assign_tls` 发 `@x64_tls`/`@x64_tls_tp` 数据，
+> 再由 `wasm/x64_runtime.c::x64_tls_setup` 写 `*x64_tls = x64_tls_tp` 并设段基址。
+> 直出的 TP 是 link 期常量，不需要数据段，只需要一条 store（§1.2）。
+
+### 1.2 谁写、什么时候
+
+**今天没有任何人写。** `arch_prctl` 只在模块自己的 syscall helper 里被回答：
+`src/x64/wasm/module.c6::wm_body_syscall_helper`（:975）把
+`W_ARCH_SET_FS=0x1002` 的参数写进 `WG_FS_BASE`、`W_ARCH_SET_GS=0x1001` 写进
+`WG_GS_BASE`，然后返回 0；`WG_FS_BASE` 的初值是 0（wasm 全局默认），没有任何
+代码在 `_start` 之前把它设成 TP。于是 `%fs:0` 的地址 = `0 + 0 = 0`，`__init_ssp`
+第一条 `mov %fs:0x0,%rax`（libc+0x41523）就把地址 0 交给 `__w_xlate` → 窗口表里
+没有覆盖 0 的行 → `bad guest address 0x0 width 8`。
+
+最小改动是让**发的代码**写这两样东西（不是 lift 期数据，也不是 guest 自己）：
+
+| 写什么 | 在哪 | 形状 |
+|---|---|---|
+| `[TP] = TP`（musl 的 `td->self`） | `wm_body_wrapper`（module.c6:1512），`w_begin_body` 之后、`wm_body_load_time`（:1438）之前 | `i32.const tls_host; i64.const TLS_BASE; i64.store align=3 offset=0` |
+| `WG_FS_BASE = TP` | 同上 | `i64.const TLS_BASE; global.set WG_FS_BASE` |
+
+理由：
+
+- **为什么在发射期而不是运行期**：直出模块只 import 三个符号，host 没有"写 guest
+  内存"的约定；TP 是 `link_tls_tp` 给出的 link 期常量，发射期就知道。IR 链也是
+  在 guest entry 之前 `x64_tls_setup`。
+- **为什么在 `wm_body_load_time` 之前**：S3 的行表只来自 `Plan.reloc_rows`
+  （`lf_count_rows`/`lf_collect_rows`），TP 不该变成一行数据重定位；放在 load_time
+  之前与 IR 的"先建 TCB 再跑构造函数"顺序一致，也保证 wrapper 自己的
+  `unreachable` 之前段基址已经有效。
+- **为什么不改 `arch_prctl` 的 helper**：它已经从全局取值，问题只是没人初始化；
+  改它就等于让模块自己算 TP，和 link 的布局分家。
+
+### 1.3 `%fs:` 偏移直方图（真实反汇编，命令 C5）
+
+```
+objdump -d --no-show-raw-insn <elf> | grep -o '%fs:0x[0-9a-f]*' | sort | uniq -c | sort -rn
+```
+
+| ELF | 0x0 | 0x8 | 0x28 | 合计 |
+|---|---|---|---|---|
+| `libc.musl-x86_64.so.1` | **89** | 1 | 0 | **90** |
+| `busybox`（808,712 B） | 0 | 0 | **1521** | **1521** |
+
+- 89 个 `%fs:0x0` 里 **88 条是 `mov %fs:0x0,%rXX`**（`64 4? 8b modrm 25 00 00
+  00 00`，REX 48–4f），另 1 条是 `0x4272b` 的 `sub %fs:0x0,%rax`；它紧挨着
+  `%fs:0x8`（DTV，`0x42715`），两处都在 `dlsym` 一段——启动链不碰它们。
+- 把自指针装进寄存器后，**该寄存器在中间没被改写**的 **73** 个站点，其第一次
+  解引用的偏移：`0xa8` 22、`0x30` 20、`0x3c` 5、`0x40` 5、`0x80` 4、`0x8` 3、
+  `0xb8` 2、`0x98` 2、`0xc0` 2、`0x78` 2，`0x20`/`0x28`/`0x42`/`0x18`/`0x58`/
+  `0x41` 各 1。其中只有 `0xa8`（`td->locale`）和 `0x30`（`td->tid`）
+  被 `__init_tp` 证实；`0x3c/0x40/0x41/0x80` 按 musl 的 `struct __pthread` 布局
+  应是取消状态/取消标志/`cancelbuf`/`canary`，**本会话没有逐字段验证**。
+- **`__init_tp`（libc+0x4132a）是全库唯一一个把 TCB 字段成组写全的地方**，实测
+  （`objdump -d --start-address=0x4132a --stop-address=0x413ab`）：
+
+| 指令 | 字段 | 值 |
+|---|---|---|
+| `mov %rdi,(%rdi)` | 0x00 self | TP |
+| `movups %xmm1,0x10(%rbx)` | 0x10/0x18 prev/next | TP, TP |
+| `mov 0x639fc(%rip),%rax # a4d90; mov %rax,0x20(%rbx)` | 0x20 sysinfo | `*(libc+0xa4d90)` |
+| `mov %eax,0x30(%rbx)` | 0x30 tid | `set_tid_address`（0xda）的返回值 |
+| `movl $0x2,0x38(%rbx)` | 0x38 detach_state | 2 |
+| `lea 0x88(%rbx),%rax; mov %rax,0x88(%rbx)` | 0x88 robust_list | 自链 |
+| `mov %rax,0xa8(%rbx)` | 0xa8 locale | `libc+0xa28b8`（`lea 0x61545(%rip)`） |
+
+- **最小 TCB 与全字段 TCB**：`__init_ssp`（libc+0x414ff → 0x41523/0x4152c）自己
+  写 `%fs:0x28`，只要自指针在，canary 就落进 TCB；所以 S5a 的"最小 TCB"=自指针
+  + 256 B 零。`0xa8`（locale）是第二个会致命的：`mbsrtowcs`/`btowc`/
+  `__ctype_get_mb_cur_max` 会 `mov 0xa8(%rdx),%rdx` 再解引用，locale 为 0 时
+  空指针——IR 链的 F1（`df -h`）就是它。S5e 按上表逐条对偶（§4.5）。
+
+## 2. 启动链逐项：谁做、算什么、最小改动
+
+"类型"三选一：**L** = lift 期数据（进镜像的字节/数据段）、**C** = 发出的代码
+（每条 guest 指令对应的 wasm）、**G** = guest 自己的代码（只要地址能翻译就行）。
+
+| # | 项 | 今天谁做 | 直出该谁做 | 类型 | 最小改动（文件::函数） |
+|---|---|---|---|---|---|
+| 1 | `_start`（busybox+0x6ed1） | guest | guest | C | 无（S3 已把 `jmp 0x6020` 的 PLT 槽填成 libc+0x4145d） |
+| 2 | 初始栈 `[argc][argv…][NULL][envp…][NULL][auxv…]` | `wm_initial_stack`（module.c6:1599）写进 stack 行的 host 偏移；guest rsp = `mem->stack_top`（= 栈行顶 − `W_STACK_TOP_BIAS`） | 同左 | **L** | 无（S5 只验它，§4.6） |
+| 3 | `arch_prctl(SET_FS)` | `wm_body_syscall_helper` 存 `WG_FS_BASE` | 同左 | C | 无（S5a 只负责给它值） |
+| 4 | **`%fs:0` 自指针** | **没人** | wrapper prologue | **C** | `module.c6::wm_body_wrapper` + `wm_layout`（§4.1） |
+| 5 | `%fs:0x28` canary | guest `__init_ssp` | guest | G | 无（4 落地后自然通） |
+| 6 | TCB 其余字段（0xa8 等） | **没人**（`__init_tp` 只在 pthread 创建时跑） | wrapper prologue，lift 期常量 | L+C | `module.c6::wm_body_wrapper`（§4.5） |
+| 7 | `__cstart`（libc+0x4142b）的可达性 | `wm_mark_reachable` 看不见 `lea` 命名的函数 | 修 `wm_operand_fn` | C | `module.c6::wm_operand_fn`/`wm_mark_reachable`（§4.2） |
+| 8 | init/fini 数组（IR 的 `@x64_init_program`） | IR 在 entry 之前跑；直出**没有** | 不学 IR：让 guest 自己的初始化器遍历（libc+0x6acac）走空列表 | L | `link/seed.c6`（§4.3）；**不**在 wrapper 里真跑 DT_INIT |
+| 9 | loader 的 pending-initialiser 列表 `libc+0xa4f08` | **没人**（真 ld.so 自举时写这张表） | 一行数据种子，走 `Plan.reloc_rows` | L | `link/seed.c6` + `lift/relocs.c6`（§4.3） |
+| 10 | 指针表（applet 表等 390 个入口） | 发现期只扫 ET_EXEC 的镜像字 | ET_DYN 扫 RELATIVE/RELR addend | L | `lift/discover.c6::lf_seed_stripped_pointers`（§4.4） |
+| 11 | AT_PHDR / AT_ENTRY / AT_BASE | AT_BASE **硬编码 0**（"no interpreter"） | 动态程序：AT_BASE = loader（libc）模块 base | **L** | `module.c6::wm_initial_stack`（§4.5） |
+| 12 | argv/envp 的运行时改写 | `adapter.mjs` 的 `directProcessImage` 已经按窗口表重写 | 同左，S5 只需保证行几何 | L | 无（§4.6 只验） |
+
+## 3. 今天失败的精确复现
+
+### 3.1 字面墙（x87，C2）
+
+```
+cd /tmp/s5base && ./build/x64lang /tmp/dynroot/bin/busybox \
+  --lib /tmp/dynroot/lib/libc.musl-x86_64.so.1 --soft-mmu \
+  -o /tmp/s5-dyn.wasm --stats ; echo exit=$?
+```
+```
+x64lang: stats backend=direct modules=2 relocs=1540 copies=7 plts=7
+/tmp/dynroot/bin/busybox: 0x00000000110541e7 [d9 f3] x87 unsupported by the direct backend
+exit=1
+```
+`/tmp/s5-dyn.wasm` 不存在。`0x541e7` 是 libc 的 `atan2l+8`（D3 §9.3 已记，
+4 个 `fpatan` 站点之一），是 S4b 的账，不是本文的。
+
+### 3.2 中和法（C3）
+
+只把 libc 里 24 条 `d9 f0..ff` 逐条换成 `87 c0`（其余字节不动），得到
+`/tmp/s5probe/libc.musl-x86_64.so.1`（662,120 B，sha256 `d30843e0…`）。`--survey`
+两份镜像 `refused=0`（`module=0 busybox plan=78 reached=34 refused=0`，
+`module=1 libc plan=1838 reached=1779 refused=0`），且发射侧
+`instructions=80416 unsupported_insns=0`——x87 之外没有别的拒收。**这是 S5 所有
+运行时测量的人为前提，任何一条 S5 的运行期结论都带着它。**
+
+### 3.3 TCB 墙（§1 的直接后果）
+
+```
+./build/x64lang … --lib /tmp/s5probe/libc.musl-x86_64.so.1 --soft-mmu \
+  -o /tmp/s5-base-x87off.wasm --stats          # 9,923,276 B, windows=7 mem_pages=473
+node tests/direct_host.mjs /tmp/s5-base-x87off.wasm --expect-exit 0
+# x64lang: bad guest address 0x0000000000000000 width 8   (exit 134)
+```
+
+**poison 证明失败点就是 `%fs:0` 的消费点**：把 `0x41523` 的 9 字节
+`64 48 8b 04 25 00 00 00 00` 换成 `mov $0xcabafebe,%eax`（`b8 be fe ba ca`）+ 4×`90`，
+同一命令得到 `bad guest address 0x00000000cabafee6 width 8` = `0xcabafebe + 0x28`
+——正是 `0x4152c` 的 `mov %rdx,0x28(%rax)`（canary 写）拿 `%fs:0` 的值当地址。
+这条把"读自指针"和"用自指针"两件事分开了，S5a 的验收就靠它。
+
+### 3.4 累进表（每一行是"累计状态 + 同一条命令 C4"）
+
+运行时命令统一是 `node tests/direct_host.mjs <artifact> --expect-exit 0`；发射命令
+统一是 C4（`--lib /tmp/s5probe/libc.musl-x86_64.so.1 --soft-mmu`）。产物大小：
+前两行和 `+S5d` 是**默认 argv**（`wm_argv_default`）烘出来的，`+S5b` 是
+`--argv busybox,echo,hello`；同一状态两种 argv 差 3 B（就是栈上字符串的长度差），
+`+S5c` 未单独测。
+
+| 累计状态 | 产物 / 窗口 | 运行时诊断（精确） |
+|---|---|---|
+| S1–S4a（无任何 S5） | 9,923,276 B / 7 行 473 页 | `bad guest address 0x0000000000000000 width 8`，134 |
+| +S5a（TCB 发布） | 9,923,325 B（默认 argv）/ 8 行 489 页 32,047,104 B | `guest trap at 0x000000001104142b reason 4 (unknown control-flow target)`，132 |
+| +S5b（LEA 可达性） | 10,493,779 B，`reachable=1916 plan=1916` / 8 行 489 页 | `bad guest address 0x0000000000000000 width 8`，134（G2） |
+| +S5c（loader 种子） | 未单独测（比 S5b 多一条 8 字节 store，`relocs` 1540→1541） | `guest trap at 0x00000000100071ba reason 4 (unknown control-flow target)`，132 |
+| +S5d（RELATIVE 槽） | **34,337,149 B**（探针树，含探针字节；`--argv busybox,echo,hello` 时 34,337,152 B），`funcs=4197 plan=4192 reached=4192`，`blocks=59369 instructions=231740` | `bad guest address 0x0000000001e8dde8 width 8`，134；fault rip = `0x11065c8e`（`push 0x20(%rsp)`）。同树的 echo argv 是 `0x1e8dd18` |
+
+补充实测：
+
+- **S5b 让 `--lift-all` 变成同义词**：S5b 之后 `reachable == plan == 1916`，
+  `--lift-all` 的产物与默认产物 `cmp` 相同（都是 10,493,779 B / sha
+  `9d0c8706fd18cdd99e2cfec970463bee0a835f6d833e6be7eafe268797c09812`）。S5 不以
+  `--lift-all` 为解法（它只多发射不可达函数，不改语义）。
+- **S5d 会大幅放大产物**（基线 → S5d 累计）：`plan 1916→4192`、`funcs
+  1818→4197`、`instructions 76151→231740`、`bytes 9.92 MB→34.34 MB`。390 个
+  synth seed 是 busybox 的指针表把每个 applet 入口都命名出来的结果，之后每个
+  applet 又把自己的被调者拉进计划（1916+390 远小于 4192），所以放大是级联的
+  （探针逐条打印，计数命令见 §4.4 验收）。
+- 没有 S5 的四条命令，一条都跑不通；**连 `echo hello` 都过不了**这一处
+  （§6 第 1 行）。
+
+## 4. 切片（每片独立可落地，S5a → S5e 串行）
+
+顺序理由先说：S5a 最先，因为它决定"后面所有运行期测量是否还能继续"；S5b 是纯
+可达性、零运行期风险，越早越好；S5c 是一行数据、且 S3 已经替它把发射端做完；
+S5d 是发现期的大改（+33 MB 产物），必须在 S5b/S5c 之后做，否则 `__cstart`/G2 会
+先挡住、看不出它有没有把 0x71ba 那座墙推倒；S5e 收口参数与验收。
+
+### 4.1 S5a — 发布 TCB（`%fs:0` 自指针 + TLS 行 + FS base）
+
+- **改哪些文件**
+  - `src/x64/link/tls.c6::link_assign_tls`：`if (!lk->tls_any) return 0;`（:121）
+    改成"装载器模型"分支——`!lk->tls_any && 程序不止一个模块` 时发布 TCB-only
+    布局（`lk->tls_any = 1`、`at = 0` → `tls_used = TLS_TCB_SIZE = 256`、
+    `tls_tp = TLS_BASE = 0x20000000`、所有模块 `tls_size` 仍为 0）；
+    `src/x64/link.c6` 增 `set_force_tcb()`/`force_tcb()`（照 `tls-tcb.patch` 的形状），
+    `src/main.c6::run_direct` 在 `lift_plan` 之前 `x64.link.set_force_tcb(lk->nmod > 1)`
+    ——直出分支不走 `dispatch.c6::lift_program`，所以那两处 hunk 不能搬。
+  - `src/x64/wasm/module.c6`：`WSoft` 增 `tls_base`（`main.c6` 用 `lk->tls_tp` 填）；
+    `WMem` 增 `tls_base`/`tls_host`，`wm_layout` 在行表里按 `soft->tls_base` 找
+    TLS 行的 host；`wm_body_wrapper`（:1512）在 `w_begin_body` 之后、
+    `wm_body_load_time`（:1438）之前发 §1.2 的两条指令。
+  - `src/main.c6::direct_soft_windows`（:1352）**不用改**：它的
+    `if (lk != 0 && lk->tls_any)` 在 S5a 之后自然成立，TLS 行因此出现。
+- **验收**
+  - `--stats` 的 `soft_mmu` 行从 `windows=7 mem_pages=473` 变成
+    `windows=8 mem_pages=489 mem_bytes=32047104`（实测值）。
+  - 运行从 `bad guest address 0x0` 变成
+    `guest trap at 0x1104142b reason 4`（实测）。
+  - **负验收 1**：静态单模块产物逐字节不变——`--argv busybox,--list --soft-mmu`
+    → 43,040,452 B、sha256 `94dce2347b03dac75e3c05f8152c2b4789dabc9b2d77fc4359a3f26f50e15f7f`
+    （`tls_any` 本来就是 0，`force_tcb` 的条件是 `nmod > 1`，静态程序不进）。
+  - **负验收 2**：S3 fixture `fixmain --lib libdso.so --soft-mmu --stats` 仍然
+    `modules=2 relocs=3 copies=0 plts=1`、exit 7、stdout `42\n`。按 `nmod > 1`
+    这个 gate，fixture 也会多一行 TLS，所以 6,655 B/`windows=` 不再是断言，
+    **只有行为是**；落地时要实测确认（见下面的收窄选项）。
+- **风险**
+  - 每张动态产物固定 +1 MiB 内存（TLS 行）+ ~50 B 代码；换来的是 musl 系
+    （以及 glibc 系）任何"loader 会建 TCB"的程序都能启动。想收窄有两条路：
+    (a) 用 S5c 的 `seed.c6` gate（"模块名含 musl + 偏移在镜像内"），S5a 就得
+    依赖 S5c 的顺序，代价是别的 libc 静默没有 TCB；(b) 解析 `PT_INTERP` 并只在
+    主模块有解释器时 force——当前 `Elf` 根本不记录 `PT_INTERP`
+    （`src/x64/elf.c6:73`–`79` 的 phdr 常量只有 `PT_LOAD`/`PT_DYNAMIC`/`PT_TLS`），
+    要为 S5a 扩解析器。本计划选**最粗但可解释**的 `nmod > 1`，与 IR 补丁的
+    `force_tcb` 语义一致，并接受 fixture 产物变大。
+  - `W_WIN_MAX_ROWS=16` 的检查 `soft->nrows + 1 + nmod > 16`：5 行 soft + 1
+    scratch + 2 模块 = 8，离上限还有 8 行。
+  - `W_WIN_MAX=16` 的 `wm_win_add` 在 8 行时不会溢出。
+
+### 4.2 S5b — 可达性跟 RIP-relative LEA（`__cstart` 这一类"只被地址命名"的函数）
+
+- **改哪些文件**：`src/x64/wasm/module.c6::wm_operand_fn`（:1962）加一个
+  `Insn *in` 参数；`K_MEM && rip && reg==NONE` 分支从 `o->disp` 改成
+  `in->addr + (u64)in->len + (u64)o->disp`（`wl_addr` 在 lower.c6:967，
+  加法在 :971，直出解码走的就是这条）；`disp` 是相对下一条指令的**增量**，
+  不是绝对地址。两个调用点
+  （`wm_mark_reachable` :2022 的 `in->dst`/`in->src`）传 `in`。
+- **为什么是 bug 不是缺口**：`wm_operand_fn` 的注释写的是"decoder-resolved
+  displacement is the absolute address"，但解码器 `read_rm`（decode.c6:1192，
+  RIP 分支在 :1227–1229）对 RIP-relative 只做 `disp = sext(imm32, 32)` 再存进
+  `out->disp`——负数是 `0xffffffff…` 的 u64，`lea f(%rip),%rax` 永远对不上
+  `fns[].addr`，`wm_mark_data_ptrs`（镜像字扫描）也救不了它——`_start` 那条
+  `lea -0x5e(%rip),%rax # 4142b; jmp *%rax` 就是这类。
+- **验收**
+  - `--survey` 的 `reached=` 从 **1813** 变成 **1916**（= `plan=`）；发射统计
+    `reachable=1916 plan=1916 direct_functions=1916`（实测）。
+  - 运行：`guest trap at 0x1104142b reason 4` → `bad guest address 0x0 width 8`
+    （G2，下一片正好接上）。
+  - **负验收**：静态产物 sha 仍是 `94dce234…`。若它变了，说明静态 busybox 里也
+    有被漏掉的 LEA 命名函数——那是**真发现**，要单独解释，不能当成"顺带"。
+- **风险**：可达函数变多（1916 vs 1813），产物从 9.92 MB 级涨到 10.49 MB 级，
+  `--lift-all` 因此变成同义词（§3.4）。`skip` 过滤保留在 `wm_operand_fn` 里，
+  不会把"不是函数起点"的地址拉进来。
+
+### 4.3 S5c — loader 域数据种子（`libc+0xa4f08 ← libc+0xa4800`）
+
+- **改哪些文件**：把 `tools/x64lang/patches/loader-seed-musl-dso-list.patch` 的
+  四个 hunk 原样带过来——
+  - 新增 `src/x64/link/seed.c6`（`link_seed_count`/`link_seed_row`，gate 是
+    "模块名含 musl" + 两个偏移都在镜像内）；
+  - `src/x64/link.c6` 在 `link/tls.c6` 之后 `#include "link/seed.c6"`；
+  - `src/x64/lift/relocs.c6::lf_count_rows`（:133）+ `lf_collect_rows`（:155）
+    末尾各加一段"种子按 (addr, value, width 8) 追加"。
+  直出的 S3 引擎消费的就是 `Plan.reloc_rows`（`dispatch.c6:1038` 的
+  `lf_count_rows`），所以**发射端零改动**——这是 S3 的红利，也是这条能独立
+  落地的原因。
+- **验收**
+  - `--stats` 的 `relocs=` **1540 → 1541**（与 IR 侧同一函数；本轮只在 IR 侧
+    的补丁头注释里有实测值，直出侧按共用函数推得，见 §6）。
+  - 运行：`bad guest address 0x0 width 8`（G2，`__cstart` 的初始化器遍历读到
+    种子）→ `guest trap at 0x100071ba reason 4`（实测）。
+- **风险**：种子只对 musl 1.2 的偏移成立；别的 libc 不写伪造值（保持 0，由
+  guest 自己的诊断报告）。IR 路径会同样多一行（`relocs` 1540→1541），与补丁
+  既定事实一致。**不要**顺手在 wrapper 里把各模块的 DT_INIT 真跑一遍：直出的
+  guest 自己会走初始化器遍历（libc+0x6acac），两边都跑就是执行两次。
+
+### 4.4 S5d — 动态镜像的指针槽：发现期读 RELATIVE/RELR addend
+
+- **改哪些文件**：`src/x64/lift/discover.c6::lf_seed_stripped_pointers`（:2055）。
+  把"一个候选值"的三条去向拆成 `lf_seed_pointer_value(p, m, val, &changed)`：
+  函数入口 → `lf_func_in` 去重后 `lf_add_func_sized`；在某个已提升函数内部 →
+  `lf_add_extra_block`（数据表 case 标签）；否则落在 exec 段且不是 `.plt` →
+  新增的 `lf_try_synth_seed`（本轮探针就是这一支）。ET_EXEC 分支保持"扫镜像字"；**新增 ET_DYN 分支**：遍历
+  `e->relocs[]` 中 `type == LF_R_RELATIVE` 的行，用 `r->addend` 当 `val`
+  （`R_X86_64_RELATIVE` 的运行时值 = `module_base + addend`，而 `lf_abs` 正好做
+  这个换算；DT_RELR 在 `elf.c6::parse_relocs` 里已经展开成同样的行）。
+  调用点 `src/x64/lift/plt.c6::lf_discover`（:554；:605 的
+  `if (lf_symtab_stripped(m))` 之后）不变。
+- **为什么发现期看不见这些槽**：`lf_seed_stripped_pointers` 的注释写着"Only
+  ET_EXEC is scanned: a dynamic image's pointer slots are relocation addends"。
+  两个门槛里**只有 ET_EXEC 这一条**在拦：三份 ELF 都没有 `.symtab`
+  （`readelf -SW <elf> | grep -c '\.symtab'` = 0 / 0 / 0），所以
+  `lf_symtab_stripped(m)` 恒真，动态对的调用只差 type 判断。
+  实测规模：busybox **1058** 个 RELR 槽（其中 **1052** 在 `.data.rel.ro`
+  `0xc2820`–`0xc5210`），libc **82** 个（`0xa1aa0`–`0xa23d0`）——`readelf -SW`
+  拿到 `.relr.dyn` 的 offset/size，再按 gABI 位图手写解码；今天这 1140 个槽
+  对发现期完全不可见。
+- **验收**
+  - `--stats`：`funcs 1921 → 4197`、`blocks 20029 → 59369`、`instructions
+    80416 → 231740`、`reachable=plan=4192`、`unsupported_insns=0`（实测，探针树）。
+  - 探针计数：`./build/x64lang … 2>&1 | grep -c 'PROBE synth seed'` → **390**
+    （每个 synth 入口一条）。
+  - 运行：`guest trap at 0x100071ba reason 4` 消失；新墙是
+    `bad guest address 0x1e8dde8 width 8`（fault rip 恒为 `0x11065c8e`；
+    `--argv busybox,echo,hello` 下是 `0x1e8dd18`，见 §6）。
+  - 负验收：静态单模块产物 sha 仍 `94dce234…`（ET_EXEC 分支一字不动）。
+- **风险**
+  - 产物从 10.49 MB 级涨到 **34.34 MB** 级（390 个 synth seed 的代价）。要守住
+    既有边界：`lf_has_abs`、`lf_exec_section_at`、`lf_plt_section` 三条检查和
+    `LF_MAX_FUNCS_TOTAL` 都不放宽；`lf_add_extra_block` 只接受**精确指令地址**
+    （`lf_mark_leaders` 只按解码边界匹配），sentinel/越界条目不会凭空造 block。
+  - `lf_try_synth_seed` 会把"表里有、但边界没认出"的地址补成函数入口；这是
+    S5d 想要的（applet 入口），但它**也会**把数据表里恰好落在 exec 段的值补成
+    函数。S5d 的验收必须同时看 `unsupported_insns=0` 和"新墙比旧墙更远"，不能
+    只看"没有 reason 4"。
+  - 探针对 `wl_call_table` 的一次读取会被 `wl_flags_materialise` 覆盖
+    （`TMP/TMP2/TMP3` 的归属见 lower.c6:4260 的注释），所以**不要**用它的
+    `PROBE miss target` 下结论（本轮读到 0x71bd 是污染值）。
+
+### 4.5 S5e — 启动参数：TCB 全字段、AT_BASE、以及验收通道
+
+- **改哪些文件**
+  - `src/x64/wasm/module.c6::wm_body_wrapper`：在 §1.2 的两条之后，按
+    `__init_tp`（libc+0x4132a）逐条对偶写 TCB：`0x10/0x18 = TP`、
+    `0x20 = *(libc+0xa4d90)`（这条在 bss 里：最后一段 LOAD 的 filesz 到
+    `0xa2404` 为止，`0xa4d90` 在 memsz 尾部、文件是 0，也没有重定位覆盖它——
+    所以写 **0**，与 loader 不填 sysinfo 一致）、`0x30 = 0`
+    （主线程 tid；musl 只让 `pthread_kill`/`pthread_setname_np` 读它，单线程启动
+    路径不读。要真 tid 就在 wrapper 里发一次 `set_tid_address`——宿主已实现
+    nr 218，见 §6）、`0x38 = 2`、`0x88 = TP+0x88`、
+    `0xa8 = libc_base + 0xa28b8`。每个偏移都是 musl 1.2 的布局，因此和 `seed.c6`
+    一样 gate 在"模块名含 musl + 偏移在镜像内"。
+  - `src/x64/wasm/module.c6::wm_initial_stack`（:1599）：`AT_BASE`（tag 7）从
+    硬编码 0 改成"第一个非主模块的 base"（本 image 是 libc，`0x11000000`）。
+    **不要**按 `PT_INTERP` 字符串匹配：本 image 的 `PT_INTERP` 是
+    `/lib/ld-musl-x86_64.so.1`，而模块名是 `libc.musl-x86_64.so.1`（alpine 里两者
+    是同一个文件的软链），名字对不上。`AT_ENTRY` 保持主模块 `e_entry`（"loader
+    起程序"的语义下它就该是程序入口），`AT_PHDR` 保持主模块
+    `image_base + phoff`。只在 `plan.nmod > 1` 时改，静态产物字节不变。
+  - **不改** `web/x64-alpine/web/adapter.mjs`（§4.6）；验收里跑一次它的重写。
+- **验收**
+  - TCB 全字段：`%fs` 自指针 + `__init_ssp` canary + `td->locale` 之后，
+    `--argv busybox,df,-h` 的 `bad guest address 0x0`（`#1 libc+0x16ec0
+    mbsrtowcs`）不再出现。IR 链**也**卡在同一点（`docs/x64lang-dynamic-linking.md`
+    §5.4 的 F1、§12.2），所以这条是"直出追平 IR"，不是"直出独有"。
+  - AT_BASE：`--stats` 不变，但 guest 读 auxv 的 tag 7 从 0 变 `0x11000000`
+    （用 `adapter.mjs` 的 `parseDirectBakedImage`（:370）读 rsp 处的 auxv 块复核）。
+  - "烘 A 跑 B"：产物用 `--argv busybox,true` 烘，`--wasm-case` 的 spec 传
+    `argv:["false"]` → 退出码 1 而不是 0（证明 `directProcessImage` 的重写生效，
+    §4.6）。
+- **风险**：AT_BASE 的改动只对动态程序生效（`nmod > 1`），否则静态产物变；
+  TCB 的 `0x20`/`0xa8` 常量来自镜像，换 libc 版本要么命中要么整段跳过（同
+  `seed.c6` 的 gate），不能猜。
+
+### 4.6 `--argv` 与烘焙模型：镜像的 busybox 需要运行时 argv
+
+**证据 1：`_start` 从栈上取 argv。** busybox 的 entry `0x6ed1`
+（`objdump -d --start-address=0x6ed1 --stop-address=0x6f0a`）：
+
+```
+6ed1 xor  %rbp,%rbp
+6ed4 mov  %rsp,%rdi           ; rdi = &argc（对齐之前）
+6ed7 lea  0xbe332(%rip),%rsi  ; # c5210（下一句就被 esi 覆盖，实际是死存）
+6ede and  $0xfffffffffffffff0,%rsp
+6ee2 call 6ee7                ; 把下一句的地址压栈当伪返回地址，控制流不变
+6ee7 mov  (%rdi),%esi         ; rsi = argc
+6ee9 lea  0x8(%rdi),%rdx      ; rdx = argv
+6eed lea  0x982d5(%rip),%r8   ; # 9f1c9 = _fini
+6ef4 xor  %r9d,%r9d           ; rtld_fini = 0
+6ef7 lea  -0xefe(%rip),%rcx   ; # 0x6000 = _init
+6efe lea  0x600(%rip),%rdi    ; # 0x7505 = main
+6f05 jmp  6020                ; __libc_start_main@plt
+```
+
+所以 guest 要的 argv **不是**某个 import 的返回值，而是 loader 放在初始栈上的
+`[argc][argv…][NULL][envp…][NULL][auxv…]`。
+
+**证据 2：直出的烘焙栈就是那个块。** `wm_initial_stack` 把
+`[argc][argv][envp][auxv]` 写进 stack 行的 host 偏移，`rsp = mem->stack_top`；
+`--argv busybox,echo,hello` 时 `_start` 的 `mov (%rdi),%esi` 读到 3、`%rdx` 指向
+三个指针。本会话用 `--argv` 走到 applet 派发（§3.4 的 0x71ba）——**烘焙模型可用**，
+它和 loader 的模型是同一个块，不是近似。
+
+**证据 3：运行时改写通道已经存在，不在发射器里。**
+`web/x64-alpine/web/adapter.mjs` 的 `directProcessImage`（:310）用窗口表算出
+scratch 行（kind 0）的 guest base 与 stack 行（最大的 kind 2）的顶端，按发射器的
+常量重写整块：`DIRECT_ARGV_BASE=0x200`（`W_ARGV_BASE`）、
+`DIRECT_STACK_BIAS=0x100`（`W_STACK_TOP_BIAS`）、`DIRECT_XMM_BASE=0x800`
+（`W_XMM_BASE`）、`DIRECT_AT_RANDOM=0x9e3779b97f4a7c15`（`W_AT_RANDOM_SEED`），
+只重指 AT_RANDOM（挪到新字符串后面）和 AT_EXECFN（argv[0]），别的 auxv 原样；
+`parseDirectBakedImage` 是它的读者，两边由 `tools/x64lang-parity.test.mjs` 对拍。
+
+**结论（S5 的立场）**：
+
+1. **不改烘焙**：S5 的发射器仍然烘一份 argv 进镜像，`--argv` 的语义不变。四条
+   验收命令可以共用**一个**产物——`--wasm-case` 的 spec 传哪条 argv，
+   `directProcessImage` 就重写成哪条（§5.1 走这条）；烘进镜像的那份只是
+   `--stats`/`direct_host.mjs` 的默认值。
+2. **运行时 argv 的边界由两块决定**：
+   - **字符串**在 scratch 行（kind 0）里，`DIRECT_ARGV_BASE=0x200` 起、到
+     `DIRECT_XMM_BASE=0x800` 为止；越界时 `directProcessImage` 直接抛
+     "argv/envp strings need N B at scratch offset 0x200, which reaches the XMM
+     spill block at 0x800"。这是硬边界，S5 不改它。
+   - **指针块**从 rsp 往**上**长，而发射器只在 rsp 之上留了
+     `W_STACK_TOP_BIAS=0x100`。adapter 不要求它塞得下：`directStackRowGrowth`
+     （adapter.mjs:427）算出超出量、只把**栈行**（最大的 kind-2 行）按 8 字节
+     对齐拉长，并把新 size 写回窗口表；超出声明内存才抛
+     "the process image is N B at rsp, past the stack row"。所以栈行上限是
+     模块声明的线性内存，不是 0x100。
+   - **S5a 加 TLS 行会让"最大 kind-2 行 = 栈行"这个启发式变脆**：
+     `parseDirectBakedImage` 和 `directStackRowGrowth` 都按"最大的 kind 2"选
+     栈行。今天 kind 2 有三行（rt 0x10000、TLS 0x100000、stack 0x801000），
+     stack 仍最大；若将来 stack 行小于 `TLS_SIZE`（1 MiB），两者都会选到 TLS
+     行。最小修法（不属于 S5）：给 stack 行单独的 kind，或按 `soft->stack_base`
+     匹配——两种都不改 ABI。
+3. **不做"运行时 argv 进 wasm import"**：直出模块的 import 表是 ABI（三个符号），
+   加第四个会同时改所有 host；而窗口表已经把需要的信息全给了 host。
+
+## 5. S5 验收：四条命令与"与 Docker 逐字节一致"的定义
+
+### 5.1 定义
+
+**逐字节一致** = 同一 argv、同一 envp、同一 stdin、同一 rootfs 下，
+**stdout 与 stderr 按写顺序合并**的字节流完全相同，且**退出码（低 8 位）**相同。
+不使用任何归一化；唯一的例外必须写在 §5.3 并带理由（沿用
+`tools/parity/all-applets.mjs` 的 `NORMALIZERS` 规则：用归一化的 case 必须带
+`reason`）。
+
+- **native 侧**：`docker run --rm --network none --hostname alpine
+  alpine:3.22 /bin/busybox <argv…>`（`--hostname alpine` 是为了让 `-n` 可确定；
+  env 用 `adapter.mjs` 的 `DEFAULT_ENVP` 恰好两条：`PATH=/bin:/sbin:/usr/bin:
+  /usr/sbin`、`ENV=/etc/profile.d/c6os-curl.sh`——native 侧照抄这两条，多一条
+  少一条都可能改输出）。
+- **wasm 侧**：`node tools/parity/all-applets.mjs --wasm-case <spec.json>`，
+  spec 里 `guest` = 直出产物、`argv` = `<argv…>`（argv[0] 由 adapter 补成
+  `/bin/busybox`，所以 native 侧也用 `/bin/busybox` 起）、`firmware` = 同一
+  alpine:3.22 rootfs 打出的容器、`tree`/`stdin`/`epochMs` 按 harness 的字段。
+  **四条命令共用同一个产物**：`directProcessImage` 用 spec 的 argv/envp 重写烘进
+  去的那一块（§4.6），不按命令重烘，命令行只占 scratch 的 0x200–0x800。
+- **不用 `tests/direct_host.mjs` 做这四条**：它是最小宿主，只实现
+  `read/write/mmap/mprotect/munmap/brk/rt_sig*/ioctl/exit*/arch_prctl/getpid/
+  getppid/gettid/dup/dup2/close/uname/getuid/geteuid/getgid/getegid/sigaltstack/
+  set_tid_address/set_robust_list/getcwd/prlimit64/rseq`，**没有 `openat`/
+  `newfstatat`/`getdents64`**，其余走 `default: throw new Error('unsupported
+  syscall N')`；`--wasm-case` 才是带 VFS/TTY 的那条通道。
+
+### 5.2 四条命令
+
+| # | guest argv | native | 判定 | 依赖 |
+|---|---|---|---|---|
+| 1 | `ls /` | `docker run … alpine:3.22 /bin/busybox ls /` | 合并流逐字节 + exit 0 | S5a–S5d + `openat/getdents64/write` 通道；rootfs 是同一 alpine:3.22 |
+| 2 | `cat /etc/os-release` | 同形，`cat /etc/os-release` | 逐字节 + exit 0 | S5a–S5d + `openat/read/close/write` |
+| 3 | `uname -a` | 同形，`uname -a` | **按字段**：除 `nodename/release/version` 外逐字节 + exit 0（§5.3） | S5a–S5d + `uname` |
+| 4 | `busybox --list` | 同形，`busybox --list` | 逐字节 + exit 0；行数必须等于 native（镜像自己的 busybox，同一 ELF） | S5a–S5d（applet 表必须真被命名，§4.4） |
+
+前置条件表（按切片）：
+
+| 命令 | 至少要有的切片 | 今天的状态 |
+|---|---|---|
+| 四条全部 | S5a、S5b、S5c、S5d | 都在这一处之前（§6 第 1 行）——`echo hello` 都过不了 |
+| `busybox --list`、`ls /` | 还要求 S5d 的 390 个指针表入口全对（`unsupported_insns=0` 不等于跑得通） | 未验 |
+| `cat /etc/os-release`、`uname -a` | 还要求 S5e 的 `td->locale`（`cat`/`uname` 走 `printf` 的宽字符路径时才会碰到；未测到那一步） | 未验 |
+
+### 5.3 排除项（每条都要写明理由）
+
+1. **`uname -a` 的 `nodename`/`release`/`version` 三个字段**：容器 runtime 注入
+   的是宿主的 hostname/kernel release/version，c6os 的 utsname 与它不同源；把
+   wasm 侧设成宿主值等于把"可比性"建在宿主上。判定改为"按空白切字段后，除这三
+   个字段外逐字节相同 + exit code 相同"。这也正是现有 corpus 只用 `uname -s`
+   的原因。
+2. **`ls /` 的时间/大小列**：本条不涉及（`ls /` 默认不打印 `-l`）；若以后加
+   `-l`，`total N` 属于分配块记账，按 harness 已有的 `ls -l` 归一化处理，不进
+   S5。
+3. **`/` 的内容**：wasm 侧 firmware 必须由**同一 alpine:3.22 rootfs**打出，否则
+   `ls /` 比的是两个文件系统。这一条不是归一化，是前置条件；不满足就是 FAILED，
+   不是 SKIP。
+
+### 5.4 负验收（防"为了过四条命令把别处弄坏"）
+
+| 守卫 | 断言 |
+|---|---|
+| 静态单模块 | `<静态 busybox ELF> --argv busybox,--list --soft-mmu` → 43,040,452 B、sha256 `94dce234…e15f7f`（S5a–S5e 全程不变） |
+| S3 fixture | `fixmain --lib libdso.so --soft-mmu` → exit 7、stdout `42\n`（字节可变，行为不可变） |
+| 冻结 stats 行 | `tests/run.sh` 的 `$` 锚定正则不因 S5 改字段 |
+| IR 路径 | S5 的改动要么在 `src/x64/wasm/`（直出独有），要么在 `link/`/`lift/` 但 gate 在直出的 `run_direct` 或"模块名含 musl"；`dispatch.c6` 的两处 `set_force_tcb` 不搬 |
+
+## 6. 未测量（每条给原因）
+
+| 事项 | 为什么没测 |
+|---|---|
+| 栈行尾部那处 `bad guest address` 的根因 | fault rip 恒为 `0x11065c8e`（libc+0x65c8e，`push 0x20(%rsp)`）；被压的值随 argv 变：默认 argv `0x1e8dde8`、`--argv busybox,echo,hello` `0x1e8dd18`，两者都在栈行（host `0x168d000` + 0x801000）末尾之下 0x218/0x2e8 字节，即形状是 `stack_host + <栈内偏移>`——**只是形状吻合**，没有证明；谁把 host 偏移写进那块栈、谁又在 `rsp+0x20` 上留下它，都未定位。要定位得在 spill/reload 边界上打桩，超出本轮时间盒 |
+| `--stats` 的 `relocs=1541`（S5c 直出侧） | 种子补丁只在本会话的 wrapper-store 探针里等效验证了**运行期效果**，没有把 `seed.c6` 真的编进直出树跑 `lf_count_rows`；1541 是按"IR 侧实测 + 两侧共用 `lf_count_rows`"推的 |
+| Docker 侧四条命令的字节 | 本会话无网络、也不跑 docker；§5 只定义通道与判定，不冒充实测 |
+| S5d 之后 `echo hello` 的 stdout | 墙在 §6 第 1 行那处，写系统调用一次都没到 |
+| `td->locale` 是否挡住四条命令 | 没跑到 applet 正文；IR 侧的 F1（`df -h`→`mbsrtowcs`）是间接证据，不是这四条的实测 |
+| `busybox+0xc4850` 表的目标条目 | `wl_call_table` 的探针在 `wl_flags_materialise` 之后读 `TMP2`，值被覆盖（读到 0x71bd 是污染值）；要精确得在 `wl_slot_of_target` 之后立刻落盘，本轮没做 |
+| 390 个 synth seed 里有多少是"数据误判成函数" | 只看了总量与新墙位置，没有逐条对 `--survey` 的函数边界做人工审计 |
+| `uname`/`openat`/`getdents64` 在 `--wasm-case` 通道里的现状 | 没有固件与 alpine rootfs 的本地副本可跑，属于 §5 的施工前提 |
+
+## 7. 风险与不做的事
+
+**风险（按影响排序）**
+
+1. **S5d 的产物放大**：`plan 1916→4192`、`bytes 9.92 MB→34.34 MB`（基线 → S5d
+   累计；S5b/S5c 自己只到 10.49 MB 级）。若 CI 有产物
+   大小上限或 `tests/run.sh` 的字节断言，S5d 必须先改断言再落地（断言的是"内容
+   正确"，不是"体积不变"）。
+2. **S5a 让每张动态产物 +1 MiB 内存**（TLS 行）。换来的是 TCB 有确定地址；不想付
+   这个代价就得把 TCB 塞进已有行（例如 mmap 行首），那会与 guest 的 `mmap` 分配
+   冲突，本计划明确不选。
+3. **可达性/发现期的"多提升"风险**：S5b 和 S5d 都会让计划变大，错提升一个数据
+   地址就是多一个假函数。守卫是 `unsupported_insns=0` + 新墙必须比旧墙更远 +
+   静态产物 sha 不变，三条缺一不可。
+4. **S5d 的新墙之后还有未知层数**：本轮已经把墙推了四格，但没有证据说 S5d 之后
+   只剩一层。S5 的排期必须给"追墙"留出与 S5a–S5d 同量级的时间。
+5. **adapter 的 kind-2 启发式**：S5a 之后 `kind===2 && 最大行` 仍选到 stack，但
+   这是"栈行必须比 TLS 行大"的隐含假设；写进 §4.6，S5e 的 AT_BASE 验收跑一次
+   `parseDirectBakedImage` 就是为了让它一旦不成立立刻红。
+
+**不做的事**
+
+- **不做真 TCB 的 TLS block/DTV**：这两张 ELF 没有 `PT_TLS`，`td->dtv` 只被
+  `dlsym`/`dlopen` 读——libc 里**只有 1 处** `%fs:0x8`（`0x42715`，`dlsym`，
+  §1.3 的直方图）；S5 不建模动态 TLS，`dtv` 保持 0，遇到 `__tls_get_addr` 就是
+  下一阶段的事。
+- **不做线程**：`pthread_create`/`clone` 的 TCB 只按主线程写；`%fs:0x30`（tid）
+  先写 0，guest 若自己调 `set_tid_address` 会覆盖它，S5 不抢。
+- **不在 wrapper 里跑 DT_INIT/DT_INIT_ARRAY**：IR 的 `@x64_init_program` 是
+  loader 模型的一部分；直出如果要"faithful"，正确做法是让 guest 的初始化器
+  遍历（libc+0x6acac）走**空列表**（S5c 的种子），而不是两边都跑一遍。
+- **不搬 IR 的 `dispatch.c6` `set_force_tcb` 两处 hunk**：直出分支不经过
+  `lift_program`；在 `run_direct` 里显式设置，语义更窄。
+- **不用 `--allow-*`/警告/可达性白名单**：沿用 D4 的政策，表外指令与未知控制流
+  一律硬错误。
+- **不用 `--lift-all` 当解法**：S5b 之后它和默认产物逐字节相同（§3.4），它不改
+  语义，只多发射不可达函数。
+- **本仓库（c6os）里不改任何代码**：S5a–S5e 的落地在 lifter 仓库
+  （`/media/winger/_dde_data/x64lang`），以 patch 形式提交，和 D3/D5 的补丁同一
+  套流程；`web/`、`tools/`、`abi/`、`linux/`、`src/` 都不动（§4.6 的 kind 启发式
+  和 §5.1 的 `--wasm-case` 通道都是已有的）。
+
+## 附：本会话用到的可复现命令
+
+- **C0** 构建与目录：所有 lifter 命令都在 `/tmp/s5base`（`main` + S1–S4a + D5-s0）的
+  构建里跑；本文引用的 `/tmp/dynroot/<path>` 与 `/tmp/symroot/<path>` 是同 sha 的
+  两份镜像副本（`sha256sum` 见 C1），任选其一。
+- **C1** 身份：`sha256sum /tmp/dynroot/bin/busybox /tmp/dynroot/lib/libc.musl-x86_64.so.1`
+- **C2** 字面拒绝：`cd /tmp/s5base && ./build/x64lang /tmp/dynroot/bin/busybox --lib /tmp/dynroot/lib/libc.musl-x86_64.so.1 --soft-mmu -o /tmp/s5-dyn.wasm --stats ; echo exit=$?`
+- **C3** 中和 + 普查：24 个 `d9 f0..ff` 站点换 `87 c0`（`/tmp/s5probe/libc...`，sha `d30843e0…`），然后 `./build/x64lang … --lib /tmp/s5probe/libc.musl-x86_64.so.1 --soft-mmu --survey`
+- **C4** 发射 + 跑：`./build/x64lang /tmp/dynroot/bin/busybox --lib /tmp/s5probe/libc.musl-x86_64.so.1 --soft-mmu -o <out>.wasm --stats`，`node tests/direct_host.mjs <out>.wasm --expect-exit 0`
+- **C5** `%fs` 直方图：`objdump -d --no-show-raw-insn <elf> | grep -o '%fs:0x[0-9a-f]*' | sort | uniq -c | sort -rn`
+- **C6** `__init_tp`/`__init_ssp`/`__cstart`：`objdump -d --no-show-raw-insn /tmp/dynroot/lib/libc.musl-x86_64.so.1 --start-address=0x4132a --stop-address=0x41545`
+- **C7** RELR 槽计数：`readelf -SW <elf> | grep .relr.dyn` 拿 offset/size，按 gABI 位图解码（busybox 1058、libc 82）
+- **C8** 窗口行：`node tests/direct_host.mjs <out>.wasm --expect-exit 0` 的 `loadWindows()` 打印（8 行布局的 base/size/host/kind）
+- **C9** 静态守卫：`./build/x64lang /tmp/bb/busybox --argv busybox,--list --soft-mmu -o /tmp/bb-list.wasm` → 产物 43,040,452 B、sha256 `94dce2347b03dac75e3c05f8152c2b4789dabc9b2d77fc4359a3f26f50e15f7f`（这个 sha 是**产物**的，不是输入的；输入 `/tmp/bb/busybox` 是 1,145,088 B 的 ET_EXEC）
+- **C10** `_start` 与 applet 派发：`objdump -d --start-address=0x6ed1 --stop-address=0x6f0a /tmp/dynroot/bin/busybox`；`objdump -d --start-address=0x71a8 --stop-address=0x71cc /tmp/dynroot/bin/busybox`
