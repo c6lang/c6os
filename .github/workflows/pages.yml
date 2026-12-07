@@ -14,6 +14,12 @@
 # page (they need the Uya compiler / x64lang and cannot be rebuilt in CI).
 # The build script only stages them into web/dist and validates the result;
 # it never downloads anything.
+#
+# Two image containers are published: `image/image.c6img.gz`, the DEFAULT
+# image every boot uses, and `image/image-agent.c6img.gz`, the OPT-IN agent
+# image (the same rootfs with uya-agent installed) that only
+# `?firmware=./image/image-agent.c6img.gz` ever fetches.  Both are required by
+# the deploy gates below; neither is optional cargo.
 
 name: Pages
 
@@ -37,13 +43,15 @@ jobs:
       - name: Check out main
         uses: actions/checkout@v4
         with:
-          # The 11.3 MB gzip uya-agent TUI module and the 6.5 MB default image
-          # container are part of the page source; a plain checkout is enough
-          # (no submodules/LFS).  The uya-agent module is gz-only: its raw
-          # 115.7 MB form exceeds GitHub's 100 MB per-file limit and is never
-          # committed.  The image container (image/image.c6img.gz) is built from
-          # the alpine:3.22 docker image's own rootfs by
-          # tools/x64-docker-guest.mjs --firmware (see web/x64-alpine/README.md).
+          # The 11.3 MB gzip uya-agent TUI module and the two image containers
+          # (6.5 MB default, 14.9 MB opt-in agent) are part of the page source;
+          # a plain checkout is enough (no submodules/LFS).  The uya-agent
+          # module is gz-only: its raw 115.7 MB form exceeds GitHub's 100 MB
+          # per-file limit and is never committed.  The image containers are
+          # built from the alpine:3.22 docker image's own rootfs by
+          # tools/x64-docker-guest.mjs --firmware and
+          # web/x64-alpine/image/build-agent-image.mjs (see
+          # web/x64-alpine/README.md).
           fetch-depth: 1
 
       - name: Set up Node.js
@@ -75,6 +83,7 @@ jobs:
             web/vendor/xterm/xterm.js \
             build/busybox-sh-uya.wasm \
             build/uya-agent-tui.wasm.gz \
+            image/image-agent.c6img.gz \
             image/image.c6img.gz
           do
             if [ ! -s "web/dist/$required" ]; then
@@ -129,6 +138,7 @@ jobs:
             web/vendor/xterm/xterm.js \
             build/busybox-sh-uya.wasm \
             build/uya-agent-tui.wasm.gz \
+            image/image-agent.c6img.gz \
             image/image.c6img.gz
           do
             if [ ! -s "$required" ]; then

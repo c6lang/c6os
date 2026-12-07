@@ -37,7 +37,12 @@
  *      built-in guest;
  *   6. the default page is untouched: index.html still names
  *      ./image/image.c6img.gz, that container still has exactly one module row,
- *      and it does not carry the agent.
+ *      and it does not carry the agent;
+ *   7. the deploy pipeline publishes it — build-x64-alpine.mjs copies it
+ *      (`FILES`) and requires it (`REQUIRED`), its shipped gz and inflated
+ *      size + sha256 are pinned in `GZIP_ASSETS` (the pin is compared with the
+ *      artifact here), pages.yml requires it in both gates — while the default
+ *      boot stays agent-free (index.html/page.js/worker.js never name it).
  *
  * Last stdout line on success: "PASS: page agent image (/2 container)".
  */
@@ -357,6 +362,49 @@ check('the default container does not carry the agent',
 check('the agent container is a SEPARATE asset (not the default file)',
 	agentGz.length !== defaultGz.length && sha256(agentGz) !== sha256(defaultGz),
 	agentGz.length + ' B vs ' + defaultGz.length + ' B');
+
+/* ---- 7. the deploy pipeline ships it, and it stays opt-in --------------- */
+/* A staged-but-unpublished asset is the failure mode this section exists for:
+ * serving web/x64-alpine/ directly makes the ?firmware= URL work, but the
+ * deployed site only has what build-x64-alpine.mjs copies AND pages.yml
+ * requires.  Both places must name this file, and the builder must pin its
+ * bytes, or the documented URL 404s (or silently ships a different container).
+ * The other half of the claim is that the DEFAULT boot does not change:
+ * nothing in index.html/page.js/worker.js may name the agent container. */
+const buildJs = fs.readFileSync(path.join(REPO, 'tools', 'wasm-browser', 'build-x64-alpine.mjs'), 'utf8');
+const pagesYml = fs.readFileSync(path.join(REPO, '.github', 'workflows', 'pages.yml'), 'utf8');
+const requiredBlock = (/\nconst REQUIRED = \[([\s\S]*?)\n\];/.exec(buildJs) || [null, ''])[1];
+check('the deploy staging list copies the agent container',
+	/\['image\/image-agent\.c6img\.gz',\s*'image\/image-agent\.c6img\.gz'\]/.test(buildJs));
+check('the build REQUIRED list requires the agent container',
+	/'image\/image-agent\.c6img\.gz'/.test(requiredBlock));
+check('pages.yml requires the agent container in both gates',
+	pagesYml.split('\n').filter((line) => /^\s+image\/image-agent\.c6img\.gz\s*\\?\s*$/.test(line)).length === 2);
+/* The pin is read out of the builder and compared with the artifact on disk:
+ * a regenerated container must be re-baselined deliberately, so a silent swap
+ * can never be deployed. */
+const pinBlock = (/'image\/image-agent\.c6img\.gz':\s*\{([\s\S]*?)\n  \}/.exec(buildJs) || [null, ''])[1];
+const pinNum = (name) => {
+	const m = new RegExp(name + ':\\s*(\\d+)').exec(pinBlock);
+	return m ? Number(m[1]) : null;
+};
+const pinSha = (name) => {
+	const m = new RegExp(name + ":\\s*'([0-9a-f]{64})'").exec(pinBlock);
+	return m ? m[1] : null;
+};
+eq('the build pins the shipped gz size', pinNum('gzBytes'), agentGz.length);
+eq('the build pins the shipped gz sha256', pinSha('gzSha256'), sha256(agentGz));
+eq('the build pins the inflated container size', pinNum('expandedBytes'), raw.length);
+eq('the build pins the inflated container sha256', pinSha('expandedSha256'), sha256(raw));
+const pageJs = fs.readFileSync(path.join(PAGE, 'web', 'page.js'), 'utf8');
+const workerJs = fs.readFileSync(path.join(PAGE, 'web', 'worker.js'), 'utf8');
+check('index.html never names the opt-in agent container', !/image-agent/.test(pageHtml), '');
+check('page.js / worker.js never fetch the opt-in agent container',
+	!/image-agent/.test(pageJs) && !/image-agent/.test(workerJs), '');
+/* Exactly one firmware container is configured, and it is the default one: the
+ * opt-in container is reachable only through the ?firmware= query parameter. */
+eq('index.html configures exactly one firmwareUrl',
+	pageHtml.split('firmwareUrl:').length - 1, 1);
 
 /* ---- report ------------------------------------------------------------ */
 if (failures.length) {

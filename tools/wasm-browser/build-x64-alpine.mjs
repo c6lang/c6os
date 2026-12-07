@@ -11,6 +11,15 @@
  * the wasm binaries or the container (they need the Uya compiler, x64lang and
  * docker) and never fetches them from the network.
  *
+ * The OPT-IN agent image `image/image-agent.c6img.gz` (a second /2 container:
+ * the same rootfs with `uya-agent` installed as a `kind:"program"` row) is
+ * staged too, so the documented `?firmware=./image/image-agent.c6img.gz` URL
+ * resolves on the deployed site.  It is NOT part of a default boot: index.html
+ * never names it, nothing fetches it, and the default page's download set is
+ * exactly the same list as before it existed.  Like the default container it
+ * is pinned by size + sha256 (GZIP_ASSETS), so a silent change fails the build
+ * instead of shipping.
+ *
  * The same build also stages the full-feature wasm32 Alpine page from
  * web/alpine under full/.  That page is the 48-BusyBox-applet alternate route
  * (/c6os/full/); it reuses the shared coi-serviceworker.js and vendored
@@ -140,6 +149,13 @@ const FILES = [
    * They stay in the source tree because the node suites and the config's
    * explicit /1 fallback (`PAGE.imageManifestUrl`/`imageBlobUrl`) use them. */
   ['image/image.c6img.gz', 'image/image.c6img.gz'],
+  /* THE OPT-IN AGENT IMAGE: a second `/2` container (the same alpine:3.22
+   * rootfs with `uya-agent` installed as a `kind:"program"` row).  It is
+   * staged so the documented `?firmware=./image/image-agent.c6img.gz` URL
+   * resolves on the deployed site instead of 404-ing.  index.html never names
+   * it and the Worker never fetches it, so it is not part of a default boot:
+   * only a visitor who asks for it by URL pays its ~14.9 MB. */
+  ['image/image-agent.c6img.gz', 'image/image-agent.c6img.gz'],
   ['c6os/build/wasm-load/c6os.wasm', 'c6os/build/wasm-load/c6os.wasm'],
 ];
 
@@ -213,6 +229,11 @@ const REQUIRED = [
   'web/vendor/xterm/xterm.js',
   'build/busybox-sh-uya.wasm',
   'build/uya-agent-tui.wasm.gz',
+  /* The OPT-IN agent container.  It is required even though it is not part of
+   * a default boot: the page README documents
+   * `?firmware=./image/image-agent.c6img.gz`, and a deploy that silently drops
+   * it would turn that URL into a 404. */
+  'image/image-agent.c6img.gz',
   /* The default image container.  pages.yml requires the same list; a missing
    * or empty container must fail the deploy loudly, not ship a page that can
    * only boot from an upload. */
@@ -255,6 +276,10 @@ const JS_BUNDLE_MIN_BYTES = {
 };
 const JS_BUNDLE_PROLOGUE = /^\s*(?:"use strict"|'use strict')\s*;/;
 
+const AGENT_CONTAINER = 'image/image-agent.c6img.gz';
+/* The program the opt-in agent container installs: its `kind:"program"` row. */
+const AGENT_PROGRAM_PATH = '/usr/local/bin/uya-agent';
+
 /* Gzip delivery assets: the browser fetches these as ordinary files and
  * inflates them in JS (GitHub Pages has no content-encoding negotiation), so
  * the deploy gate must prove the magic, that each .gz inflates, and that the
@@ -269,11 +294,28 @@ const GZIP_ASSETS = {
   },
   /* The default image container.  Pinning the INFLATED size and sha256 (not
    * just the gzip magic) means a regenerated container has to be re-baselined
-   * deliberately, and a truncated upload can never be deployed. */
+   * deliberately, and a truncated upload can never be deployed.  `gzBytes` /
+   * `gzSha256` additionally pin the exact bytes the browser receives, so a
+   * same-content re-compression is a build failure too, not a silent swap of
+   * the published file. */
   'image/image.c6img.gz': {
     minBytes: 1000000,
+    gzBytes: 6456775,
+    gzSha256: 'a38cea0db0998fa24a41f6a68b111335971f0f64733816b7161b19aab9ca5bd5',
     expandedBytes: 41730525,
     expandedSha256: 'be92121a12e737f8893ac22f8274c6995173e6476d0f49afca2f02c61dcd1dbd',
+  },
+  /* The OPT-IN agent container, pinned exactly like the default one: the
+   * shipped gz (14,914,732 B, sha256 37d38e5e…) and the 146,349,702 B /2
+   * container it inflates to.  A regenerated rootfs, a re-lifted agent row or
+   * a truncated upload all fail the deploy instead of publishing a container
+   * the documented `?firmware=` URL promises. */
+  'image/image-agent.c6img.gz': {
+    minBytes: 1000000,
+    gzBytes: 14914732,
+    gzSha256: '37d38e5ea41a4c76b3bcefd230c0a05e59c0ba5bf012b5e11b8ed127ede83aae',
+    expandedBytes: 146349702,
+    expandedSha256: 'b343f35eea0f60f2517ea8386144ef935860a22995d698c5891e538e704c9537',
   },
 };
 
@@ -577,6 +619,56 @@ async function main(argv) {
     }
   }
 
+  /* The OPT-IN agent container is validated with the same parser and one extra
+   * fact: it must really carry the agent as a `kind:"program"` row at
+   * /usr/local/bin/uya-agent.  A rootfs-only rebuild (or a container whose
+   * agent row was dropped) still parses, so only this check catches it -- and
+   * without it the documented `?firmware=` URL would boot a container that
+   * cannot run `uya-agent` at all.  Its entry row must be a wasm module too:
+   * the guest comes out of the container exactly as for the default image. */
+  const agentContainerGz = await fsp.readFile(path.join(SRC, AGENT_CONTAINER));
+  let agentContainer;
+  try {
+    agentContainer = parseFirmwareContainerAny(gunzipSync(agentContainerGz));
+  } catch (err) {
+    throw new Error(AGENT_CONTAINER + ' does not parse as a firmware container: ' +
+      ((err && (err.code ? err.code + ': ' : '') + err.message) || err));
+  }
+  const agentManifest = agentContainer.manifest;
+  if (agentManifest.format !== 'c6os-x64-alpine-image/2') {
+    throw new Error(AGENT_CONTAINER + ' format is ' + JSON.stringify(agentManifest.format) +
+      ' (expected c6os-x64-alpine-image/2: the opt-in boot takes its guest from the container)');
+  }
+  const agentGuest = firmwareGuestModule(agentContainer);
+  if (!agentGuest) {
+    throw new Error(AGENT_CONTAINER + ' has no kind:"image" guest module row: the opt-in boot' +
+      ' would need a separate guest wasm download');
+  }
+  if (agentGuest.bytes.subarray(0, 4).toString('hex') !== '0061736d') {
+    throw new Error(AGENT_CONTAINER + ' module ' + agentGuest.path + ' is not a wasm binary' +
+      ' (magic 0x' + agentGuest.bytes.subarray(0, 4).toString('hex') + ')');
+  }
+  if (!/^[0-9a-f]{64}$/.test(String(agentGuest.elfSha256))) {
+    throw new Error(AGENT_CONTAINER + ' module ' + agentGuest.path + ' has no valid elfSha256' +
+      ' (got ' + JSON.stringify(agentGuest.elfSha256) + ')');
+  }
+  const agentRows = Array.isArray(agentManifest.modules) ? agentManifest.modules : [];
+  const agentProgram = agentRows.find((row) => row && row.kind === 'program' &&
+    row.path === AGENT_PROGRAM_PATH);
+  if (!agentProgram) {
+    throw new Error(AGENT_CONTAINER + ' has no kind:"program" row at ' + AGENT_PROGRAM_PATH +
+      ' (rows: ' + agentRows.map((row) => row && row.kind + ' ' + row.path).join(', ') +
+      '): the opt-in image must install the agent, that is its whole point');
+  }
+  if (!Number.isSafeInteger(agentProgram.bytes) || agentProgram.bytes < 1000000) {
+    throw new Error(AGENT_CONTAINER + ' program row ' + AGENT_PROGRAM_PATH + ' is truncated (' +
+      JSON.stringify(agentProgram.bytes) + ' B)');
+  }
+  if (!/^[0-9a-f]{64}$/.test(String(agentProgram.sha256))) {
+    throw new Error(AGENT_CONTAINER + ' program row ' + AGENT_PROGRAM_PATH + ' has no valid' +
+      ' sha256 (got ' + JSON.stringify(agentProgram.sha256) + ')');
+  }
+
   for (const [rel, minBytes] of Object.entries(WASM_MIN_BYTES)) {
     const buf = await fsp.readFile(path.join(SRC, rel));
     const magic = buf.subarray(0, 4).toString('hex');
@@ -603,6 +695,16 @@ async function main(argv) {
         gz.subarray(0, 2).toString('hex') + '; expected 1f8b)');
     }
     if (gz.length < spec.minBytes) throw new Error(rel + ' is truncated (' + gz.length + ' B)');
+    if (spec.gzBytes !== undefined && gz.length !== spec.gzBytes) {
+      throw new Error(rel + ' is ' + gz.length + ' B gz; expected ' + spec.gzBytes +
+        ' B (the published file is pinned byte-for-byte)');
+    }
+    if (spec.gzSha256 !== undefined) {
+      const gotGzSha = sha256(gz);
+      if (gotGzSha !== spec.gzSha256) {
+        throw new Error(rel + ' has gz sha256 ' + gotGzSha + '; expected ' + spec.gzSha256);
+      }
+    }
     let expanded;
     try {
       expanded = gunzipSync(gz);
@@ -788,6 +890,12 @@ async function main(argv) {
     '(guest ' + imageGuest.path + ', ELF sha256 ' + imageGuest.elfSha256.slice(0, 16) + '…, ' +
     'image ' + imageManifest.source + ')');
   log('x64 net bridge: web/net-worker.bundle.js ' + netWorker.size + ' B (JS bundle)');
+  log('opt-in agent image: ' + AGENT_CONTAINER + ' ' + agentContainerGz.length + ' B gz -> ' +
+    agentContainer.meta.totalBytes + ' B container, ' + agentManifest.format + ', ' +
+    agentContainer.meta.entries + ' entries, ' + agentContainer.meta.modules +
+    ' module row(s) ' + agentContainer.meta.moduleBytes + ' B of .c6wasm (guest ' +
+    agentGuest.path + ', program ' + agentProgram.path + ' ' + agentProgram.bytes + ' B) ' +
+    '-- shipped, but NOT part of a default boot (only ?firmware= asks for it)');
   log('full page: ' + FULL_FILES.length + ' page files + ' + FULL_SHARED_FILES.length +
     ' shared + image/' + fullImage.files.length + ' files + ' + FULL_LICENSE_FILES.length +
     ' licenses; relay=' + JSON.stringify(fullConfig.relayUrl) + ' (public defaults only)');
