@@ -81,9 +81,11 @@
  * FLAGS
  *   --image <ref>        image to take the rootfs from (default alpine:3.22).
  *                        Local only: this tool never pulls and has no network.
- *   --x64lang <bin>      lifter (default $X64LANG_BIN, else
- *                        /tmp/ch23/build/x64lang — the tree with the 22-patch
- *                        chain of docs/x64lang-patch-chain.md §1).
+ *   --x64lang <bin>      lifter (default $X64LANG_BIN, else <repo>/build/x64lang
+ *                        — resolved from this file's own location, never from
+ *                        the cwd, so it works when invoked from anywhere; that
+ *                        is where the chain of docs/x64lang-patch-chain.md §2
+ *                        builds it).
  *   --firmware <file>    reuse this container instead of building one; it is
  *                        verified against the image before use (a stale one is
  *                        FAIL, not a silent retarget).
@@ -131,7 +133,11 @@ const S5_TOOL = path.join(HERE, 's5-four-commands.mjs');
 const CHAIN_DOC = 'docs/x64lang-patch-chain.md';
 
 const DEFAULT_IMAGE = 'alpine:3.22';
-const DEFAULT_X64LANG = '/tmp/ch23/build/x64lang';
+/* Repo-relative on purpose: the chain of CHAIN_DOC §2 builds the lifter into
+ * <repo>/build/x64lang.  Resolved from HERE (this file's location), so the
+ * default does not depend on the cwd the tool was invoked from and is not a
+ * scratch path from a past session. */
+const DEFAULT_X64LANG = path.join(REPO, 'build', 'x64lang');
 const DEFAULT_WORK_ROOT = path.join(os.tmpdir(), 'c6os-goal-acceptance');
 /* s5's per-case timeout: a docker run and a guest boot are milliseconds today;
  * a hang is a defect, not a slow machine. */
@@ -172,7 +178,12 @@ class Fail extends Error {
 }
 
 /** A stage that could not run: BLOCKED, never a silent skip. */
-class Blocked extends Error {}
+class Blocked extends Error {
+	constructor(message) {
+		super(message);
+		this.name = 'Blocked';
+	}
+}
 
 /** A stage that ran and whose assertion is false: FAIL. */
 class StageFailure extends Error {}
@@ -230,9 +241,45 @@ export function parseArgs(argv) {
 	return opts;
 }
 
-/** The lifter: --x64lang > $X64LANG_BIN > the /tmp/ch23 tree the chain builds. */
+/** The lifter: --x64lang > $X64LANG_BIN > <repo>/build/x64lang (repo-relative). */
 export function resolveX64lang(opts, env = process.env) {
 	return opts.x64lang || (env.X64LANG_BIN ? path.resolve(env.X64LANG_BIN) : DEFAULT_X64LANG);
+}
+
+/* Why a resolved lifter cannot be used: one sentence naming the exact path that
+ * was tried and every way to supply a good one.  Stages 2 and 4 and --dry-run
+ * all go through these, so the BLOCKED row reads the same wherever it is hit. */
+export function lifterMissingReason(bin) {
+	return `x64lang is not at ${bin} — pass --x64lang <bin>, set X64LANG_BIN, or build the ` +
+		`chain of ${CHAIN_DOC} §2 (it lands at ${DEFAULT_X64LANG})`;
+}
+
+export function lifterNotExecutableReason(bin) {
+	return `x64lang at ${bin} is not executable — \`chmod +x ${bin}\`, pass --x64lang <bin>, ` +
+		'or set X64LANG_BIN';
+}
+
+/**
+ * null when `bin` is a usable lifter, else the BLOCKED reason.  The two probes
+ * are injectable so --self-test can pin both branches with no artifact on disk.
+ */
+export function lifterProblem(bin, probes = {}) {
+	const exists = probes.exists || ((p) => fs.existsSync(p));
+	const executable = probes.executable ||
+		((p) => fs.accessSync(p, fs.constants.X_OK));
+	if (!exists(bin)) return lifterMissingReason(bin);
+	try {
+		executable(bin);
+	} catch {
+		return lifterNotExecutableReason(bin);
+	}
+	return null;
+}
+
+/** Throws the BLOCKED (not a bare Error) a stage records for an unusable lifter. */
+export function assertLifter(bin) {
+	const why = lifterProblem(bin);
+	if (why) throw new Blocked(why);
 }
 
 /** `alpine:3.22` -> `alpine_3.22`, so the work dir is stable across runs. */
@@ -1088,10 +1135,9 @@ async function stageLift(ctx) {
 		throw new Blocked(`row 1b ${guardRow ? guardRow.status : 'did not run'} — this is not the image's ` +
 			'pair, so lifting it would not prove the goal');
 	}
-	if (!fs.existsSync(bin)) {
-		throw new Blocked(`x64lang is not at ${bin} (pass --x64lang or set X64LANG_BIN); ` +
-			`build the 22-patch chain of ${CHAIN_DOC} §1/§2`);
-	}
+	/* A missing or non-executable lifter is BLOCKED with its path and the two
+	 * overrides, never a spawn error from this stage. */
+	assertLifter(bin);
 	/* Which lifter produced this artifact: the report says so, so a green row
 	 * cannot be re-attributed to a different build after the fact. */
 	const versionRun = await spawnCapture(bin, ['--version'], { timeoutMs: 30000 });
@@ -1235,10 +1281,8 @@ async function stagePageBoot(ctx) {
 	const { opts } = ctx;
 	say(`\n${TOOL}: [4] the page path — /2 container through ImageFs + createRuntime`);
 	if (!ctx.rootfsDir) throw new Blocked('stage 1 produced no rootfs, so the /2 container cannot be built');
-	if (!fs.existsSync(ctx.x64lang)) {
-		throw new Blocked(`x64lang is not at ${ctx.x64lang}: the /2 container needs its own lift ` +
-			'(pass --x64lang or set X64LANG_BIN)');
-	}
+	/* Same BLOCKED sentence stage 2 uses: the /2 container needs its own lift. */
+	assertLifter(ctx.x64lang);
 	if (!fs.existsSync(GUEST_TOOL)) throw new Blocked(`tools/x64-docker-guest.mjs is missing from this tree`);
 	const out = path.join(ctx.work, 'page.wasm');
 	const firmware = path.join(ctx.work, 'page.c6img.gz');
@@ -1459,7 +1503,7 @@ export function dryRunPlan(opts) {
 		image: opts.image,
 		work,
 		x64lang,
-		x64langPresent: fs.existsSync(x64lang),
+		x64langPresent: lifterProblem(x64lang) === null,
 		container,
 		rootfs: path.join(work, 'rootfs'),
 		busybox: path.join(work, 'rootfs', 'bin', 'busybox'),
@@ -1783,6 +1827,30 @@ export function selfTest() {
 		'flag > env > default');
 	say('CLI: the default work dir is derived from the image', workDirFor({ image: 'alpine:3.22' })
 		.endsWith(path.join('c6os-goal-acceptance', 'alpine_3.22')), workDirFor({ image: 'alpine:3.22' }));
+
+	/* ---- where the lifter comes from, and what a missing one says ----- */
+	const noLifter = path.join(os.tmpdir(), 'c6os-goal-acceptance-no-such-lifter', 'x64lang');
+	say('CLI: the default lifter is <repo>/build/x64lang, resolved from the tool not the cwd',
+		DEFAULT_X64LANG === path.join(REPO, 'build', 'x64lang') && path.isAbsolute(DEFAULT_X64LANG) &&
+		!DEFAULT_X64LANG.split(path.sep).includes('tmp') &&
+		resolveX64lang({ x64lang: null }, {}) === DEFAULT_X64LANG,
+		DEFAULT_X64LANG);
+	const missingWhy = lifterMissingReason(noLifter);
+	say('CLI: a missing lifter names the path it tried and both overrides',
+		missingWhy.includes(noLifter) && missingWhy.includes('--x64lang') &&
+		missingWhy.includes('X64LANG_BIN') && missingWhy.includes(`${CHAIN_DOC} §2`) &&
+		missingWhy.includes(DEFAULT_X64LANG), missingWhy);
+	const notExecWhy = lifterProblem('/x/bin/x64lang',
+		{ exists: () => true, executable: () => { throw new Error('EACCES'); } });
+	say('CLI: a non-executable lifter is the same BLOCKED shape and the same two ways out',
+		/not executable/.test(notExecWhy) && notExecWhy.includes('/x/bin/x64lang') &&
+		notExecWhy.includes('--x64lang') && notExecWhy.includes('X64LANG_BIN'), notExecWhy);
+	let missingThrown = null;
+	try { assertLifter(noLifter); } catch (err) { missingThrown = err; }
+	say('CLI: an unusable lifter throws BLOCKED (a report row), never an unhandled spawn error',
+		missingThrown && missingThrown.name === 'Blocked' &&
+		missingThrown.message.includes(noLifter) && lifterProblem(process.execPath) === null,
+		missingThrown ? `${missingThrown.name}: ${missingThrown.message}` : 'no throw');
 	let usage = null;
 	try { parseArgs(['--nope']); } catch (err) { usage = err; }
 	say('CLI: an unknown flag is a usage error (exit 2)', usage && usage.code === 2, usage && usage.message.split('\n')[0]);
@@ -1977,7 +2045,7 @@ async function main() {
 
 	console.log(`${TOOL}: the goal as one command`);
 	console.log(`  image      ${opts.image}`);
-	console.log(`  x64lang    ${x64lang}${fs.existsSync(x64lang) ? '' : '  (MISSING: stage 2 will be BLOCKED)'}`);
+	console.log(`  x64lang    ${x64lang}${lifterProblem(x64lang) ? '  (UNUSABLE: row 2 will be BLOCKED and says why)' : ''}`);
 	console.log(`  work       ${work}`);
 	console.log(`  chain      ${CHAIN_DOC} §1 (22 patches) / §5 (the dynamic image) / §6 (this gate)`);
 	console.log(`  rows       ${ROWS.map((r) => `${r.id} ${r.name}`).join(' | ')}`);
