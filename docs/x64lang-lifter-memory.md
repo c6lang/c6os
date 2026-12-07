@@ -355,3 +355,135 @@ RSS 三者相同（只有写过的字节驻留），差别全在地址空间：1
 `blocks` 13.1 MB + 其它 ~8 MB。也就是说 code 段这条线上的账已经结清：**下一块
 的收益上限是另外两项（plan 26 + blocks 13 ≈ 39 MB，§9 的第 2、4 条），而且都不
 再是"输出 × 常数"**；再往后真正的根修仍然在运行时（§9 第 3 条）。
+
+## 11. 切片三：blocks.c6 发射侧数组池化
+
+**一句话**：静态 busybox 全量直出的 `VmHWM` 从 **148.7 MiB** 再降到
+**134.5 MiB**（152,280 → 137,768 KB，**−14,516 KB / −9.5%**），静态
+`--survey` 从 108.3 MiB 到 94.3 MiB（110,880 → 96,568 KB），镜像动态对
+`--survey` 从 38.3 MiB 到 33.6 MiB（39,232 → 34,440 KB）；产物**逐字节不变**
+（42,202,113 B，sha256 `fb2f5fa3…`）。根因就是 §7/§10.6 里那「每 body 数组」
+一项：`wb_analyse` / `wb_emit` 每个 body 申请一批数组再 `free`，而本运行时的
+`free()` 是空操作（§2），于是每个 body 都永久留下自己的块表、标签栈和分析临时区。
+
+补丁：`tools/x64lang/patches/d5-s2-block-pool.patch`（`-p1`，接在 §9 的 7 个
+补丁之后，+297/−52 行，只动 `src/x64/wasm/blocks.c6`）。本节数字都是对
+lifter `main` `51efc9f` 干净副本按 §1 顺序打 7 个补丁、再打本补丁、
+`PATH=/usr/bin:/bin sh build.sh` 之后的实测；「改前」是同一棵树只打前 7 个补丁
+的构建。**本节不含 §10 的 chunk 链**；两片叠加（`d5-s2-code-chunks` +
+`d5-s2-block-pool`）静态全量实测 **116,044 KB / VmSize 160,412 KB**，产物 sha
+不变——两片的收益可以直接相加。
+
+（§9 的条目编号保持原样：本节实现的是 §9 的第 **2** 项——「blocks.c6 池化」；
+「切片三」是本轮任务的叫法，不改 §9 的编号。）
+
+**监控方独立复核**（另建 `/tmp/ch9`：S1 + S2 + S3 + S4 + S4a + d5-s0 + d5-s1 +
+d5-s2-code-chunks + **d5-s2-block-pool** 九张补丁全干净、`sh build.sh` 通过）：用同一个
+2 ms 采样器测得静态全量 **130,512 → 116,044 KB**（与本节 116,044 一致）、静态
+`--survey` **89,116 → 74,616 KB**、动态对（镜像自带 busybox + libc）**33,020 →
+28,444 KB**；产物 42,202,113 B / sha256 `fb2f5fa3…`，九补丁树与八补丁树的 5 行
+`x64lang: stats …` `diff` 为空。**唯一遗留**：`c6c -I src -test src/x64/wasm/module.c6`
+此时报 `186 test(s), 1 failure(s)`（「子集外指令…an unlowered instruction was
+accepted」）——这是 S4a 把 `d9 f0` 从拒绝改成能发射后测试夹具过期，不是本片引入，
+已单独排一张补丁修它（`d3-s4a-fix-tests.patch`）。
+
+### 11.1 改前到底是谁：逐数组一次性计数器
+
+§1 的采样器只能看总量，所以另做了一份**一次性计数器**构建（只存在于施工副本，
+已丢弃）：在 blocks.c6 每个 `calloc/malloc/realloc` 点累加实际申请字节，从
+`wb_free` 打印累计值。静态 busybox 全量发射（`--argv busybox,--list
+--soft-mmu`，3,916 个 body）：
+
+| 数组 | 归属 | 改前 | 改后 |
+|---|---|---:|---:|
+| `b`（块表，realloc 世代） | WBlocks | 7,376,896 B | 80,896 B |
+| 分析临时区（lead/前驱 CSR/DFS 栈/loop mark） | wb_analyse | 2,023,518 B | 196,608 B |
+| `lab`（标签栈） | wb_emit | 1,530,592 B | 10,240 B |
+| `bid`（指令→块 id） | WBlocks | 1,309,104 B | 9,984 B |
+| `order`（逆后序） | WBlocks | 535,328 B | 9,984 B |
+| `scratch`（链项缓冲） | wb_emit | 317,384 B | 2,304 B |
+| `loop_end`（自然循环区间） | WBlocks | 300,712 B | 9,984 B |
+| `nested`（嵌套链缓冲） | wb_emit | 13,696 B | 768 B |
+| **合计** | | **13,407,230 B** | **320,768 B** |
+
+改后合计 **320,768 B**，少申请 **13,086,462 B（97.6%）**。稳态容量：
+`b` 2,048 块（65,536 B）、`bid/order/loop_end` 各 2,048 项（8,192 B）、
+`lab` 1,024 项（8,192 B）、`scratch` 512 项（2,048 B）、分析区 131,072 B。
+
+两处修正 §7 的估计：
+
+1. `b` 不是 ~4.0 MB 而是 **7.38 MB**：旧代码每个 body 从 32 起翻倍 `realloc`，
+   而本运行时的 `realloc` 是 `malloc(新容量)+拷贝`，死世代全部留着；静态
+   busybox 平均每 body 只 ~19 块，绝大多数 body 付的是「cap 32 的一代」。
+2. 「~4 MB 落在 1,167 个 dispatcher 重发上」不成立：计数器显示 3,916 个 body
+   只调用了 **4,079 次 `wb_emit`**，即 **163 次**结构化失败后的 dispatcher
+   重发（stats 里 `dispatcher=1165` 是**分析阶段**就选定的形态，不是重发）。
+   重发那轮的缓冲本来就摊在 `lab/scratch/nested` 里，池化后直接复用同一份，
+   不需要额外记账。
+
+### 11.2 三个只增不减的池（以及为什么不会踩到分析结果）
+
+`blocks.c6` 里三块池，各自按「最大 body」长一次，之后反复用：
+
+| 池 | 内容 | 生命周期 |
+|---|---|---|
+| `wb_anapool` | `b` / `bid` / `order` / `loop_end` | `wb_analyse` 取走，`wb_free` 归还 |
+| `wb_arena` | 分析临时数组（leaders、前驱 CSR、DFS 栈、循环标记） | 每次 `wb_analyse` 开头重置，发射阶段不再碰 |
+| `wb_evpool` | `lab`、`scratch`、每层嵌套链缓冲 | `wb_emit` 返回即死，重发/下一个 body 直接复用 |
+
+关键不变量与两个保险丝：
+
+- **分析结果在发射期间绝不回收**。`wb_anapool` 只在 `wb_free`（module.c6 里
+  `wm_emit_fn` 的 defer，发完一个 body 之后）归还，`wb_analyse` 里不重置它；
+  因此 `wb_emit` 读的 `b/bid/order/loop_end` 在整次发射里地址和内容都不动。
+  这与 §5.1 的 `WScratch` 是同一个不变量，只是方向相反：那份缓冲一个 body
+  从头用到尾，这份缓冲一个 body 用完才还给下一个 body。
+- **分析临时区只在下一个 `wb_analyse` 开头重置**，那时上一个 body 已经发完；
+  `wb_arena_reset` 只在 `wb_arena_used == 0` 时（重新）分配，不会在已经发出
+  指针之后再搬动 arena。
+- **保险丝一**：池是「一个 bundle + busy 标志」。如果某个调用方让两个
+  `WBlocks` 同时活着，第二个 body 拿不到 bundle，就走**原来的每 body
+  `calloc` 路径**（`w->pool == 0`），行为与改前完全一致，只是不省内存。
+  module.c6 是串行逐函数处理的，所以这条路径在实测里一次都没走。
+- **保险丝二**：`wb_tmp` 请求超出 arena 预算时**回退 `calloc`**（同样回到旧
+  路径），而不是让 arena 重新分配。预算按 `40×指令数 + 4 KiB` 预留，而分析
+  临时区的上界是 `32×指令数`（峰值实测 131,072 B）。
+
+`b` 还顺带改成**一次性按指令数预分配**（块数 ≤ 指令数，再按 `WB_MAX_BLOCKS`
+截断）：旧代码的翻倍 `realloc` 链整个消失，`wb_new_block` 的增长分支只剩
+「函数块数超过 65,536」这一条与改前相同的拒绝路径。
+
+### 11.3 四个尺度与验收
+
+同一命令、同一采样器（§1，另加 VmSize 列）、同一台机器；「改前/改后」是两棵
+只差本补丁的树。动态对用的是本轮手头的 `/tmp/symroot`（busybox + musl
+`libc.musl-x86_64.so.1`，指令数 80,265；§6/§10 用的 `/tmp/dynroot` 已不存在），
+绝对值与 §10 略有出入，改前/改后是同一份输入。
+
+| 场景 | 改前 VmHWM | 改后 VmHWM | 省 | 改前 VmSize | 改后 VmSize |
+|---|---:|---:|---:|---:|---:|
+| 静态 busybox 全量发射 | 152,280 KB | **137,768 KB** | 14,516 KB / 9.5% | 213,668 KB | 201,392 KB |
+| 静态 busybox `--survey` | 110,880 KB | **96,568 KB** | 14,312 KB / 12.9% | 169,384 KB | 157,108 KB |
+| 镜像动态对 `--survey` | 39,232 KB | **34,440 KB** | 4,792 KB / 12.2% | 78,472 KB | 75,408 KB |
+
+验收：
+
+| 验收 | 命令 / 事实 |
+|---|---|
+| ① **产物逐字节不变（门禁）** | 静态全量 `x64lang /tmp/bb/busybox --argv busybox,--list --soft-mmu -o out.wasm` → **42,202,113 B**，sha256 `fb2f5fa33b1fd79e0e181c15371109a57f12c087dbc82aa82077ee7cdd1549b7`，改前/改后相同 |
+| ② `--stats` 冻结契约 | `stats` 各行与改前 `diff` 为空（`bytes=42202113`、`blocks=75178`、`data_bytes=294227 dropped_code_bytes=840248 data_segments=264` 全部不动；本补丁没有加任何 stats 行） |
+| ③ 单元测试 | `c6c -I src -test`：`wasm/blocks` **13/0**、`wasm/lower` **4/0**、`wasm/encode` **4/0**；`wasm/module` **186 项、1 个失败**——与 §10 ⑤ 记的是同一条**改前就有**的失败：`d3-s4a-f2xm1` 让 `d9 f0`（f2xm1）可降级后，该文件的「子集外指令」用例仍拿 `d9 f0` 当拒绝样本；干净 `51efc9f` 是 186/0，7 个补丁之后就是 186/1，与本补丁无关（本补丁一行都没动 module.c6） |
+| ④ 体积五联表 | `node tools/x64lang/wasm-size-report.mjs out.wasm`：raw **42,202,113**、code **41,893,222**、data **296,903**、elem **7,717**、11 个 section 之和 = 文件长度 `ok` |
+| ⑤ 端到端能跑（全量） | `X64LANG_BIN=<本补丁构建> node tools/x64lang-parity.mjs suite --all-applets --backend direct --jobs 8`：`applets 405, cases 405, byte-identical 405, mismatched 0, excluded 184`（25.3 s）；`--filter '^(ls|cat|sh|grep|df|awk)$'` → 6/6 逐字节一致 |
+| ⑥ 补丁本身 | 全新 `51efc9f` 副本依次 `patch -p1` 7 个补丁 + **d5-s2-block-pool** 全部干净，`diff -r src` 与施工树完全相同，`sh build.sh` 通过（22,204,247 B / 63,932 符号），用它重出的产物 sha/size/stats/体积表与上表一致 |
+
+### 11.4 还没池的、以及为什么
+
+- `xid` / `ent`（module.c6 里每函数两份 `f->nresume` 大小的数组，<1 MB）没有
+  动：它们在 `module.c6`，本轮另一个 worker 拥有该文件；要池化同样是「一个
+  bundle + `wb_free` 时机」，可以单独一片做。
+- §7 里另外两项（code 段 chunk 链 ~21.3 MB RSS，已由 §10 做掉；`lift_plan`
+  26.2 MB）与本项不同源，后者留给 §9 的第 4 项。
+- 本轮开始时 blocks.c6 里**没有任何数组已经被回收**（所有 `calloc` 都是每 body
+  一次 + 空 `free`）；已经复用的只有上游 `module.c6` 的 decode/view
+  `WScratch`（§5.1）与 `encode.c6` 的 code 缓冲（§10），与本项不重叠。

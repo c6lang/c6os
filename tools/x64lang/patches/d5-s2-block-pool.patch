@@ -1,0 +1,576 @@
+# d5-s2-block-pool.patch -- D5 step 2: pool the per-body arrays in
+# src/x64/wasm/blocks.c6 so a whole program pays for one worst-case body set
+# instead of one set per body (same artifact, byte for byte).
+#
+# Baseline: lifter `main` `51efc9f` + d3-s1-libs.patch + d3-s2-modules.patch +
+# d3-s3-relocs.patch + d3-s4-xadd.patch + d3-s4a-f2xm1.patch +
+# d5-s0-data-carve.patch + d5-s1-memory.patch. Applies with `patch -p1` from the
+# repo root; touches src/x64/wasm/blocks.c6 only.
+#
+# WHAT WAS WRONG
+#   d5-s1 brought the peak down to O(output) + O(functions/blocks), and the
+#   second term was all in blocks.c6: wb_analyse and wb_emit allocated their
+#   arrays per body and freed them, which under c6c's bump allocator is a no-op
+#   (docs/x64lang-lifter-memory.md §2), so every body leaked its block table,
+#   label stack and analysis scratch.  Instrumented one-time counters on the
+#   7-patch tree, static busybox `--argv busybox,--list --soft-mmu`:
+#
+#     b                7,376,896 B   block table, one realloc generation per body
+#     tmp              2,023,518 B   leaders / dominator CSR / DFS stacks / loop marks
+#     lab              1,530,592 B   emitter label stack
+#     bid              1,309,104 B   instruction index -> block id
+#     order              535,328 B   reverse postorder
+#     scratch            317,384 B   chain item buffer
+#     loop_end           300,712 B   natural loop interval per block
+#     nested              13,696 B   nested-chain item buffers
+#     total           13,407,230 B   = 12.79 MiB of the 152,280 KB VmHWM
+#
+#   §7 estimated this set at ~13.1 MB and attributed ~4 MB to "the 1,167
+#   dispatcher re-emits"; the counters say the retry share is small (4,079
+#   wb_emit calls for 3,916 bodies = 163 structured-to-dispatcher retries, whose
+#   buffers are already inside lab/scratch), and the block table is the largest
+#   single item.  The table was one realloc chain per body: capacity doubles
+#   from 32 and every dead generation stays resident.
+#
+# WHAT IT DOES NOW
+#   Three grow-only pools in blocks.c6, each sized by the largest body:
+#
+#     wb_anapool  b/bid/order/loop_end.  wb_analyse takes the bundle and
+#                 wb_free gives it back, so the model the emitter reads is
+#                 never recycled while a body is being emitted.  b is sized up
+#                 front to the instruction count (an upper bound on the block
+#                 count, clamped to WB_MAX_BLOCKS), which removes the per-body
+#                 realloc chain as well.
+#     wb_arena    analysis-only temporaries (leaders, predecessor CSR, DFS
+#                 stacks, loop marks).  Only wb_analyse reads them; they are
+#                 dead before wb_emit runs, so the arena is reset at the next
+#                 wb_analyse -- never during emission.
+#     wb_evpool   the emitter's label stack, chain-item buffer and one buffer
+#                 per nesting depth of wb_items_nested.  They are dead when
+#                 wb_emit returns, so the dispatcher retry of the same body
+#                 reuses the abandoned structured attempt's buffers.
+#
+#   Two safety valves keep the old path available: a body that cannot take the
+#   bundle (a caller keeping another WBlocks alive) falls back to the original
+#   per-body calloc path, and an analysis array the arena was not sized for
+#   falls back to calloc rather than relocating the arena under pointers it
+#   already handed out.  Neither runs for module.c6's sequential per-function
+#   walk, and the emitted bytes are unaffected: the pools only change where the
+#   arrays live, never their contents or the order anything is written.
+#
+# MEASURED WITH THE SAME COUNTERS AFTER THE CHANGE (static busybox emit):
+#
+#     b                   80,896 B   one 2,048-block table (65,536 B) + growth
+#     tmp                196,608 B   arena grew 65,536 -> 131,072
+#     bid                  9,984 B
+#     order                9,984 B
+#     loop_end             9,984 B
+#     lab                 10,240 B   1,024 labels
+#     scratch              2,304 B
+#     nested                 768 B
+#     total              320,768 B   = 13,086,462 B less allocated (97.6%)
+#
+#   VmHWM on the same commands and sampler (docs §1):
+#     static full emit   152,280 -> 137,768 KB   (VmSize 213,668 -> 201,392)
+#     static --survey    110,880 ->  96,568 KB   (VmSize 169,384 -> 157,108)
+#     dynamic pair       39,232 ->  34,440 KB   (VmSize  78,472 ->  75,408)
+#
+#   The 7-patch artifact is unchanged: 42,202,113 B, sha256 fb2f5fa3...
+#   (`--stats` identical, `node tools/x64lang/wasm-size-report.mjs` identical).
+#
+--- d5s2base/src/x64/wasm/blocks.c6	2026-12-07 17:36:01.306363502 +0800
++++ d5s2/src/x64/wasm/blocks.c6	2026-12-07 17:43:19.091784158 +0800
+@@ -80,6 +80,9 @@
+      * (plus the dispatcher's loop and trap labels and one `if`). */
+     WB_MAX_LABELS = 1024,
+     WB_MAX_BLOCKS = 65536,
++    /* Deepest nesting of wb_items_nested that gets a pooled chain buffer. A
++     * body nested deeper falls back to a fresh allocation (the old path). */
++    WB_NEST_MAX = 64,
+ };
+ 
+ /* One basic block: an instruction range and its resolved successors. */
+@@ -100,6 +103,18 @@
+     bool has_fall;  /* the last instruction can fall through */
+ };
+ 
++/* The four arrays a WBlocks owns, as one reusable bundle. See the pool comment
++ * below wb_init. */
++struct WBAnapool {
++    WBlock *b;
++    u32 bcap;
++    u32 *bid;
++    u32 *order;
++    u32 *loop_end;
++    u32 acap;
++    bool busy;
++};
++
+ struct WBlocks {
+     WBlock *b;
+     u32 n;
+@@ -111,8 +126,127 @@
+     bool indirect;    /* the function contains an indirect jump */
+     bool irreducible; /* the CFG fails the reducibility test */
+     u32 nloops;
++    /* The analysis bundle this model's four arrays came from, or 0 when this
++     * body could not take the bundle (see wb_analyse). wb_free gives it back. */
++    struct WBAnapool *pool;
+ };
+ 
++/* ---- reusable buffers (D5 step 2) -------------------------------------- *
++ *
++ * The freestanding runtime this build links against has a bump allocator whose
++ * free() is a no-op (docs/x64lang-lifter-memory.md §2), so every per-body array
++ * that is calloc'd and then freed is permanent memory: the per-body cost is
++ * O(bodies x blocks) instead of O(largest body). module.c6 analyses and emits
++ * one body at a time, and its WBlocks is dead before the next wb_analyse
++ * (wb_free runs at the end of wm_emit_fn), so the arrays can be handed to the
++ * next body instead of leaked. Three pools hold them:
++ *
++ *   wb_anapool  the four arrays WBlocks owns (b, bid, order, loop_end). It is
++ *               taken by wb_analyse and given back by wb_free, so the model the
++ *               emitter reads never moves while the body is being emitted.
++ *   wb_arena    the analysis-only arrays (leaders, dominator CSR, DFS stacks,
++ *               loop marks). Only wb_analyse reads them, and they are dead
++ *               before wb_emit runs, so the arena is reset at the next
++ *               wb_analyse -- never while a body is being emitted.
++ *   wb_evpool   the emitter's label stack, chain-item buffer and nested-chain
++ *               buffers (declared with struct WLab below). They are dead when
++ *               wb_emit returns, so the dispatcher retry of the same body and
++ *               every later body reuse them.
++ *
++ * Every buffer grows to the largest body and is then reused, so the whole
++ * program holds about one worst-case body set instead of one per body.
++ */
++
++static u8 *wb_arena;
++static u64 wb_arena_cap;
++static u64 wb_arena_used;
++
++/* Reset the analysis arena and size it for `n` instructions. Only the top of
++ * wb_analyse calls this, after the previous body's analysis is dead, so no
++ * pointer handed out before can still be live. */
++static void!error wb_arena_reset(u32 n)
++{
++    /* The analysis arrays total 32n bytes worst case (leaders n, dominator CSR
++     * 4n+4 and 8n, fill 4n, DFS 4n+4n+n+n, loop marks n+4n); 40n leaves room
++     * for the 16-byte alignment of each of the ten allocations. */
++    u64 need = (u64)n * 40 + 4096;
++    wb_arena_used = 0;
++    if (wb_arena_cap >= need && wb_arena != 0)
++        return 0;
++    u64 cap = wb_arena_cap == 0 ? 65536 : wb_arena_cap;
++    while (cap < need)
++        cap *= 2;
++    u8 *p = malloc((usize)cap);
++    if (p == 0)
++        return err(OOM, "out of memory for the block analysis");
++    wb_arena = p;
++    wb_arena_cap = cap;
++    return 0;
++}
++
++/* A zeroed analysis-only array. A request the arena was not sized for falls
++ * back to calloc -- the old per-body behaviour -- rather than relocating the
++ * arena under pointers it already handed out. */
++static void *wb_tmp(u64 bytes)
++{
++    u64 need = (bytes + 15) & ~(u64)15;
++    if (bytes == 0)
++        need = 16;
++    if (wb_arena == 0 || wb_arena_used + need > wb_arena_cap)
++        return calloc(1, (usize)(bytes == 0 ? 1 : bytes));
++    u8 *p = wb_arena + wb_arena_used;
++    wb_arena_used += need;
++    memset(p, 0, (usize)bytes);
++    return p;
++}
++
++static struct WBAnapool wb_anapool;
++
++/* Grow the bundled block table to at least `need` blocks. `need` is the
++ * instruction count (an upper bound on the block count), clamped to the model's
++ * block limit by the caller. */
++static void!error wb_ana_blocks(struct WBAnapool *p, u32 need)
++{
++    if (p->bcap >= need && p->b != 0)
++        return 0;
++    u32 cap = p->bcap == 0 ? 32 : p->bcap;
++    while (cap < need) {
++        if (cap > (u32)WB_MAX_BLOCKS / 2)
++            return err(SHAPE, "the function has more basic blocks than the backend models");
++        cap *= 2;
++    }
++    WBlock *nb = malloc((usize)cap * sizeof(WBlock));
++    if (nb == 0)
++        return err(OOM, "out of memory for the block table");
++    p->b = nb;
++    p->bcap = cap;
++    return 0;
++}
++
++/* Grow the three per-instruction arrays (bid/order/loop_end) together: they are
++ * always sized for the same instruction count, so one capacity covers all. */
++static void!error wb_ana_insns(struct WBAnapool *p, u32 need)
++{
++    if (p->acap >= need && p->bid != 0 && p->order != 0 && p->loop_end != 0)
++        return 0;
++    u32 cap = p->acap == 0 ? 64 : p->acap;
++    while (cap < need) {
++        if (cap > ((u32)1 << 30))
++            return err(OOM, "out of memory for the block tables");
++        cap *= 2;
++    }
++    u32 *bid = malloc((usize)cap * sizeof(u32));
++    u32 *order = malloc((usize)cap * sizeof(u32));
++    u32 *loop_end = malloc((usize)cap * sizeof(u32));
++    if (bid == 0 || order == 0 || loop_end == 0)
++        return err(OOM, "out of memory for the block tables");
++    p->bid = bid;
++    p->order = order;
++    p->loop_end = loop_end;
++    p->acap = cap;
++    return 0;
++}
++
+ void wb_init(WBlocks *w)
+ {
+     memset(w, 0, sizeof(*w));
+@@ -120,10 +254,24 @@
+ 
+ void wb_free(WBlocks *w)
+ {
+-    free(w->b);
+-    free(w->bid);
+-    free(w->order);
+-    free(w->loop_end);
++    if (w->pool != 0) {
++        /* Hand the arrays back to the bundle instead of freeing them. The
++         * block table may have grown through realloc, so its pointer and
++         * capacity are written back here rather than at take time. */
++        struct WBAnapool *p = w->pool;
++        p->b = w->b;
++        p->bcap = w->cap;
++        p->bid = w->bid;
++        p->order = w->order;
++        p->loop_end = w->loop_end;
++        p->busy = 0;
++    } else {
++        free(w->b);
++        free(w->bid);
++        free(w->order);
++        free(w->loop_end);
++    }
++    w->pool = 0;
+     w->b = 0;
+     w->bid = 0;
+     w->order = 0;
+@@ -198,18 +346,20 @@
+ static void!error wb_leaders(WInsn *ins, u32 n, WBlocks *w, u64 entry, u64 end_addr,
+                              u64 *extra, u32 nextra, u32 *extra_block)
+ {
+-    w->bid = calloc((usize)n, sizeof(u32));
+-    if (w->bid == 0)
+-        return err(OOM, "out of memory for the block map");
++    /* A body that took the analysis bundle already has the map. */
++    if (w->bid == 0) {
++        w->bid = calloc((usize)n, sizeof(u32));
++        if (w->bid == 0)
++            return err(OOM, "out of memory for the block map");
++    }
+     u32 i = 0;
+     while (i < n) {
+         w->bid[i] = (u32)WBN_NONE;
+         i++;
+     }
+-    bool *lead = calloc((usize)n, sizeof(bool));
++    bool *lead = wb_tmp((u64)n * sizeof(bool));
+     if (lead == 0)
+         return err(OOM, "out of memory for the block leaders");
+-    defer free(lead);
+     lead[0] = 1;
+     /* Interior re-entry points: block leaders the *lifter* recorded because a
+      * run-time transfer names them (a longjmp continuation, a data word, a
+@@ -357,7 +507,7 @@
+ /* Predecessor lists in CSR form: pred_off[b]..pred_off[b+1] indexes pred[]. */
+ static void!error wb_preds(WBlocks *w, u32 **off_out, u32 **pred_out, u32 *nedge_out)
+ {
+-    u32 *off = calloc((usize)w->n + 1, sizeof(u32));
++    u32 *off = wb_tmp(((u64)w->n + 1) * sizeof(u32));
+     if (off == 0)
+         return err(OOM, "out of memory for the predecessor table");
+     u32 i = 0;
+@@ -375,15 +525,12 @@
+         i++;
+     }
+     u32 total = off[w->n];
+-    u32 *pred = calloc((usize)(total == 0 ? 1 : total), sizeof(u32));
++    u32 *pred = wb_tmp((u64)(total == 0 ? 1 : total) * sizeof(u32));
+     if (pred == 0)
+         return err(OOM, "out of memory for the predecessor table");
+-    u32 *fill = calloc((usize)w->n, sizeof(u32));
+-    if (fill == 0) {
+-        free(pred);
++    u32 *fill = wb_tmp((u64)w->n * sizeof(u32));
++    if (fill == 0)
+         return err(OOM, "out of memory for the predecessor table");
+-    }
+-    defer free(fill);
+     i = 0;
+     while (i < w->n) {
+         u32 s = 0;
+@@ -404,22 +551,18 @@
+ /* Reverse postorder from the entry block, by an explicit-stack DFS. */
+ static void!error wb_rpo(WBlocks *w, u32 **out, u32 *nout)
+ {
+-    u32 *post = calloc((usize)w->n, sizeof(u32));
++    u32 *post = wb_tmp((u64)w->n * sizeof(u32));
+     if (post == 0)
+         return err(OOM, "out of memory for the block order");
+-    defer free(post);
+-    bool *seen = calloc((usize)w->n, sizeof(bool));
++    bool *seen = wb_tmp((u64)w->n * sizeof(bool));
+     if (seen == 0)
+         return err(OOM, "out of memory for the block order");
+-    defer free(seen);
+-    u32 *stk = calloc((usize)w->n, sizeof(u32));
++    u32 *stk = wb_tmp((u64)w->n * sizeof(u32));
+     if (stk == 0)
+         return err(OOM, "out of memory for the block order");
+-    defer free(stk);
+-    u8 *si = calloc((usize)w->n, sizeof(u8));
++    u8 *si = wb_tmp((u64)w->n * sizeof(u8));
+     if (si == 0)
+         return err(OOM, "out of memory for the block order");
+-    defer free(si);
+     u32 sp = 0;
+     u32 npost = 0;
+     seen[0] = 1;
+@@ -442,11 +585,16 @@
+             sp--;
+         }
+     }
+-    free(w->order);
+-    u32 *order = calloc((usize)w->n, sizeof(u32));
++    /* w->order is part of the analysis bundle (or the calloc wb_analyse made
++     * for an unpooled body): the reverse postorder overwrites every one of its
++     * n entries, so the same block is reused instead of freed and replaced. */
++    u32 *order = w->order;
+     if (order == 0) {
+-        w->order = 0;
+-        return err(OOM, "out of memory for the block order");
++        order = calloc((usize)w->n, sizeof(u32));
++        if (order == 0) {
++            w->order = 0;
++            return err(OOM, "out of memory for the block order");
++        }
+     }
+     u32 i = 0;
+     while (i < npost) {
+@@ -540,14 +688,12 @@
+  * the dispatcher shape instead of a structured one. */
+ static void!error wb_loops(WBlocks *w, u32 *off, u32 *pred, u32 *order, u32 norder)
+ {
+-    bool *mark = calloc((usize)w->n, sizeof(bool));
++    bool *mark = wb_tmp((u64)w->n * sizeof(bool));
+     if (mark == 0)
+         return err(OOM, "out of memory for the loop bodies");
+-    defer free(mark);
+-    u32 *work = calloc((usize)w->n, sizeof(u32));
++    u32 *work = wb_tmp((u64)w->n * sizeof(u32));
+     if (work == 0)
+         return err(OOM, "out of memory for the loop walk");
+-    defer free(work);
+     /* Every retreating edge must be a back edge, or the CFG is irreducible. */
+     u32 u = 0;
+     while (u < w->n) {
+@@ -677,14 +823,39 @@
+     w->nin = n;
+     if (n == 0)
+         return err(SHAPE, "the function has no instructions");
++    /* Take the one analysis bundle. Its four arrays stay valid -- and are never
++     * recycled -- until wb_free, so the emitter that runs after this call reads
++     * the model this call built. If a caller keeps another WBlocks alive across
++     * this call, the bundle is busy and this body takes the old per-body path. */
++    if (!wb_anapool.busy) {
++        struct WBAnapool *p = &wb_anapool;
++        /* At most one block per instruction, but the model refuses to track
++         * more than WB_MAX_BLOCKS of them; sizing to the smaller bound keeps
++         * the old refusal and does not over-allocate for a long function. */
++        u32 bneed = n > (u32)WB_MAX_BLOCKS ? (u32)WB_MAX_BLOCKS : n;
++        try wb_ana_blocks(p, bneed);
++        try wb_ana_insns(p, n);
++        p->busy = 1;
++        w->pool = p;
++        w->b = p->b;
++        w->cap = p->bcap;
++        w->bid = p->bid;
++        w->order = p->order;
++        w->loop_end = p->loop_end;
++    }
++    try wb_arena_reset(n);
+     try wb_leaders(ins, n, w, entry, end_addr, extra, nextra, extra_block);
+     try wb_edges(ins, w, entry, end_addr);
+-    w->loop_end = calloc((usize)w->n, sizeof(u32));
+-    if (w->loop_end == 0)
+-        return err(OOM, "out of memory for the loop table");
+-    w->order = calloc((usize)w->n, sizeof(u32));
+-    if (w->order == 0)
+-        return err(OOM, "out of memory for the block order");
++    if (w->loop_end == 0) {
++        w->loop_end = calloc((usize)w->n, sizeof(u32));
++        if (w->loop_end == 0)
++            return err(OOM, "out of memory for the loop table");
++    }
++    if (w->order == 0) {
++        w->order = calloc((usize)w->n, sizeof(u32));
++        if (w->order == 0)
++            return err(OOM, "out of memory for the block order");
++    }
+     u32 i = 0;
+     while (i < w->n) {
+         w->loop_end[i] = (u32)WBN_NONE;
+@@ -701,8 +872,6 @@
+     u32 *pred = 0;
+     u32 nedge = 0;
+     try wb_preds(w, &off, &pred, &nedge);
+-    defer free(off);
+-    defer free(pred);
+     u32 *order = 0;
+     u32 norder = 0;
+     /* wb_rpo replaces w->order (WBlocks owns it from here) and reports the
+@@ -731,6 +900,65 @@
+     bool is_loop;
+ };
+ 
++/* The emitter's scratch buffers, one set for the whole program. wb_emit is not
++ * recursive and every buffer here is dead when it returns, so the dispatcher
++ * retry of the same body -- and every later body -- reuses them. */
++struct WBEvpool {
++    struct WLab *lab;
++    u64 labcap;
++    u32 *scratch;
++    u64 scratchcap;
++    u32 *nest[WB_NEST_MAX];
++    u64 nestcap[WB_NEST_MAX];
++};
++
++static struct WBEvpool wb_evpool;
++
++static void!error wb_ev_lab(u32 need)
++{
++    if (wb_evpool.labcap >= (u64)need && wb_evpool.lab != 0)
++        return 0;
++    u64 cap = wb_evpool.labcap == 0 ? 256 : wb_evpool.labcap;
++    while (cap < (u64)need)
++        cap *= 2;
++    struct WLab *p = malloc((usize)(cap * sizeof(struct WLab)));
++    if (p == 0)
++        return err(OOM, "out of memory for the label stack");
++    wb_evpool.lab = p;
++    wb_evpool.labcap = cap;
++    return 0;
++}
++
++static void!error wb_ev_scratch(u32 need)
++{
++    if (wb_evpool.scratchcap >= (u64)need && wb_evpool.scratch != 0)
++        return 0;
++    u64 cap = wb_evpool.scratchcap == 0 ? 64 : wb_evpool.scratchcap;
++    while (cap < (u64)need)
++        cap *= 2;
++    u32 *p = malloc((usize)(cap * sizeof(u32)));
++    if (p == 0)
++        return err(OOM, "out of memory for the block chain");
++    wb_evpool.scratch = p;
++    wb_evpool.scratchcap = cap;
++    return 0;
++}
++
++static void!error wb_ev_nest(u32 depth, u32 need)
++{
++    if (wb_evpool.nestcap[depth] >= (u64)need && wb_evpool.nest[depth] != 0)
++        return 0;
++    u64 cap = wb_evpool.nestcap[depth] == 0 ? 64 : wb_evpool.nestcap[depth];
++    while (cap < (u64)need)
++        cap *= 2;
++    u32 *p = malloc((usize)(cap * sizeof(u32)));
++    if (p == 0)
++        return err(OOM, "out of memory for the block chain");
++    wb_evpool.nest[depth] = p;
++    wb_evpool.nestcap[depth] = cap;
++    return 0;
++}
++
+ /* One pending emission. Positions, not block ids, are what the structured chain
+  * is addressed in: the item order is the reverse postorder. */
+ struct WEmit {
+@@ -755,6 +983,7 @@
+     u32 loop_pos;     /* index of the dispatcher's loop label */
+     u32 *scratch;     /* the chain item starts of the chain being emitted */
+     u32 scratch_cap;
++    u32 nest;         /* depth of the nested chain being emitted (pool index) */
+ };
+ 
+ /* The position `p` is a chain item; a natural loop headed at `p` swallows
+@@ -1032,12 +1261,29 @@
+ {
+     u32 *saved = e->scratch;
+     u32 saved_cap = e->scratch_cap;
+-    u32 *buf = calloc((usize)(hi - lo), sizeof(u32));
+-    if (buf == 0)
+-        return err(OOM, "out of memory for the block chain");
++    /* One pool buffer per nesting depth: the enclosing chain is still walking
++     * the starts of the one it owns, so the two cannot share a block. A body
++     * nested deeper than the pool falls back to a fresh allocation. */
++    bool pooled = e->nest < (u32)WB_NEST_MAX;
++    u32 *buf = 0;
++    if (pooled) {
++        try wb_ev_nest(e->nest, hi - lo);
++        buf = wb_evpool.nest[e->nest];
++        e->nest++;
++    } else {
++        buf = calloc((usize)(hi - lo), sizeof(u32));
++        if (buf == 0)
++            return err(OOM, "out of memory for the block chain");
++    }
+     e->scratch = buf;
+     e->scratch_cap = hi - lo;
+-    defer free(buf);
++    /* Block-scoped defers would fire at the end of an `if`, not of this call. */
++    defer {
++        if (pooled)
++            e->nest--;
++        else
++            free(buf);
++    }
+     defer wb_restore_scratch(e, saved, saved_cap);
+     try wb_items(e, lo, hi);
+ }
+@@ -1241,18 +1487,17 @@
+     e.reenter = reenter && dispatch;
+     e.ent = ent;
+     e.nent = nent;
+-    e.scratch = calloc((usize)n, sizeof(u32));
+-    if (e.scratch == 0)
+-        return err(OOM, "out of memory for the block chain");
+-    defer free(e.scratch);
++    /* The emitter's two arrays are the pool's; they are dead when this call
++     * returns, including the structured attempt the caller abandons before
++     * retrying the dispatcher shape. */
++    try wb_ev_scratch(n);
++    e.scratch = wb_evpool.scratch;
+     e.scratch_cap = n;
+     /* One label per open wrapper, one per open loop, one per `if`, plus the
+      * dispatcher's two: 2n+8 covers every chain and nested chain. */
+     e.caplab = 2 * n + 8;
+-    e.lab = calloc((usize)e.caplab, sizeof(struct WLab));
+-    if (e.lab == 0)
+-        return err(OOM, "out of memory for the label stack");
+-    defer free(e.lab);
++    try wb_ev_lab(e.caplab);
++    e.lab = wb_evpool.lab;
+     if (dispatch)
+         return wb_dispatch_body(&e);
+     return wb_items(&e, 0, w->n);
