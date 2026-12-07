@@ -2919,6 +2919,207 @@ fuzz），`rm -rf build && sh build.sh` 通过（**24,255,932 B / 67,581 符号*
 补丁同时更新 `docs/m2-design.md`、`docs/m3-design.md`、`docs/semantics.md` 里
 “`DT_SYMBOLIC` 直接拒绝”的那几行——否则文档会与代码互相打脸。
 
+### 9f.17 数据型 DSO：没有代码的模块（`d3-s6k-data-only-dso`，S6k）
+
+#### 问题锚点
+
+§9f.16 把标签那道墙推倒之后，闭包停在一条**模块级属性**上：
+
+```text
+x64lang: /tmp/ga_node/rootfs/usr/bin/node: ELF has no executable section to lift
+```
+
+`NO_TEXT`，`src/x64/elf.c6:1678`，位置在 `parse_into()` 里——也就是**解析期**，链接器
+还没见过第二个模块。元凶是闭包里唯一的数据型 DSO：
+
+| 模块 | 字节 | `.rodata` | `.text` | `.dynsym` | 唯一定义 |
+|---|---:|---:|---|---:|---|
+| `/usr/lib/libicudata.so.76` | 9,040 | 0x40 B | **没有** | 2 项 | `icudt76_dat`（`STT_OBJECT`，64 B） |
+
+它的节只有 `.note.gnu.property`、`.note.gnu.build-id`、`.gnu.hash`、`.dynsym`（2 项）、
+`.dynstr`、`.rodata`（0x40 B）、**零长** `.eh_frame`、`.dynamic`、`.comment`、
+`.shstrtab`。这不是畸形输入，是 ICU 的数据块 DSO：guest 合法地链它，链接期合法地从
+它取一个地址，运行期合法地读那 64 字节。
+
+顺带一个 §9f.16 记下的毛病：那行报文的前缀是**主程序**路径。原因是两处叠加——
+`parse_into()` 的 `NO_TEXT` 走 `diag.plain()`（不带位置），而 DT_NEEDED 模块的加载
+错误在 `x64.link` 的 `lk_try_load()` 里原样上传，最后被 `main.c6` 的
+`fail_input(c->input, …)` 冠上主程序路径。**报文点错了模块。**
+
+#### 先回答"它变成什么"，再决定拒什么
+
+拒绝的理由只有一条：没有代码可提。但这条理由要成立，得先问**角色**——同一个
+9,040 B 的镜像，在程序里的位置不同，答案不同：
+
+| 角色 | 能不能表示 | 为什么 |
+|---|---|---|
+| 程序的 `--lib` / DT_NEEDED 成员 | **能** | 它贡献数据、重定位行、符号定义，一行代码都不贡献 |
+| `--module` 单独加载的 DSO | **能** | 空代码窗口 + 真数据镜像 + 真导出表（实测 `functions=0 exports=1`） |
+| 主程序（进程入口所在模块） | **不能** | `@_start` 必须能跑起来，没有代码就没有入口体 |
+| `--program-module` | **不能** | 同一条：它要求入口函数并发射 `@_start` |
+
+所以本片的分界是把"有没有代码"从**解析期的一个错误**改成**提升期的一个角色判定**，
+并且只按名字拒绝上表后两行。这样一个数据型模块在程序里到底是什么：**一个代码段为空、
+数据镜像为真、符号表为真的模块**——
+
+- **代码段为空**：`text_section()` 返回 NULL，`LiftMod.has_text == 0`，发现阶段不为它
+  种任何函数（`lf_sym_in_text` 本来就要求符号落在可执行节里），所以函数表里没有它的行，
+  `@x64_m<id>_*` 一个都不发；
+- **数据镜像为真**：它的 PT_LOAD 照常映射进自己的窗口（`image_base`/`image_size`
+  不变），`.rodata` 的字节、`.dynamic`、`.dynsym`/`.dynstr` 都在；
+- **符号表为真**：`link_add_input` 照常收它，`lk_symbol` 照常从它的定义取值，
+  `lf_collect_exports` 把 `STT_OBJECT` 的导出发进 `@x64_sym_*`（kind 2）；
+- **行仍然可寻址**：它的重定位行照常进 `lf_count_rows`/`lf_reloc_row`，它的地址仍然
+  过 `lf_has_abs`，所以一条 `R_X86_64_64`/`RELATIVE` 指到它的 `.rodata` 是合法目标。
+
+`elf.c6` 里 `NO_TEXT = 11` 因此**退役但保留号位**（与 20 号 RELOC_TYPE 同一做法），
+后面每个错误码的文档值都不动。`parse_into()` 不再看 `text_section()`，因为**一个文件
+看不见自己的角色**；判定搬到两个知道角色的地方，两处都按名字说话：
+
+1. `lf_collect_entry()`（主程序）：
+   `<模块名>: no executable section to lift: the process entry must run code, and this
+   module has none`；
+2. `lf_decode_function()`（不变量：种下了函数就必须有节可解码）：
+   `<模块名>: function 0x… lives in a module with no executable section`。
+
+加载侧丢名字的地方在 `lk_try_load()`：DT_NEEDED 模块解析失败时把候选路径 `cand` 补在
+报文前面，用独立缓冲 `g_dep_msg`（`ex.msg` 可能本身就指向 `g_msg`，`snprintf` 不能
+自拷贝）。于是同一条坏 DSO 从
+
+```text
+x64lang: bad/prog: file is smaller than an ELF64 header
+```
+
+变成
+
+```text
+x64lang: bad/prog: badlibs/libdat.so: file is smaller than an ELF64 header
+```
+
+——主程序路径还在（那是 CLI 的前缀），但**理由现在挂在失败模块的路径上**。
+
+#### 夹具：一个没有 `.text` 的 DSO，值从它的 `.rodata` 读回来
+
+`tests/run.sh` 新增 `M2 L22`，形状就是 libicudata，只是能自己跑起来：
+
+```text
+libdat.so -> const unsigned long s6k_payload = 42;     没有函数，没有 .text
+prog      -> _start 退出  s6k_payload + 1              -> 43
+```
+
+两条腿只差 `-fPIC`，也就是只差**哪一条重定位行**把值跨过模块边界：
+
+| 腿 | 行 | 直连 `--stats` | 原生 | 直连工件 |
+|---|---|---|---:|---:|
+| `prog.copy` | `R_X86_64_COPY`（拷进程序 `.bss`） | `modules=2 relocs=0 copies=1 plts=0` | exit 43 | exit 43 |
+| `prog.pic` | `R_X86_64_GLOB_DAT`（直接从 `.rodata` 读） | `modules=2 relocs=1 copies=0 plts=0` | exit 43 | exit 43 |
+
+`modules=2` 说明它**进了程序**而不是被悄悄丢掉，`relocs=1`/`copies=1` 说明那条行
+**可寻址**，exit 43 说明那 42 真的从数据型模块的镜像里读了出来——被丢掉的话读 0、退出 1。
+九条断言：
+
+```text
+ok: s6k: libdat.so carries no .text at all, only its data image
+ok: s6k: the legs carry the GLOB_DAT and the COPY row they are about
+ok: s6k native/copy: the program reads libdat's data and exits 43
+ok: s6k native/pic: the program reads libdat's data and exits 43
+ok: s6k direct/copy: the direct image exits 43, matching native
+ok: s6k direct/pic: the direct image exits 43, matching native
+ok: s6k ir: the IR chain lifts a program with a data-only module
+ok: s6k no-text: refused by name, saying why a program is not a module:
+    x64lang: build/fixtures/s6k/plain/libdat.so: libdat.so: no executable section to
+    lift: the process entry must run code, and this module has none
+ok: s6k bad-dso: the reason is attached to the failing module's path:
+    x64lang: build/fixtures/s6k/bad/prog: build/fixtures/s6k/badlibs/libdat.so:
+    file is smaller than an ELF64 header
+```
+
+最后两条是**诊断**的两半，刻意把程序与坏模块放在**不同目录**：主程序路径是 CLI 的
+前缀，所以能证明的断言是"理由挂在模块路径上"，而不是"报文里没有程序路径"。
+`libicudata` 自己也两条腿都验了：`--backend=ir --module` 给
+`functions=0 … exports=1` / `module=libicudata.so.76 exports=1 imports=0 relocs=0
+needed=0`，`--program-module` 与裸程序两种写法都按名字拒绝。
+
+单元测试只有一条，在 `elf`：`FK_NO_TEXT` 这个合成镜像把 1 号节从 `.text` 改成
+`.rodata`（**没有**可执行节，而不是空的可执行节），断言 `parse_into()` 成功、
+`text_section() == NULL`、`.rodata` 仍是 `SHF_ALLOC` 且非 `SHF_EXEC`、`find_symbol`
+仍找得到定义、重定位行仍是 6 条（`.rela.dyn` 2 + `.rela.plt` 1 + `DT_RELR` 3）、
+`has_dyn`/`nsym`/`ndynsym` 都还在，并且同一构造器的 `FK_VALID` 仍报告一个可执行节。
+
+> 顺带记一个**不属于本片**的既有缺陷：`c6c -test` 的测试注册表是固定的 512 槽
+> （`tests/run.sh` 里已经写了这件事），而 `lift` 的 import 闭包注册的是 **192 个
+> 不同用例 × 重复 import = 512 行**，于是 `src/x64/lift/tests.c6` 自己的 22 个测试块
+> **一个都不跑**（`grep '^PASS' | sed 's/^PASS: //' | sort -u` 数出来是 192 个名字，
+> 里面没有 `多模块：…`，也没有 `hello 夹具 …`）。所以本片的两条提升侧断言放在
+> `tests/run.sh` 的 L22 里，而不是加进一个不会执行的 `test` 块——加进去只会挤掉
+> 别人的槽位。`lift 512` 这个数字因此是**上限**，不是"512 条都跑了"。
+
+#### 验收
+
+- **钉值一位不动**（静态四组与 `/tmp/v6j` **逐字节相同**）：
+  `/tmp/bb_static --argv busybox,--list` → `38,923,663` B；`--soft-mmu` →
+  **`42,215,441` B / sha256 `43f6c48a6fed283f89768528181c0bc7e06fd46bf43978cf114a86f66e94f631`**；
+  `--lift-all` → `38,992,925` B；两者 → `42,291,912` B。
+- **真实对**（alpine:3.22，`--lift-all --soft-mmu`）：`--list` **`33,377,167` B**
+  （`ffd99df0…`）、stdout 2,031 B；`echo hello` **`33,377,179` B**（`74047c88…`）、
+  stdout 6 B；两件都与基线**逐字节相同**，`modules=2 relocs=1540 copies=7 plts=7`。
+- **uya-agent**：**`95,687,817` B / `be1007db28535bf6fd181fae1e4260a81a897e8870a242a028d1de9987b5eece`**，
+  与基线逐字节相同（`--argv uya-agent,--version --soft-mmu --lift-all`）；
+  `node tests/direct_host.mjs … --expect-exit 0 --expect-out` → exit 0、stdout
+  `uya-agent 1.1.0` 16 B 逐字节相同。
+- **405/405**：`node tools/x64lang-parity.mjs suite --all-applets --backend direct
+  --jobs 8` → `applets 405, cases 405, byte-identical 405, mismatched 0, excluded 184`、
+  24.8 s。
+- **几何两套**：`node tools/x64-docker-dynamic.test.mjs` → `tests 29 / pass 29 / fail 0`；
+  `node tools/x64-docker-guest-dynamic.test.mjs` → `PASS 130 checks`。
+- **单元测试全 0 失败**：`elf` **21 → 22**、`link` **59 → 60**、`wasm/module`
+  **206 → 207**（后两个各 +1 只是因为 `link`/`wasm/module` 的 `-test` 闭包把 `elf`
+  的用例也注册进来，不是新用例）；`decode` 143、`lift` 512、`machine` 193、
+  `lower` 455、`wasm/lower` 4、`wasm/blocks` 13、`wasm/encode` 4、`wasm/flags` 9、
+  `wasm/alu` 23、`ir` 12、`types` 3、`diag` 6、`hash` 5。
+- **没有让任何结构体变大**：`Elf`/`Symbol`/`Section`/`Module`/`Linker` 逐字节同尺寸
+  （`NO_TEXT` 只是退役一个枚举号位），所以上面每个产物钉值才可能一位不动。
+
+#### node 的**下一道**墙
+
+`NO_TEXT` 这道墙**确实塌了**：闭包 20 个模块 / 74,911,232 B 现在**全部解析、链接并
+走完 `--dump-symbols`**，`libicudata.so.76` 作为第 20 个模块带着它的 `.rodata`
+（0x40 B）和 `icudt76_dat` 出现。停下来的地方变成**提升期的每函数上限**：
+
+```text
+x64lang: /tmp/ga_node/rootfs/usr/bin/node: a function needs more bytes than MAX_INSNS at 0x000000000002216a
+```
+
+那个 `0x2216a` 不是地址而是**字节数**（`diag.at_addr` 的槽位），也就是 139,626 B：
+
+| 项 | 值 |
+|---|---|
+| 符号 | `_ZN2v88internal8compiler13CodeGenerator23AssembleArchInstructionEPNS1_11InstructionE` |
+| 地址 | `0x0000000000ad69d0` |
+| 大小 | `0x2216a` = 139,626 B |
+| 上限 | `MAX_INSNS` = 65,536（`src/x64/machine.c6:46`），即 2.13 倍 |
+
+判定在 `lf_insn_cap()`（`src/x64/lift/discover.c6:907`），它在**计划之前**就跑，所以
+node 现在无论带不带 `--lift-all` 都到不了 `plan=`/`lift=`：**闭包报不出计划数字不是
+因为数据型模块，而是因为 node 自己的一个 139,626 B 函数**。这不是本片的墙，下一片
+（每函数指令预算 / 分块解码）才是。
+
+#### 补丁本身
+
+`tools/x64lang/patches/d3-s6k-data-only-dso.patch`：在全新 `/tmp/v6j` 副本上
+`patch -p1 -F0` 干净（**4 个文件**、12 个 hunk，全 `patching file`，无 reject、零
+offset、零 fuzz），`sh build.sh` 通过（**24,306,616 B / 67,826 符号**，sha256
+`697c7284ab8f668c2b74570be61783646177e0e01aede7dc86f71883c52a4d23`，与施工树的
+`build/x64lang` **逐字节相同**；编译器是 `build.sh` 的默认值
+`/media/winger/_dde_data/superc/c6c/build/c6c`，用它重编第 37 片的树得到的正是
+`e9aadadc…`，所以两个 sha 可比）。比第 37 片的 `24,255,932 B / 67,581 符号` 大
+**+50,684 B / +245 符号**，全部来自新加的那一个 `elf` 测试块（测试代码也编进二进制），
+不是发射侧变化——四条产物钉值与 `--stats` 的 5 行因此一位不动。碰的 4 个文件是
+`src/x64/elf.c6`（退役 `NO_TEXT`、`FK_NO_TEXT` 合成镜像 + 一条用例）、
+`src/x64/lift/scan.c6`（两处按名字拒绝）、`src/x64/link/deps.c6`（`lk_try_load` 带
+路径）、`tests/run.sh`（M2 L22）。**没有碰解码器、下降表、块模型或 wasm 发射**，
+所以这一片是"把一个拒绝改成一次角色判定 + 把报文指向正确的模块"，不是发射改动。
+
 ## 10. D5 step 0 实测（`tools/x64lang/patches/d5-s0-data-carve.patch`，基线 `51efc9f` + S1 + S2 + S3 + S4 + S4a）
 
 编号照 §2.2 的优化清单：本节就是那份清单的**第 0 项**——"data 段不重发 `.text`"。

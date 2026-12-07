@@ -1,0 +1,435 @@
+--- a/src/x64/elf.c6
++++ b/src/x64/elf.c6
+@@ -47,7 +47,11 @@
+     SHDR = 8,
+     SYMTAB = 9,
+     STRTAB = 10,
+-    NO_TEXT = 11,
++    /* 11 was NO_TEXT ("ELF has no executable section to lift"). It is gone from
++     * this reader in S6k: a data-only image is a legal module and the refusal
++     * belongs to x64.lift, where the module's role is known (see parse_into).
++     * The number stays reserved, like 20 below, so every later code keeps its
++     * documented value (docs/m2-design.md appendix A). */
+     TOO_BIG = 12,
+     NO_SEGMENTS = 13,
+     TOO_MANY = 14,
+@@ -1674,10 +1678,23 @@
+     try parse_phdrs(e);
+     try parse_shdrs(e);
+     try parse_syms(e);
+-    if (text_section(e) == 0)
+-        return err(NO_TEXT, diag.plain("ELF has no executable section to lift"));
+-    /* Dynamic parsing only runs when a PT_DYNAMIC segment exists, so static
+-     * M1 inputs keep has_dyn == 0 and allocate nothing new. */
++    /* A shared object may carry *no* executable section at all (S6k). The
++     * alpine `node` closure has exactly one: libicudata.so.76 is 9,040 B of
++     * `.rodata` (0x40 B), a zero-length `.eh_frame`, `.dynamic` and a two-entry
++     * .dynsym whose only symbol is the data object `icudt76_dat`. Such a module
++     * contributes data, relocations and symbol definitions to the program and
++     * nothing to run, and the guest links against it like any other DSO.
++     *
++     * This reader therefore cannot refuse it: whether the image is
++     * representable depends on the *role* the linker gives it, and one file
++     * cannot see its role. The refusal lives where the role is known, and both
++     * places name the module they are about:
++     *   - x64.lift's lf_collect_entry: the module holding the process entry
++     *     must run code, because @_start has no body otherwise;
++     *   - x64.lift's lf_decode_function: a seeded function must live in an
++     *     executable section, or there is nothing to decode.
++     * `text_section() == NULL` is the whole statement, and every lift-side
++     * caller already tests it (LiftMod.has_text). */
+     try parse_dynamic(e);
+     try parse_dynsym(e);
+     try parse_relocs(e);
+@@ -1749,7 +1766,7 @@
+      * names is addressable. */
+     FK_RELR_MAX_OFF = 0x6000,
+     FK_NSEC = 7,
+-    FK_SHSTR_SZ = 53,
++    FK_SHSTR_SZ = 61,
+     FK_DYN_ENTRIES = 38,
+     /* The over-bound fixture's DT_NEEDED count: one more than the ceiling, so
+      * the leg that refuses it follows NEEDED_MAX instead of restating it. It
+@@ -1831,6 +1848,10 @@
+     SS_RELA = 23,
+     SS_RELAPLT = 33,
+     SS_SHSTR = 43,
++    /* S6k: the data-only shape's name for section 1. It is appended after
++     * ".shstrtab" (43 + 10 = 53) and FK_SHSTR_SZ grew by its 8 bytes, so no
++     * existing offset moved. */
++    SS_RODATA = 53,
+ };
+ 
+ /* R_X86_64_* values the fixtures use (docs/m2-design.md 5.2). */
+@@ -1914,6 +1935,12 @@
+      * pass, i.e. before anything is allocated, and the refusal has to name the
+      * budget and the row count. */
+     FK_RELR_MAX = 53,
++    /* S6k: a data-only image -- libicudata.so.76's shape at the fake-image
++     * scale. Section 1 keeps its bytes and its address but is named `.rodata`
++     * and loses SHF_EXEC, so the image has *no* executable section at all
++     * (not an empty one): the reader must accept it, keep its symbols and its
++     * relocations, and report text_section() == NULL. */
++    FK_NO_TEXT = 54,
+ };
+ 
+ /* The PT_TLS knobs do not add a PT_NOTE, so the note builder must not run for
+@@ -2189,10 +2216,16 @@
+     fake_str(b, FK_SHSTR_OFF + SS_RELA, ".rela.dyn");
+     fake_str(b, FK_SHSTR_OFF + SS_RELAPLT, ".rela.plt");
+     fake_str(b, FK_SHSTR_OFF + SS_SHSTR, ".shstrtab");
++    fake_str(b, FK_SHSTR_OFF + SS_RODATA, ".rodata");
+     /* section headers: null, .text, .dynsym, .dynstr, .rela.dyn, .rela.plt,
+-     * .shstrtab */
+-    fake_shdr(b, 1, SS_TEXT, 1, SHF_ALLOC | SHF_EXEC, FK_BASE + FK_TEXT_OFF,
+-              FK_TEXT_OFF, 1, 0, 0);
++     * .shstrtab. The S6k knob turns section 1 into the same bytes under a
++     * data name, so the image has no executable section at all. */
++    if (knob == FK_NO_TEXT)
++        fake_shdr(b, 1, SS_RODATA, 1, SHF_ALLOC, FK_BASE + FK_TEXT_OFF,
++                  FK_TEXT_OFF, 1, 0, 0);
++    else
++        fake_shdr(b, 1, SS_TEXT, 1, SHF_ALLOC | SHF_EXEC, FK_BASE + FK_TEXT_OFF,
++                  FK_TEXT_OFF, 1, 0, 0);
+     fake_shdr(b, 2, SS_DYNSYM, SHT_DYNSYM, SHF_ALLOC, FK_BASE + FK_DYNSYM_OFF,
+               FK_DYNSYM_OFF, FK_DYNSYM_N * 24, 3, 24);
+     fake_shdr(b, 3, SS_DYNSTR, SHT_STRTAB, SHF_ALLOC, FK_BASE + FK_DYNSTR_OFF,
+@@ -3261,3 +3294,72 @@
+     };
+     return err(9, "a 5000-byte name must be refused");
+ }
++
++test "数据型 DSO：没有可执行节也能解析，符号与重定位照样读出（S6k）" {
++    /* libicudata.so.76 is the shape this pins: 9,040 B of `.rodata`, a
++     * zero-length `.eh_frame`, `.dynamic` and a two-entry .dynsym whose only
++     * symbol is a data object -- and no `.text` at all. The reader cannot
++     * refuse it, because whether such an image is representable depends on the
++     * role the linker gives it (a program's entry must run code; a DSO that
++     * only supplies data need not). So the assertion is the opposite of the old
++     * one: parse must SUCCEED, and text_section() must be the caller's signal. */
++    Elf e = {0};
++    int rc = fake_parse_image(&e, FK_NO_TEXT);
++    if (rc == -1)
++        return err(1, "out of memory for the synthetic image");
++    if (rc != 0)
++        return err(2, "a data-only image must parse: the reader cannot know its role");
++    if (text_section(&e) != 0) {
++        release(&e);
++        return err(3, "an image with no executable section must report no text section");
++    }
++    if (find_section(&e, ".text") != 0) {
++        release(&e);
++        return err(4, "the fixture must carry no .text at all, not an empty one");
++    }
++    /* The data image is real: the section exists, has bytes, and is allocated. */
++    Section *ro = find_section(&e, ".rodata");
++    if (ro == 0 || !has_bytes(&e, ro) || (ro->flags & (u64)SHF_ALLOC) == 0
++        || ro->size == 0) {
++        release(&e);
++        return err(5, "the data-only image must keep a real, allocated .rodata");
++    }
++    if ((ro->flags & (u64)SHF_EXEC) != 0) {
++        release(&e);
++        return err(6, "the fixture's data section must not be executable");
++    }
++    /* The symbol table is real: a definition is still resolvable by name, which
++     * is what the linker's global scope consumes. */
++    Symbol *add = find_symbol(&e, "add");
++    if (add == 0 || add->value == 0) {
++        release(&e);
++        return err(7, "a data-only module still defines its symbols");
++    }
++    /* The relocation rows are real: .rela.dyn (2) + .rela.plt (1), plus the
++     * packed DT_RELR table this builder always writes -- one address word plus a
++     * bitmap word 0x7, whose bit 0 is the tag and whose bits 1 and 2 name two
++     * more slots, i.e. 3 rows. A data-only module's rows are what the guest's
++     * loader still has to apply, so they must not be lost along with the
++     * missing .text. */
++    if (e.nreloc != (u32)(FK_RELA_N + FK_JMPREL_N + 3)) {
++        release(&e);
++        return err(8, "a data-only module still contributes its relocation rows");
++    }
++    if (e.has_dyn == 0 || e.nsym == 0 || e.ndynsym == 0) {
++        release(&e);
++        return err(9, "the dynamic metadata and dynsym must survive the missing .text");
++    }
++    release(&e);
++    /* And the well-formed shape is unchanged: the same builder with an
++     * executable section still reports one. */
++    Elf t = {0};
++    if (fake_parse_image(&t, FK_VALID) != 0) {
++        release(&t);
++        return err(10, "the valid image must still parse");
++    }
++    Section *txt = text_section(&t);
++    release(&t);
++    if (txt == 0)
++        return err(11, "an image with an executable section must still report it");
++    return 0;
++}
+--- a/src/x64/lift/scan.c6
++++ b/src/x64/lift/scan.c6
+@@ -74,9 +74,18 @@
+ static void!error lf_collect_entry(Prog *p)
+ {
+     LiftMod *m = &p->mods[0];
+-    if (!m->has_text)
+-        return err(x64.machine.NO_TEXT,
+-                   diag.plain("ELF has no executable section to lift"));
++    /* S6k: a data-only *module* is legal -- libicudata.so.76 is one -- but a
++     * data-only *program* is not: the process entry is the one address the
++     * artifact must be able to run, so the module that holds it has to carry
++     * code. The refusal names the module it is about (the main one), instead of
++     * leaving a bare "ELF has no executable section" that the caller then
++     * prefixes with whatever path it happens to be holding. */
++    if (!m->has_text) {
++        snprintf(lf_msg, sizeof(lf_msg),
++                 "%s: no executable section to lift: the process entry must run "
++                 "code, and this module has none", m->mod->name);
++        return err(x64.machine.NO_TEXT, lf_msg);
++    }
+     u64 abs = lf_abs(m, m->elf->entry);
+     u64 size = 0;
+     /* Use the same zero-sized-entry rule as other seeds: a relink can drop
+@@ -124,9 +133,17 @@
+ {
+     Lifter *l = p->l;
+     Elf *e = m->elf;
+-    if (x64.elf.text_section(e) == 0)
+-        return err(x64.machine.NO_TEXT,
+-                   diag.plain("ELF has no executable section to lift"));
++    /* A function was seeded in a module with no executable section. S6k made
++     * that a representable *module* shape, so this is now the invariant that
++     * keeps the two halves from disagreeing: discovery must not seed a body it
++     * cannot decode, and if it ever does, the refusal names the module and the
++     * address instead of blaming the program. */
++    if (x64.elf.text_section(e) == 0) {
++        snprintf(lf_msg, sizeof(lf_msg),
++                 "%s: function 0x%016llx lives in a module with no executable "
++                 "section", m->mod->name, f->addr);
++        return err(x64.machine.NO_TEXT, lf_msg);
++    }
+     if (!lf_has_abs(m, f->addr))
+         return err(x64.machine.FUNC_RANGE,
+                    diag.at_addr("function starts outside its module image", f->addr));
+--- a/src/x64/link/deps.c6
++++ b/src/x64/link/deps.c6
+@@ -95,7 +95,13 @@
+ }
+ 
+ /* Try to load `cand` as a dependency. A missing file is not an error (the
+- * search goes on); a file that exists but does not parse is. */
++ * search goes on); a file that exists but does not parse is.
++ *
++ * The path-prefixed line for that second case lives in its own buffer: `ex.msg`
++ * may itself point into g_msg (a refusal raised by link_add_input), and
++ * snprintf() cannot copy a buffer onto itself. */
++static char g_dep_msg[LINK_PATH_MAX + 768];
++
+ static u32!error lk_try_load(Linker *lk, const char *cand, bool *found)
+ {
+     Elf *e = malloc(sizeof(Elf));
+@@ -108,7 +114,18 @@
+             *found = 0;
+             return 0;
+         }
+-        return err(ex.id, ex.msg == 0 ? "cannot load a DT_NEEDED module" : ex.msg);
++        /* S6k: a dependency that exists but does not parse is refused *under
++         * its own path*. The caller of this function is main.c6's fail_input,
++         * which prefixes the MAIN program's path, and x64.elf's parse
++         * diagnostics carry no location of their own -- so without this prefix
++         * a refusal about libfoo.so was reported against the program that
++         * needed it. Every refusal that names a module names the module it is
++         * about. g_dep_msg, not g_msg: `ex.msg` may itself point into g_msg (a
++         * refusal raised by link_add_input), and snprintf() cannot copy a
++         * buffer onto itself. */
++        snprintf(g_dep_msg, sizeof(g_dep_msg), "%s: %s", cand,
++                 ex.msg == 0 ? "cannot load a DT_NEEDED module" : ex.msg);
++        return err(ex.id, g_dep_msg);
+     };
+     *found = 1;
+     u32 id = link_add_input(lk, e, cand, 0) catch ex {
+--- a/tests/run.sh
++++ b/tests/run.sh
+@@ -7434,6 +7434,181 @@
+     fi
+ fi
+ 
++# --- M2 L22 (S6k): a data-only DSO is a module; a data-only program is not ----
++# docs/x64lang-direct-d3-plan.md 9f.17. The alpine `node` closure carries one
++# DSO with no executable section at all -- libicudata.so.76, 9,040 B of
++# `.rodata` (0x40 B), a zero-length `.eh_frame`, `.dynamic` and a two-entry
++# .dynsym whose only symbol is the data object `icudt76_dat`. Such a module
++# contributes data, relocations and symbol definitions to the program and
++# nothing to run, and the guest links against it like any other DSO, so the
++# reader cannot refuse it: whether the image is representable depends on the
++# role the linker gives it.
++#
++#   libdat.so -> const unsigned long s6k_payload = 42;   no function, no .text
++#   prog      -> _start exits  s6k_payload + 1           -> 43
++#
++# Two legs, differing in the one row that proves the module's data image is
++# really mapped and addressable: `-fPIC` keeps an R_X86_64_GLOB_DAT that reads
++# the value out of libdat's `.rodata`, while the non-PIC build gets an
++# R_X86_64_COPY into the program's .bss. Both exit 43 natively and both must
++# exit 43 through the direct image: a module that was silently dropped would
++# read zero and exit 1, and the `modules=2` line says it was added at all.
++#
++# The other half is the *name* in the refusal. A data-only program has no code
++# to start, so it is refused -- and the line must name the module, not the
++# program that linked it. The same rule covers a DT_NEEDED module that exists
++# but does not parse: that one used to be reported against the program's path
++# because the refusal carried no location of its own.
++say "M2 L22: a data-only DSO is a module, a data-only program is refused by name (S6k)"
++S6KFIX="$FIXTURES/s6k"
++lock rm -rf "$S6KFIX"
++lock mkdir -p "$S6KFIX/plain" "$S6KFIX/bad" "$S6KFIX/badlibs"
++
++s6k_ok=1
++lock printf 'const unsigned long s6k_payload = 42;\n' >"$S6KFIX/dat.c" \
++    || { s6k_ok=0; bad "s6k: cannot write libdat.so's source"; }
++lock printf 'extern const unsigned long s6k_payload;\nvoid _start(void)\n{\n    long r = (long)s6k_payload + 1;\n    __asm__ volatile("syscall" : : "a"(60), "D"(r));\n}\n' \
++    >"$S6KFIX/prog.c" || { s6k_ok=0; bad "s6k: cannot write the program's source"; }
++if [ "$s6k_ok" -eq 1 ]; then
++    if ! lock "$GCC" -shared -fPIC -nostdlib -Wl,-soname,libdat.so \
++            "$S6KFIX/dat.c" -o "$S6KFIX/plain/libdat.so"; then
++        s6k_ok=0
++        bad "s6k: cannot build libdat.so"
++    fi
++    # The two legs differ only in -fPIC, i.e. only in which relocation row
++    # carries the value across the module boundary.
++    for s6k_v in copy pic; do
++        s6k_pic=""
++        if [ "$s6k_v" = pic ]; then
++            s6k_pic="-fPIC"
++        fi
++        if ! lock "$GCC" -pie $s6k_pic -nostdlib -Wl,-e,_start -Wl,-rpath,\$ORIGIN \
++                -L"$S6KFIX/plain" "$S6KFIX/prog.c" -o "$S6KFIX/plain/prog.$s6k_v" \
++                -Wl,--no-as-needed -ldat; then
++            s6k_ok=0
++            bad "s6k: cannot link the $s6k_v leg"
++        fi
++    done
++fi
++if [ "$s6k_ok" -eq 1 ]; then
++    # The fixture is only worth running if libdat.so really carries no
++    # executable section: an empty .text would be the different, already
++    # supported shape. This is libicudata's shape.
++    s6k_text=$(LC_ALL=C readelf -SW "$S6KFIX/plain/libdat.so" 2>/dev/null | awk '
++        { for (i = 1; i <= NF; i++) if ($i == ".text") { n++; break } }
++        END { print n + 0 }')
++    if [ "$s6k_text" -eq 0 ]; then
++        ok "s6k: libdat.so carries no .text at all, only its data image"
++    else
++        s6k_ok=0
++        bad "s6k: libdat.so still has a .text section, so the fixture is not data-only"
++    fi
++fi
++if [ "$s6k_ok" -eq 1 ]; then
++    if readelf_has "$S6KFIX/plain/prog.pic" -rW 'R_X86_64_GLOB_DAT' \
++        && readelf_has "$S6KFIX/plain/prog.copy" -rW 'R_X86_64_COPY'; then
++        ok "s6k: the legs carry the GLOB_DAT and the COPY row they are about"
++    else
++        s6k_ok=0
++        bad "s6k: the legs do not carry the relocation rows the fixture is about"
++    fi
++fi
++if [ "$s6k_ok" -eq 1 ]; then
++    for s6k_v in copy pic; do
++        s6k_n=0
++        lock env LD_LIBRARY_PATH="$S6KFIX/plain" "$S6KFIX/plain/prog.$s6k_v" \
++            >/dev/null 2>&1 || s6k_n=$?
++        if [ "$s6k_n" -eq 43 ]; then
++            ok "s6k native/$s6k_v: the program reads libdat's data and exits 43"
++        else
++            s6k_ok=0
++            bad "s6k native/$s6k_v: exits $s6k_n, want 43"
++        fi
++    done
++fi
++if [ "$s6k_ok" -eq 1 ]; then
++    for s6k_v in copy pic; do
++        s6k_out="$D2OUT/s6k.direct.$s6k_v"
++        if lock ./"$BUILD/x64lang" "$S6KFIX/plain/prog.$s6k_v" \
++                --lib "$S6KFIX/plain/libdat.so" --soft-mmu --backend=direct \
++                -o "$s6k_out.wasm" --stats \
++                >"$s6k_out.emit.out" 2>"$s6k_out.emit.err"; then
++            if ! grep -q 'modules=2' "$s6k_out.emit.err"; then
++                s6k_ok=0
++                bad "s6k direct/$s6k_v: the data-only module was not part of the program"
++            elif lock "$NODE" tests/direct_host.mjs "$s6k_out.wasm" \
++                    --expect-exit 43 >"$s6k_out.host.log" 2>&1; then
++                ok "s6k direct/$s6k_v: the direct image exits 43, matching native"
++            else
++                cat "$s6k_out.host.log"
++                s6k_ok=0
++                bad "s6k direct/$s6k_v: the direct image did not exit 43"
++            fi
++        else
++            cat "$s6k_out.emit.err"
++            s6k_ok=0
++            bad "s6k direct/$s6k_v: --backend=direct refused the data-only module"
++        fi
++    done
++fi
++if [ "$s6k_ok" -eq 1 ]; then
++    s6k_out="$D2OUT/s6k.ir"
++    if lock ./"$BUILD/x64lang" "$S6KFIX/plain/prog.copy" \
++            --lib "$S6KFIX/plain/libdat.so" --backend=ir -o "$s6k_out.ll" \
++            >"$s6k_out.emit.out" 2>"$s6k_out.emit.err"; then
++        ok "s6k ir: the IR chain lifts a program with a data-only module"
++    else
++        cat "$s6k_out.emit.err"
++        s6k_ok=0
++        bad "s6k ir: the IR chain refused a data-only module"
++    fi
++fi
++if [ "$s6k_ok" -eq 1 ]; then
++    # A data-only *program*: there is no code to start, so it is refused. The
++    # line has to name the module it is about and say why a program differs
++    # from a module -- "ELF has no executable section" alone named nothing.
++    s6k_out="$D2OUT/s6k.notext"
++    if lock ./"$BUILD/x64lang" "$S6KFIX/plain/libdat.so" -o "$s6k_out.wasm" \
++            >"$s6k_out.emit.out" 2>"$s6k_out.emit.err"; then
++        s6k_ok=0
++        bad "s6k no-text: a program with no executable section was accepted"
++    elif grep -q 'libdat\.so: no executable section to lift' "$s6k_out.emit.err" \
++            && grep -q 'process entry' "$s6k_out.emit.err"; then
++        ok "s6k no-text: refused by name, saying why a program is not a module:" \
++            "$(sed -n '1p' "$s6k_out.emit.err")"
++    else
++        cat "$s6k_out.emit.err"
++        s6k_ok=0
++        bad "s6k no-text: the refusal does not name the module and the reason"
++    fi
++fi
++if [ "$s6k_ok" -eq 1 ]; then
++    # A DT_NEEDED module that exists but does not parse is refused under its
++    # OWN path. The program and the bad module sit in different directories on
++    # purpose: the CLI prefixes the program, so the assertion that matters is
++    # that the reason is attached to the *module's* path.
++    lock cp "$S6KFIX/plain/prog.copy" "$S6KFIX/bad/prog" \
++        || { s6k_ok=0; bad "s6k: cannot stage the bad-DSO program"; }
++    lock printf 'not an ELF file at all\n' >"$S6KFIX/badlibs/libdat.so" \
++        || { s6k_ok=0; bad "s6k: cannot stage the bad DSO"; }
++fi
++if [ "$s6k_ok" -eq 1 ]; then
++    s6k_out="$D2OUT/s6k.baddso"
++    if lock ./"$BUILD/x64lang" "$S6KFIX/bad/prog" --lib-path "$S6KFIX/badlibs" \
++            -o "$s6k_out.wasm" >"$s6k_out.emit.out" 2>"$s6k_out.emit.err"; then
++        s6k_ok=0
++        bad "s6k bad-dso: a corrupt DT_NEEDED module was accepted"
++    elif grep -q 'badlibs/libdat\.so: file is smaller than an ELF64 header' \
++            "$s6k_out.emit.err"; then
++        ok "s6k bad-dso: the reason is attached to the failing module's path:" \
++            "$(sed -n '1p' "$s6k_out.emit.err")"
++    else
++        cat "$s6k_out.emit.err"
++        s6k_ok=0
++        bad "s6k bad-dso: the refusal does not name the failing module's path"
++    fi
++fi
++
+ # M3 legs (docs/m3-design.md §8.1-§8.6, §10 M3-A). The M1 legs above are
+ # unchanged and the M2 legs above are unchanged: every new failure also sets
+ # FAILED=1, so M3 cannot pass while M1 or M2 is red.
