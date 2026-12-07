@@ -1,16 +1,28 @@
 # 从 Docker 镜像构建 c6os wasm guest（x64lang）
 
-状态：2026-12-06。工具 `tools/x64-docker-guest.mjs`（本文件是它的说明）。
+状态：2026-12-08（D5：动态镜像默认构建）。工具 `tools/x64-docker-guest.mjs`
+（本文件是它的说明）。
 
 一句话：给它一个 x86_64 Docker 镜像引用（或已导出的 rootfs / rootfs tar），
-它解析/导出镜像 → 选中入口 ELF → **默认走 direct 直出**：
-`x64lang --backend=direct --soft-mmu --lift-all --argv …`，一条命令出
-`guest.wasm`（无 LLVM IR、无 wasm-ld）；`--backend=ir` 保留了旧的
-`--lift-all --soft-mmu` → `build-guest-fast.sh` 链接管线（逃生口/对照）。
+它解析/导出镜像 → 选中入口 ELF → 按入口形状分两条路：
+
+- **静态入口**（无 `PT_INTERP`）：默认走 direct 直出
+  `x64lang --backend=direct --soft-mmu --lift-all --argv …`，一条命令出
+  `guest.wasm`（无 LLVM IR、无 wasm-ld）；`--backend=ir` 保留了旧的
+  `--lift-all --soft-mmu` → `build-guest-fast.sh` 链接管线（逃生口/对照）。
+- **动态入口**（有 `PT_INTERP` 或任何模块有 `DT_NEEDED`）：**不再拒绝**。
+  工具在已导出的 rootfs 内解析 intepreter + `DT_NEEDED` 闭包
+  （`tools/x64-docker-dynamic.mjs`），打印模块计划，然后**每个模块一个
+  `.c6wasm`**：主程序 `--program-module`，每个 DSO `--module --rtld`，各自
+  一个 4096 槽的函数表窗口。`--out` 是主程序模块（页面加载的入口），
+  `--firmware` 写 `c6os-x64-alpine-image/2`，DSO 放在
+  `/lib/c6os/<soname>.c6wasm`，页面 adapter 的
+  `createModuleStore()`/`resolveInstalledModule()` 能按 SONAME 或路径取回。
+
 同一次运行还能把同一 rootfs 打成页面可上传的 `.c6img.gz`。
 
-两种后端的宿主契约都在本仓库：direct 产物自带地址空间（见 §3.1 窗口表），
-IR 产物走 `x64_runtime.c` 的软 MMU。
+两种静态后端的宿主契约都在本仓库：direct 产物自带地址空间（见 §3.1 窗口表），
+IR 产物走 `x64_runtime.c` 的软 MMU。动态入口走的是模块契约（§2.1、§4.1）。
 
 ## 1. 用法
 
@@ -28,7 +40,13 @@ node tools/x64-docker-guest.mjs --rootfs /tmp/bb-rootfs --exe /bin/busybox \
 
 # 镜像引用 / URL / 本地镜像 / tar 四种输入，任选其一
 node tools/x64-docker-guest.mjs ghcr.io/org/static-app:tag --exe /usr/bin/app --json
-node tools/x64-docker-guest.mjs docker://alpine:3.22 --no-pull     # 动态入口 → 仍被拒绝
+node tools/x64-docker-guest.mjs docker://alpine:3.22 --no-pull --dry-run
+#   动态入口：打印模块计划（alpine 的 /bin/busybox + 符号链接的 musl libc = 2 个模块）
+
+# 动态镜像的完整构建（每个模块一个 .c6wasm，外加 /2 固件）
+node tools/x64-docker-guest.mjs alpine:3.22 --exe /bin/busybox --no-pull \
+	--out guest.wasm --firmware guest.c6img.gz \
+	--x64lang <tree>/build/x64lang --runtime-dir <tree>/wasm --clang $(command -v clang)
 node tools/x64-docker-guest.mjs https://ghcr.io/v2/org/img/manifests/v1.0
 node tools/x64-docker-guest.mjs --image-tar rootfs.tar --no-pull
 
@@ -45,7 +63,9 @@ x64lang，由它从代码合成入口（规则与上限见 §3）；编译器早
 失败，`ELIFT` 的提示会点名这个补丁。官方 `busybox:1.36.1-uclibc` 里的 MOVNTI
 另需 `tools/x64lang/patches/lift-opcode-gaps.patch`：它补上 MOVNTI 解码，并把
 未建模的 x87 浮点函数按“x87 FP (unmodelled)”记录原因后跳过（§3/§8）。动态
-镜像（带 `PT_INTERP`）仍被拒绝：运行时没有 ld.so。
+镜像（带 `PT_INTERP`）不再被拒绝：计划在 rootfs 内解析，每个模块单独 lift，
+见 §2.1 与 §3.0。真正还没证明的是**启动**（运行时在 musl 里撞到
+`__stack_chk_guard` 的 GOT 槽 / 缺 TCB），见 §8。
 
 主要选项（完整列表见 `--help`）：
 
@@ -54,18 +74,20 @@ x64lang，由它从代码合成入口（规则与上限见 §3）；编译器早
 | `--exe <guest path>` | 指定要 lift 的 ELF；默认按镜像 `Entrypoint`/`Cmd` 的 argv[0]，再试 `/bin/busybox`、`/bin/sh`、`/usr/bin/env` 等 |
 | `--out <file>` | wasm 输出，默认 `./guest.wasm` |
 | `--gzip` | 额外写 `<out>.gz`（`gzip -9 -n`，确定性） |
-| `--firmware <file>` | 把镜像 rootfs 打成页面可上传的 `.c6img.gz` |
+| `--firmware <file>` | 把镜像 rootfs 打成页面可上传的 `.c6img.gz`；动态入口写 `/2` 容器（多一张 `modules[]` 表，见 §4.1） |
 | `--x64lang <bin>` / `--runtime-dir <dir>` | 编译器与 `x64_runtime.c`/`x64_mmu.c` 所在目录（默认 `$X64LANG_BIN`、PATH、`/tmp/x64lang-final/x64lang/build/x64lang`；runtime 默认取该树的 `wasm/`） |
 | `--opt <O0\|O1\|O2\|Oz>` | 链接优化级，默认 `Oz`（与页面客户机配方一致） |
 | `--split N\|auto` / `--jobs N` | 透传 `build-guest-fast.sh`，大 IR 并行分割编译 |
 | `--fork` / `--asyncify` | shell profile（默认已含 `X64_ENABLE_FORK=1`）；`--asyncify` 追加 `wasm-opt --asyncify` |
 | `--no-pull` | 只用本地镜像，绝不联网；本地没有就失败（提示 `--pull`、`docker load` 或 `--rootfs`/`--image-tar`） |
 | `--pull` | 本地已存在也先 `docker pull` 刷新（即旧的“总是先 pull”行为）；与 `--no-pull` 互斥，同时给是用法错误（退出 2） |
-| `--dry-run` | 只解析镜像、导出 rootfs 并打印摘要，不做 lift/link（不需要 x64lang；配合 `--json` 可看 `source`/`imageRef`/`imageId`） |
+| `--dry-run` | 只解析镜像、导出 rootfs、打印模块计划与**每个模块的完整 x64lang/clang argv**，不做 lift/link（不需要 x64lang；配合 `--json` 可看 `source`/`imageRef`/`imageId`、`plan` 与 `argv`） |
 | `--keep` | 保留临时 rootfs / 工作目录（默认全部删除） |
 | `--json` | stdout 只输出一个 JSON 摘要（进度日志走 stderr） |
-| `--allow-dynamic` | 强制 lift 带 `PT_INTERP` 的动态 ELF（会给出警告：产物启动即 trap） |
-| `--lib` / `--lib-path` | 透传 `x64lang` 多 DSO 参数（动态镜像后续路线的入口） |
+| `--allow-dynamic` | 已无作用（动态入口现在是默认路径）；保留只为旧命令仍能跑，会记一条 warning |
+| `--lib <guest path>` | 额外 lift 一个没有 `DT_NEEDED` 到达的模块（可重复；作为 `roles: ['lib']` 追加在计划末尾） |
+| `--lib-path <dir>` | 解析器**优先**搜索的库目录（可重复，镜像内绝对路径），排在 `/lib`、`/usr/lib`、`/lib64`、`/usr/lib64` 之前 |
+| `--clang <bin>` | 链接每个模块用的 clang（默认 `$CLANG`、PATH）；只有动态入口需要 |
 | `--max-bytes` | 限制导出的 rootfs/tar 大小，超限直接拒绝 |
 
 ### 本地镜像直连（local-first）
@@ -138,8 +160,10 @@ sh tools/x64lang/build-guest-fast.sh --ir <work>/guest.ll --out <work>/guest.was
 # clang 的行为；`--no-post-opt` 可关，但本工具用默认值，产物更小且确定性更好）
 
 # 6) 固件：manifest+blob → C6XIMG1 容器 → gzip（web/x64-alpine/web/image-firmware.mjs）
-#    manifest.format = c6os-x64-alpine-image/1；同一 inode 的硬链接在 blob 里只存一次
-#    （第一个路径是 owner，后续条目是 hardlink 行，见 §6）
+#    静态入口：manifest.format = c6os-x64-alpine-image/1；同一 inode 的硬链接在
+#    blob 里只存一次（第一个路径是 owner，后续条目是 hardlink 行，见 §6）
+#    动态入口：manifest.format = c6os-x64-alpine-image/2，多一张 modules[] 表和
+#    模块 blob（见 §2.1 / §4.1）
 
 # 7) 安装：cp 到 <dest>.part-<pid> 再 rename
 ```
@@ -156,17 +180,69 @@ sh tools/x64lang/build-guest-fast.sh --ir <work>/guest.ll --out <work>/guest.was
 同一镜像第二次构建直接命中缓存（IR → 对象那次约 220 s 的 `-Oz` 编译跳过）。
 stripped 的 ELF 也放在这个路径，只是内容是原 ELF 的副本。
 
-## 3. 静态限制与 stripped 合成（最重要）
+### 2.1 动态镜像的模块管线（默认路径）
 
-x64lang 把**静态、自包含**的 ELF 提成 wasm；运行时的导入只有
-`linux.syscall` 和 `env.__x64_host_*`（direct 产物换成 `linux.syscall` +
-`env.__x64_bad_addr`/`env.__x64_trap` 两个诊断桩），**没有动态加载器/ld.so**。
-因此：
+动态入口走的是模块契约，和 `tools/x64lang-install.mjs` 完全一致（一个导入的
+64 MiB Memory + 一个导入的 16384 槽 funcref Table，每个模块一个 4096 槽窗口，
+第一个窗口从 4096 开始；0..4095 是进程主窗口）：
 
-- 带 `PT_INTERP` 的 ELF（动态 glibc/musl PIE）被直接拒绝，报错里给出
-  interpreter 与 `DT_NEEDED`，并提示 `--allow-dynamic`（只用于观察/调试：
-  动态镜像现在多半在 lift 阶段就因 `DT_RELR` 失败；即便 lift 通过，产物
-  也会因为没有 loader 在启动时 trap）。动态仍是唯一的“硬”限制。
+```sh
+# 2.1a) 计划：在已导出的 rootfs 内解析 PT_INTERP + DT_NEEDED（纯库，无子进程）
+#       tools/x64-docker-dynamic.mjs 的 resolveDynamicModules(fsLike, '<entry>')
+#       模块身份是 realpath：alpine 的 /lib/ld-musl-x86_64.so.1 -> libc.musl-x86_64.so.1
+#       是**一个**模块，roles ['interp','needed']。上限：16 个模块 / 每模块 16 MiB /
+#       无 glibc loader。describePlan() 的表先打印出来。
+#       计划被拒（缺 NEEDED / 超限 / glibc）→ 打印该表、退出 1、**不启动任何编译器**
+#       （refused-not-partial：绝不 lift 半个闭包）
+
+# 2.1b) 每个模块 lift（--backend=ir；module/rtld/table-base 只存在于 IR 行）
+<tree>/build/x64lang <fixed.elf> --backend=ir -o <work>/module-0.ll \
+	--program-module --table-base 4096
+<tree>/build/x64lang <fixed.so>  --backend=ir -o <work>/module-1.ll \
+	--module --rtld --table-base 8192
+
+# 2.1c) 每个模块 link（clang/wasm-ld + 运行时加载器）
+clang --target=wasm32 -Oz -Wno-override-module -nostdlib \
+	-Wl,--no-entry -Wl,--import-memory -Wl,--import-table \
+	-Wl,--initial-memory=67108864 -Wl,--max-memory=67108864 \
+	-Wl,--global-base=1048576 -Wl,--table-base=<n> -Wl,--allow-undefined \
+	-Wl,--export-if-defined=_start ... -Wl,--export-if-defined=__x64_rtld_import \
+	-DX64_RTLD=1 -DX64_LINUX_ABI=1 \
+	<work>/module-N.ll <tree>/wasm/x64_runtime.c <tree>/wasm/x64_rtld.c \
+	-o <work>/module-N.c6wasm
+
+# 2.1d) 固件：/2 容器，modules[] 行 + 模块 blob
+#   行字段：path（绝对，__x64_host_load_module 解析的路径）、kind（入口 image，
+#   DSO dso）、soname、needed、module、sha256（.c6wasm）、elfSha256、
+#   tableBase、offset、bytes。入口行的 path 是 guest 路径；DSO 行是
+#   /lib/c6os/<soname>.c6wasm。
+```
+
+`--dry-run` 会打印 2.1a 的整张表和 2.1b/2.1c 每条命令的 argv，但不执行；
+`--json` 的 `plan` 字段带同一份数据（`modules[]` 的 role/path/size/tableBase/
+firmwarePath），`argv[]` 带每个模块的完整 argv。
+
+模块 lift/link 失败会点名**是哪个模块**（序号、guest 路径、SONAME、roles、
+tableBase），不是笼统地报入口 ELF；已完成的模块不会留下半成品固件。
+
+## 3. 动态镜像（默认）与静态/stripped 合成（最重要）
+
+x64lang 把 ELF 提成 wasm；**单个**产物的导入只有 `linux.syscall` 和
+`env.__x64_host_*`（direct 产物换成 `linux.syscall` +
+`env.__x64_bad_addr`/`env.__x64_trap` 两个诊断桩）。动态入口因此不是一个
+自包含产物，而是**一组建在运行时加载器上的模块**（§2.1）：加载器
+（`wasm/x64_rtld.c`）负责跨模块的导入/导出表和重定位，`libc` 等 DSO 是独立
+模块。所以：
+
+- 带 `PT_INTERP` / `DT_NEEDED` 的入口（动态 glibc/musl PIE）**是默认路径**：
+  工具解析 rootfs 内的 interpreter + 闭包，每个模块单独 lift/link，并把
+  DSO 写进 `/2` 固件的 `/lib/c6os/<soname>.c6wasm`。`--allow-dynamic` 已无
+  作用（保留只为旧命令）。**未证明的是启动**：运行时的动态路径目前停在
+  musl 的 `__stack_chk_guard` GOT 槽（`libc+0xa1f88`）和缺失的 TCB（`%fs:0`），
+  这是运行时要修的部分，不是本管线（§8）。
+- **glibc 的 loader/libc 仍被拒绝**（`E_DYN_GLIBC`）：运行时只有 musl 的
+  加载器模型，glibc 的 `ld.so` 语义没有实现。计划会点名被拒的
+  interpreter/libc 与原因，不会硬套一个 musl 模块。
 - **完全 stripped 的静态 ELF（既无 `.symtab` 也无 `.dynsym`）可以 lift**：
   工具接受它，把 ELF 原样交给编译器。x64lang 侧需要两个补丁：
   `tools/x64lang/patches/stripped-entry.patch`（从代码合成入口，见下）与
@@ -219,21 +295,25 @@ x64lang 会在 lift 阶段失败，`ELIFT` 的提示会点名 stripped-entry 补
 
 | 镜像 / 二进制 | 链接方式 | 符号 | 本管线 |
 | --- | --- | --- | --- |
-| `busybox:1.36`（Docker Hub 当前 tag） | 动态 glibc PIE（`/lib64/ld-linux-x86-64.so.2`） | 有 `.dynsym` | ❌ 动态，拒绝 |
+| `busybox:1.36`（Docker Hub 当前 tag） | 动态 glibc PIE（`/lib64/ld-linux-x86-64.so.2`） | 有 `.dynsym` | ❌ glibc：计划在解析阶段就以 `E_DYN_GLIBC` 拒绝（运行时没有 glibc loader） |
 | `busybox:1.36.1-musl` | static-PIE（无 `PT_INTERP`） | 只剩 1 个空 `.dynsym` | ❌ 有符号表但无 FUNC（`ESTRIPPED`） |
 | `busybox:1.36.1-uclibc` | 静态 ET_EXEC | 无符号表（完全 stripped） | ✅ `stripped-entry.patch` + `lift-opcode-gaps.patch`：MOVNTI 已解码；x87 浮点 printf/dtoa 函数按“x87 FP (unmodelled)”跳过，被调用才 trap，非浮点 applet 正常 |
-| `alpine:3.22 /bin/busybox` | 动态 musl（`/lib/ld-musl-x86_64.so.1`） | 无 `.symtab` | ❌ 动态，拒绝 |
+| `alpine:3.22 /bin/busybox` | 动态 musl（`/lib/ld-musl-x86_64.so.1`，与 `libc.musl-x86_64.so.1` 同一文件） | 无 `.symtab` | ✅ 计划 2 个模块（libc 兼 interp+needed），lift `modules=2 relocs=1540 dispatcher=19765 skipped=0`；固件 `/2` 带 `/lib/c6os/libc.musl-x86_64.so.1.c6wasm`。**启动仍待运行时修复**（§8） |
 | 项目自建的 BusyBox 1.38.0（zig cc，静态、带调试符号） | 静态 ET_EXEC | `.symtab` 1337 个 FUNC | ✅ 全流程通过 |
 
-所以“任意镜像直接出 c6os wasm”今天对两类镜像成立：入口是**静态且未 strip**
-的 ELF，或入口是**静态且完全 stripped** 的 ELF（后者需要带
-`stripped-entry.patch` 的 x64lang，官方 busybox 这种用到 MOVNTI/x87 的形状还要
-`lift-opcode-gaps.patch`；`busybox:1.36.1-uclibc` 即此类，实测见 §5）。对动态
-镜像，正确路线仍是 x64lang 的多 DSO 静态绑定（`--lib`/`--lib-path` + 解析
-`PT_INTERP`/`DT_NEEDED`、支持 `DT_RELR`），安排见
-`docs/x64lang-dynamic-linking.md`；工具已经预留 `--lib`/`--lib-path` 透传与
-`--allow-dynamic`，但动态 `busybox` 现在会在 lift 阶段因 DT_RELR 失败，还不是
-可用产物。
+所以“任意镜像直接出 c6os wasm”今天对三类镜像成立：
+
+1. 入口是**静态且未 strip** 的 ELF；
+2. 入口是**静态且完全 stripped** 的 ELF（需要带
+   `stripped-entry.patch` 的 x64lang，官方 busybox 这种用到 MOVNTI/x87 的形状
+   还要 `lift-opcode-gaps.patch`；`busybox:1.36.1-uclibc` 即此类，实测见 §5）；
+3. 入口是**动态 musl** 的 ELF：计划 + 每个模块的 lift/link + `/2` 固件都已
+   产出并测试（§6 的 `x64-docker-guest-dynamic.test.mjs`），但**启动**还依赖
+   运行时把动态路径跑通（§8）；glibc 镜像仍在解析阶段被拒。
+
+多 DSO 的静态绑定路线（`--lib`/`--lib-path` + `PT_INTERP`/`DT_NEEDED` 解析 +
+`DT_RELR`）见 `docs/x64lang-dynamic-linking.md`；工具侧已实现的是模块化路线，
+`--lib`/`--lib-path` 现在分别是“额外模块”和“优先搜索目录”。
 
 ## 3.1 direct 产物的地址空间（窗口表）
 
@@ -274,6 +354,29 @@ k2 base=0x7fffff010000     size=0x801000   host=0x163e000
   `.c6img/.c6img.gz/.gz`，`web/worker.js` 用
   `parseFirmwareContainer()` 解析成 `manifest`+`blob` 并交给 `ImageFs`，
   于是同一个 wasm 客户机从上传的 rootfs 启动（`meta.image.source='upload'`）。
+
+### 4.1 动态入口的产物
+
+动态入口产出**一组建在运行时加载器上的模块**，而不是一个自包含 wasm：
+
+- `--out`（+ `.gz`）：**主程序模块**，即页面加载的入口。它和 DSO 一样导入
+  Memory/Table，额外带 `_start`/`__x64_call` 等运行时导出；`--backend=ir`
+  的模块行由 `x64_rtld.c` 的加载器提供跨模块解析。
+- `--firmware`：`c6os-x64-alpine-image/2` 容器。`/1` 的 rootfs manifest + blob
+  一字不改，另加：
+
+  | 字段 | 含义 |
+  | --- | --- |
+  | `manifest.modules[]` | 每个模块一行：`path`（绝对路径，`__x64_host_load_module` 的解析键）、`kind`（`image`=入口，`dso`=共享库）、`soname`、`needed`、`module`、`sha256`（`.c6wasm` 内容）、`elfSha256`（源 ELF）、`tableBase`、`offset`、`bytes` |
+  | `manifest.modulesBytes` | 模块 blob 的字节数 |
+  | 模块 blob | 各 `.c6wasm` 按行顺序拼接，`offset`/`bytes` 切分 |
+
+  DSO 行的 `path` 是 `/lib/c6os/<soname>.c6wasm`（`docs/x64lang-runtime-loader.md`
+  §3 P4），入口行的 `path` 是它的 guest 路径。adapter 侧
+  `createModuleStore({manifest, modules, modulesBlob})` 直接吃这张表，
+  `resolveInstalledModule()` 按 SONAME → 精确路径 → basename 的顺序解析
+  （`web/x64-alpine/web/adapter.mjs`，本工具不改它）；`_hostLoadModule` 的
+  `dlopen` 要求 `kind === 'dso'`，正是这里的 DSO 行。
 
 注意上传与客户机是**两件事**：上传的 `.c6img.gz` 只换**文件系统**，执行
 代码仍是页面加载的那个 guest wasm（`adapter.mjs` 对每个进程只实例化同一个
@@ -365,8 +468,9 @@ node tools/x64-docker-guest.test.mjs
    `/bin/sh -> /bin/busybox` 符号链接、`source` 为镜像引用、`writable` 含 `/tmp`；
 3. 该 wasm + 固件在 x4d adapter 里真跑：`busybox echo hello` 输出 `hello`，
    `busybox --list` 含 `sh`/`echo`/`top`；
-4. 动态镜像（`alpine:3.22`，本地存在时）被拒绝：非 0 退出、无输出文件、
-   错误信息含 dynamic/PT_INTERP 与 `--allow-dynamic` 提示；
+4. 计划被拒的动态镜像（glibc 的 `alpine:3.22` 变体/缺 NEEDED 的合成镜像）
+   **非 0 退出、不产出任何文件、不启动任何编译器**，错误码 `EDYNAMICPLAN`、
+   信息含被打点的 NEEDED/SONAME（旧的“动态即拒绝”行为已移除）；
 5. 静态但完全 stripped 的镜像（`busybox:1.36.1-uclibc`，本地存在时）**构建并
    启动**：构建退出 0、`summary.ok === true`、`exe.guestPath === '/bin/busybox'`、
    `exe.elf.stripped === true`，wasm 字节/sha 与 `linux.syscall` 导入一致、
@@ -377,6 +481,29 @@ node tools/x64-docker-guest.test.mjs
    `manifest.blobBytes < 8 MiB`、`.c6img.gz` 容器 `< 16 MiB`；最后在 adapter 里
    跑 `busybox echo hello`（rc 0、无 trap、输出含 `hello`）与 `busybox --list`
    （含 `sh`/`echo`/`top`）。
+
+`tools/x64-docker-guest-dynamic.test.mjs` 是动态路径的**离线**门（无 docker、
+无真 x64lang、无 wasm-ld、不启动）：合成 ELF（Ehdr + PT_LOAD/PT_INTERP/
+PT_DYNAMIC + `.dynamic`）+ 真实目录 rootfs + argv 记录用的 x64lang/clang stub，
+断言：
+
+1. 合成 musl 镜像的计划是 **2 个模块**，符号链接指向的 interpreter/libc 是
+   同一个模块（`roles: ['interp','needed']`）；
+2. `--dry-run` 打印整张计划 + 每个模块的 x64lang/clang 完整 argv，且两个 stub
+   日志都为空（没启动任何东西）；
+3. 真构建：入口 `--program-module --table-base 4096`、DSO
+   `--module --rtld --table-base 8192`，各一次 lift + 一次 link，入口模块写成
+   `--out`；
+4. `--firmware` 产出 `/2`：入口行 `kind: image` 在 guest 路径，DSO 行
+   `kind: dso` 在 `/lib/c6os/<soname>.c6wasm`，`tableBase`/`offset`/`bytes`/
+   `sha256`/`elfSha256` 齐全，且**未修改的 adapter** 的
+   `createModuleStore()`/`resolveInstalledModule()` 能按 SONAME、精确路径和
+   basename 取回同一个 DSO；
+5. 拒绝的三种计划（缺 NEEDED、>16 模块、glibc）：退出 1、`EDYNAMICPLAN`、
+   JSON 里 `plan.ok === false`，且 x64lang 从未启动；
+6. 静态入口行为不变（无计划、direct argv）；`--backend=direct` 配动态入口被
+   拒绝（module 行只存在于 IR）；`--lib` 追加第三个模块并拿到自己的窗口；
+   某个模块 lift 失败时点名该模块（不是入口），且不写固件。
 
 固件硬链接去重契约（打包器侧）：按路径排序遍历，同一 inode 的**第一个**路径
 是 payload owner（`kind: "file"`，带真实 `offset`/`bytes`）；后续条目保留
@@ -413,13 +540,15 @@ BusyBox ELF 由 `C6X_TEST_BUSYBOX_ELF` 决定，产物字节只对同一 ELF 可
 
 | 现象 | 原因 / 处理 |
 | --- | --- |
-| `dynamic ELF (PT_INTERP …)` | 镜像入口是动态可执行文件；换静态镜像，或 `--exe` 指到 rootfs 里的静态程序 |
+| `the dynamic module plan … was refused`（`EDYNAMICPLAN`） | 计划不完整：看紧随其后的 `REFUSED` 表和 `error:` 行。缺 NEEDED → 该 SONAME 不在 `/lib`/`/usr/lib`/`/lib64`/`/usr/lib64`（可用 `--lib-path` 指目录）；`E_DYN_TOO_MANY_MODULES` → 闭包超过 16 个模块；`E_DYN_MODULE_TOO_LARGE` → 某模块超过 16 MiB 窗口；`E_DYN_GLIBC` → glibc loader/libc，运行时没有 glibc loader。**计划被拒时不会启动任何编译器** |
+| `module N (…, SONAME …) failed to lift` / `failed to link`（`ELIFTMODULE`/`ELINKMODULE`） | 定位到具体模块（序号、guest 路径、SONAME、roles、tableBase）。lift 失败通常是该 DSO 用到的指令/重定位还没建模；link 失败通常是 clang/wasm-ld 或 `--runtime-dir` 里缺 `x64_rtld.c` |
 | `the symbol table has no FUNC entries` | 有符号表但没有任何函数（例如只剩空 `.dynsym` 的 static-PIE）：工具不做合成；换未 strip 的构建或换镜像 |
 | `x64lang lift failed …` + 提示 `stripped-entry.patch` | 编译器早于 stripped 合成补丁：按 `tools/x64lang/README.md` 应用 `tools/x64lang/patches/stripped-entry.patch` 并重建 x64lang |
 | `does not decode … unsupported two-byte opcode 0x0f c3` | 编译器早于 `lift-opcode-gaps.patch`（不认 MOVNTI）：按 `tools/x64lang/README.md` 应用 `tools/x64lang/patches/lift-opcode-gaps.patch` 并重建 |
 | 浮点 applet（如 `awk`/`bc`）trap，reason 4/8 | 该函数是未建模的 x87 浮点代码，编译期按“x87 FP (unmodelled)”记录原因并跳过；非浮点 applet 不受影响，只有真调用到它才 trap（不会静默出错） |
 | `synthesized seed sub_… at 0x…` / `decode cap` | 合成体在 `LF_SEED_CAP_BYTES`/`LF_SEED_CAP_INSNS` 内没有终止，或种子落在镜像外/`.plt` 上；这是有界诊断（带地址与 cap），不是静默错误 |
-| `x64lang lift failed … DT_RELR is not supported` | 动态镜像的已知缺口，见 `docs/x64lang-dynamic-linking.md` |
+| `--backend=direct cannot emit the modules a dynamic image needs` | module 行（`--module/--rtld/--table-base`）在 x64lang 里只存在于 IR 后端：去掉 `--backend=direct` 或改 `--backend=ir`（静态入口仍可用 direct） |
+| `clang not found`（`ECLANG`） | 动态入口要 link 每个模块：装 clang（带 wasm32 target/wasm-ld）或给 `--clang` / `$CLANG` |
 | `cache lock busy` | 另一个大链接持有 `build-guest-fast.sh` 的锁；工具默认 `--wait` 排队 |
 | `ENOSPC`（`work dir: only … free`） | `/tmp` 太小；设 `C6X_GUEST_WORK`/`TMPDIR` 到更大的盘，或清理临时文件 |
 | `image … is not available locally (--no-pull)` | 本地 daemon 没有该镜像，且 `--no-pull` 禁止拉取：去掉 `--no-pull`（或加 `--pull`）联网拉；离线就先 `docker load < img.tar` 再重跑（本地命中不会联网）；也可 `--rootfs`/`--image-tar` |
@@ -429,8 +558,13 @@ BusyBox ELF 由 `C6X_TEST_BUSYBOX_ELF` 决定，产物字节只对同一 ELF 可
 
 ## 8. 已知缺口
 
-- 动态镜像：多 DSO（`PT_INTERP`/`DT_NEEDED`/`DT_RELR`）尚未实现，见
-  `docs/x64lang-dynamic-linking.md`。
+- **动态镜像的启动**（本阶段唯一未证明的事）：计划、每模块的 lift/link 与
+  `/2` 固件都已实现并在 §6 的门里断言，但运行时把动态镜像跑起来还差一步：
+  加载器进入 musl 后停在 `__stack_chk_guard` 的 GOT 槽
+  （`libc+0xa1f88`）和一个缺失的 TCB（`%fs:0`）。这属于运行时
+  （`wasm/x64_rtld.c`/`x64_runtime.c`）的修复，另一个 worker 在做；本管线
+  不因此回退（不会把动态入口重新当成错误），也不声称“已能启动”。
+  glibc 仍被明确拒绝（`E_DYN_GLIBC`），不在本阶段的范围内。
 - stripped 合成的边界是启发式的：直接分支的冷块只在 `LF_SYNTH_NEAR_MAX`
   （4 KiB）内算函数内边，更远的冷块会自成入口；一旦在冷块中段进入，运行期会
   以 reason-4/reason-8 trap 结束。合成体本身如果无法在
