@@ -1,0 +1,94 @@
+# x64lang patch chain — order, pinned outputs, verification
+
+本文件只记"怎么把这堆补丁变成一棵能验的树",目标是任何人照着跑都能得到同一串数字。
+补丁本体在 `tools/x64lang/patches/`,每个补丁的**为什么**写在
+`docs/x64lang-direct-d3-plan.md`(D3/D5)、`docs/x64lang-s5-tcb-argv-plan.md`(S5)、
+`docs/c6c-runtime-free.md`(c6c 分配器)里,这里不重复。
+
+## 1. 应用顺序（`patch -p1`，严格按此序）
+
+从 lifter `main` `51efc9f` 的全新副本开始：
+
+```
+d3-s1-libs            d3-s2-modules         d3-s3-relocs
+d3-s4-xadd            d3-s4a-f2xm1          d3-s4a-fix-tests
+d5-s0-data-carve      d5-s1-memory          d5-s2-code-chunks
+d5-s2-block-pool      d5-s3-plan            d3-s5a-tcb
+d3-s4c-fpatan         d5-s5-heap-ownership  d3-s4a2-frndint
+d3-s5b-lea-reach      d3-s5c-loader-seed    d3-s5d-relative-reach
+d3-s5e-tcb-rest       d3-s4b-fyl2x          d3-s5f-push-mem
+```
+
+顺序不是审美：`d3-s4a-fix-tests` 依赖 `d3-s4a-f2xm1` 已经让 `d9 f0` 可 lift；
+`d3-s5f-push-mem` 必须在 `d3-s4b-fyl2x` 之后（两者都在 `lower.c6`，且 S5f 是
+`wl_push` 的语义修复，晚落能让 `--survey` 与语料对照更干净）。新增补丁一律**追加在末尾**，
+并在这里加一行——不要插队。
+
+已知的合并注意点：`d3-s4a2-exact`（`fscale`/`fprem`/`fprem1`/`fsqrt`）与
+`d3-s4b-fyl2x` 在 `lower.c6` 上有 7/10 hunk 文本重叠（加法式），必须重构成能在
+`d3-s5f-push-mem` 之后干净应用的形式；`d3-s5g-cmov-width` 同理落在 `wl_cmovcc`。
+
+## 2. 构建
+
+```sh
+C6C=/tmp/c6v/superc/c6c/build/c6c-v2 PATH=/usr/bin:/bin sh build.sh
+```
+
+`C6C` 必须是带真实分配器的那版 c6c（`superc` 仓 `eae0b7d`，
+见 `docs/c6c-runtime-free.md`）；用旧 c6c 构建会把"峰值 RSS"这件事测成假的。
+
+## 3. 钉住的值（改了就说明有东西动了，必须解释）
+
+| 项 | 值 |
+|---|---|
+| 静态单模块产物 | `42,202,113` B |
+| 静态产物 sha256 | `7a6530ed3f100532b8acdce086613cd99283e59f951383196c192980dee1920e`（S5f 之前是 `fb2f5fa3…`） |
+| `--stats` | 5 行，字节不变（`funcs=3921 … bytes=42202113 … unsupported_insns=0`） |
+| guest `busybox --list` | `2,777` B、exit 0、字节不变 |
+| 峰值 RSS（静态 `--list`） | `98.7 MiB`（646.6 → 98.7 的收敛见 `docs/x64lang-lifter-memory.md`） |
+| S3 fixture | `7,358` B、exit 7、stdout `42\n` |
+
+`sha` 变化本身不是回归：S5f 修的是 `wl_push` 的语义（会执行 `push m*` 的程序结果变对），
+大小、`--stats`、`--list` 输出都不变就是"只改语义没改形状"的证据。
+
+## 4. 四条硬闸（每次落补丁都跑）
+
+```sh
+# 1) 静态产物 + 形状
+build/x64lang /tmp/bb/busybox --argv busybox,--list --soft-mmu -o /tmp/bb.wasm
+sha256sum /tmp/bb.wasm ; stat -c%s /tmp/bb.wasm
+
+# 2) 405 applet 逐字节
+X64LANG_BIN=build/x64lang node tools/x64lang-parity.mjs suite --all-applets --backend direct --jobs 8
+
+# 3) 单测（c6c -test）
+for m in wasm/module wasm/lower wasm/blocks wasm/encode wasm/flags wasm/alu lift link decode elf; do
+  $C6C -I src -test src/x64/$m.c6 | tail -1
+done
+
+# 4) 语料（x87 的 0-ULP oracle）
+node tools/x64lang/x87-golden.mjs check --vectors tools/x64lang/x87-golden.json --got <yours>
+node tools/x64lang/x87-exact-golden.mjs check --vectors tools/x64lang/x87-exact-golden.json --got <yours>
+```
+
+另外两个**不是**本链owner的既有红灯，不要追：`make check-wasm-provenance` 在 `main` 上就红；
+`check-pipe2` 需要 API key。
+
+## 5. 动态镜像这条线（目标本身）
+
+```sh
+# 真实镜像对：镜像自带 busybox + 镜像自带 libc，不重编任何源码
+build/x64lang /tmp/dynroot/bin/busybox \
+  --lib /tmp/dynroot/lib/libc.musl-x86_64.so.1 \
+  --backend=direct --soft-mmu -o /tmp/dyn.wasm --stats
+```
+
+`--survey` 的 `refusal x87=` 是这条线的进度表：`9`（S4a 之前）→ `7`（S4b 之后）→
+`2`（S4a′ 四条之后）→ `0`。每一步的"墙"记在 `docs/x64lang-s5-tcb-argv-plan.md` §3.4。
+
+四条命令的验收闸是 `tools/x64lang/s5-four-commands.mjs`（`--self-test` 不需要 guest，
+`--firmware <c6os-x64-alpine-image/1|/2>` + `--guest <wasm>` 需要）。它比较的是**镜像自己的
+busybox**，所以探针/静态产物只能拿到 `FAIL` 并说明原因，不是工具坏。
+
+页面侧同一份产物走 `c6os-x64-alpine-image/2`（`modules[]` + 条目），页面接受 `/1` 与 `/2`
+（`docs/x64lang-dynamic-linking.md` §12.5），上传入口是页面上的 firmware 框。
