@@ -1,0 +1,1616 @@
+# x64lang S6a: the VEX prefix and jrcxz on the direct backend
+# (docs/x64lang-direct-d3-plan.md 9f.7)
+#
+# Apply with -p1 after d3-s6b-unbounded-modules (chain piece 29), zero offset and
+# zero fuzz. The name's "s6a" is where this slice started: it was written against
+# the 27-slice tree, and d3-s6b landed while it was in flight, so by the chain's
+# append-at-the-end rule it now follows S6b (the two orders produce the same tree;
+# this patch's context is the post-S6b one). Files: 10 (2 of them new); the docs
+# half of this slice lives in the c6os tree, which has no src/ and is not what
+# this patch applies to.
+#   src/x64/decode/vex.c6     NEW. The VEX prefix readers (c5/c4), the claimed
+#                             family table and the named refusals, +388 -0
+#   src/x64/decode.c6         Insn.vex/vex_l/vsrc and the VEX paragraph, +36 -1
+#   src/x64/decode/sse.c6     the c4/c5 arm and the named EVEX (0x62) refusal,
+#                             +41 -1
+#   src/x64/decode/tests.c6   10 VEX tests: two- and three-byte forms, the
+#                             inverted R/X/B/vvvv extensions, L=1 and the
+#                             unclaimed-map refusals, +227 -1
+#   src/x64/lower/sse.c6      sse_first(): VEX.vvvv is the first source of a
+#                             three-operand lane form, +43 -6
+#   src/x64/wasm/module.c6    the reachability walk honours a planned skip;
+#                             WInsn carries vex/vsrc, +49 -1
+#   src/x64/wasm/lower.c6     WSkip table + wl_in_skipped(); WM_JRCXZ and
+#                             wl_cond_rcx(); wl_sse_first(), +101 -11
+#   src/x64/wasm/blocks.c6    the conditional-block model for jrcxz, the
+#                             skipped-target trap, +58 -11
+#   tests/fixtures/vex128.c   NEW. The VEX lane forms and jrcxz/jecxz end to
+#                             end, built -mavx, +258 -0
+#   tests/run.sh              build_fixture vex128 -mavx + the d6_case leg,
+#                             +12 -1
+#
+# Generating diff follows.
+diff -ruN base/src/x64/decode/sse.c6 fixed/src/x64/decode/sse.c6
+--- base/src/x64/decode/sse.c6	2026-12-06 23:09:26.000000000 +0800
++++ fixed/src/x64/decode/sse.c6	2026-12-08 01:33:37.871297115 +0800
+@@ -1122,6 +1122,11 @@
+                               "this subset");
+ }
+ 
++/* The VEX entry point (src/x64/decode/vex.c6, included after this file because
++ * it decodes its forms through sse_form above). decode() only needs the
++ * declaration; the definition is the whole of that part. */
++static void!error vex_insn(Cur *c, Insn *out, u8 b0);
++
+ void!error decode(u8[:] buf, u64 pos, u64 vaddr, Insn *out)
+ {
+     out->addr = vaddr;
+@@ -1135,7 +1140,10 @@
+     out->rep = 0;
+     out->sse_op = 0;
+     out->x87_op = 0;
++    out->vex = 0;
++    out->vex_l = 0;
+     out->fall_entry = 0;
++    op_clear(&out->vsrc);
+     op_clear(&out->dst);
+     op_clear(&out->src);
+     op_clear(&out->aux);
+@@ -1253,6 +1261,39 @@
+         return err(PREFIX, diag.at_insn("0x67 on a moffs/ins/loop form is not supported",
+                                         vaddr, consumed(&c)));
+ 
++    /* VEX (0xc4/0xc5), the AVX encoding. In 64-bit mode those two bytes are the
++     * prefix and nothing else, and they are *not* legacy prefixes: the
++     * mandatory prefix (0x66/F2/F3) and the REX bits (R/X/B/W) live inside
++     * them, so a legacy spelling of either in front of one is #UD -- hardware
++     * rejects the combination rather than letting the byte mean something
++     * else. Both are refused here with their bytes, before any opcode arm can
++     * read them as something else. 0x67 and the FS/GS overrides are not in
++     * that class: they sit in front of a VEX instruction exactly as they sit in
++     * front of a legacy one, and the arms above already consumed them
++     * (`addr32` reaches read_rm through the cursor, the segment base reaches
++     * the lifter through Insn.seg). What decodes and what is refused by name
++     * is src/x64/decode/vex.c6's table. */
++    if (op == 0xc4 || op == 0xc5) {
++        if (prefix66 || rep != 0 || locked != 0 || rex != 0)
++            return err(PREFIX, diag.at_insn("a legacy 0x66/0xf2/0xf3/0xf0/REX "
++                                            "prefix before a VEX prefix is #UD",
++                                            vaddr, consumed(&c)));
++        try vex_insn(&c, out, op);
++        goto finish;
++    }
++    /* EVEX (0x62), the AVX-512 prefix. In 64-bit mode 0x62 can only be this
++     * prefix (the one-byte BOUND it spells in 32-bit mode is invalid here), and
++     * it is a *different* encoding: five bytes of prefix, its own map, an opmask
++     * register, broadcast/rounding fields and 512-bit vectors. Nothing about it
++     * is "VEX with more bits", so it is refused by name one byte in, with the
++     * bytes consumed, instead of falling into the generic unsupported-opcode
++     * text, and instead of letting the lifter's CPU-feature skip class call it a
++     * VEX form. */
++    if (op == 0x62)
++        return err(OPCODE, diag.at_insn("unsupported opcode: EVEX (AVX-512) prefix "
++                                        "is not modelled",
++                                        vaddr, consumed(&c)));
++
+     /* String instructions: the RSI/RDI/RCX operands are architectural, so the
+      * decoder only records the element width, the rep prefix and the segment
+      * override. They come before the 0x66 / rep-prefix validation below
+diff -ruN base/src/x64/decode/tests.c6 fixed/src/x64/decode/tests.c6
+--- base/src/x64/decode/tests.c6	2026-12-06 08:53:18.000000000 +0800
++++ fixed/src/x64/decode/tests.c6	2026-12-08 01:33:37.872297118 +0800
+@@ -671,3 +671,230 @@
+     if (i2.mnem != (int)x64.decode.M_CMC || i2.len != 2)
+         return err(5, "REX before cmc is consumed, not an error");
+ }
++
++/* ---- VEX (c4/c5): the AVX encodings of the modelled SSE forms ------------- */
++
++test "c5 两字节 VEX：vmovdqa/vpxor/vpmovmskb 的前缀位、vvvv 与 R̄" {
++    /* c5 f9 6f 06: R̄=1 (registers 0..7 only), vvvv=1111 (no third operand),
++     * L=0, pp=01 (the 66 class) -> vmovdqa xmm0, [rsi]. */
++    u8 b1[] = {0xc5, 0xf9, 0x6f, 0x06};
++    u8[:] v1 = {b1, 4};
++    Insn i1 = {0};
++    x64.decode.decode(v1, 0, 0x401000, &i1) catch ex {
++        return err(1, "c5 f9 6f 06 must decode as vmovdqa");
++    };
++    if (i1.mnem != (int)x64.decode.M_SSE || i1.sse_op != (u8)x64.decode.SS_MOVDQA_LD)
++        return err(2, "vmovdqa is the 0f 6f form under the 66 class");
++    if (i1.vex != 1 || i1.vex_l != 0 || i1.len != 4)
++        return err(3, "a VEX instruction records the encoding, its L bit and its length");
++    if (i1.dst.kind != (int)x64.decode.K_REG || i1.dst.file != 1 || i1.dst.reg != 0)
++        return err(4, "vmovdqa's destination is xmm0");
++    if (i1.src.kind != (int)x64.decode.K_MEM || i1.src.reg != 6 || i1.src.size != 16)
++        return err(5, "its source is the 16-byte [rsi]");
++    if (i1.vsrc.kind != (int)x64.decode.K_NONE)
++        return err(6, "a two-operand VEX form has no vvvv source");
++
++    /* c5 e9 ef cb: vvvv=2, opcode ef is pxor -> vpxor xmm1, xmm2, xmm3. The
++     * first source is the *prefix's* register, not the destination. */
++    u8 b2[] = {0xc5, 0xe9, 0xef, 0xcb};
++    u8[:] v2 = {b2, 4};
++    Insn i2 = {0};
++    x64.decode.decode(v2, 0, 0x401000, &i2) catch ex {
++        return err(7, "c5 e9 ef cb must decode as vpxor");
++    };
++    if (i2.sse_op != (u8)x64.decode.SS_PXOR || i2.dst.reg != 1 || i2.src.reg != 3)
++        return err(8, "vpxor xmm1, xmm2, xmm3: dst 1, r/m 3");
++    if (i2.vsrc.kind != (int)x64.decode.K_REG || i2.vsrc.file != 1
++        || i2.vsrc.reg != 2 || i2.vsrc.size != 16)
++        return err(9, "the vvvv field is the third source and a 16-byte XMM");
++
++    /* c5 a9 ef cb: vvvv is four bits, so it reaches xmm8..xmm15 as well
++     * (~10 = 0101) -- which is why the field is decoded, not masked to 0..7. */
++    u8 b3[] = {0xc5, 0xa9, 0xef, 0xcb};
++    u8[:] v3 = {b3, 4};
++    Insn i3 = {0};
++    x64.decode.decode(v3, 0, 0x401000, &i3) catch ex {
++        return err(10, "vvvv may name xmm10");
++    };
++    if (i3.vsrc.reg != 10)
++        return err(11, "vsrc carries the full four-bit vvvv");
++
++    /* c5 f9 d7 c1: vpmovmskb eax, xmm1 -- a GPR destination under a 66 class. */
++    u8 b4[] = {0xc5, 0xf9, 0xd7, 0xc1};
++    u8[:] v4 = {b4, 4};
++    Insn i4 = {0};
++    x64.decode.decode(v4, 0, 0x401000, &i4) catch ex {
++        return err(12, "vpmovmskb must decode");
++    };
++    if (i4.sse_op != (u8)x64.decode.SS_PMOVMSKB || i4.dst.file != 0
++        || i4.dst.reg != 0 || i4.dst.size != 4 || i4.src.reg != 1)
++        return err(13, "vpmovmskb writes the 32-bit mask into a GPR");
++}
++
++test "c4 三字节 VEX：0f 38 映射、pp 与 R̄X̄B̄ 的逆序扩展" {
++    /* c4 e2 69 00 cb: R̄X̄B̄=111, mmmmm=2 (0F 38), W=0, vvvv=2, L=0, pp=01 ->
++     * vpshufb xmm1, xmm2, xmm3. */
++    u8 b1[] = {0xc4, 0xe2, 0x69, 0x00, 0xcb};
++    u8[:] v1 = {b1, 5};
++    Insn i1 = {0};
++    x64.decode.decode(v1, 0, 0x401000, &i1) catch ex {
++        return err(1, ex.msg);
++    };
++    if (i1.mnem != (int)x64.decode.M_SSE || i1.sse_op != (u8)x64.decode.SS_PSHUFB)
++        return err(2, "the 0F 38 00 the VEX map selects is pshufb");
++    if (i1.vex != 1 || i1.len != 5 || i1.vex_l != 0)
++        return err(3, "three-byte VEX: five bytes, L=0");
++    if (i1.dst.reg != 1 || i1.src.reg != 3 || i1.vsrc.reg != 2)
++        return err(4, "vpshufb xmm1, xmm2, xmm3");
++
++    /* c4 c2 69 00 cb: B̄=0 extends the r/m register by 8 -> xmm11, while the
++     * ModRM's own field still says 3. The bit is stored inverted, so a zero is
++     * the extension -- exactly like REX.B. */
++    u8 b2[] = {0xc4, 0xc2, 0x69, 0x00, 0xcb};
++    u8[:] v2 = {b2, 5};
++    Insn i2 = {0};
++    x64.decode.decode(v2, 0, 0x401000, &i2) catch ex {
++        return err(5, "B̄=0 must extend the r/m register");
++    };
++    if (i2.src.reg != 11)
++        return err(6, "B̄ is inverted: 0 means +8");
++    if (i2.dst.reg != 1)
++        return err(7, "R̄=1 keeps the ModRM.reg register unextended");
++
++    /* 0f 77 with no third operand: vzeroupper is the no-op this model makes it
++     * (vzeroall, the L=1 form, is refused -- see the next test). */
++    u8 b3[] = {0xc5, 0xf8, 0x77};
++    u8[:] v3 = {b3, 3};
++    Insn i3 = {0};
++    x64.decode.decode(v3, 0, 0x401000, &i3) catch ex {
++        return err(8, "vzeroupper must decode");
++    };
++    if (i3.mnem != (int)x64.decode.M_NOP)
++        return err(9, "vzeroupper is the model's M_NOP");
++    if (i3.len != 3)
++        return err(10, "vzeroupper is three bytes");
++    if (i3.vex != 1)
++        return err(11, "vzeroupper is VEX-encoded");
++}
++
++test "VEX 的 256 位上限按名字拒绝" {
++    /* c5 fe 6f 06 is the instruction uya-agent refuses at 0x89899d:
++     * vmovdqu ymm0, [rsi] (pp=F3, L=1). The model keeps one i128 per XMM
++     * register, so the form is named, never lifted as a 128-bit one. */
++    u8 b1[] = {0xc5, 0xfe, 0x6f, 0x06};
++    u8[:] v1 = {b1, 4};
++    Insn i1 = {0};
++    x64.decode.decode(v1, 0, 0x401000, &i1) catch ex {
++        if (ex.id != (int)x64.decode.OPCODE || strstr(ex.msg, "VEX.L=1") == 0)
++            return err(1, "L=1 must name the 256-bit ceiling");
++        return 0;
++    };
++    return err(2, "a 256-bit VEX form must not decode");
++}
++
++test "VEX.L=1 的 0f 77 是 vzeroall，不是 vzeroupper 那个空操作" {
++    u8 b1[] = {0xc5, 0xfc, 0x77};
++    u8[:] v1 = {b1, 3};
++    Insn i1 = {0};
++    x64.decode.decode(v1, 0, 0x401000, &i1) catch ex {
++        if (ex.id != (int)x64.decode.OPCODE || strstr(ex.msg, "vzeroall") == 0)
++            return err(1, "L=1 0f 77 must be named vzeroall");
++        return 0;
++    };
++    return err(2, "vzeroall must not decode");
++}
++
++test "VEX 保留映射按名字拒绝" {
++    /* c4 e4 79 6f 06: mmmmm=4 is not one of the three real maps. */
++    u8 b1[] = {0xc4, 0xe4, 0x79, 0x6f, 0x06};
++    u8[:] v1 = {b1, 5};
++    Insn i1 = {0};
++    x64.decode.decode(v1, 0, 0x401000, &i1) catch ex {
++        if (ex.id != (int)x64.decode.OPCODE || strstr(ex.msg, "reserved map") == 0)
++            return err(1, "mmmmm=4 must be a reserved map");
++        return 0;
++    };
++    return err(2, "a reserved VEX map must not decode");
++}
++
++test "VEX 未认领的家族逐个点名：BMI、广播、掩码寄存器" {
++    /* c4 e2 78 f3 c0: map 0F 38 with pp=0 is the BMI1/BMI2 GPR group. */
++    u8 b1[] = {0xc4, 0xe2, 0x78, 0xf3, 0xc0};
++    u8[:] v1 = {b1, 5};
++    Insn i1 = {0};
++    x64.decode.decode(v1, 0, 0x401000, &i1) catch ex {
++        if (ex.id != (int)x64.decode.OPCODE || strstr(ex.msg, "BMI1/BMI2") == 0)
++            return err(1, "pp=0 on 0f 38 must name the BMI group");
++        return 0;
++    };
++    return err(2, "a BMI VEX form must not decode");
++
++    /* c4 e2 79 58 c0: vpbroadcastd -- a broadcast is not a modelled SSE form,
++     * so it is refused instead of being aliased to a shuffle. */
++    u8 b2[] = {0xc4, 0xe2, 0x79, 0x58, 0xc0};
++    u8[:] v2 = {b2, 5};
++    Insn i2 = {0};
++    x64.decode.decode(v2, 0, 0x401000, &i2) catch ex {
++        if (ex.id != (int)x64.decode.OPCODE || strstr(ex.msg, "vpbroadcast") == 0)
++            return err(3, "vpbroadcastd must be named");
++        return 0;
++    };
++    return err(4, "vpbroadcastd must not decode");
++}
++
++test "VEX 的掩码寄存器家族有名字" {
++    /* c5 f8 92 c0: the k-register moves (kmovd) name a file this model has no
++     * representation for. */
++    u8 b1[] = {0xc5, 0xf8, 0x92, 0xc0};
++    u8[:] v1 = {b1, 4};
++    Insn i1 = {0};
++    x64.decode.decode(v1, 0, 0x401000, &i1) catch ex {
++        if (ex.id != (int)x64.decode.OPCODE || strstr(ex.msg, "mask-register") == 0)
++            return err(1, "kmovd must name the mask-register family");
++        return 0;
++    };
++    return err(2, "kmovd must not decode");
++}
++
++test "VEX 的旧前缀与 vvvv 误用是 #UD，不是另一个指令" {
++    /* 66 c5 f9 ef cb: the mandatory prefix lives inside the VEX prefix, so a
++     * legacy 66 in front of it is #UD and must be a PREFIX error, not a
++     * silently different pxor. */
++    u8 b1[] = {0x66, 0xc5, 0xf9, 0xef, 0xcb};
++    u8[:] v1 = {b1, 5};
++    Insn i1 = {0};
++    x64.decode.decode(v1, 0, 0x401000, &i1) catch ex {
++        if (ex.id != (int)x64.decode.PREFIX || strstr(ex.msg, "VEX") == 0)
++            return err(1, "a legacy prefix before VEX is a prefix error");
++        return 0;
++    };
++    return err(2, "66 before a VEX prefix must not decode");
++}
++
++test "VEX 二操作数形式的 vvvv 必须是 1111b" {
++    /* c5 e9 6f 06: vmovdqa has no third operand, so a non-1111 vvvv is #UD. */
++    u8 b1[] = {0xc5, 0xe9, 0x6f, 0x06};
++    u8[:] v1 = {b1, 4};
++    Insn i1 = {0};
++    x64.decode.decode(v1, 0, 0x401000, &i1) catch ex {
++        if (ex.id != (int)x64.decode.OPCODE || strstr(ex.msg, "VVVV") == 0)
++            return err(1, "a non-1111 vvvv on a two-operand form is #UD");
++        return 0;
++    };
++    return err(2, "vvvv on a two-operand form must not decode");
++}
++
++test "62 是 EVEX 前缀，按名字拒绝" {
++    /* 62 f1 7c 48 28 c0: an EVEX-encoded vmovaps. In 64-bit mode 0x62 can only
++     * be the AVX-512 prefix (BOUND is invalid there), so the refusal names it
++     * instead of calling it an unknown opcode byte. */
++    u8 b1[] = {0x62, 0xf1, 0x7c, 0x48, 0x28, 0xc0};
++    u8[:] v1 = {b1, 6};
++    Insn i1 = {0};
++    x64.decode.decode(v1, 0, 0x401000, &i1) catch ex {
++        if (ex.id != (int)x64.decode.OPCODE || strstr(ex.msg, "EVEX") == 0)
++            return err(1, "0x62 must be named EVEX");
++        return 0;
++    };
++    return err(2, "an EVEX form must not decode");
++}
+diff -ruN base/src/x64/decode/vex.c6 fixed/src/x64/decode/vex.c6
+--- base/src/x64/decode/vex.c6	1970-01-01 08:00:00.000000000 +0800
++++ fixed/src/x64/decode/vex.c6	2026-12-08 01:33:37.872297118 +0800
+@@ -0,0 +1,388 @@
++/* src/x64/decode/vex.c6 -- part of x64.decode: the VEX prefix (0xc4 / 0xc5). */
++module x64.decode;
++
++/* ---- VEX: the AVX encodings of the SSE forms this decoder already models ---
++ *
++ * In 64-bit mode 0xc4 and 0xc5 can only be the VEX prefix. The one-byte
++ * encodings those bytes spell in 32-bit mode (LES/LDS) are invalid here -- the
++ * same argument the 0xd8..0xdf arm makes for the x87 escapes -- so the two
++ * bytes are the prefix and nothing else. Before this part existed the decoder
++ * refused them outright, which refused *every* AVX-encoded function of a
++ * glibc-built binary: a whole-image lift (`--lift-all`) walks all of them,
++ * including the ones a guest that never executes an AVX instruction can never
++ * call.
++ *
++ * What the prefix carries (SDM 2.3.4)
++ * ----------------------------------
++ *   two bytes   c5 [R̄ vvvv L pp]                        (map 0F implied)
++ *   three bytes c4 [R̄ X̄ B̄ mmmmm] [W vvvv L pp]
++ *
++ *   R̄/X̄/B̄   the REX.R/X/B extension bits, *inverted*: a zero bit extends the
++ *            register number by 8, exactly like the corresponding REX bit.
++ *            The two-byte form has no X̄/B̄, so it can only reach xmm0..xmm15
++ *            by R, and a 2-byte VEX with R̄=1 addresses registers 0..7 only.
++ *   mmmmm   the opcode map: 1 = the 0F map, 2 = 0F 38, 3 = 0F 3A. Every other
++ *            value is reserved (#UD) and is refused by name below.
++ *   W       the REX.W role. For the forms this part claims it is either the
++ *            GPR width of movd/movq (vmovd W=0 -> r/m32, vmovq W=1 -> r/m64)
++ *            or ignored by the architecture (WIG) on the integer lane forms.
++ *            It is folded into the same `rex` byte read_rm already consumes,
++ *            so the addressing/width code below has no VEX-specific path.
++ *   vvvv    a *third* register operand, also inverted (the encoded field is
++ *            ~reg). It is the operand the `v` spelling adds: `vOP dst, v1,
++ *            r/m` is the legacy `OP dst, r/m` with `dst`'s old value replaced
++ *            by the register `v1`. On a form that has no third operand the
++ *            field must be 1111b, which is what the architecture spells "no
++ *            vvvv" (a nonzero field there is #UD, not a second source).
++ *   L       0 selects the 128-bit (xmm) form, 1 the 256-bit (ymm) one. It is
++ *           *not* a width prefix on the operand: the instruction name changes
++ *           with it (vmovdqa xmm vs vmovdqa ymm) and so does the whole
++ *           semantics of the destination.
++ *   pp      the mandatory-prefix class the legacy spelling writes as a byte:
++ *           0 = none, 1 = 0x66, 2 = 0xF3, 3 = 0xF2. It plays exactly the role
++ *           of the 0x66/F2/F3 the prefix scan collects for the legacy forms,
++ *           which is why the claimed forms below are decoded by handing
++ *           sse_form that prefix class.
++ *
++ * One byte, one instruction
++ * -------------------------
++ * A legacy 0x66/0xF2/0xF3/0xF0 before a VEX prefix is #UD: those meanings are
++ * *inside* the prefix (pp, and there is no LOCK form here), and hardware
++ * rejects the combination instead of letting the byte mean something else.
++ * The same is true of a REX prefix (VEX.W/R̄/X̄/B̄ are the REX bits). 0x67 and
++ * the segment overrides are *not* in that class -- they sit in front of a VEX
++ * instruction exactly as they sit in front of a legacy one -- so they are
++ * accepted and keep their usual meanings through read_rm and the lifter.
++ *
++ * Which families this part claims, and which it refuses
++ * -----------------------------------------------------
++ * The survey of the 7.6 MiB uya-agent (docs/x64lang-direct-d3-plan.md 9f.7)
++ * found 4,246 VEX-encoded instructions and 1,637 EVEX ones, all of them in 82
++ * glibc multiarch string/memory functions (__memmove_avx_unaligned_erms,
++ * __strlen_avx2, __memchr_evex, ...). The VEX families are:
++ *
++ *   0F map, pp=0x00  0F 77 vzeroupper (237) / vzeroall (22)
++ *   0F map, pp=0x66  vpcmpgtb 184, vmovd 78, vmovdqa 258, vpcmpeqb 659,
++ *                    vpcmpeqd 85, vmovq 10, vpmovmskb 536, vpminub 100,
++ *                    vpand 66, vpandn 320, vmovntdq 56, vpor 44, vpxor 43,
++ *                    vpaddb 368
++ *   0F map, pp=0xF3  vmovdqu 490, vmovq 48
++ *   0F map, pp=0xF2  kmovd 261 (mask register)
++ *   0F map, W=1      the mask-register forms kord/kortest/ktest/kunpck/kxnor
++ *   0F 38 map, pp=0  the BMI1/BMI2 GPR forms blsmsk/bzhi/blsr
++ *   0F 38 map, pp=66 vpshufb, vpminud, vpbroadcastb/vpbroadcastd
++ *   0F 38 map, pp=F3/F2  the BMI2 shifts sarx/shrx
++ *
++ * This part claims the forms whose operation *already* has an exact 128-bit
++ * lowering here (`enum SseOp`, lowered by x64.lower/sse.c6): the lane bitwise/
++ * arith/compare family, the moves, vpmovmskb, pslhufb/pminud, and 0F 77 at
++ * L=0. For those the encoding is the legacy one plus vvvv, so the decoder
++ * reuses sse_form -- one table, no second copy of the operand rules -- and the
++ * lifter reads the first source from Insn.vsrc instead of Insn.dst.
++ *
++ * Everything else is refused *by name*, never approximated:
++ *
++ *   - VEX.L=1 (256-bit ymm). The model's XMM state is one i128 per register
++ *     (x64.machine, XMM_MEMBER) and every SSE lowering works on a single
++ *     128-bit value. A ymm form would have to write 32 bytes into a 16-byte
++ *     home: dropping the upper half is a wrong lift, not a narrower one, so
++ *     the encoding is refused. This is the ceiling of the whole slice.
++ *   - VEX.L=1 on 0F 77 is vzeroall, which zeroes *all* 256 bits of ymm0..15 --
++ *     that includes the xmm registers this model does keep -- so it is refused
++ *     separately rather than folded into the no-op vzeroupper is.
++ *   - the mask-register forms (kmovd/kmovq/kord/kortest/ktest/kunpck/kxnor):
++ *     k0..k7 are a second register file with no representation here.
++ *   - the BMI1/BMI2 GPR forms (bzhi/blsmsk/blsr/shlx/shrx/sarx): not SIMD, and
++ *     no lowering exists for them in this subset.
++ *   - vpbroadcastb/vpbroadcastd: a broadcast is a new operation; the nearest
++ *     neighbour in this subset (a shuffle by an immediate) is a different
++ *     instruction, so it is refused instead of aliased.
++ *   - the 0F 3A map (an imm8 map; nothing in the survey uses it) and every
++ *     (map, pp, opcode) triple not listed above: the generic
++ *     "unsupported opcode" with the consumed bytes, exactly like the legacy
++ *     path, so no byte pattern is ever guessed at.
++ *
++ * EVEX (0x62, AVX-512) is a *different* prefix with its own map/width/opmask
++ * fields and is refused one byte earlier, by the 0x62 arm in decode().
++ */
++
++/* The VEX opcode maps (the `mmmmm` field). Only the three real ones are named;
++ * nothing else decodes. */
++enum VexMap {
++    VEX_MAP_0F = 0x01,     /* the two-byte 0F map */
++    VEX_MAP_0F38 = 0x02,   /* the 0F 38 three-byte map */
++    VEX_MAP_0F3A = 0x03,   /* the 0F 3A three-byte map (refused, see above) */
++};
++
++/* Operand shape of a claimed VEX form. The distinction is architectural, not a
++ * convenience: it decides whether vvvv is a source or must be 1111b. */
++enum VexShape {
++    VEX_2OP = 0,   /* no third operand: vvvv must be 1111b */
++    VEX_3OP = 1,   /* vvvv is the first source: vOP dst, vvvv, r/m */
++};
++
++/* One parsed VEX prefix.
++ *
++ * `rex` is rebuilt in the byte layout read_rm/op_size already take (bit 0 = B,
++ * 1 = X, 2 = R, 3 = W) so every operand helper works untouched: the VEX
++ * fields are the same four bits, only stored inverted (and split over two
++ * bytes in the three-byte form).
++ *
++ * `nbytes` is the prefix length (2 or 3). It is only used by the diagnostics,
++ * which want to say which spelling was refused. */
++struct Vex {
++    u8 map;
++    u8 pp;
++    u8 rex;
++    u8 l;
++    /* The `vvvv` register number, i.e. the four encoded bits *inverted*: the
++     * encoding stores ~reg, so an encoded 1111b is xmm0. That equivalence is
++     * not an accident of the field order -- it is why the architecture spells
++     * "this form has no third operand" as vvvv = 1111b: on such a form the
++     * field cannot be distinguished from xmm0, so any other value would name a
++     * source the instruction does not have, and hardware raises #UD. The
++     * decoder stores the decoded register, so the "must be 1111b" checks below
++     * read `vvvv == 0`. */
++    u8 vvvv;
++    u8 nbytes;
++};
++
++/* Parse the VEX prefix whose first byte (`b0`, 0xc4 or 0xc5) decode() has
++ * already consumed. A prefix that runs past the end of the section is the
++ * decoder's usual TRUNCATED error carrying the consumed bytes. */
++static void!error read_vex(Cur *c, u8 b0, Vex *v)
++{
++    u8 b1 = try cur_byte(c);
++    if (b0 == 0xc5) {
++        /* c5 [R̄ vvvv L pp]: map 0F, and no X/B extension at all -- a
++         * two-byte VEX can therefore only name xmm0..xmm15 through R. */
++        v->nbytes = 2;
++        v->map = (u8)VEX_MAP_0F;
++        v->rex = (u8)((b1 & 0x80) != 0 ? 0 : 0x04);
++        v->vvvv = (u8)((~((b1 >> 3) & 0x0f)) & 0x0f);
++        v->l = (u8)((b1 >> 2) & 1);
++        v->pp = (u8)(b1 & 3);
++        return 0;
++    }
++    u8 b2 = try cur_byte(c);
++    /* c4 [R̄ X̄ B̄ mmmmm] [W vvvv L pp]. */
++    v->nbytes = 3;
++    v->map = (u8)(b1 & 0x1f);
++    v->rex = (u8)(((b2 & 0x80) != 0 ? 0x08 : 0)
++                  | ((b1 & 0x80) != 0 ? 0 : 0x04)
++                  | ((b1 & 0x40) != 0 ? 0 : 0x02)
++                  | ((b1 & 0x20) != 0 ? 0 : 0x01));
++    v->vvvv = (u8)((~((b2 >> 3) & 0x0f)) & 0x0f);
++    v->l = (u8)((b2 >> 2) & 1);
++    v->pp = (u8)(b2 & 3);
++    return 0;
++}
++
++/* Is (map, pp, opcode) one of the VEX families this part claims? On a yes,
++ * `shape` receives its operand shape. The list is exactly what the survey
++ * found with a legacy encoding this decoder already lowers -- not a copy of
++ * the AVX map:
++ *
++ *   0F 77      vzeroupper/vzeroall (handled before this table, because it is
++ *              not an SseOp and its two L values are not the same instruction)
++ *   0F 6E/7E   vmovd/vmovq between an XMM and a GPR/memory
++ *   0F 6F/7F   vmovdqa (pp=66) / vmovdqu (pp=F3)
++ *   0F D6      vmovq xmm/m64, xmm
++ *   0F D7      vpmovmskb r32, xmm
++ *   0F E7      vmovntdq m128, xmm
++ *   0F 64/74/76  vpcmpgtb / vpcmpeqb / vpcmpeqd
++ *   0F DA/DB/DF/EB/EF  vpminub / vpand / vpandn / vpor / vpxor
++ *   0F FC      vpaddb
++ *   0F 38 00/3B  vpshufb / vpminud
++ *
++ * 0F 10/11/28/29 (movups/movaps) are deliberately *not* claimed: no VEX
++ * encoding of them occurs in the survey, and claiming an encoding this tree
++ * cannot test would be an untested path, not a feature. */
++static int vex_claimed(u8 map, u8 pp, u8 opc, int *shape)
++{
++    *shape = (int)VEX_2OP;
++    if (map == (u8)VEX_MAP_0F) {
++        if (pp == 0x01) {
++            /* The two-operand moves and the mask extraction: the third
++             * operand does not exist, so vvvv must be 1111b. */
++            if (opc == 0x6e || opc == 0x7e || opc == 0x6f || opc == 0x7f
++                || opc == 0xd6 || opc == 0xd7 || opc == 0xe7)
++                return 1;
++            /* The three-operand lane forms: `vOP dst, v1, r/m`. */
++            if (opc == 0x64 || opc == 0x74 || opc == 0x76 || opc == 0xda
++                || opc == 0xdb || opc == 0xdf || opc == 0xeb || opc == 0xef
++                || opc == 0xfc) {
++                *shape = (int)VEX_3OP;
++                return 1;
++            }
++            return 0;
++        }
++        if (pp == 0x02) {
++            /* F3: vmovdqu (6F/7F), vmovq xmm, xmm/m64 (7E). */
++            if (opc == 0x6f || opc == 0x7f || opc == 0x7e)
++                return 1;
++            return 0;
++        }
++        return 0;
++    }
++    if (map == (u8)VEX_MAP_0F38) {
++        if (pp != 0x01)
++            return 0;
++        if (opc == 0x00 || opc == 0x3b) {
++            *shape = (int)VEX_3OP;
++            return 1;
++        }
++        return 0;
++    }
++    return 0;
++}
++
++/* The name of a VEX family this part refuses *on purpose*, for the diagnostic.
++ * Returns 0 when the triple belongs to no named family, in which case the
++ * caller reports the generic unsupported-opcode text and the bytes speak for
++ * themselves. The families are exactly the ones enumerated in the header
++ * comment: naming them is what separates "not implemented yet" from "not an
++ * instruction this decoder may guess at". */
++static const char *vex_refused_family(u8 map, u8 pp, u8 opc)
++{
++    if (map == (u8)VEX_MAP_0F) {
++        if (opc == 0x92 || opc == 0x93 || opc == 0x45 || opc == 0x46
++            || opc == 0x4b || opc == 0x98 || opc == 0x99)
++            return "VEX mask-register form (k0..k7 have no file in this model)";
++        return 0;
++    }
++    if (map == (u8)VEX_MAP_0F38) {
++        if (pp == 0x00)
++            return "VEX map 0F 38 pp=0 is a BMI1/BMI2 GPR form "
++                   "(bzhi/blsmsk/blsr), not a SIMD form";
++        if (pp == 0x02 || pp == 0x03)
++            return "VEX map 0F 38 F7 is a BMI2 GPR shift (sarx/shrx)";
++        if (opc == 0x58 || opc == 0x78)
++            return "vpbroadcastb/vpbroadcastd is a broadcast, not a modelled "
++                   "SSE form";
++        return 0;
++    }
++    if (map == (u8)VEX_MAP_0F3A)
++        return "the VEX 0F 3A immediate map is not modelled";
++    return 0;
++}
++
++/* Refuse the current instruction with a message naming the encoding. The
++ * bytes decode() consumed are appended by diag.at_insn, so the caller sees
++ * "unsupported opcode: ... at 0x... [c5 ..]" -- the same shape every other
++ * refusal in this decoder has. */
++static void!error vex_refuse(Cur *c, const char *why)
++{
++    return err(OPCODE, diag.at_insn(why, c->base + c->start, consumed(c)));
++}
++
++/* Decode one VEX instruction. `b0` (0xc4 or 0xc5) has already been consumed by
++ * decode(), and so have any legacy prefixes in front of it; the prefix scan's
++ * results are validated by the caller (a 0x66/0xF2/0xF3/0xF0/REX before a VEX
++ * is #UD, see the header comment).
++ *
++ * The claim table above decides what is decoded; sse_form owns the operand
++ * rules of every claimed form, so the only things added here are the VEX-only
++ * checks and the two fields the legacy encoding does not have (vex/vex_l and
++ * the vvvv source). */
++static void!error vex_insn(Cur *c, Insn *out, u8 b0)
++{
++    Vex v = {0};
++    try read_vex(c, b0, &v);
++    if (v.map != (u8)VEX_MAP_0F && v.map != (u8)VEX_MAP_0F38
++        && v.map != (u8)VEX_MAP_0F3A) {
++        char why[160] = {0};
++        snprintf(why, sizeof(why),
++                 "unsupported opcode: VEX mmmmm=%d is a reserved map", (int)v.map);
++        return vex_refuse(c, why);
++    }
++    /* Peek, do not consume: the 0F 38 map's third opcode byte belongs to
++     * sse_form (its 0x38 arm reads it and validates which member it is), so the
++     * claim check below must not move the cursor past it. The 0F map's opcode is
++     * consumed just before the call, because there sse_form takes it as `op2`
++     * exactly as the legacy prefix scan hands it over. */
++    u8 opc = try cur_peek(c);
++    /* 0F 77 is not an SseOp and its two L values are different instructions:
++     *   L=0 vzeroupper  zeroes the *upper* 128 bits of ymm0..15. This model has
++     *                   no upper halves (one i128 per XMM register), so the
++     *                   instruction changes nothing observable: it is exactly
++     *                   the no-op M_NOP says it is, and the guest's xmm
++     *                   registers are untouched, as the architecture requires.
++     *   L=1 vzeroall    zeroes all 256 bits of ymm0..15, which *includes* the
++     *                   16-byte registers this model does keep. That is not a
++     *                   no-op and there is no faithful way to express it in a
++     *                   128-bit register file, so it is refused by name.
++     * The vvvv field is 1111b on both (there is no third operand). */
++    if (v.map == (u8)VEX_MAP_0F && v.pp == 0x00 && opc == 0x77) {
++        /* The opcode was peeked, so this arm has to consume it; `finish` takes
++         * the instruction's length from the cursor, and a 0x77 left unread
++         * would decode as a separate (and completely different) instruction. */
++        try cur_byte(c);
++        if (v.vvvv != 0)
++            return vex_refuse(c, "unsupported opcode: VEX.VVVV must be 1111b "
++                                 "(xmm0) on 0F 77, which has no third operand");
++        if (v.l != 0)
++            return vex_refuse(c, "unsupported opcode: VEX.L=1 0F 77 is vzeroall, "
++                                 "which zeroes the whole XMM file this model keeps");
++        out->mnem = M_NOP;
++        out->vex = 1;
++        out->vex_l = v.l;
++        return 0;
++    }
++    int shape = (int)VEX_2OP;
++    if (!vex_claimed(v.map, v.pp, opc, &shape)) {
++        char why[220] = {0};
++        const char *fam = vex_refused_family(v.map, v.pp, opc);
++        if (fam != 0)
++            snprintf(why, sizeof(why),
++                     "unsupported opcode: VEX %s (map %d, pp %d, opcode 0x%02x)",
++                     fam, (int)v.map, (int)v.pp, (int)opc);
++        else
++            snprintf(why, sizeof(why),
++                     "unsupported opcode: VEX map %d pp %d opcode 0x%02x is not a "
++                     "modelled form", (int)v.map, (int)v.pp, (int)opc);
++        return vex_refuse(c, why);
++    }
++    /* The 256-bit ceiling. It is one refusal for the whole family on purpose:
++     * every claimed form changes *what it writes* with L (vmovdqa xmm vs ymm,
++     * vpaddb 16 lanes vs 32), and this model can only express the 128-bit
++     * half. On the scalar forms (vmovd/vmovq) L=1 is #UD instead; refusing is
++     * the same answer either way, and the message says the model has no 256-bit
++     * state rather than pretending to know which of the two it hit. */
++    if (v.l != 0)
++        return vex_refuse(c, "unsupported opcode: VEX.L=1 (256-bit ymm) form; this "
++                             "model keeps one 128-bit value per XMM register");
++    if (shape == (int)VEX_2OP && v.vvvv != 0)
++        return vex_refuse(c, "unsupported opcode: VEX.VVVV must be 1111b (xmm0) "
++                             "on this two-operand form (#UD otherwise)");
++    /* The mandatory prefix is a bit field of the VEX prefix, so it is handed
++     * to sse_form exactly as the prefix scan would have handed it the byte:
++     * pp=0 none, 1 0x66, 2 0xF3, 3 0xF2. sse_form owns the operand shapes;
++     * what it cannot know is that vvvv is a source, which is added below. */
++    bool p66 = v.pp == 0x01;
++    u8 rep = v.pp == 0x02 ? 0xf3 : (v.pp == 0x03 ? 0xf2 : 0);
++    /* The 0F 38 map is reached through the 0x38 escape byte sse_form reads
++     * itself, so the second byte the legacy spelling has is passed here. */
++    u8 op2 = 0x38;
++    if (v.map == (u8)VEX_MAP_0F)
++        op2 = try cur_byte(c);
++    int got = try sse_form(c, out, op2, v.rex, p66, rep);
++    if (!got) {
++        char why[200] = {0};
++        snprintf(why, sizeof(why),
++                 "unsupported opcode: the VEX spelling of map %d pp %d opcode "
++                 "0x%02x is not a form this decoder models",
++                 (int)v.map, (int)v.pp, (int)opc);
++        return vex_refuse(c, why);
++    }
++    out->mnem = M_SSE;
++    /* The F3/F2 in the prefix is a mandatory prefix, not a repeat: leaving it
++     * in Insn.rep would make the instruction look like a string form to every
++     * later consumer, exactly like the legacy SSE path (sse_0f). */
++    out->rep = 0;
++    out->vex = 1;
++    out->vex_l = v.l;
++    if (shape == (int)VEX_3OP)
++        op_xmm(&out->vsrc, v.vvvv);
++    return 0;
++}
+\ 文件末尾没有换行符
+diff -ruN base/src/x64/decode.c6 fixed/src/x64/decode.c6
+--- base/src/x64/decode.c6	2026-12-06 23:09:26.000000000 +0800
++++ fixed/src/x64/decode.c6	2026-12-08 01:33:37.872297118 +0800
+@@ -76,6 +76,17 @@
+  * M2 adds the indirect control-flow mnemonics (`ff /2` call, `ff /4` jmp) so
+  * the M2 dispatcher can consume them; lowering them is M2-5's job, not the
+  * decoder's.
++ *
++ * 0xc4 and 0xc5 are the VEX prefix, the AVX encoding of the same instruction
++ * set: in 64-bit mode those two bytes can only be VEX (the one-byte LES/LDS
++ * they spell in 32-bit mode are invalid here), so a decoder that refused them
++ * was refusing every AVX-encoded function of a glibc-built binary -- even the
++ * ones the guest never calls, because a whole-image lift walks them all. The
++ * VEX prefix, the opcode families this subset claims and the ones it refuses
++ * by name are the subject of src/x64/decode/vex.c6 (and docs/semantics.md
++ * 2.19): a VEX form decodes only when the *same* operation already has an
++ * exact 128-bit lowering here, and VEX.L=1 (256-bit ymm) is a hard refusal
++ * because the model's XMM state is one i128 per register.
+  */
+ module x64.decode;
+ 
+@@ -1053,10 +1064,29 @@
+                     * with the same rule -- 0 (X87_FLD_ST) is a real
+                     * instruction, so the field only means something when
+                     * mnem == M_X87, and decode() zeroes it otherwise. */
++    u8 vex;        /* 1 when the instruction was VEX-encoded (the 0xc4/0xc5
++                    * prefix, see src/x64/decode/vex.c6). The only thing it
++                    * changes for a consumer is where the *first source*
++                    * lives: a legacy two-operand form reads and writes
++                    * `dst`, while its VEX three-operand form
++                    * `vOP dst, v1, r/m` reads `vsrc` and `src` and writes
++                    * `dst` only. `dst`/`src` keep exactly the roles the
++                    * legacy encoding gives them, so nothing else moves. */
++    u8 vex_l;      /* the VEX.L bit (0 = 128-bit xmm, 1 = 256-bit ymm). It is
++                    * always 0 in a decoded Insn: decode() refuses L=1 by name
++                    * because this model has no ymm state. The field exists so
++                    * the lifter can assert that (emit_sse does) instead of
++                    * trusting it, and so a test can name the bit. */
+     Operand dst;
+     Operand src;
+     Operand aux;   /* third operand (M_IMUL3 immediate, M_SSE imm8); K_NONE
+                     * otherwise */
++    Operand vsrc;  /* VEX only: the `vvvv` source register (always a K_REG
++                    * XMM, file 1, size 16), i.e. the operand `vOP` adds to
++                    * the legacy form. K_NONE for every legacy instruction and
++                    * for the VEX forms that have no third operand (the moves,
++                    * vpmovmskb, vzeroupper), where the encoding requires
++                    * vvvv = 1111b and the decoder refuses anything else. */
+     u32 fixup;     /* driver-owned fixup index; 0xffffffff means "none". The
+                     * driver resets it before each decode and decode() never
+                     * writes it (M2-5 consumes it for indirect control flow). */
+@@ -1364,6 +1394,12 @@
+ /* x64.decode part: SSE/SSE2 (src/x64/decode/sse.c6, was decode.c6:989-2733). */
+ #include "decode/sse.c6"
+ 
++/* VEX (src/x64/decode/vex.c6): the AVX encodings of the SSE forms above. It is
++ * included after sse.c6 because it decodes every claimed form through
++ * sse_form, and decode() -- which lives in sse.c6 -- calls its one entry point
++ * through the forward declaration sse.c6 carries just above decode(). */
++#include "decode/vex.c6"
++
+ /* x64.decode part: tests (src/x64/decode/tests.c6, was decode.c6:2734-2879). */
+ #include "decode/tests.c6"
+ 
+diff -ruN base/src/x64/lower/sse.c6 fixed/src/x64/lower/sse.c6
+--- base/src/x64/lower/sse.c6	2026-12-06 13:33:06.000000000 +0800
++++ fixed/src/x64/lower/sse.c6	2026-12-08 01:33:37.872297118 +0800
+@@ -52,6 +52,30 @@
+     return 0;
+ }
+ 
++/* The instruction's *first source* as a 128-bit value.
++ *
++ * A legacy two-operand SSE form reads and writes the destination register, so
++ * its first source is `ins->dst`. The VEX spelling of the same opcode,
++ * `vOP dst, v1, r/m`, keeps `dst` and `src` in exactly those roles but moves
++ * the first source to the register `v1` the prefix encodes -- the decoder
++ * records it as `Insn.vsrc` (x64.decode's `M_SSE` contract). Reading the first
++ * source through this helper is therefore what makes one lowering serve both
++ * encodings, with no copy: a materialised `dst = v1` would be wrong the moment
++ * the r/m source aliases the destination (`vpandn %xmm1,%xmm2,%xmm1` reads the
++ * old xmm1 through r/m and must not lose it to the copy).
++ *
++ * `vsrc` is a register or nothing: vvvv is never a memory operand, and the
++ * forms that have no third operand keep it K_NONE, so the legacy path is
++ * exactly the old `load_xmm(dst.reg)`. */
++static u32!error sse_first(Lifter *l, Insn *ins)
++{
++    if (ins->vsrc.kind == K_REG) {
++        try sse_expect_xmm(&ins->vsrc);
++        return x64.machine.load_xmm(l, ins->vsrc.reg);
++    }
++    return x64.machine.load_xmm(l, ins->dst.reg);
++}
++
+ /* i128 constant, used for the zero a full-width shift produces. */
+ static u32!error const_i128(Lifter *l, u64 v)
+ {
+@@ -302,7 +326,7 @@
+ static void!error sse_lane_bin(Lifter *l, Insn *ins, const char *ty, const char *ir_op,
+                                bool aligned)
+ {
+-    u32 a = try x64.machine.load_xmm(l, ins->dst.reg);
++    u32 a = try sse_first(l, ins);
+     u32 b = try sse_ld128(l, ins, &ins->src, aligned);
+     u32 av = try bits_to(l, a, ty);
+     u32 bv = try bits_to(l, b, ty);
+@@ -356,7 +380,7 @@
+ static void!error sse_lane_cmp(Lifter *l, Insn *ins, const char *ty, const char *mty,
+                                const char *pred)
+ {
+-    u32 a = try x64.machine.load_xmm(l, ins->dst.reg);
++    u32 a = try sse_first(l, ins);
+     u32 b = try sse_ld128(l, ins, &ins->src, 0);
+     u32 av = try bits_to(l, a, ty);
+     u32 bv = try bits_to(l, b, ty);
+@@ -373,7 +397,7 @@
+ static void!error sse_lane_minmax(Lifter *l, Insn *ins, const char *ty, const char *mty,
+                                   const char *pred, bool take_a)
+ {
+-    u32 a = try x64.machine.load_xmm(l, ins->dst.reg);
++    u32 a = try sse_first(l, ins);
+     u32 b = try sse_ld128(l, ins, &ins->src, 0);
+     u32 av = try bits_to(l, a, ty);
+     u32 bv = try bits_to(l, b, ty);
+@@ -749,7 +773,7 @@
+  * unrolled extract/select/insert steps rather than a constant shuffle. */
+ static void!error sse_pshufb(Lifter *l, Insn *ins)
+ {
+-    u32 a = try x64.machine.load_xmm(l, ins->dst.reg);
++    u32 a = try sse_first(l, ins);
+     u32 m = try sse_ld128(l, ins, &ins->src, 0);
+     u32 av = try bits_to(l, a, "<16 x i8>");
+     u32 mv = try bits_to(l, m, "<16 x i8>");
+@@ -809,6 +833,20 @@
+ 
+ void!error emit_sse(Lifter *l, Insn *ins)
+ {
++    /* A VEX-encoded form of one of these instructions differs from the legacy
++     * one in exactly one place: its first source is the register in `vsrc`
++     * instead of the destination (see sse_first above). Every case below reads
++     * `dst` as the destination and `src` as the second source, which is the
++     * right reading for both encodings, so nothing else changes.
++     *
++     * The one guarantee this side must not take on trust is the 128-bit
++     * ceiling: the decoder refuses VEX.L=1 (this model has no ymm state), so a
++     * nonzero bit here is a front-end bug, not a guest program. Saying so is
++     * better than lowering a 256-bit instruction as if it were 128 bits. */
++    if (ins->vex != 0 && ins->vex_l != 0)
++        return err(x64.machine.CFG,
++                   diag.at_insn("internal: VEX.L=1 reached the lifter",
++                                ins->addr, ins->raw));
+     switch (ins->sse_op) {
+     /* ---- GPR/memory <-> XMM. Every one of these zeroes the bits of the XMM
+      * destination that the encoding does not name: movd/movq fill 128 bits
+@@ -996,7 +1034,7 @@
+     case SS_PAND:
+     case SS_POR:
+     case SS_PANDN: {
+-        u32 a = try x64.machine.load_xmm(l, ins->dst.reg);
++        u32 a = try sse_first(l, ins);
+         u32 b = try sse_ld128(l, ins, &ins->src, 0);
+         u32 r = 0;
+         if (ins->sse_op == (u8)SS_PANDN) {
+diff -ruN base/src/x64/wasm/blocks.c6 fixed/src/x64/wasm/blocks.c6
+--- base/src/x64/wasm/blocks.c6	2026-12-08 00:42:33.498442082 +0800
++++ fixed/src/x64/wasm/blocks.c6	2026-12-08 01:33:37.873297121 +0800
+@@ -324,6 +324,21 @@
+     return (u32)WBN_NONE;
+ }
+ 
++/* Is this mnemonic a block exit with *two* successors (taken edge and
++ * fall-through)?
++ *
++ * WM_JCC is the flag-tested family (`jcc rel8/rel32`); WM_JRCXZ is `e3 rel8`,
++ * whose condition is the counter register being zero and not a flag at all.
++ * Both are conditional branches as far as the CFG is concerned -- same leaders,
++ * same two successors, same conditional tail call when the target leaves the
++ * function -- so the analysis below asks this one question and never tests
++ * WM_JCC alone. What they do *not* share is how the condition is produced,
++ * which is wb_cond's single job. */
++static bool wb_cond_flow(int mnem)
++{
++    return mnem == (int)WM_JCC || mnem == (int)WM_JRCXZ;
++}
++
+ /* Is the last instruction of block `b` an unconditional transfer that was
+  * already resolved to a block id? Set by wb_analyse. */
+ 
+@@ -382,7 +397,7 @@
+     while (i < n) {
+         WInsn *in = &ins[i];
+         bool flow = 0;
+-        if (in->mnem == (int)WM_JCC || in->mnem == (int)WM_JMP) {
++        if (wb_cond_flow(in->mnem) || in->mnem == (int)WM_JMP) {
+             if (in->dst.kind != (int)WKO_REL)
+                 return err(SHAPE, "control-flow instruction without a resolved target");
+             u64 target = (u64)in->dst.disp;
+@@ -464,7 +479,10 @@
+             /* outside: a tail call, no successor inside this function */
+             break;
+         }
+-        case WM_JCC: {
++        case WM_JCC:
++        case WM_JRCXZ: {
++            /* Both conditional forms: the taken edge and the fall-through, with
++             * the same "target outside is a conditional tail call" rule. */
+             u64 target = (u64)in->dst.disp;
+             if (target >= entry && target < end_addr) {
+                 u32 k = wb_find_insn(ins, w->nin, target);
+@@ -986,6 +1004,22 @@
+     u32 nest;         /* depth of the nested chain being emitted (pool index) */
+ };
+ 
++/* Materialise the taken-edge condition of a conditional block exit onto the wasm
++ * stack (one i32, ready for `if`).
++ *
++ * A jcc reads the flag word the previous instruction left pending; jrcxz reads
++ * RCX (or ECX under 0x67) and must leave the pending flags alone, so a jcc that
++ * follows it still sees the comparison before it. WEmit is declared below with
++ * the emission half of this file; only its address is used here. */
++struct WEmit;
++
++static void!error wb_cond(WEmit *e, WInsn *in)
++{
++    if (in->mnem == (int)WM_JRCXZ)
++        return wl_cond_rcx(e->m, in->addr32);
++    return wl_cond(e->m, e->l, in->cc);
++}
++
+ /* The position `p` is a chain item; a natural loop headed at `p` swallows
+  * [p, loop_end[p]]. */
+ static u32 wb_next(WEmit *e, u32 p, u32 hi)
+@@ -1088,6 +1122,18 @@
+             try wl_set_rip(e->m, in->addr);
+             return wl_trap(e->m, e->l, (u32)WT_BAD_TARGET);
+         }
++        /* A jump *into* a function the plan left out of the module (a --lift-all
++         * CPU-feature skip) is the tail-position twin of a call to one: the code
++         * the guest would run there is not in this module, and the plan already
++         * said so by name, so the answer is the dispatcher's reason-4 trap and
++         * not a hard error. glibc's multiarch entry points have exactly this
++         * shape -- `__mempcpy_avx_unaligned` is `mov; add; jmp` into
++         * `__memcpy_avx_unaligned+3`, whose body is VEX-encoded and skipped.
++         * Every other unresolvable address keeps the hard error below. */
++        if (wl_in_skipped(e->l, (u64)in->dst.disp)) {
++            try wl_set_rip(e->m, in->addr);
++            return wl_trap(e->m, e->l, (u32)WT_BAD_TARGET);
++        }
+         return err(UNSUPPORTED, "jump target is neither a block of this function nor a lifted function");
+     }
+     try wl_set_rip(e->m, in->addr);
+@@ -1207,15 +1253,17 @@
+      * bid+1; the position it is emitted at comes from the reverse postorder. */
+     u32 fall = (last + 1 < e->w->nin) ? e->w->b[bid + 1].rpo : (u32)WBN_NONE;
+     switch (in->mnem) {
+-    case WM_JCC: {
++    case WM_JCC:
++    case WM_JRCXZ: {
+         u32 t = wb_target(e, in);
+         if (t == (u32)WBN_NONE) {
+             /* The taken edge leaves the function: a conditional tail call. The
+              * condition is materialised first (it reads the flags the previous
+-             * instruction left pending), then the callee is called and this
+-             * frame returns, exactly the shape the IR chain gives the same
+-             * instruction. The fall-through edge continues in this function. */
+-            try wl_cond(e->m, e->l, in->cc);
++             * instruction left pending, or the counter for jrcxz), then the
++             * callee is called and this frame returns, exactly the shape the IR
++             * chain gives the same instruction. The fall-through edge continues
++             * in this function. */
++            try wb_cond(e, in);
+             try w_op_if(e->m, WT_VOID);
+             try wb_tail(e, in);
+             try w_op_end(e->m);
+@@ -1224,11 +1272,11 @@
+             return wb_br(e, fall, 0);
+         }
+         if (fall != (u32)WBN_NONE && t == fall) {
+-            /* Both edges go to the same block: no consumer of the flags, so
+-             * neither the condition nor the materialisation is needed. */
++            /* Both edges go to the same block: nothing reads the condition, so
++             * neither the test nor a flag materialisation is needed. */
+             return wb_br(e, fall, 0);
+         }
+-        try wl_cond(e->m, e->l, in->cc);
++        try wb_cond(e, in);
+         try w_op_if(e->m, WT_VOID);
+         try wb_br(e, t, 1);
+         try w_op_end(e->m);
+diff -ruN base/src/x64/wasm/lower.c6 fixed/src/x64/wasm/lower.c6
+--- base/src/x64/wasm/lower.c6	2026-12-08 01:35:06.562549362 +0800
++++ fixed/src/x64/wasm/lower.c6	2026-12-08 01:33:47.498327537 +0800
+@@ -264,6 +264,14 @@
+      * because the model advertises XSAVE/OSXSAVE in cpuid leaf 1, so the
+      * instruction is part of the subset rather than a #UD. */
+     WM_XGETBV = 88,
++    /* e3 rel8 jrcxz/jecxz (x64.decode.M_JRCXZ): a *conditional branch whose
++     * condition is not a flag* -- "the counter register is zero". It is the one
++     * conditional block exit that does not go through wl_cond, so the block
++     * model names it instead of folding it into WM_JCC (a WM_JCC row would have
++     * to invent a condition code, and cc is the flag-test selector). The value
++     * matches the decoder's so wm_view keeps copying `mnem` unchanged, and the
++     * mnemonic table below already spells 94 "jrcxz". */
++    WM_JRCXZ = 94,
+ };
+ 
+ struct WOperand {
+@@ -289,9 +297,11 @@
+     u8 rep;         /* string forms: 0 none, 1 = F3, 2 = F2 */
+     u8 sse_op;      /* WM_SSE: one of enum WSse (the decoder's SseOp) */
+     u8 x87_op;      /* WM_X87: one of the decoder's enum X87Op */
++    u8 vex;         /* encoded with a VEX prefix: the form is three-operand */
+     struct WOperand dst;
+     struct WOperand src;
+     struct WOperand aux;
++    struct WOperand vsrc;   /* VEX.vvvv: the first source, when vex says so */
+     u8[:] raw;      /* the instruction bytes, a view into the ELF image */
+ };
+ 
+@@ -434,6 +444,12 @@
+ 
+ /* Per-function lowering state. Everything here is either a module-level
+  * constant or a counter; the guest state itself lives in wasm locals. */
++/* One function the plan left out of the module (see WLower.skips). */
++struct WSkip {
++    u64 addr;
++    u64 size;
++};
++
+ struct WLower {
+     u32 syscall_import;   /* function index of the imported linux.syscall */
+     u32 bad_addr_import;  /* function index of env.__x64_bad_addr */
+@@ -466,6 +482,15 @@
+      * existed. */
+     WPlt *plt;
+     u32 nplt;
++    /* The functions the plan left out of the module (PlanFunc.skip: bytes whose
++     * first non-decoding instruction is a CPU-feature encoding this front end
++     * does not implement), as extents, in address order. A branch *into* one of
++     * them is code the module does not contain, so it must be the dispatcher's
++     * reason-4 trap -- the same answer a call to a skipped function already gets
++     * -- instead of the hard "jump target is not a lifted function" error, which
++     * is reserved for an address the plan has no explanation for at all. */
++    WSkip *skips;
++    u32 nskips;
+     u32 void_ty;          /* the wasm type index every lifted function has:
+                            * () -> (), which is also call_indirect's type */
+     /* x87 (src/x64/wasm/x87.c6). The model's whole state -- the control, status
+@@ -535,6 +560,8 @@
+     l->nfn = 0;
+     l->plt = 0;
+     l->nplt = 0;
++    l->skips = 0;
++    l->nskips = 0;
+     l->uses_x87 = 0;
+     l->x87_base = 0;
+     l->x87_fn = 0;
+@@ -1551,6 +1578,30 @@
+     return wl_flag_test(m, cc);
+ }
+ 
++/* JRCXZ/JECXZ (e3 rel8): the taken condition is "the counter register is zero",
++ * not a flag pair. Two consequences, both of which are why this is not a WM_JCC
++ * row:
++ *
++ *   - it must NOT materialise the pending flags. The flag word may still be
++ *     lazy (WL_FK != FK_MAT) and a jcc after this instruction has to see the
++ *     comparison that preceded it, so touching WL_FK here would change what a
++ *     later consumer computes.
++ *   - the register is chosen by the *address-size* prefix, not by the operand
++ *     size: 0x67 selects ECX (compared zero-extended, RW semantics) and the
++ *     default is RCX. 0x66 changes nothing (docs/semantics.md 2.3), which is
++ *     why addr32 is the only input here.
++ *
++ * Leaves one i32 (the condition) on the stack, exactly like wl_cond, so the
++ * `if` the block model emits does not care which of the two produced it. */
++void!error wl_cond_rcx(WModule *m, int addr32)
++{
++    try w_op_local_get(m, wl_local(1));    /* RCX */
++    if (addr32 != 0)
++        try wl_mask_top(m, 4);             /* 0x67: ECX, zero-extended */
++    try w_op_i64_const(m, 0);
++    return w_op(m, WOP_I64_EQ);
++}
++
+ /* CMC: materialise, then flip CF.
+  *
+  * CLC/STC are the same shape with a constant instead of a flip: materialise
+@@ -4160,6 +4211,34 @@
+     return 0;
+ }
+ 
++/* Is `addr` inside a function the plan left out of the module (PlanFunc.skip)?
++ *
++ * The table is the skipped subset of the plan's functions, in address order, so
++ * a lookup is a predecessor search: the last row starting at or below `addr`,
++ * then one extent test. A body outside every row is not a skip, which keeps the
++ * caller's hard error for an address nothing in the plan explains. */
++bool wl_in_skipped(WLower *l, u64 addr)
++{
++    u32 lo = 0;
++    u32 hi = l->nskips;
++    bool found = 0;
++    u32 best = 0;
++    while (lo < hi) {
++        u32 mid = lo + (hi - lo) / 2;
++        if (l->skips[mid].addr <= addr) {
++            best = mid;
++            found = 1;
++            lo = mid + 1;
++        } else {
++            hi = mid;
++        }
++    }
++    if (!found)
++        return 0;
++    WSkip *k = &l->skips[best];
++    return addr - k->addr < k->size;
++}
++
+ /* A direct branch target's function index, with the plan's .plt aliases folded
+  * in (D3 S3).
+  *
+@@ -5018,10 +5097,22 @@
+ /* dst <- op(dst, src) for the packed operations whose wasm shape is a single
+  * two-operand instruction. `aligned` is the legacy alignment rule of the
+  * encoding. */
++/* The first source of a lane form. The legacy spelling is two-operand and reads
++ * the destination; the VEX spelling names the same operand in VEX.vvvv instead,
++ * and the destination is written last. Every lowering that used to read
++ * `dst.reg` as an input goes through here, so one rule covers the whole family:
++ * with no VEX prefix this is exactly the old read. */
++static void!error wl_sse_first(WModule *m, WInsn *ins)
++{
++    if (ins->vex && ins->vsrc.kind == (int)WKO_REG)
++        return wl_xmm_get(m, ins->vsrc.reg);
++    return wl_xmm_get(m, ins->dst.reg);
++}
++
+ static void!error wl_packed_bin(WModule *m, WLower *l, WInsn *ins, u32 op,
+                                 bool aligned)
+ {
+-    try wl_xmm_get(m, ins->dst.reg);
++    try wl_sse_first(m, ins);
+     try wl_sse_val128(m, l, ins, &ins->src, aligned);
+     try w_op_simd(m, op);
+     return wl_xmm_put(m, ins->dst.reg);
+@@ -5033,7 +5124,7 @@
+ static void!error wl_packed_shuffle(WModule *m, WLower *l, WInsn *ins,
+                                     const u8 *mask, bool aligned)
+ {
+-    try wl_xmm_get(m, ins->dst.reg);
++    try wl_sse_first(m, ins);
+     try wl_sse_val128(m, l, ins, &ins->src, aligned);
+     try w_op_simd_imm128(m, (u32)WS_I8X16_SHUFFLE, mask);
+     return wl_xmm_put(m, ins->dst.reg);
+@@ -5044,7 +5135,7 @@
+  * it from a local instead of re-running the address translation. */
+ static void!error wl_park_vectors(WModule *m, WLower *l, WInsn *ins, bool aligned)
+ {
+-    try wl_xmm_get(m, ins->dst.reg);
++    try wl_sse_first(m, ins);
+     try w_op_local_set(m, (u32)WL_V128TMP);
+     try wl_sse_val128(m, l, ins, &ins->src, aligned);
+     return w_op_local_set(m, (u32)WL_V128TMP2);
+@@ -5670,8 +5761,8 @@
+     case WS_XORPD:
+         return wl_packed_bin(m, l, ins, (u32)WS_V128_XOR, 1);
+     case WS_PANDN: {
+-        /* dst <- ~dst & src */
+-        try wl_xmm_get(m, dreg);
++        /* dst <- ~first & src */
++        try wl_sse_first(m, ins);
+         try w_op_simd(m, (u32)WS_V128_NOT);
+         try wl_sse_val128(m, l, ins, &ins->src, 0);
+         try w_op_simd(m, (u32)WS_V128_AND);
+@@ -5679,7 +5770,7 @@
+     }
+     case WS_ANDNPS:
+     case WS_ANDNPD: {
+-        try wl_xmm_get(m, dreg);
++        try wl_sse_first(m, ins);
+         try w_op_simd(m, (u32)WS_V128_NOT);
+         try wl_sse_val128(m, l, ins, &ins->src, 1);
+         try w_op_simd(m, (u32)WS_V128_AND);
+@@ -5792,7 +5883,7 @@
+         u32 b = 16u + ((imm >> 1) & 1u) * 8u;
+         u32 i = 0;
+         while (i < 8) { msk[i] = (u8)(a + i); msk[8 + i] = (u8)(b + i); i++; }
+-        try wl_xmm_get(m, dreg);
++        try wl_sse_first(m, ins);
+         try wl_sse_val128(m, l, ins, &ins->src, 0);
+         try w_op_simd_imm128(m, (u32)WS_I8X16_SHUFFLE, msk);
+         return wl_xmm_put(m, dreg);
+@@ -5808,7 +5899,7 @@
+             while (b < 4) { msk[j * 4 + b] = (u8)(lane[j] + b); b++; }
+             j++;
+         }
+-        try wl_xmm_get(m, dreg);
++        try wl_sse_first(m, ins);
+         try wl_sse_val128(m, l, ins, &ins->src, 1);
+         try w_op_simd_imm128(m, (u32)WS_I8X16_SHUFFLE, msk);
+         return wl_xmm_put(m, dreg);
+@@ -5821,7 +5912,7 @@
+                     0x0f, 0x0f, 0x0f, 0x0f, 0x0f, 0x0f, 0x0f, 0x0f};
+         u8 h[16] = {0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80,
+                     0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80};
+-        try wl_xmm_get(m, dreg);
++        try wl_sse_first(m, ins);
+         try wl_sse_val128(m, l, ins, &ins->src, 0);
+         try w_op_simd_imm128(m, (u32)WS_V128_CONST, k);
+         try w_op_simd(m, (u32)WS_V128_AND);
+@@ -5847,7 +5938,7 @@
+             msk[i] = (u8)src;
+             i++;
+         }
+-        try wl_xmm_get(m, dreg);
++        try wl_sse_first(m, ins);
+         try wl_v128_zero(m);
+         try w_op_simd_imm128(m, (u32)WS_I8X16_SHUFFLE, msk);
+         return wl_xmm_put(m, dreg);
+diff -ruN base/src/x64/wasm/module.c6 fixed/src/x64/wasm/module.c6
+--- base/src/x64/wasm/module.c6	2026-12-08 01:35:06.563549365 +0800
++++ fixed/src/x64/wasm/module.c6	2026-12-08 01:33:47.498327537 +0800
+@@ -800,10 +800,12 @@
+     out->rep = in->rep;
+     out->sse_op = in->sse_op;
+     out->x87_op = in->x87_op;
++    out->vex = in->vex;
+     out->raw = in->raw;
+     wm_view_op(&in->dst, &out->dst);
+     wm_view_op(&in->src, &out->src);
+     wm_view_op(&in->aux, &out->aux);
++    wm_view_op(&in->vsrc, &out->vsrc);
+ }
+ 
+ /* ---- the per-body scratch set (D5 step 1) ------------------------------- *
+@@ -3384,6 +3386,22 @@
+     while (sp > 0) {
+         u32 slot = stack[--sp];
+         WFnState *f = &fns[slot];
++        /* A --lift-all CPU-feature skip is not part of the module and must not
++         * be walked: the plan already decided (x64.lift's lf_record_skip) that
++         * its first non-decoding instruction is an encoding the front end does
++         * not implement (VEX/EVEX/AVX/XSAVE), so decoding it here would re-hit
++         * exactly the error the IR chain recorded as a `; skipped` row -- and
++         * this walk turned that decided-and-reported skip into a hard failure.
++         * The emission loop below has always honoured the same flag
++         * (`want = stt[i].skip == 0` under --lift-all); a call into a skipped
++         * function is lowered as FX_SKIP, the dispatcher's reason-4 trap, which
++         * is the answer a function pointer to a non-lifted implementation
++         * already gets. Reachable mode is unaffected: it never marks a skip
++         * except on an IFUNC candidate, which the `hint` branch below drops. */
++        if (f->skip) {
++            f->reach = 0;
++            continue;
++        }
+         /* Static, not a frame local: the raise unwinds this frame and the error
+          * value keeps the pointer, so a stack buffer reaches the reporter empty
+          * (found while lifting uya-agent's AVX2 candidate, D3 S6). */
+@@ -3816,6 +3834,37 @@
+     }
+     l.fns = tab;
+     l.nfn = nt;
++    /* The rows the plan left out (PlanFunc.skip), for the one question only the
++     * emitter asks: is a branch target inside a body this module does not
++     * contain? Sorted by address, because the plan's function table already is,
++     * and empty for a program with no skips -- the common case, which keeps the
++     * lookup and the diagnostic identical to before. */
++    u32 nskip = 0;
++    i = 0;
++    while (i < nfn) {
++        if (stt[i].skip)
++            nskip++;
++        i++;
++    }
++    WSkip *sk = 0;
++    defer free(sk);
++    if (nskip != 0) {
++        sk = calloc((usize)nskip, sizeof(WSkip));
++        if (sk == 0)
++            return err(OOM, "out of memory for the skipped-function table");
++        u32 ns = 0;
++        i = 0;
++        while (i < nfn) {
++            if (stt[i].skip) {
++                sk[ns].addr = stt[i].addr;
++                sk[ns].size = stt[i].size;
++                ns++;
++            }
++            i++;
++        }
++        l.skips = sk;
++        l.nskips = ns;
++    }
+     /* D3 S3: the plan's .plt aliases. A program with DSOs resolves a branch into
+      * a PLT stub through this table (x64.wasm.lower's wl_branch_slot); a static
+      * program carries none and every branch keeps the resolution it had. */
+diff -ruN base/tests/fixtures/vex128.c fixed/tests/fixtures/vex128.c
+--- base/tests/fixtures/vex128.c	1970-01-01 08:00:00.000000000 +0800
++++ fixed/tests/fixtures/vex128.c	2026-12-08 01:33:37.875297128 +0800
+@@ -0,0 +1,258 @@
++/* vex128: the VEX-encoded 128-bit forms and jrcxz, from bytes to output.
++ *
++ * This is the end-to-end leg for two encodings the decoder did not have:
++ *
++ *   - VEX (c4/c5). gcc compiles the 128-bit intrinsics to `vpXor`, `vpAndn`,
++ *     `vpCmpEqB`, `vpMovMskB`, `vpAddB`, `vpshufb`, `vmovdqu` and `vzeroupper`
++ *     at -mavx, and every one of them is the three-operand shape
++ *     `vOP dst, v1, r/m`. The distinguishing case is dst == r/m and v1 != dst: a
++ *     lowering that keeps reading the destination as the first source (the
++ *     legacy SSE reading) computes dst ^ dst = 0 there, while the VEX reading
++ *     computes v1 ^ dst. The first check is exactly that pair.
++ *
++ *   - jrcxz/jecxz (e3 rel8). The condition is "the counter register is zero",
++ *     the register is selected by the *address-size* prefix (0x67 -> ecx, read
++ *     zero-extended), and no flag is read or written: one check makes that last
++ *     part observable by deciding a later `jne` on a comparison the branch sits
++ *     between.
++ *
++ * The program prints one record per check and exits 0 when they all pass, so the
++ * native and lifted runs must agree on both the text and the status. It is built
++ * with -mavx (build_fixture takes extra flags), which is what makes the
++ * assembler emit VEX; the mnemonics are written out so the encodings are chosen
++ * by this file and not by whatever gcc decides to inline.
++ */
++#define SYS_write 1
++#define SYS_exit 60
++
++static long sys_write(const char *p, unsigned long n)
++{
++    long ret = 0;
++    __asm__ volatile ("syscall"
++                      : "=a"(ret)
++                      : "a"((long)SYS_write), "D"(1L), "S"(p), "d"(n)
++                      : "rcx", "r11", "memory");
++    return ret;
++}
++
++static unsigned long slen(const char *s)
++{
++    unsigned long n = 0;
++    while (s[n] != 0)
++        n++;
++    return n;
++}
++
++static int failures = 0;
++
++static void rec(const char *label, int ok)
++{
++    sys_write(label, slen(label));
++    if (ok) {
++        sys_write(" ok\n", 4);
++    } else {
++        sys_write(" BAD\n", 5);
++        failures++;
++    }
++}
++
++/* vpxor with dst == r/m and vvvv != dst: Intel `vpxor xmm1, xmm2, xmm1`, i.e.
++ * xmm1 = xmm2 ^ xmm1. Reading the destination as the first source gives
++ * xmm1 ^ xmm1 = 0, which is what the legacy 66 0f ef would have computed. */
++static void check_vpxor(const unsigned long *a, const unsigned long *b,
++                        unsigned long *r)
++{
++    __asm__ volatile (
++        "vmovdqu  (%1), %%xmm1\n\t"
++        "vmovdqu  (%2), %%xmm2\n\t"
++        "vpxor    %%xmm1, %%xmm2, %%xmm1\n\t"
++        "vmovdqu  %%xmm1, (%0)\n\t"
++        "vzeroupper\n\t"
++        :
++        : "r"(r), "r"(a), "r"(b)
++        : "xmm1", "xmm2", "memory");
++}
++
++/* vpandn dst, v1, r/m = ~v1 & r/m: asymmetric in both sources and in the
++ * destination, so a wrong source order shows as well. */
++static void check_vpandn(const unsigned long *a, const unsigned long *b,
++                         unsigned long *r)
++{
++    __asm__ volatile (
++        "vmovdqu  (%1), %%xmm1\n\t"
++        "vmovdqu  (%2), %%xmm2\n\t"
++        "vpandn   %%xmm2, %%xmm1, %%xmm0\n\t"
++        "vmovdqu  %%xmm0, (%0)\n\t"
++        "vzeroupper\n\t"
++        :
++        : "r"(r), "r"(a), "r"(b)
++        : "xmm0", "xmm1", "xmm2", "memory");
++}
++
++/* vpcmpeqb + vpmovmskb: the compare leaves a per-byte mask and the movmskb packs
++ * its high bits into a GPR -- the one VEX form here whose destination is not an
++ * xmm register. */
++static unsigned long check_cmpeq(const unsigned long *a, const unsigned long *b)
++{
++    unsigned long mask = 0;
++    __asm__ volatile (
++        "vmovdqu    (%1), %%xmm1\n\t"
++        "vmovdqu    (%2), %%xmm2\n\t"
++        "vpcmpeqb   %%xmm2, %%xmm1, %%xmm3\n\t"
++        "vpmovmskb  %%xmm3, %0\n\t"
++        "vzeroupper\n\t"
++        : "=r"(mask)
++        : "r"(a), "r"(b)
++        : "xmm1", "xmm2", "xmm3");
++    return mask;
++}
++
++/* vpaddb: per-byte wrap-around addition, no carry between the byte lanes. */
++static void check_vpaddb(const unsigned long *a, const unsigned long *b,
++                         unsigned long *r)
++{
++    __asm__ volatile (
++        "vmovdqu  (%1), %%xmm1\n\t"
++        "vmovdqu  (%2), %%xmm2\n\t"
++        "vpaddb   %%xmm2, %%xmm1, %%xmm1\n\t"
++        "vmovdqu  %%xmm1, (%0)\n\t"
++        "vzeroupper\n\t"
++        :
++        : "r"(r), "r"(a), "r"(b)
++        : "xmm1", "xmm2", "memory");
++}
++
++static void addb_ref(const unsigned long *a, const unsigned long *b,
++                     unsigned long *out)
++{
++    const unsigned char *x = (const unsigned char *)a;
++    const unsigned char *y = (const unsigned char *)b;
++    unsigned char *z = (unsigned char *)out;
++    int i = 0;
++    while (i < 16) {
++        z[i] = (unsigned char)(x[i] + y[i]);
++        i++;
++    }
++}
++
++/* vpshufb (the VEX 0F 38 00 form, the three-byte map): every index byte selects
++ * a source lane, and 0x80 zeroes the destination lane instead. */
++static void check_vpshufb(const unsigned long *a, const unsigned long *idx,
++                          unsigned long *r)
++{
++    __asm__ volatile (
++        "vmovdqu  (%1), %%xmm1\n\t"
++        "vmovdqu  (%2), %%xmm2\n\t"
++        "vpshufb  %%xmm2, %%xmm1, %%xmm0\n\t"
++        "vmovdqu  %%xmm0, (%0)\n\t"
++        "vzeroupper\n\t"
++        :
++        : "r"(r), "r"(a), "r"(idx)
++        : "xmm0", "xmm1", "xmm2", "memory");
++}
++
++/* jrcxz: taken iff rcx == 0 (the 64-bit default address size). 1 when taken. */
++static unsigned long jrcxz_taken(unsigned long c)
++{
++    unsigned long r = 0;
++    __asm__ volatile (
++        "xor     %%eax, %%eax\n\t"
++        "mov     %1, %%rcx\n\t"
++        "jrcxz   1f\n\t"
++        "mov     $7, %%rax\n\t"
++        "1:\n\t"
++        "mov     %%rax, %0\n\t"
++        : "=r"(r)
++        : "r"(c)
++        : "rax", "rcx");
++    return r == 0;
++}
++
++/* jecxz: 0x67 selects ecx, read zero-extended, so a 64-bit counter whose low
++ * half is zero *is* zero for this branch. */
++static unsigned long jecxz_taken(unsigned long c)
++{
++    unsigned long r = 0;
++    __asm__ volatile (
++        "xor     %%eax, %%eax\n\t"
++        "mov     %1, %%rcx\n\t"
++        "jecxz   1f\n\t"
++        "mov     $7, %%rax\n\t"
++        "1:\n\t"
++        "mov     %%rax, %0\n\t"
++        : "=r"(r)
++        : "r"(c)
++        : "rax", "rcx");
++    return r == 0;
++}
++
++/* The branch must not touch the flags: `cmp $5, v` sets ZF, jrcxz sits between
++ * that comparison and the `jne` that consumes it. A condition materialised as a
++ * flag word inside the branch would clobber ZF and change the jne's answer. */
++static unsigned long jrcxz_flags(unsigned long v)
++{
++    unsigned long r = 0;
++    __asm__ volatile (
++        "mov     $0, %%rax\n\t"
++        "cmp     $5, %1\n\t"
++        "mov     $0, %%ecx\n\t"     /* rcx = 0, mov does not touch the flags */
++        "jrcxz   1f\n\t"
++        "mov     $9, %%rax\n\t"
++        "1:\n\t"
++        "jne     2f\n\t"
++        "mov     $1, %%rax\n\t"
++        "2:\n\t"
++        "mov     %%rax, %0\n\t"
++        : "=r"(r)
++        : "r"(v)
++        : "rax", "rcx");
++    return r;
++}
++
++void _start(void)
++{
++    unsigned long a[2] = {0x1122334455667788ul, 0x99aabbccddeeff00ul};
++    unsigned long b[2] = {0xff00ff00ff00ff00ul, 0x0f0f0f0f0f0f0f0ful};
++    unsigned long r[2] = {0, 0};
++    unsigned long want[2] = {0, 0};
++    unsigned long eq[2] = {0, 0};
++
++    check_vpxor(a, b, r);
++    rec("vex_xor", r[0] == (a[0] ^ b[0]) && r[1] == (a[1] ^ b[1])
++                   && r[0] != 0 && r[1] != 0);
++
++    check_vpandn(a, b, r);
++    rec("vex_andn", r[0] == (~a[0] & b[0]) && r[1] == (~a[1] & b[1]));
++
++    /* The low lane is equal and the high lane is not, so the movmskb must be
++     * exactly 0x00ff: a src/dst mix-up moves that mask to the other half. */
++    eq[0] = a[0];
++    eq[1] = ~a[1];
++    rec("vex_cmpeq", check_cmpeq(a, eq) == 0x00fful);
++
++    check_vpaddb(a, b, r);
++    addb_ref(a, b, want);
++    rec("vex_addb", r[0] == want[0] && r[1] == want[1]);
++
++    /* Index byte 0 and all of the high lane are 0x80 (those lanes are zeroed);
++     * every other index byte is 0, so its lane takes source byte 0. */
++    unsigned long idx[2] = {0x0000000000000080ul, 0x8080808080808080ul};
++    check_vpshufb(a, idx, r);
++    rec("vex_shufb", (r[0] & 0xfful) == 0
++                     && ((r[0] >> 8) & 0xfful) == (a[0] & 0xfful)
++                     && r[1] == 0);
++
++    rec("jrcxz_zero", jrcxz_taken(0) == 1);
++    rec("jrcxz_nonzero", jrcxz_taken(1) == 0);
++    rec("jecxz_high", jecxz_taken(0x100000000ul) == 1);
++    rec("jrcxz_high", jrcxz_taken(0x100000000ul) == 0);
++    rec("jrcxz_flags_eq", jrcxz_flags(5) == 1);
++    rec("jrcxz_flags_ne", jrcxz_flags(6) == 0);
++
++    long status = failures == 0 ? 0 : 1;
++    __asm__ volatile ("syscall"
++                      :
++                      : "a"((long)SYS_exit), "D"(status)
++                      : "rcx", "r11", "memory");
++    __builtin_unreachable();
++}
+\ 文件末尾没有换行符
+diff -ruN base/tests/run.sh fixed/tests/run.sh
+--- base/tests/run.sh	2026-12-08 01:35:06.564549367 +0800
++++ fixed/tests/run.sh	2026-12-08 01:33:47.499327540 +0800
+@@ -451,6 +451,14 @@
+ build_fixture x87gap.c x87gap_entry -DX87GAP_ENTRY=1
+ build_fixture x87lock.c x87lock
+ build_fixture x87arith.c x87arith
++# vex128: the VEX-encoded 128-bit forms (vpxor/vpandn/vpcmpeqb/vpmovmskb/vpaddb/
++# vpshufb/vmovdqu/vzeroupper) and jrcxz/jecxz, end to end on the direct path.
++# Built with -mavx so the assembler chooses the VEX encoding; the mnemonics are
++# written out in the fixture, so the bytes are this file's choice and not gcc's.
++# The interesting VEX case is dst == r/m with vvvv elsewhere: the legacy reading
++# would compute dst ^ dst and the VEX reading vvvv ^ dst, and the fixture prints
++# which one it got.
++build_fixture vex128.c vex128 -mavx
+ # addr67: the 0x67 address-size prefix -- the 32-bit base forms (mov (%eax),%rax,
+ # its store, a disp8, a 16-bit immediate store) and the string family with
+ # ESI/EDI/ECX, every case carrying a poison value above bit 31 of the base so an
+@@ -5728,6 +5736,10 @@
+ # xorpd: xorps/xorpd on every lane-selection pattern the fixture prints, and the
+ # `not` forms its data setup runs through.
+ d6_case xorpd "$FIXTURES/xorpd"
++# vex128: the VEX-encoded 128-bit forms and jrcxz/jecxz on the direct path. The
++# fixture's own records are the oracle, and they are the same program natively,
++# so a VEX form lowered with the wrong source order prints BAD and exits 1.
++d6_case vex128 "$FIXTURES/vex128"
+ 
+ say "D6: the multiply/divide, bit, scan, shift, cmpxchg and flag families"
+ # `wide16` used to belong to this note: it spells a 0x67 form, which the direct
