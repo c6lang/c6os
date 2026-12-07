@@ -24,9 +24,10 @@ d3-s6a-vex-jrcxz      d3-s6c-fences          d3-s6d-fxsave-mxcsr
 d3-s6e-misc-opcodes   d3-s6f-block-boundaries d3-s6g-long-names
 d3-s6h-needed-limit   d3-s6i-reloc-budget
 d3-s6j-dt-symbolic    d3-s6k-data-only-dso
+d3-s6l-insn-cap
 ```
 
-**这 38 片是一条链**；`patches/` 目录里另有 27 个更早的补丁（`tls.patch`、
+**这 39 片是一条链**；`patches/` 目录里另有 27 个更早的补丁（`tls.patch`、
 `signal-engine.patch`、`smp-threads.patch` 等），它们属于别的基线、**不在本链**，
 不要按文件名排序一股脑地贴。
 
@@ -462,6 +463,71 @@ node 自己的那个大函数，不是数据型模块，那是下一片（每函
 `src/x64/lift/tests.c6` 自己的 22 个测试块**一个都不跑**，所以本片两条提升侧断言放在
 `tests/run.sh` 的 L22 里而不是加进不会执行的 `test` 块（加进去只会挤掉别人的槽位）；
 `lift 512` 因此是**上限**，不是"512 条都跑了"。
+
+第 39 片是 `d3-s6l-insn-cap`（S6l：每函数指令上限 `MAX_INSNS` 65,536 → 262,144，并把
+"上限"与"上限要的内存"绑成**一个决定**，见 `docs/x64lang-direct-d3-plan.md` 9f.18），
+零 offset、零 fuzz 接在 `d3-s6k-data-only-dso` 之后，碰 5 个文件 10 个 hunk：
+`src/x64/machine.c6`(3)、`src/x64/lift/discover.c6`(3)、`src/x64/lift/driver.c6`(2)、
+`src/main.c6`(1)、`tests/run.sh`(1)。它与前 38 片的分界：**没有动解码器、没有动下降表、
+没有动块模型、没有动 wasm 发射，也没有让任何结构体变大**——只改一个数、四条编译期
+断言、一条报文、一条运行期几何检查和一条 `tests/run.sh` 腿。**没有走另外两条路**，理由
+都是量出来的：①"按需分配"其实**已经是现状**——`lf_insn_cap()` 从**最大的 STT_FUNC
+st_size** 取 `insn_cap`，三个数组各 `calloc` 一次、一个函数一个函数地复用，所以一个
+2,000 条指令的函数**本来就不为** 139,626 付钱（静态 busybox 的 `insn_cap` 是它自己
+最大的那个函数，不是 65,536）；②"分块/切块"不是改上限而是换数据结构——块模型要求
+每个直接分支目标是**本函数**的一条指令起点（S6f 刚把这条规则收紧），而跳表和 setjmp
+续点又指向函数内的任意地址，切开要么需要一张"地址→块"的映射，要么破坏这条不变量。
+上限取 **262,144** 是推出来的而不是猜的：139,626 是**任何真实输入里最大的一个函数**，
+2^17 = 131,072 仍然拒绝它，所以 2^18 是最小的 2 的幂（1.88 倍余量）；其它实测是
+uya-agent 33,883、alpine busybox 16,384（合成体，`LF_SYNTH_MAX_BYTES`）。node 闭包
+20 个模块 72,866 个 STT_FUNC 里**只有 node 自己**有超过 65,536 的函数（139,626 /
+87,098 / 71,040 三个），其余 19 个模块最大 14,984——所以这是"一个二进制的三个函数"，
+不是"闭包普遍很大"。内存侧：一个槽 = `Insn` 192 + `leaders` 的 `sizeof(bool)` **4** +
+`Fixup` 112 = **308 B**（c6c 的 `bool` 是 int，`leaders` 是 `calloc(insn_cap,
+sizeof(bool))`，所以它真的是 4 B/槽——手写的 305 在编译期就被 `sizeof` 和打回了，这正是
+静态断言存在的理由）；上限处 262,144 × 308 = **80,740,352 B**，node 实际 139,626 × 308
+= **43,004,808 B ≈ 41 MiB**，两者都是**每程序一次**的临时分配、且只有真有那么大函数的
+程序才付。绑定分四层，和 `WX_MAX_ROWS`/`W_MAX_MODULES`/`RELOC_TOTAL_MAX` 同一套写法：
+`x64.machine` 两条 `_Static_assert`（`INSN_SLOT_BYTES` 必须等于三个 `sizeof` 之和；
+`MAX_INSNS × INSN_SLOT_BYTES ≤ DECODE_ARRAYS_MAX` = 80 MiB，所以**单独抬高上限会编译
+失败**）、`x64.lift` 两条（`LF_SYNTH_MAX_BYTES`/`LF_SEED_CAP_BYTES` ≤ `MAX_INSNS`，否则
+**每个 stripped 镜像**都会被拒）、`src/main.c6` 一条运行期几何检查带三个数字（跨树
+二进制）。报文也换了：原来 `a function needs more bytes than MAX_INSNS at
+0x000000000002216a` 把**字节数**塞进地址槽、既不点名模块也不点名符号，现在
+`a function of 263749 bytes is over MAX_INSNS (262144) at 0x0000000000401000: check`，
+肇事者不在主程序时再加 `libs6l.so: ` 前缀（S6k 那条"报文点对模块"的规则）。这一片能被
+**运行期**证明而不是靠声明：`tests/run.sh` 的 M2 L23 造一个**单函数 119,767 B**
+（`0x1d3d7`，旧上限的 1.83 倍）的直筒函数——20,000 条 `addq $i, %rax` 的加数**互不相同**，
+所以它们的和是编译期常量 20,000×20,001/2 = 200,010,000，guest 自己那条 `cmpq` 就是"20,000
+条指令一条都没丢"的证明（M2 L20 的 sum-over-distinct-slots 手法用在指令而不是重定位行
+上）——它**计划、下降并跑出 exit 42**（`plan=2 direct_functions=2 direct_insns=20009`，
+工件 495,959 B）；另一个 263,749 B 的函数（`0x40645`）**仍被按名字拒绝**，且测试把拒绝
+报文里的上限数字**读回来**与两个夹具的符号大小比对，所以上限和夹具任一方向漂移都会红。
+因为没有一个结构体变大、也没有一处发射变化，§3 的每个钉值**逐字节不动**：静态四组
+`38,923,663` / `42,215,441`（`43f6c48a…`）/ `38,992,925` / `42,291,912` B，真实对
+`33,377,179`（`74047c88…`）/ `33,377,167`（`ffd99df0…`）B 与 stdout 6 B / 2,031 B，
+uya-agent `95,687,817` B / `be1007db…` 且 guest 打印 `uya-agent 1.1.0`、exit 0；
+405/405（`mismatched 0`、`excluded 184`，工具重出的 `build/parity/guest.wasm` 仍是
+**42,291,892 B / `c15aed6b…`**，与未打本片的 `/tmp/v6k` 逐字节相同）、docker 29/29、
+guest 130 checks 全不动；单元测试 16 个套件的计数**一位不动**（decode 143、link 60、
+elf 22、`wasm/module` 207、lift 512、machine 193、lower 455、`wasm/lower` 4、
+`wasm/blocks` 13、`wasm/encode` 4、`wasm/flags` 9、`wasm/alu` 23、ir 12、types 3、
+diag 6、hash 5，全 0 失败）——本片**没有加任何 `test` 块**，理由同第 38 片：`lift` 的
+512 槽注册表已经满了，加进去只会挤掉别人的槽位，所以提升侧断言都在 L23 里。node 的
+`MAX_INSNS` 墙**确实塌了**（不再有任何 `MAX_INSNS` 拒绝），露出来的下一道墙是**另一个
+每函数上限**，但性质不同：node 没有 `.symtab`，它的函数全是 `lf_synth_bounds` 合成的，
+而合成的走查被 `LF_SEED_CAP_BYTES`（8,192）和 `LF_SEED_CAP_INSNS`（2,048）两道界卡住，
+停在一个**真的函数入口**上（`sub_00000000105d0a20`，`st_value 0x5d0a20`，字节是
+`55 48 89 e5 41 57 41 56 41 55 41 54 53 4c 8d 9c 24 00 a0 ff ff 48 81 ec 00 10 00 00`
+——`push %rbp` / `mov %rsp,%rbp` / `push %r15..rbx` / 栈探针循环 / `sub $0x5c8,%rsp`），
+它上面最近的一个 dynsym 符号是 `main`（`0x5d6500`，差 23,264 B）。所以 node 仍然到不了
+`plan=`，而**下一片的正确解法不是再抬一个数，是给"没有 `.symtab` 的模块"一条函数边界
+规则**（详见 9f.18 末段）。补丁在全新 `/tmp/v6k` 副本上 `patch -p1 -F0` 干净（**5 个
+文件**、10 个 hunk，无 reject、零 offset、零 fuzz），`sh build.sh` 得 **24,309,133 B /
+67,836 符号** / sha256 `c69e4058552d6e583602c1ad61f9aca788c342e226681df6258222730870d404`
+（与施工树的 `build/x64lang` **逐字节相同**）；比第 38 片的 `24,306,616 B / 67,826 符号`
+大 **+2,517 B / +10 符号**，全部来自新报文的两条 `snprintf` 分支、`main.c6` 的运行期
+几何检查和 L23 的注释，不是发射侧变化。
 
 ## 2. 构建
 

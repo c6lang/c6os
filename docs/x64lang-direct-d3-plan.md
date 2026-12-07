@@ -3120,6 +3120,221 @@ offset、零 fuzz），`sh build.sh` 通过（**24,306,616 B / 67,826 符号**�
 路径）、`tests/run.sh`（M2 L22）。**没有碰解码器、下降表、块模型或 wasm 发射**，
 所以这一片是"把一个拒绝改成一次角色判定 + 把报文指向正确的模块"，不是发射改动。
 
+### 9f.18 每函数指令上限就是它的内存：65,536 → 262,144（`d3-s6l-insn-cap`，S6l）
+
+#### 问题锚点
+
+§9f.17 把 `NO_TEXT` 那道墙推倒之后，闭包停在**每函数指令上限**上：
+
+```text
+x64lang: /tmp/ga_node/rootfs/usr/bin/node: a function needs more bytes than MAX_INSNS at 0x000000000002216a
+```
+
+判定在 `lf_insn_cap()`（`src/x64/lift/discover.c6`），**在计划之前**就跑，所以 node 无论
+带不带 `--lift-all` 都到不了 `plan=`/`lift=`。把 node 的 `.dynsym`（48,982 项、42,526 个
+`STT_FUNC`）按 `st_size` 排一遍，**过线的不止一个**：
+
+| 地址 | st_size | 符号 |
+|---|---:|---|
+| `0xad69d0` | **139,626** | `_ZN2v88internal8compiler13CodeGenerator23AssembleArchInstructionEPNS1_11InstructionE` |
+| `0x12cb370` | **87,098** | `_ZN2v88internal15CallDescriptors24InitializeOncePerProcessEv` |
+| `0x63f3c0` | **71,040** | `_ZN4node11IsolateData21DeserializePropertiesEPKNS_24IsolateDataSerializeInfoE` |
+
+也就是说旧上限 65,536 卡住的是**一个二进制的三个函数**，不是闭包普遍很大。把整个 20 模块
+闭包（72,866 个 `STT_FUNC`）逐模块量一遍，其余 19 个模块最大的函数只有 **14,984**
+（`libsimdjson`），第二大的 `libada` 13,196——node 自己那 139,626 是它们最大值的 **9.3 倍**。
+
+旧报文还有两个毛病：`diag.at_addr` 的槽位里装的是**字节数**（`0x2216a` 不是地址，这是
+最容易读错的一处），而且既不说模块也不说符号，只能靠人工把整张符号表排一遍才找得到。
+
+#### 三条路，为什么选"抬上限"
+
+任务给了三个方向，这里按代价和诚实度逐个回答：
+
+1. **"按需分配"其实已经是现状，不是待办项。** `lf_insn_cap()` 从来不用 `MAX_INSNS` 去
+   分配：它扫全程序的 `STT_FUNC`，取**最大的 `st_size`** 作为 `insn_cap`，三个数组各
+   `calloc(insn_cap, …)` 一次，然后一个函数一个函数地复用（一次只解码一个函数）。所以
+   一个 2,000 条指令的函数**本来就不为** 139,626 付钱。实测的四棵树：
+
+   | 输入 | 最大函数 | `insn_cap` 从哪来 | 解码数组实际大小 |
+   |---|---:|---|---:|
+   | `/tmp/bb_static`（无 `.symtab`） | — | `LF_SYNTH_MAX_BYTES` 地板 | 16,384 槽 = **5,046,272 B** |
+   | alpine:3.22 `busybox`（无 `.symtab`） | — | 同上 | 16,384 槽 = **5,046,272 B** |
+   | `uya-agent`（有 `.symtab`，10,334 个 `STT_FUNC`） | 33,883 | 它自己最大的函数 | 33,883 槽 = **10,435,964 B** |
+   | `node`（无 `.symtab`，`.dynsym` 有尺寸） | 139,626 | 它自己最大的函数 | 139,626 槽 = **43,004,808 B** |
+
+   静态 busybox 付的是 4.8 MiB 而不是旧上限的 20.2 MiB，这正是"按需"的证据。
+2. **"分块/切块"不是改上限，是换数据结构。** 块模型要求每个直接分支目标是**本函数**的
+   一条指令起点（`lf_mark_leaders`，S6f 刚把"什么样的目标算指令起点"这条规则收紧到
+   `0xf0` 前缀这一种惰性前缀上），而相对 32 位跳表（`lf_seed_rel32_tables`）和 setjmp
+   续点（S5f2）又指向函数内的**任意**地址。把函数切成块，要么需要一张"地址→块"的映射
+   （新结构、新不变量、新拒绝面），要么放弃上面那条边界检查。为一个 139,626 B 的函数
+   引入这种结构不划算，而且它**不会**让上限变成真的界——它只是把界换个地方。
+3. **抬上限**：代价可以精确说出（见下），对现有产物**零**影响，而且不改变任何语义。
+
+#### 上限取多少：262,144 是推出来的
+
+139,626 是**任何真实输入里最大的一个函数**；2^17 = 131,072 **仍然拒绝它**，所以 2^18 =
+**262,144** 是最小的 2 的幂，1.88 倍余量。不取 2^19 = 524,288 的理由是内存：一个槽
+**308 B**（下段），2^19 槽就是 161 MiB，那是为了 3.75 倍余量付双倍内存。
+
+一个槽的 308 B 是**量出来的**，不是算出来的：`Insn` **192** + `leaders` 的
+`sizeof(bool)` **4** + `Fixup` **112**。中间那一项是 4 而不是 1，因为 c6c 的 `bool` 是
+int，而 `leaders` 也是 `calloc(insn_cap, sizeof(bool))`——手写"192+1+112 = 305"会在编译期
+被 `sizeof` 和打回。上限处 262,144 × 308 = **80,740,352 B ≈ 77 MiB**，node 实际
+139,626 × 308 = **43,004,808 B ≈ 41 MiB**，旧上限处是 20,185,088 B。三者都是**每程序
+一次**的临时分配，且**只有真有那么大函数的程序才付**。
+
+#### 改了什么：一个数、四条编译期断言、一条报文、一条运行期几何检查
+
+- **`src/x64/machine.c6`**：`MAX_INSNS` 65,536 → **262,144**；新增
+  `INSN_SLOT_BYTES = 308` 与 `DECODE_ARRAYS_MAX = 80 MiB`；两条 `_Static_assert`
+  （`INSN_SLOT_BYTES == sizeof(Insn) + sizeof(bool) + sizeof(Fixup)`，以及
+  `MAX_INSNS * INSN_SLOT_BYTES <= DECODE_ARRAYS_MAX`）。断言放在 `Fixup`/`Insn` 定义
+  **之后**——`sizeof` 一个不完整类型不是数字。`Lifter.insn_cap` 的注释写清"每个消费者读
+  的是这个字段，不是 `MAX_INSNS`"。
+- **`src/x64/lift/discover.c6`**：`lf_insn_cap()` 记住产生 `max` 的那个 body（模块名、
+  符号名、**guest 地址** = `base + (st_value - image_base)`，与 `lf_decode_function` 和
+  运行期 trap 用的是同一个坐标系），超限时按名字拒绝。
+- **`src/x64/lift/driver.c6`**：两条 `_Static_assert`——`LF_SYNTH_MAX_BYTES`（16,384）与
+  `LF_SEED_CAP_BYTES`（8,192）必须 ≤ `MAX_INSNS`。这两个是 `lf_insn_cap` 会给 stripped
+  模块套的**地板**：地板高过天花板，**每个 stripped 镜像**（busybox、musl、uya-agent
+  全是）都会被拒。所以这条漂移必须是编译失败，而不是在真二进制上撞出来的墙。
+- **`src/main.c6`**：`--backend=direct` 的几何检查块里再加一条，带三个数字
+  （`INSN_SLOT_BYTES`、`sizeof` 之和、`MAX_INSNS × INSN_SLOT_BYTES` 与
+  `DECODE_ARRAYS_MAX`），和 `W_MAX_MODULES`/`MODULE_MAX`、`NEEDED_MAX`/`MODULE_MAX`、
+  `RELOC_TOTAL_MAX`/`RELOC_MAX` 同一套写法：跨树二进制的运行期一半。
+- **`tests/run.sh`**：M2 L23（下一节）。
+
+**没有动解码器、下降表、块模型或 wasm 发射，也没有让任何结构体变大**，所以每个产物钉值
+逐字节不动。报文前后：
+
+```text
+-a function needs more bytes than MAX_INSNS at 0x000000000002216a      (旧: 字节数装在地址槽, 不点名)
++a function of 263749 bytes is over MAX_INSNS (262144) at 0x0000000000401000: check
++libs6l.so: a function of 263749 bytes is over MAX_INSNS (262144) at 0x0000000011001000: check
+```
+
+第二行是肇事者不在主程序时的形状（S6k 那条"报文点对模块"的规则：CLI 已经冠了主程序
+路径，所以主程序不再重复自己的名字）。
+
+#### 夹具：一个比旧上限大的函数必须**跑**起来，比新上限大的必须**按名字拒绝**
+
+`tests/run.sh` 新增 `M2 L23`，六条断言。正例是一个**直筒**函数：
+
+```text
+check:  xorl %eax,%eax ; addq $1,%rax ; addq $2,%rax ; … ; addq $20000,%rax
+        cmpq $200010000,%rax ; movl $1,%eax ; jne 1f ; movl $42,%eax ; 1: ret
+```
+
+`st_size = 0x1d3d7` = **119,767 B**（旧上限的 1.83 倍、新上限的 0.46 倍）。20,000 个
+**互不相同**的加数，所以和是编译期常量 200,010,000，guest 自己那条 `cmpq` 就是"20,000 条
+指令一条都没丢"的证明——丢一条或重一条都会改和。这是 M2 L20 的 sum-over-distinct-slots
+手法用在指令而不是重定位行上。
+
+| 断言 | 观测 |
+|---|---|
+| 夹具真的过线 | `check` 是 119,767 B，超过旧上限 65,536 |
+| 原生参考 | 退出 **42** |
+| 直连计划/下降 | `plan=2 direct_functions=2 direct_insns=20009`（`direct_insns` ≥ 20,000） |
+| 直连**跑起来** | `node tests/direct_host.mjs … --expect-exit 42` → exit 42（工件 495,959 B） |
+| 超过新上限仍按名字拒绝 | `a function of 263749 bytes is over MAX_INSNS (262144) at 0x0000000000401000: check` |
+| 上限与夹具不漂移 | 从拒绝报文里把 `(262144)` **读回来**，断言 `119,767 < 262,144 < 263,749` |
+
+最后一条是本片的钉子：上限**不写死在测试里**，而是从二进制自己的报文读回来再与两个夹具
+比。抬高上限越过 `over`、或压低到 `big` 之下，这条立刻红。同一棵树在补丁前的
+`/tmp/v6k` 上对同一个 `big` 夹具报的正是旧报文
+（`a function needs more bytes than MAX_INSNS at 0x000000000001d3d7`），所以这条腿确实
+是"墙前 vs 墙后"的对比，不是新增功能的自我介绍。
+
+#### 验收
+
+- **钉值一位不动**（静态四组与 `/tmp/v6k` **逐字节相同**）：
+  `/tmp/bb_static --argv busybox,--list` → `38,923,663` B；`--soft-mmu` →
+  **`42,215,441` B / sha256 `43f6c48a6fed283f89768528181c0bc7e06fd46bf43978cf114a86f66e94f631`**；
+  `--lift-all` → `38,992,925` B；两者 → `42,291,912` B。
+- **真实对**（alpine:3.22，`--lift-all --soft-mmu`）：`echo hello` **`33,377,179` B**
+  （`74047c88…`）、stdout 6 B；`--list` **`33,377,167` B**（`ffd99df0…`）、stdout
+  2,031 B；两件都与基线**逐字节相同**，`modules=2 relocs=1540 copies=7 plts=7`。
+  `--survey` 仍是 `reachable=4159 plan=4192 direct_functions=4192 direct_insns=231740
+  refused=0 unsupported_insns=0`。
+- **uya-agent**：**`95,687,817` B / `be1007db28535bf6fd181fae1e4260a81a897e8870a242a028d1de9987b5eece`**，
+  与基线逐字节相同（`--argv uya-agent,--version --soft-mmu --lift-all`）；
+  `node tests/direct_host.mjs … --expect-exit 0` → exit 0、stdout `uya-agent 1.1.0`
+  16 B，与原生 `uya-agent --version` 逐字节相同。
+- **405/405**：`X64LANG_BIN=<本片构建> node tools/x64lang-parity.mjs suite --all-applets
+  --backend direct --jobs 8` → `applets 405, cases 405, byte-identical 405, mismatched 0,
+  excluded 184`、25.4 s。工具按 stamp 重出的 `build/parity/guest.wasm` 是
+  **42,291,892 B / `c15aed6b38b5da03009b4b67d2b6e5c09093ff02e8d0f6459da2c2d3d0fa8b0c`**，
+  与用未打本片的 `/tmp/v6k` 重出的同一份 **`cmp` 相同**。
+- **几何两套**：`node tools/x64-docker-dynamic.test.mjs` → `tests 29 / pass 29 / fail 0`；
+  `node tools/x64-docker-guest-dynamic.test.mjs` → `PASS 130 checks`。
+- **单元测试 16 个套件全 0 失败，计数一位不动**：decode 143、`wasm/module` 207、link 60、
+  elf 22、lift 512、machine 193、lower 455、`wasm/lower` 4、`wasm/blocks` 13、
+  `wasm/encode` 4、`wasm/flags` 9、`wasm/alu` 23、ir 12、types 3、diag 6、hash 5。
+  **本片没有加任何 `test` 块**——理由同 §9f.17：`lift` 的注册表是固定 512 槽且已满，
+  加进去只会挤掉别人的槽位，所以提升侧断言都在 L23 里。
+
+#### node 的**下一道**墙：不是上限，是"没有 `.symtab` 的模块没有函数边界"
+
+`MAX_INSNS` 这道墙**确实塌了**：node 不再有任何 `MAX_INSNS` 拒绝。停下来的地方变成
+
+```text
+x64lang: /tmp/ga_node/rootfs/usr/bin/node: node: synthesized seed sub_00000000105d0a20
+  at 0x00000000005d0a20 in .text runs past its decode cap 0x00000000005d2a20 [66 0f ef c9 48 8d bd 00]
+```
+
+| 项 | 值 |
+|---|---|
+| 种子 | `sub_00000000105d0a20`（guest `0x105d0a20`），`st_value` **`0x5d0a20`** |
+| 判定 | `lf_synth_bounds`（`src/x64/lift/discover.c6`），界是 `LF_SEED_CAP_BYTES` |
+| 上限 | **8,192**（`src/x64/lift/driver.c6:47`）；decode cap `0x5d2a20` = `0x5d0a20 + 0x2000` |
+| 上方最近的 dynsym 符号 | `main` @ `0x5d6500`，差 **23,264 B** |
+
+那个地址**真的是一个函数入口**，不是被误认成代码的数据：
+
+```text
+55                 push %rbp
+48 89 e5           mov %rsp,%rbp
+41 57 41 56 41 55 41 54 53   push %r15, %r14, %r13, %r12, %rbx
+4c 8d 9c 24 00 a0 ff ff      lea -0x6000(%rsp),%r11
+48 81 ec 00 10 00 00         sub $0x1000,%rsp
+48 83 0c 24 00               orq $0x0,(%rsp)      <- 栈探针
+4c 39 dc / 75 ef             cmp %r11,%rsp ; jne
+48 81 ec c8 05 00 00         sub $0x5c8,%rsp
+```
+
+原因很清楚：node **没有 `.symtab`**，所以它的函数**全是合成的**，而合成的走查被两道界
+卡住——`LF_SEED_CAP_BYTES`（8,192 字节）和 `LF_SEED_CAP_INSNS`（2,048 条指令）。把前者
+临时抬到 65,536 做一次探针（**只在 `/tmp/ch38peek` 里，不在本补丁里**），撞的是后者：
+
+```text
+node: synthesized seed sub_00000000105d0a20 at 0x00000000005d0a20 in .text has no ret/hlt/jmp
+  terminator within 2048 instructions (decode cap 0x00000000005d6500); refusing to guess its size
+```
+
+所以**下一片的正确解法不是再抬一个数**：这两个界存在的理由是"别走进下一个函数或数据里"，
+而它们的替代品（"最近的符号"）在一个 stripped 模块里根本不存在——node 的 `.text` 是
+27,971,584 B 而 `.dynsym` 只有 47,397 个函数，绝大多数函数**一个符号都没有**（顺带：
+`.dynsym` 里有 **89** 个函数的 `st_size > 8,192`，所以这也不是孤例）。要给"没有 `.symtab`
+的模块"一条函数边界规则（用 `.dynsym` 当稀疏骨架、或者用栈帧/探针/`endbr64` 这类形状
+信号），才轮到计划。**因此本片之后 node 仍然报不出 `plan=`/`lift=`**，而闭包本身现在
+已经完整解析、链接、走完 `--dump-symbols`（20 个模块 / 74,911,232 B）。
+
+#### 补丁本身
+
+`tools/x64lang/patches/d3-s6l-insn-cap.patch`：在全新 `/tmp/v6k` 副本上
+`patch -p1 -F0` 干净（**5 个文件**、10 个 hunk——`src/x64/machine.c6` 3、
+`src/x64/lift/discover.c6` 3、`src/x64/lift/driver.c6` 2、`src/main.c6` 1、
+`tests/run.sh` 1；+350 / −18 行，全 `patching file`，无 reject、零 offset、零 fuzz），
+`sh build.sh` 通过（**24,309,133 B / 67,836 符号**，sha256
+`c69e4058552d6e583602c1ad61f9aca788c342e226681df6258222730870d404`，与施工树的
+`build/x64lang` **逐字节相同**），`diff -r src` 与 `diff tests/run.sh` 与施工树完全相同，
+用它重出的三个钉值（静态 soft-mmu、真实对、uya-agent）与施工树**逐字节相同**。比第 38 片的
+`24,306,616 B / 67,826 符号` 大 **+2,517 B / +10 符号**，全部来自新报文的两条 `snprintf`
+分支、`main.c6` 的运行期几何检查和 L23 的注释，不是发射侧变化——所以四条产物钉值与
+`--stats` 的 5 行一位不动。
+
 ## 10. D5 step 0 实测（`tools/x64lang/patches/d5-s0-data-carve.patch`，基线 `51efc9f` + S1 + S2 + S3 + S4 + S4a）
 
 编号照 §2.2 的优化清单：本节就是那份清单的**第 0 项**——"data 段不重发 `.text`"。

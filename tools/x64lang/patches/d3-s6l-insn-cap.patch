@@ -1,0 +1,463 @@
+--- a/src/x64/machine.c6
++++ b/src/x64/machine.c6
+@@ -35,15 +35,50 @@
+      * asking for unbounded memory. 65536 covers a static glibc binary with
+      * ~10k function symbols. */
+     MAX_FUNCS = 65536,
+-    /* Documented upper bound on the decoded instructions of one function.
+-     * Like MAX_FUNCS it is a hard limit, not the allocation size: x64.lift
+-     * sizes the three decode arrays (Insn/leaders/Fixup) from the largest
+-     * STT_FUNC st_size in the program. Decoding is linear over
+-     * [addr, addr+size) and every x86-64 instruction is at least one byte, so
+-     * the size bounds the instruction count; a 34 KiB function (the largest
+-     * in a 7.6 MiB static binary) decodes without a fixed 4096-instruction
+-     * wall. */
+-    MAX_INSNS = 65536,
++    /* Hard bound on the decoded instructions of one function, in bytes (every
++     * x86-64 instruction is at least one byte, so a body's byte size bounds
++     * its instruction count). Like MAX_FUNCS it is a ceiling, not an
++     * allocation size: x64.lift sizes the three decode arrays
++     * (Insn/leaders/Fixup) from the largest STT_FUNC st_size in the program
++     * (lf_insn_cap), so a program whose biggest function is 2,000 bytes
++     * allocates 2,000 slots and pays nothing for this number. What the ceiling
++     * costs is only paid by a program that really carries a body that large.
++     *
++     * S6l raised it from 65536 because a real closure needs more: alpine
++     * `node`'s largest symbol is
++     * `_ZN2v88internal8compiler13CodeGenerator23AssembleArchInstructionE`
++     * at 0xad69d0, st_size 0x2216a = 139,626 B, and two more of its functions
++     * (87,098 B and 71,040 B) are over 65536 too. 262144 is the smallest power
++     * of two above 139,626 (2^17 = 131,072 still refuses it), i.e. 1.88x
++     * headroom over the largest body measured in any real input: node 139,626,
++     * uya-agent 33,883, alpine busybox 16,384 (synthesised, LF_SYNTH_MAX_BYTES).
++     *
++     * The bound stays a real bound, and the memory it implies is named: one
++     * function at the whole ceiling asks for MAX_INSNS * INSN_SLOT_BYTES bytes
++     * of transient decode arrays, and the _Static_assert below refuses to
++     * build a tree where that exceeds DECODE_ARRAYS_MAX. Raising this number
++     * alone therefore fails the build instead of quietly asking for more
++     * memory, and a body over the ceiling is a named TOO_MANY that prints the
++     * module, the symbol, the address, the size and this number. */
++    MAX_INSNS = 262144,
++    /* What one decoded instruction costs across the three per-function arrays
++     * x64.lift allocates for it: Insn (the decode result), leaders (one bool)
++     * and Fixup (the relocation-driven patch row, addressed by instruction
++     * index). 308 = 192 + 4 + 112 in this tree; the _Static_assert below pins
++     * the sum to the three sizeof()s, so this constant can never describe a
++     * layout the compiler does not use. The middle term is 4 and not 1 because
++     * c6c's `bool` is an int: leaders is calloc(insn_cap, sizeof(bool)) like
++     * the other two arrays, so it really does cost four bytes a slot. That is
++     * the sort of thing a hand-written number gets wrong, which is why the
++     * assert is a sizeof() sum and not a comment. */
++    INSN_SLOT_BYTES = 308,
++    /* The transient decode-array budget one function may ask for. This is the
++     * number that makes MAX_INSNS a memory bound and not just a count: a lift
++     * holds Insn + leaders + Fixup for exactly one function at a time, so this
++     * is the largest allocation the front end makes before it has produced a
++     * byte of wasm. 80 MiB covers the ceiling above (80,740,352 B) and is far
++     * below the artifact a closure of that size emits. */
++    DECODE_ARRAYS_MAX = 80 * 1024 * 1024,
+     MAX_NAME = 96,
+     /* The IR embeds each module's PT_LOAD bytes verbatim, so the per-module
+      * blob bound follows IMAGE_MAX (x64.elf): one image's loadable file
+@@ -166,6 +201,26 @@
+     u8 cand;
+ };
+ 
++/* S6l: the per-function instruction ceiling and the memory it implies are one
++ * decision stated twice, the same way x64.link ties RELOC_TOTAL_MAX to
++ * RELOC_MAX and NEEDED_MAX to MODULE_MAX. INSN_SLOT_BYTES is what one slot of
++ * the three decode arrays costs, so it must be the sum of the three sizeof()s
++ * -- a field added to Insn or Fixup moves the real cost and this constant
++ * refuses to keep describing the old one. It sits here, after Fixup and Insn
++ * are complete, because sizeof() of an incomplete type is not a number. */
++_Static_assert((u64)INSN_SLOT_BYTES
++                   == (u64)sizeof(Insn) + (u64)sizeof(bool) + (u64)sizeof(Fixup),
++               "x64.machine's INSN_SLOT_BYTES must be "
++               "sizeof(Insn) + sizeof(bool) + sizeof(Fixup)");
++
++/* And the ceiling times that cost must fit the named budget: raising MAX_INSNS
++ * without raising DECODE_ARRAYS_MAX fails the build, not a lift. src/main.c6
++ * repeats this pair at run time with both numbers, the same way
++ * W_MAX_MODULES/MODULE_MAX and RELOC_TOTAL_MAX/RELOC_MAX are repeated. */
++_Static_assert((u64)MAX_INSNS * (u64)INSN_SLOT_BYTES <= (u64)DECODE_ARRAYS_MAX,
++               "MAX_INSNS * INSN_SLOT_BYTES must fit x64.machine's "
++               "DECODE_ARRAYS_MAX");
++
+ /* Per-function emission state. SSA names are numbered per function, which
+  * keeps the output stable across runs (same input -> same bytes). */
+ struct Frame {
+@@ -224,7 +279,12 @@
+     /* Capacity of insns/leaders/fixups for the program being lifted: the
+      * largest STT_FUNC st_size (x64.lift's lf_insn_cap), hard-bounded by
+      * MAX_INSNS. One function is decoded at a time, so this is the only size
+-     * the arrays need. */
++     * the arrays need -- insn_cap * INSN_SLOT_BYTES bytes, and never
++     * MAX_INSNS * INSN_SLOT_BYTES unless the program really carries a body
++     * that large. Every consumer (lf_decode_function's `ninsn >= insn_cap`
++     * guard, the fixup pre-scan's `nfixup = insn_cap`, the speculative-body
++     * byte clamp) reads this field and never MAX_INSNS directly, so the cap
++     * and the arrays cannot describe different sizes. */
+     u32 insn_cap;
+     u64 fn_addr;
+     u64 fn_end;
+--- a/src/x64/lift/discover.c6
++++ b/src/x64/lift/discover.c6
+@@ -861,6 +861,15 @@
+  * binary) lift without a fixed 4096-instruction wall; MAX_INSNS stays the
+  * documented hard bound and is checked here, before allocation.
+  *
++ * That bound is a memory bound too, and the two numbers are one decision:
++ * `*out` slots cost `*out * INSN_SLOT_BYTES` bytes of the three arrays, and
++ * MAX_INSNS * INSN_SLOT_BYTES must fit DECODE_ARRAYS_MAX (x64.machine asserts
++ * it at build time). This function is the only place that derives the number,
++ * and every consumer -- the decode guard in lf_decode_function, the fixup
++ * pre-scan's nfixup, the speculative-body clamp in lf_seed_code_ref -- reads
++ * Lifter.insn_cap and never MAX_INSNS, so a raised ceiling can never leave an
++ * array behind it.
++ *
+  * A zero-sized .init/.fini entry is bounded at seeding time (see
+  * lf_bound_zero_entry), and its decoded size is at most its section's size, so
+  * the section size is the upper bound to size the arrays with. A zero-sized
+@@ -873,10 +882,26 @@
+  * lifts is synthesised (lf_synth_bounds), so its bound is LF_SYNTH_MAX_BYTES:
+  * that is exactly the longest body lf_synth_bounds will ever accept there. The
+  * floor is applied only when the module has no .symtab, so an unstripped image
+- * allocates exactly what it did before. */
++ * allocates exactly what it did before. That floor must stay under MAX_INSNS or
++ * every stripped image would be refused -- x64.lift asserts the pair at build
++ * time, next to the constants.
++ *
++ * S6l: when the bound is really broken, the refusal names the body. "a function
++ * needs more bytes than MAX_INSNS at 0x000000000002216a" put a byte count where
++ * every other diagnostic puts an address, and named neither the module nor the
++ * symbol, so the only way to find the offender was to read the whole symbol
++ * table by hand. The winner of the scan is therefore remembered: its module,
++ * its symbol, its guest address and its size all travel into the message. */
+ static void!error lf_insn_cap(Linker *lk, u32 *out)
+ {
+     u64 max = 0;
++    /* The body that produced `max`. Borrowed from the linker's tables, which
++     * outlive the lift; `max_name` stays 0 when the floor above (a synthesised
++     * body, which has no symbol) is the winner. */
++    const char *max_mod = "<program>";
++    const char *max_name = 0;
++    u64 max_addr = 0;
++    bool max_main = 1;
+     u32 i = 0;
+     while (i < lk->nmod) {
+         Elf *e = lk->mods[i].elf;
+@@ -895,18 +920,50 @@
+                             n = end - s->value;
+                     }
+                 }
+-                if (n > max)
++                if (n > max) {
+                     max = n;
++                    max_mod = lk->mods[i].name;
++                    max_name = s->name;
++                    max_main = lk->mods[i].is_main;
++                    /* The guest address of the body, the same number
++                     * lf_decode_function's diagnostics and the runtime's trap
++                     * report: the ELF's st_value mapped through the module
++                     * base the linker assigned. */
++                    max_addr = lk->mods[i].base + (s->value - e->image_base);
++                }
+             }
+             k++;
+         }
+-        if (!e->has_symtab && max < (u64)LF_SYNTH_MAX_BYTES)
++        if (!e->has_symtab && max < (u64)LF_SYNTH_MAX_BYTES) {
+             max = (u64)LF_SYNTH_MAX_BYTES;
++            max_mod = lk->mods[i].name;
++            max_name = 0;
++            max_addr = 0;
++            max_main = lk->mods[i].is_main;
++        }
+         i++;
+     }
+-    if (max > (u64)MAX_INSNS)
+-        return err(x64.machine.TOO_MANY,
+-                   diag.at_addr("a function needs more bytes than MAX_INSNS", max));
++    if (max > (u64)MAX_INSNS) {
++        /* The CLI already prefixes the main program's path, so naming the main
++         * module again would read "x64lang: /p/prog: prog: ...". A DSO's name
++         * is not in the prefix and is the whole point (S6k): the refusal is
++         * about *that* module's symbol table, not the program's. */
++        if (max_main)
++            snprintf(lf_msg, sizeof(lf_msg),
++                     "a function of %llu bytes is over MAX_INSNS (%u) at "
++                     "0x%016llx: %s",
++                     (unsigned long long)max, (unsigned)MAX_INSNS,
++                     (unsigned long long)max_addr,
++                     max_name == 0 ? "<synthesised body>" : max_name);
++        else
++            snprintf(lf_msg, sizeof(lf_msg),
++                     "%s: a function of %llu bytes is over MAX_INSNS (%u) at "
++                     "0x%016llx: %s",
++                     max_mod, (unsigned long long)max, (unsigned)MAX_INSNS,
++                     (unsigned long long)max_addr,
++                     max_name == 0 ? "<synthesised body>" : max_name);
++        return err(x64.machine.TOO_MANY, lf_msg);
++    }
+     *out = max == 0 ? 1 : (u32)max;
+     return 0;
+ }
+--- a/src/x64/lift/driver.c6
++++ b/src/x64/lift/driver.c6
+@@ -42,8 +42,9 @@
+      * a seed that never reaches a terminator (a noreturn call at the end of a
+      * body, say) can run into the next function or into data, and how long one
+      * speculative decode may be. 8 KiB / 2048 instructions are far above the
+-     * largest real function in a musl/busybox image and far below MAX_INSNS, so
+-     * a runaway walk is an error instead of an allocation. */
++     * largest real function in a musl/busybox image and far below MAX_INSNS
++     * (the asserts below pin that), so a runaway walk is an error instead of
++     * an allocation. */
+     LF_SEED_CAP_BYTES = 8192,
+     LF_SEED_CAP_INSNS = 2048,
+     /* The decode arrays are sized from the largest symbol body, and a stripped
+@@ -100,6 +101,21 @@
+     LF_R_PC64 = 24,
+ };
+ 
++/* S6l: the floors this module puts under the derived decode-array size must
++ * stay under x64.machine's ceiling. lf_insn_cap derives `insn_cap` from the
++ * largest symbol body, but applies LF_SYNTH_MAX_BYTES as a floor for a module
++ * with no .symtab -- so a ceiling lowered under that floor would refuse every
++ * stripped image, and every stripped image is what most of the corpus is
++ * (busybox, musl, uya-agent). A drift is a build failure here, not a wall
++ * discovered on a real binary. lf_seed_code_ref clamps a speculative body to
++ * min(LF_SEED_CAP_BYTES, insn_cap) for the same reason. */
++_Static_assert((u32)LF_SYNTH_MAX_BYTES <= (u32)MAX_INSNS,
++               "x64.lift's LF_SYNTH_MAX_BYTES must stay under x64.machine's "
++               "MAX_INSNS, or every stripped module is refused");
++_Static_assert((u32)LF_SEED_CAP_BYTES <= (u32)MAX_INSNS,
++               "x64.lift's LF_SEED_CAP_BYTES must stay under x64.machine's "
++               "MAX_INSNS");
++
+ /* dlopen family: canonical ABI order in the table below. The trampoline
+  * ordinal is the position in name order (dlclose, dlerror, dlopen, dlsym),
+  * so the guest addresses do not depend on reference order. */
+--- a/src/main.c6
++++ b/src/main.c6
+@@ -1731,6 +1731,37 @@
+                 (unsigned long long)(4ull * (u64)RELOC_MAX));
+         return 1;
+     }
++    /* S6l: and the same for the per-function decode arrays. x64.machine states
++     * the ceiling (MAX_INSNS), what one slot of the three arrays costs
++     * (INSN_SLOT_BYTES) and the budget the product must fit
++     * (DECODE_ARRAYS_MAX), and asserts both halves at build time; this is the
++     * run-time half, with all three numbers, for a binary whose halves came
++     * from different trees. The failure modes are not symmetric: a ceiling
++     * larger than the budget would make a lift ask for memory it never
++     * declared, and a slot cost smaller than the structs really are would let
++     * the two agree on paper while the allocation overruns the budget. Both
++     * are a named refusal here rather than an OOM or a corrupted array. */
++    if ((u64)INSN_SLOT_BYTES
++            != (u64)sizeof(Insn) + (u64)sizeof(bool) + (u64)sizeof(Fixup)) {
++        fprintf(stderr,
++                "x64lang: d3: decode-array geometry disagrees: x64.machine's "
++                "INSN_SLOT_BYTES is %u but sizeof(Insn) + sizeof(bool) + "
++                "sizeof(Fixup) is %llu\n",
++                (unsigned)(u32)INSN_SLOT_BYTES,
++                (unsigned long long)((u64)sizeof(Insn) + (u64)sizeof(bool)
++                                     + (u64)sizeof(Fixup)));
++        return 1;
++    }
++    if ((u64)MAX_INSNS * (u64)INSN_SLOT_BYTES > (u64)DECODE_ARRAYS_MAX) {
++        fprintf(stderr,
++                "x64lang: d3: decode-array geometry disagrees: MAX_INSNS (%u) "
++                "times INSN_SLOT_BYTES (%u) is %llu bytes but "
++                "DECODE_ARRAYS_MAX is %u\n",
++                (unsigned)(u32)MAX_INSNS, (unsigned)(u32)INSN_SLOT_BYTES,
++                (unsigned long long)((u64)MAX_INSNS * (u64)INSN_SLOT_BYTES),
++                (unsigned)(u32)DECODE_ARRAYS_MAX);
++        return 1;
++    }
+     {
+         u32 mi = 0;
+         while (mi < lk->nmod) {
+--- a/tests/run.sh
++++ b/tests/run.sh
+@@ -7609,6 +7609,179 @@
+     fi
+ fi
+ 
++# --- M2 L23 (S6l): one function larger than the old 65,536-byte ceiling ------
++# docs/x64lang-direct-d3-plan.md 9f.18. MAX_INSNS was 65,536 bytes, and a real
++# closure needs more: alpine `node`'s largest symbol is
++# `_ZN2v88internal8compiler13CodeGenerator23AssembleArchInstructionE`
++# (st_value 0xad69d0, st_size 0x2216a = 139,626 B) and two more of its
++# functions are over 65,536 as well, so the whole 20-module closure stopped
++# before the plan with `a function needs more bytes than MAX_INSNS at
++# 0x000000000002216a` -- a byte count printed in an address slot, naming
++# neither the module nor the symbol.
++#
++# This leg is the ceiling's own proof, in four parts, in the order the lifter
++# runs:
++#   * one straight-line function of ~120,000 bytes (1.83x the old ceiling)
++#     lifts, plans and RUNS. Its 20,000 `addq $i, %rax` addends are all
++#     different, so their sum is the compile-time constant 20,000*20,001/2 and
++#     the guest's own `cmpq` is a proof that every one of the 20,000
++#     instructions was decoded and emitted -- dropping or duplicating any of
++#     them changes the sum. This is the M2 L20 sum-over-distinct-slots trick
++#     applied to instructions instead of relocation rows.
++#   * `direct_insns=` in the --stats line is the second count, from the
++#     lowering rather than from the guest: it must be at least 20,000, and
++#     `plan=` must be non-zero, which is the number the closure could not
++#     report before this slice.
++#   * a function over the ceiling is still refused, by name, with its module,
++#     its symbol, its address, its size and the ceiling. The bound is a real
++#     bound and not a blanket acceptance.
++#   * the two fixtures straddle the ceiling the binary itself reports: the
++#     number in the refusal message is read back out and compared against both
++#     symbol sizes, so this leg goes red if MAX_INSNS and the fixtures ever
++#     drift apart, in either direction.
++say "M2 L23: a 119,767-byte function lifts and runs; one over MAX_INSNS is refused by name (S6l)"
++S6LFIX="$FIXTURES/s6l"
++lock rm -rf "$S6LFIX"
++lock mkdir -p "$S6LFIX"
++
++s6l_ok=1
++# s6l_gen <n> <out.S>: one straight-line function `check` of n distinct
++# `addq $i, %rax`, the in-guest check that their sum is n(n+1)/2, and a `_start`
++# that exits 42 on a match and 1 otherwise. `-no-pie` at the call site because
++# the direct backend's one-module path lowers ET_EXEC images.
++s6l_gen() {
++    lock awk -v n="$1" 'BEGIN {
++        print "    .text"
++        print "    .globl check"
++        print "    .type check, @function"
++        print "check:"
++        print "    xorl %eax, %eax"
++        for (i = 1; i <= n; i++) printf "    addq $%d, %%rax\n", i
++        print "    cmpq $" (n * (n + 1) / 2) ", %rax"
++        print "    movl $1, %eax"
++        print "    jne 1f"
++        print "    movl $42, %eax"
++        print "1:  ret"
++        print "    .size check, .-check"
++        print ""
++        print "    .globl _start"
++        print "    .type _start, @function"
++        print "_start:"
++        print "    call check"
++        print "    movl %eax, %edi"
++        print "    movl $60, %eax"
++        print "    syscall"
++        print "    .size _start, .-_start"
++    }' >"$2"
++}
++# s6l_size <elf>: `check`'s st_size, as readelf prints it (hex with a 0x).
++s6l_size() {
++    LC_ALL=C readelf -sW "$1" 2>/dev/null | awk '$8 == "check" { print $3; exit }'
++}
++if [ "$s6l_ok" -eq 1 ]; then
++    # 20,000 adds is ~120,000 bytes: over the old ceiling and under the new
++    # one. 44,000 adds is ~264,000 bytes: over the new one.
++    s6l_gen 20000 "$S6LFIX/big.S" || { s6l_ok=0; bad "s6l: cannot write the 20,000-instruction fixture"; }
++    s6l_gen 44000 "$S6LFIX/over.S" || { s6l_ok=0; bad "s6l: cannot write the over-the-ceiling fixture"; }
++fi
++if [ "$s6l_ok" -eq 1 ]; then
++    for s6l_v in big over; do
++        if ! lock "$GCC" -nostdlib -no-pie -Wl,-e,_start \
++                "$S6LFIX/$s6l_v.S" -o "$S6LFIX/$s6l_v"; then
++            s6l_ok=0
++            bad "s6l: cannot build the $s6l_v fixture"
++        fi
++    done
++fi
++if [ "$s6l_ok" -eq 1 ]; then
++    s6l_big_hex=$(s6l_size "$S6LFIX/big")
++    s6l_over_hex=$(s6l_size "$S6LFIX/over")
++    if [ -n "$s6l_big_hex" ] && [ -n "$s6l_over_hex" ]; then
++        s6l_big_dec=$((s6l_big_hex))
++        s6l_over_dec=$((s6l_over_hex))
++    else
++        s6l_ok=0
++        bad "s6l: readelf cannot size the fixtures' check symbol"
++    fi
++fi
++if [ "$s6l_ok" -eq 1 ]; then
++    # 65,536 is the ceiling this leg is about; the *new* ceiling is not repeated
++    # here, it is read back out of the refusal below.
++    if [ "$s6l_big_dec" -gt 65536 ]; then
++        ok "s6l big: one function is $s6l_big_dec bytes, over the old 65,536 ceiling"
++    else
++        s6l_ok=0
++        bad "s6l big: check is $s6l_big_dec bytes, want over 65,536"
++    fi
++fi
++if [ "$s6l_ok" -eq 1 ]; then
++    s6l_n=0
++    lock "$S6LFIX/big" >/dev/null 2>&1 || s6l_n=$?
++    if [ "$s6l_n" -eq 42 ]; then
++        ok "s6l native: the 20,000-instruction function sums to 200010000 and exits 42"
++    else
++        s6l_ok=0
++        bad "s6l native: exits $s6l_n, want 42"
++    fi
++fi
++if [ "$s6l_ok" -eq 1 ]; then
++    s6l_out="$D2OUT/s6l.big"
++    if lock ./"$BUILD/x64lang" "$S6LFIX/big" --soft-mmu --backend=direct \
++            -o "$s6l_out.wasm" --stats >"$s6l_out.emit.out" 2>"$s6l_out.emit.err"; then
++        s6l_insns=$(sed -n 's/.*direct_insns=\([0-9]*\).*/\1/p' "$s6l_out.emit.err" | head -1)
++        s6l_plan=$(sed -n 's/.* plan=\([0-9]*\) .*/\1/p' "$s6l_out.emit.err" | head -1)
++        if [ "${s6l_insns:-0}" -ge 20000 ] && [ "${s6l_plan:-0}" -ge 1 ]; then
++            ok "s6l direct: planned $s6l_plan functions and lowered $s6l_insns instructions in one body"
++        else
++            s6l_ok=0
++            bad "s6l direct: plan=${s6l_plan:-none} direct_insns=${s6l_insns:-none}, want plan>=1 and insns>=20000"
++        fi
++    else
++        cat "$s6l_out.emit.err"
++        s6l_ok=0
++        bad "s6l direct: the $s6l_big_dec-byte function was refused"
++    fi
++fi
++if [ "$s6l_ok" -eq 1 ]; then
++    if lock "$NODE" tests/direct_host.mjs "$s6l_out.wasm" --expect-exit 42 \
++            >"$s6l_out.host.log" 2>&1; then
++        ok "s6l direct: the direct image exits 42, so all 20,000 adds ran"
++    else
++        cat "$s6l_out.host.log"
++        s6l_ok=0
++        bad "s6l direct: the direct image did not exit 42"
++    fi
++fi
++if [ "$s6l_ok" -eq 1 ]; then
++    s6l_out="$D2OUT/s6l.over"
++    if lock ./"$BUILD/x64lang" "$S6LFIX/over" --soft-mmu --backend=direct \
++            -o "$s6l_out.wasm" >"$s6l_out.emit.out" 2>"$s6l_out.emit.err"; then
++        s6l_ok=0
++        bad "s6l over: a function over MAX_INSNS was accepted"
++    elif grep -qE 'a function of [0-9]+ bytes is over MAX_INSNS \([0-9]+\) at 0x[0-9a-f]{16}: check' \
++            "$s6l_out.emit.err"; then
++        s6l_cap=$(sed -n 's/.*over MAX_INSNS (\([0-9]*\)).*/\1/p' "$s6l_out.emit.err" | head -1)
++        ok "s6l over: refused by name, with its size, its address and the ceiling:" \
++            "$(sed -n '1p' "$s6l_out.emit.err")"
++    else
++        cat "$s6l_out.emit.err"
++        s6l_ok=0
++        bad "s6l over: the refusal does not name the symbol, the address and the ceiling"
++    fi
++fi
++if [ "$s6l_ok" -eq 1 ]; then
++    # The ceiling the binary reports must straddle the two fixtures: `big`
++    # under it (it lifts) and `over` above it (it is refused). A tree that
++    # raised MAX_INSNS past `over`, or lowered it under `big`, fails here.
++    if [ -n "${s6l_cap:-}" ] && [ "$s6l_big_dec" -lt "$s6l_cap" ] \
++            && [ "$s6l_over_dec" -gt "$s6l_cap" ]; then
++        ok "s6l ceiling: MAX_INSNS is $s6l_cap, between $s6l_big_dec (lifts) and $s6l_over_dec (refused)"
++    else
++        s6l_ok=0
++        bad "s6l ceiling: MAX_INSNS=${s6l_cap:-none} does not straddle $s6l_big_dec / $s6l_over_dec"
++    fi
++fi
++
+ # M3 legs (docs/m3-design.md §8.1-§8.6, §10 M3-A). The M1 legs above are
+ # unchanged and the M2 legs above are unchanged: every new failure also sets
+ # FAILED=1, so M3 cannot pass while M1 or M2 is red.
