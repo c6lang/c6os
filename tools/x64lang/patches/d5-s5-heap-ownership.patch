@@ -1,0 +1,138 @@
+# d5-s5-heap-ownership.patch -- D5 step 5: the two double frees that a real
+# allocator exposes (same artifact, byte for byte).
+#
+# Baseline: lifter `main` `51efc9f` + d3-s1-libs.patch + d3-s2-modules.patch +
+# d3-s3-relocs.patch + d3-s4-xadd.patch + d3-s4a-f2xm1.patch +
+# d3-s4a-fix-tests.patch + d5-s0-data-carve.patch + d5-s1-memory.patch +
+# d5-s2-code-chunks.patch + d5-s2-block-pool.patch + d5-s3-plan.patch +
+# d3-s5a-tcb.patch + d3-s4c-fpatan.patch. Applies with `patch -p1` from the
+# repo root, immediately after d3-s4c-fpatan.patch (paths below are a/ and b/
+# style, one -p strip).
+#
+# WHY THIS PATCH EXISTS
+#   The c6c freestanding runtime used to have a no-op free() (docs/c6c-runtime-
+#   free.md §2), so a double free, a free of an interior pointer and a free of a
+#   stack address were all silently harmless. tools/c6c/rt-free.patch gives the
+#   runtime a real allocator: 16-byte block headers, magic words, size-class
+#   free lists. Its free() now diagnoses what it refuses to do ("重复释放已忽略
+#   （块已空闲）" / "不是 malloc/realloc 的指针，已忽略") and, more importantly, a
+#   block that one owner frees while another still holds it is no longer
+#   harmless: it goes on a free list and is handed to the next malloc, which is
+#   how a stale free ends in a segfault. Building the thirteen-patch tree with
+#   that c6c reproduced it: five `free():` lines and SIGSEGV (exit 139) on the
+#   static busybox emit. This patch removes the two ownership bugs that the
+#   no-op free() hid. No allocation, no layout and no emitted byte changes: the
+#   artifact stays 42,202,113 B / sha256 `fb2f5fa3…` under both compilers, and
+#   the 405-applet parity suite stays 405/405.
+#
+# WHAT WAS WRONG (1) -- src/x64/wasm/module.c6, wm_scan_trans_fn: freeing a
+# pooled buffer
+#   D5 step 1 (d5-s1-memory.patch + d5-s2-block-pool.patch) replaced the
+#   per-body decode `Insn[size]` with one shared buffer, WScratch g_scratch,
+#   grown by wm_scratch_grow and reused by every body (module.c6's "the
+#   per-body scratch set"). Ownership moved with it: wm_decode publishes
+#   g_scratch.insn into f->insn, and the end of a body clears the *pointer*
+#   only -- wm_mark_reachable and wm_emit_bodies both say so in a comment.
+#   wm_scan_trans_fn (the f2xm1/fpatan scanner, written for the pre-D5 shape
+#   where wm_decode calloc'd per function) kept the old `free(f->insn)`. It
+#   therefore freed the pool's buffer on the first function whose bytes contain
+#   a `d9 f0`/`d9 f3` pair, and the next wm_scratch_grow/wm_decode reused that
+#   block while it sat on the free list. Five `free():` lines and a SIGSEGV are
+#   that buffer being freed again through a later body's stale view of it.
+#   The fix is the one the rest of the file already uses: clear the pointer,
+#   release nothing. The comment at the site names the invariant.
+#
+# WHAT WAS WRONG (2) -- src/x64/elf.c6, test "has_symtab 区分 .symtab、仅
+# .dynsym 与完全没有符号表": one fixture buffer, three owning Elfs
+#   parse_into's contract is that the bytes become Elf-owned and release()
+#   frees them (that is what main.c6 and x64/lift/tests.c6 rely on). The test
+#   parsed the *same* calloc'd fixture into three different Elf structs, so
+#   release(&full) and release(&none) each freed a block release(&e) had
+#   already freed. Under the no-op free() the three releases were free; with
+#   the real allocator the second one diagnoses a double free, and that
+#   corrupted state is what failed the test: `wasm/module` 1 failure, `lift` 4,
+#   `link` 1 -- the same test counted once per TU that imports x64.elf. The fix
+#   gives each of the three images its own fixture buffer (the fixture is a
+#   pure function of FK_VALID plus one fake_shdr edit, so rebuilding it is the
+#   same bytes), i.e. one buffer per owner, one owner per buffer.
+#
+# HOW THE CROSS-CHECKS CATCH IT NOW
+#   * zero `free():` diagnostics on the static emit, on the dynamic pair, and
+#     on every `-test` run of every module;
+#   * identical artifact under both compilers (the fix cannot be "hide it in
+#     the new allocator");
+#   * 405/405 applet parity, and the wasm guest the parity harness rebuilt with
+#     this x64lang is byte-identical to the one built before it;
+#   * unit tests back to their recorded counts: wasm/module 186/0, blocks 13/0,
+#     lower 4/0, encode 4/0, flags 9/0, alu 23/0, lift 512/0, link 52/0,
+#     decode 129/0.
+#
+# WHAT IT TOUCHES
+#   2 files, +26/-8: src/x64/wasm/module.c6 (+4/-1) and src/x64/elf.c6 (+22/-7,
+#   the has_symtab test fixture only -- the other 3 removed lines are the three
+#   fixture-building statements that moved into their per-image copies). No file
+#   under src/x64/lift/, no src/x64/link*.c6, no src/main.c6, and not
+#   src/x64/wasm/lower.c6.
+--- a/src/x64/wasm/module.c6
++++ b/src/x64/wasm/module.c6
+@@ -879,7 +879,10 @@
+                 found = 1;
+         }
+     }
+-    free(f->insn);
++    /* The decode lives in g_scratch and belongs to the pool, not to this body:
++     * releasing storage here would free a buffer every later body reallocs and
++     * rewrites (see wm_scratch_grow). Clearing the pointer is all the ownership
++     * this scan has -- same invariant as wm_mark_reachable and wm_emit_bodies. */
+     f->insn = 0;
+     f->ninsn = 0;
+     return found;
+--- a/src/x64/elf.c6
++++ b/src/x64/elf.c6
+@@ -2568,11 +2568,22 @@
+     release(&e);
+ 
+     /* The same bytes typed as SHT_SYMTAB are the unstripped shape: the full
+-     * table wins, and it is the one has_symtab reports. */
+-    fake_shdr(raw, 2, SS_DYNSYM, SHT_SYMTAB, SHF_ALLOC, FK_BASE + FK_DYNSYM_OFF,
++     * table wins, and it is the one has_symtab reports.
++     *
++     * One fixture buffer per parsed image, because parse_into's contract is
++     * that the bytes become Elf-owned and release() frees them: three Elfs
++     * cannot share one malloc'd buffer without one of them freeing a block the
++     * other two still hold. The fixture is a pure function of FK_VALID plus the
++     * shdr edit, so rebuilding it is the same bytes. */
++    u8 *rawf = calloc(FK_SIZE, 1);
++    if (rawf == 0)
++        return err(12, "out of memory for the symbol-table fixtures");
++    fake_build(rawf, FK_VALID);
++    fake_shdr(rawf, 2, SS_DYNSYM, SHT_SYMTAB, SHF_ALLOC, FK_BASE + FK_DYNSYM_OFF,
+               FK_DYNSYM_OFF, FK_DYNSYM_N * 24, 3, 24);
+     Elf full = {0};
+-    x64.elf.parse_into(&full, img) catch ex {
++    u8[:] fimg = {rawf, FK_SIZE};
++    x64.elf.parse_into(&full, fimg) catch ex {
+         return err(5, "an image with SHT_SYMTAB must parse");
+     };
+     if (!full.has_symtab)
+@@ -2582,12 +2593,16 @@
+     release(&full);
+ 
+     /* Neither table: a static, fully stripped executable. It must parse with
+-     * zero symbols instead of failing the file. */
+-    fake_build(raw, FK_VALID);
+-    fake_shdr(raw, 2, SS_DYNSYM, 1, SHF_ALLOC, FK_BASE + FK_DYNSYM_OFF,
++     * zero symbols instead of failing the file. Its own buffer, same reason. */
++    u8 *rawn = calloc(FK_SIZE, 1);
++    if (rawn == 0)
++        return err(13, "out of memory for the symbol-table fixtures");
++    fake_build(rawn, FK_VALID);
++    fake_shdr(rawn, 2, SS_DYNSYM, 1, SHF_ALLOC, FK_BASE + FK_DYNSYM_OFF,
+               FK_DYNSYM_OFF, FK_DYNSYM_N * 24, 3, 24);
+     Elf none = {0};
+-    x64.elf.parse_into(&none, img) catch ex {
++    u8[:] nimg = {rawn, FK_SIZE};
++    x64.elf.parse_into(&none, nimg) catch ex {
+         return err(8, "an image with no symbol table must parse");
+     };
+     if (none.has_symtab)

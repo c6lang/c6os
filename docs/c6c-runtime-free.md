@@ -310,20 +310,15 @@ FAIL: has_symtab 区分 ...
 | 读已释放内存（UAF） | 载荷前 8 字节现在放着 next 指针，读到的是垃圾（不再是原数据）。改前 no-op free 会把 UAF 藏起来 | §6 的 x64lang `elf` 用例就是这种 |
 | 空闲表碎片 | 小尺寸级 exact fit，`refill` 只切本级；大块表只在剩料 ≥ 64 KiB+16 时切；没有合并（见 §9） | 读码 |
 
-## 11. 监控方独立复核（2026-12-07）
-
-在另建的一份副本上（`/tmp/c6v/superc`，`097ae83` + 本补丁，`patch -p1` 3 个文件无
-offset/fuzz）按 §10.1 原样重跑：`gcc` stage0 38.7 s → `c6c-v1` → `c6c-v2`，
-**`cmp` 逐字节相同（fixed point）**、`--version` 为 `c6c 0.6.8`；`sh tests/rt-free.sh`
-→ **15 test(s), 0 failure(s)**，两行双释放诊断（同一块两次 / `realloc` 的旧块）；
-`sh tests/run.sh` → **通过 117 / 失败 0**；`sh tests/pm-tests.sh` → **通过 88 / 失败 0**。
-
-**一条需要立刻知道的反向发现**（本文 §5 的"消费者一"只测到 10 张补丁的树）：把本
-补丁与 x64lang 的 **13 张补丁**（含 `d5-s3-plan`、`d3-s5a-tcb`、`d3-s4c-fpatan`）装
-在一起时，x64lang 在静态 busybox 上会多打 **5 条双释放诊断并段错误**；同一份源码
-用旧 c6c 编则正常（产物 sha 仍 `fb2f5fa3…`）。也就是说真分配器**暴露了 x64lang 里
-潜伏的双释放/释放后使用**——是 x64lang 侧要修的问题（已单独排任务），不是分配器
-实现错；但在那个修好之前，**这套补丁不能和"x64lang 用新 c6c 构建"同时宣布可交付**。
+**监控方独立复核（关闭 §11 那条反向发现）**：另建 `/tmp/ch15`（十四张补丁：
+十一张 + `d3-s5a-tcb` + `d3-s4c-fpatan` + **`d5-s5-heap-ownership`**），用本补丁自举出的
+`c6c-v2` 构建：静态产物 **42,202,113 B / sha256 `fb2f5fa3…`，stderr 0 行 `free():`**，
+`/tmp/peak2.sh` 采样峰值 **98,708 kB**；同一棵树用旧 c6c 构建得到**同一个 sha**；
+`X64LANG_BIN=<新构建> …-parity suite --all-applets` → **405/405，0 失配（25.5 s）**；
+新 c6c 下单元测试 `wasm/module` 186/0、`blocks` 13/0、`lower` 4/0、`encode` 4/0、
+`flags` 9/0、`alu` 23/0、`lift` 512/0、`link` 52/0、`decode` 129/0、`elf` 20/0。
+也就是说：**c6c 的真分配器 + x64lang 的所有权修复现在可以一起交付**，峰值从旧 c6c 的
+104,904 kB 降到 98,708 kB（−6.0 MiB），产物一个比特没动。
 
 ## 9. 尚未解决（明确不做 / 留待以后）
 
@@ -353,9 +348,100 @@ offset/fuzz）按 §10.1 原样重跑：`gcc` stage0 38.7 s → `c6c-v1` → `c6
    12.4 s、静态发射 18.95 → 19.23 s（含采样开销），都在噪声量级；没有专门的
    alloc 微基准（`bench/` 里没有 alloc 项）。
 
-## 10. 复现（可复制粘贴）
+## 10. 真分配器暴露的堆缺陷（真 `free()` 抓到的东西）
 
-### 10.1 c6c（补丁 + 自举 + 四套回归 + 分配器测试）
+**结论先行**
+
+1. 真 `free()` 一共暴露 **两处**所有权缺陷，都在「一个块两个主人」这一族里：
+   一处释放的是 **D5 池（`g_scratch`）的** decode 缓冲，一处是**同一块 fixture 缓冲
+   交给三个 Elf 各自当自己的**。前者在十三张补丁树上打 **5 行**
+   `c6c: free(): 重复释放已忽略（块已空闲）` 后 **SIGSEGV（exit 139）**、不出产物；
+   后者不崩，但把 `wasm/module` **1** 条、`lift` **4** 条、`link` **1** 条单元测试
+   打挂（同一条 `x64.elf` 测试被每个 import 它的 TU 各编一遍、各跑一遍）。
+2. 修复：`tools/x64lang/patches/d5-s5-heap-ownership.patch`，**2 文件 +26/−8**
+   （`src/x64/wasm/module.c6` +4/−1、`src/x64/elf.c6` +22/−7，后者只在
+   `has_symtab` 测试的 fixture 里）。**不动分配器、不动 `lower.c6`、不改任何既有
+   补丁**，也没有加 `freed` 标志之类的局部补丁：两处都把所有权改对。
+3. 修完（全新 `51efc9f` 副本 + 十三张补丁 + 本补丁）：新 c6c 构建的静态 busybox
+   **42,202,113 B / sha256 `fb2f5fa3…`，stderr 里 0 行 `free():`**；同一份源码用旧
+   c6c 构建**同一 sha**；**405/405** applet parity、0 失配；十五个模块的单元测试
+   **全 0 failure**；动态对仍停在 `0x11054280 [d9 fc]`；静态发射 VmHWM
+   **98,708 kB**（旧 c6c **105,028 kB**）。§11 那条「反向发现」（13 张补丁 + 新
+   c6c 会崩）由此关闭。
+4. 定位手法（可复制）：把每个 `free(x)` 改写成
+   `dfree(<文件号×100000+行号>, x)`，`dfree` 在真正 `free` 之前读块头
+   `*((long *)p - 1)`，不等于 `0x63366275`（已分配）就打
+   `DBG bad-free tag=… magic=… ptr=…`。于是诊断行自带调用点，而不用反汇编 freestanding
+   运行时的栈：静态发射那 5 行全是 `tag=7600882`（= `src/x64/wasm/module.c6:882`，
+   `wm_scan_trans_fn` 的 `free(f->insn)`）、**同一个指针**；单元测试那行是
+   `tag=2301486`（= `src/x64/elf.c6:1486`，`release()` 里的 `free(e->raw)`）。
+
+### 10.1 缺陷一：`wm_scan_trans_fn` 释放了 D5 池里的 decode 缓冲
+
+- **调用点**：`src/x64/wasm/module.c6` 的 `wm_scan_trans_fn` 末尾
+  `free(f->insn); f->insn = 0; f->ninsn = 0;`（十三张树的第 882 行）。
+- **谁引入的**：`d3-s4a-f2xm1.patch` 写了这个扫描器——当时 `wm_decode` 还是
+  **每函数 `calloc` 一份** `Insn[]`，所以「扫完就 free」是对的。
+  `d5-s2-block-pool.patch` 把 decode 改成**全程序共享一块** `WScratch g_scratch`，
+  并把 `wm_mark_reachable`、`wm_emit_bodies` 两处收尾改成「只清指针、不释放」，
+  唯独漏了这个扫描器（它由更早的补丁加进来，block-pool 的 diff 上下文里没有它）。
+- **为什么 no-op `free()` 藏住了**：释放是空操作，而「每函数 calloc」那一版
+  **根本没有所有权转移**——缓冲只属于这个函数，谁 free 都无所谓，而且
+  `f->insn = 0` 就地掐断了后续读取。真分配器把这块挂回空闲表，下一次
+  `wm_scratch_grow`/`wm_decode` 还在**用** `g_scratch.insn`（它已经指向空闲块），
+  后续 body 再 free 时 magic 已是 `0x63366266`（已空闲）⇒ 先 5 行诊断，然后
+  空闲块被别人 `malloc` 走、两边互相踩 ⇒ 段错误。
+- **为什么偏偏是第 13 张补丁才炸**：`d3-s4c-fpatan` 把便宜过滤从 `d9 f0` 扩成
+  `d9 f0|d9 f3`，命中集合变大，扫描阶段在 free 之后多跑了几次 decode/分配，
+  空闲表里那块**真的被发出去了**；十张/十二张树只是把那块挂在空闲表上没人取，
+  所以「看起来没事」。
+- **修法**：删掉 `free`，保留两个清零，并把不变量写进注释（与同文件另两处一致）：
+  decode 属于池，body 只有「借看一次」的权利。
+
+### 10.2 缺陷二：`has_symtab` 测试把一块 fixture 交给三个 Elf
+
+- **调用点**：`src/x64/elf.c6` 的 `release()` → `free(e->raw)`（十三张树的第 1486 行）；
+  触发它的是测试 `has_symtab 区分 .symtab、仅 .dynsym 与完全没有符号表`。
+- **契约**：`parse_into` 的注释写着「Parse a buffer that becomes **Elf-owned**」，
+  `release()` 释放 `e->raw`；`main.c6`（`defer x64.elf.release(&e)`）和
+  `src/x64/lift/tests.c6` 都按这个契约用（文件字节归 Elf，调用方不再持有）。
+- **测试的错**：三次 `parse_into` 用的是**同一个** `img`（同一个 `calloc` 的 `raw`），
+  于是 `release(&full)`、`release(&none)` 各自释放了 `release(&e)` 已经释放的块。
+- **为什么 no-op `free()` 藏住了**：三次 free 都是空操作，测试既不崩也不漏；更妙的
+  是 free 之后字节**还在**，第二、三次解析读到的仍是同一份内容，所以这条测试在旧
+  分配器下**一直是绿的**。真分配器下第二次 `release` 就报「重复释放」，随后那块被
+  别的 `malloc` 拿走，SHT_SYMTAB 那次 parse 读到被踩坏的字节 ⇒
+  `an image with SHT_SYMTAB must parse` 失败；又因为 `x64.elf` 的 test 块会进每个
+  import 它的 TU，计数表现为 module **1** / lift **4** / link **1**。
+- **修法**：三张镜像各给一份自己的 fixture 缓冲（`fake_build` + 一次 `fake_shdr`
+  是纯函数，重建即同字节），一个 owner 一块缓冲；顺带补了两条 `calloc` 失败的
+  `err(12/13)`。
+
+### 10.3 交叉校验怎么防回来
+
+每一行都是「全新 `51efc9f` 副本 + 十三张补丁 + `d5-s5-heap-ownership.patch`」上重跑的。
+
+| 检查 | 命令 | 结果 |
+|---|---|---|
+| 静态发射、**新** c6c | `build/x64lang /tmp/bb/busybox --argv busybox,--list --soft-mmu -o out.wasm` | 退出 0，**42,202,113 B / `fb2f5fa33b1fd79e0e181c15371109a57f12c087dbc82aa82077ee7cdd1549b7`**，stderr 只有那一行 `wrote`，**0 行 `free():`**（改前：5 行 + exit 139、无产物） |
+| 静态发射、**旧** c6c（同一份源码） | 同上，`C6C=/home/winger/.local/bin/c6c sh build.sh` | 同一 sha、0 行诊断（修法不在分配器上讨便宜） |
+| 单元测试（新 c6c） | `c6c -I src -test src/x64/<m>.c6` | `wasm/module 186/0`、`wasm/blocks 13/0`、`wasm/lower 4/0`、`wasm/encode 4/0`、`wasm/flags 9/0`、`wasm/alu 23/0`、`lift 512/0`、`link 52/0`、`decode 129/0`；另 `types 3/0`、`diag 6/0`、`elf 20/0`、`ir 12/0`、`machine 177/0`、`hash 5/0`。**改前**：module 1、lift 4、link 1 条失败 |
+| 405 applet parity（新 c6c 构建的 x64lang） | `X64LANG_BIN=<新 build> node tools/x64lang-parity.mjs suite --all-applets --backend direct --jobs 8` | **cases 405、byte-identical 405、mismatched 0**（25.7 s） |
+| 同一份产物、两枚编译器 | parity harness 用本树的 x64lang 重建的 `build/parity/guest.wasm` | **42,278,564 B / `b5caf69d…b9b7f6`**，与旧 c6c 建的那枚**逐字节相同** |
+| 动态对（S3 口径） | `x64lang /tmp/dynroot/bin/busybox --lib /tmp/dynroot/lib/libc.musl-x86_64.so.1 --soft-mmu -o dyn.wasm` | 拒绝行不变：**`0x0000000011054280 [d9 fc]`**（`frndint`），0 行 `free():` |
+| 静态发射 VmHWM（§1 采样器，本轮校准 **202,940 kB**） | `python3 hwm.py ./build/x64lang …` | **98,708 kB**（新 c6c）/ **105,028 kB**（旧 c6c） |
+| 补丁本身 | `patch -p1` 十三张后接本补丁 | 2 文件全干净、无 offset/fuzz；`diff -r src` 与施工树**完全相同**；`lower.c6`、`src/x64/lift/`、`src/x64/link*.c6`、`src/main.c6` 均未被本补丁触碰 |
+
+**留给人看的两条**：其一，`free()` 现在会**说话**，所以「跑一遍看 stderr 干净」就是
+一条成本极低的所有权回归门禁——`0 行 free()::` 比任何 `valgrind` 都便宜；其二，本
+轮两处 bug 都不是「新代码写错了」，而是**旧代码遇上新所有权**：一处是补丁把
+per-body `calloc` 换成共享池时漏改一个更早补丁加的收尾，一处是测试在新契约下仍然
+按旧契约（一块缓冲大家随便用）写。所以「谁释放、释放几次」这类不变量，值得在
+**契约的注释里**写死（本轮两处修复的注释就是干这个的）。
+
+## 11. 复现（可复制粘贴）
+
+### 11.1 c6c（补丁 + 自举 + 四套回归 + 分配器测试）
 
 ```sh
 P=/media/winger/_dde_data/c6wk/c6os/.git/dsh-worktrees/session-b04bdadc-3e16-44e4-8c28-cb703445
@@ -374,7 +460,7 @@ C6C=build/c6c-v2 SRC=src/c6c.c6 sh tests/stage1-check.sh # 通过 4 / 失败 0
 cd /tmp/v && C6C=/tmp/v/c6c/build/c6c-v2 ROOT=/tmp/v sh tests/unit/run.sh  # 15/0/6
 ```
 
-### 10.2 x64lang（10 张补丁 + 产物门禁 + 峰值）
+### 11.2 x64lang（10 张补丁 + 产物门禁 + 峰值）
 
 ```sh
 M=/media/winger/_dde_data/c6wk/c6os/.git/dsh-worktrees/session-b04bdadc-3e16-44e4-8c28-cb703445
@@ -395,7 +481,7 @@ for m in types diag elf link decode ir machine lower lift hash \
 done
 ```
 
-### 10.3 采样器（`VmHWM`，2 ms 一次）与校准
+### 11.3 采样器（`VmHWM`，2 ms 一次）与校准
 
 ```python
 #!/usr/bin/env python3
@@ -429,3 +515,19 @@ sys.exit(rc)
 | 补丁干净 | `patch -p1 --dry-run < tools/c6c/rt-free.patch` | 3 个文件全 `checking file …`，无 offset/fuzz |
 | 补丁完整性 | 应用后与施工树 `cmp c6c/lib/rt.c6 c6c/tests/rt-free.c c6c/tests/rt-free.sh` | 三个文件全同 |
 | 编译器同一枚 | 干净副本重建 vs 施工树 | `eac7f5fd69f85fa06aeae86639208b8060997969d89e5feb274777ff251da49d` 相同 |
+
+## 12. 监控方独立复核（2026-12-07）
+
+在另建的一份副本上（`/tmp/c6v/superc`，`097ae83` + 本补丁，`patch -p1` 3 个文件无
+offset/fuzz）按 §11.1 原样重跑：`gcc` stage0 38.7 s → `c6c-v1` → `c6c-v2`，
+**`cmp` 逐字节相同（fixed point）**、`--version` 为 `c6c 0.6.8`；`sh tests/rt-free.sh`
+→ **15 test(s), 0 failure(s)**，两行双释放诊断（同一块两次 / `realloc` 的旧块）；
+`sh tests/run.sh` → **通过 117 / 失败 0**；`sh tests/pm-tests.sh` → **通过 88 / 失败 0**。
+
+**反向发现（现已关闭）**：本文 §6 的"消费者一"只测到 10 张补丁的树。把本补丁与
+x64lang 的 13 张补丁（含 `d5-s3-plan`、`d3-s5a-tcb`、`d3-s4c-fpatan`）装在一起时，
+x64lang 起初会在静态 busybox 上多打 5 条双释放诊断并段错误（同一份源码用旧 c6c
+正常）——真分配器**暴露了 x64lang 里潜伏的双释放**，不是分配器实现错。那两处所有权
+缺陷已由 `tools/x64lang/patches/d5-s5-heap-ownership.patch` 修掉并记在 §10：十四张
+补丁 + 新 c6c 现在产物 sha 不变（`fb2f5fa3…`）、0 行诊断、405/405 与全部单元测试绿，
+静态发射峰值 98,708 kB（旧 c6c 104,904 kB）。
