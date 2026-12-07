@@ -253,6 +253,18 @@ const SUITES = [
 			'"certificate problem" report is diagnosed instead of guessed',
 	},
 	{
+		id: 'agent-net',
+		file: 'web/x64-alpine/tests/check-agent-net-node.mjs',
+		args: [],
+		env: { GUEST },
+		why: 'the shipped uya-agent\'s whole network chain from inside the x64 guest against ' +
+			'local mocks: guest DNS through the page UDP/53 relay contract -> guest TCP -> ' +
+			'in-guest TLS with TOFU pinning the mock leaf -> POST /v1/responses HTTP 200, ' +
+			'with stats().syscalls proving socket(41)/connect(42)/sendto(44)/recvfrom(45)/' +
+			'setsockopt(54) and no -ENOSYS/-EINVAL/-EFAULT on that path — so ' +
+			'"网络或 TLS 校验" is never again guessed from a single page screenshot',
+	},
+	{
 		id: 'parity-applets',
 		file: 'tools/x64lang-parity-applets.test.mjs',
 		args: [],

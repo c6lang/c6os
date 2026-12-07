@@ -701,6 +701,11 @@ import { HostFsExecutor } from './hostdir-executor.mjs';
 		stateEl.textContent = status.state;
 		stateEl.className = status.state === 'DONE' ? 'ok' : status.state === 'FAILED' ? 'bad' : '';
 		stageEl.textContent = status.stage ? '/ ' + status.stage : '';
+		/* The agent-launch endpoint decision lives in the HUD, not only in
+		 * the terminal stream (the TUI paints over that line): a bare launch
+		 * has no endpoint, and that is a configuration fact, not a network
+		 * failure.  Set from the worker's `[agent] …` log line. */
+		if (status.agentNotice) stageEl.textContent += ' · agent: no endpoint';
 		isolationEl.className = status.crossOriginIsolated && status.sabAvailable ? 'ok' : 'bad';
 		let isolationText = status.crossOriginIsolated && status.sabAvailable
 			? 'crossOriginIsolated'
@@ -1320,8 +1325,24 @@ import { HostFsExecutor } from './hostdir-executor.mjs';
 					`writable ${message.image.writable.join(' ')}`);
 				return;
 			case 'log':
-				note(message.line);
-				hostLine(message.line);
+				/* The agent's launch notice is a user-facing fact (no endpoint
+				 * was configured), not debug output: it is shown in the
+				 * terminal and kept in the HUD even without ?debug
+				 * (hostNotice() also records it via note()).  Every other
+				 * host line stays debug-only (hostLine). */
+				if (String(message.line).startsWith('[agent] ')) {
+					hostNotice(message.line);
+					/* Only the "no endpoint configured" line is a HUD state;
+					 * an offline-mode line (or any other agent line) clears
+					 * that marker instead of leaving it stale. */
+					status.agentNotice = String(message.line).includes('no endpoint configured')
+						? String(message.line)
+						: null;
+					renderHud();
+				} else {
+					note(message.line);
+					hostLine(message.line);
+				}
 				return;
 			case 'booted':
 				status.counter = message.counter;

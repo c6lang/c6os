@@ -30,7 +30,7 @@ local mock OpenAI endpoint (dummy key, no network secrets).
 | --- | --- |
 | `--version` | 16 B, exit 0 |
 | `--help` | 12,611 B, sha256 `6d75be58abb489bf09961406e8ddc1594127d9e5ad60f822408c5b738765ef7f`, exit 0 |
-| `--probe` | HTTP 200, mock logged `POST /v1/chat/completions`; socket/connect/setsockopt hit |
+| `--probe` | HTTP 200 (local mock); the live chain `socket(41)`/`connect(42)`/`sendto(44)`/`recvfrom(45)`/`setsockopt(54)` — the resolver's UDP/53 DNS leg included |
 | `--chat "reply OK only"` | exit 0, `pong`, 128 B stdout; mock logged the POST |
 | no `C6_WASM_NET` | `socket(41) = -ENOSYS` (gate off, honest refusal) |
 
@@ -55,6 +55,16 @@ make check-wasm-linux-abi WASM_C6=/home/winger/.c6os/bin/c6.bak
 # PASS: TCP echo, PASS: signal dispositions (checks=64)
 ```
 
+The shipped (page) agent's full chain is pinned end to end by
+`web/x64-alpine/tests/check-agent-net-node.mjs`: guest `/etc/resolv.conf` ->
+UDP/53 DNS through the page relay contract (`socket(41)`, `connect(42)`,
+`sendto(44)`, `recvfrom(45)`) -> TCP `connect(42)` -> in-guest TLS with TOFU
+pinning the mock leaf -> `setsockopt(54)` -> `POST /v1/responses` HTTP 200.
+The launch-configuration half (schemeless `--base-url`/`UYA_AGENT_BASE_URL`
+normalization, the agent's own default endpoint, the opt-in offline default
+and the "no endpoint configured" notice) is pinned by
+`web/x64-alpine/tests/check-agent-argv.mjs`.
+
 ## Canonical numbers implemented
 
 Startup/process state: `60 exit`, `231 exit_group`, `102 getuid`, `104 getgid`,
@@ -69,8 +79,12 @@ Signals: `13 rt_sigaction`, `14 rt_sigprocmask`, `62 kill`, `200 tkill`,
 `234 tgkill` (real disposition/mask/pending tables; no asynchronous delivery
 engine, so `rt_sigreturn`/`sigaltstack` remain outside the implemented set).
 Networking: `41 socket`, `42 connect`, `44 sendto`, `45 recvfrom`,
-`54 setsockopt`, `55 getsockopt` (real TCP to the host worker; gate off returns
-`-ENOSYS`).
+`54 setsockopt`, `55 getsockopt` (real TCP/UDP to the host worker; gate off
+returns `-ENOSYS`). `46 sendmsg`/`47 recvmsg` are not separate ABI entries on
+purpose: the guest runtime marshals the msghdr/iovec through the soft MMU and
+re-enters them as `44/45`, which is the path the live uya-agent resolver
+actually takes. `53 socketpair` is adapter-owned: the adapter keeps the pair
+objects and serves the syscall itself, so it never reaches this ABI table.
 I/O core served by the same canonical bridge: `read`, `write`, `close`,
 `gettimeofday`, `getpid`, `gettid`, `dup`, `dup2`, `fcntl`, `pipe(22)` and
 `pipe2(293)`.
@@ -99,7 +113,12 @@ I/O core served by the same canonical bridge: `read`, `write`, `close`,
   image (X4d re-runs the same BusyBox module).
 - Cross-process event/thread objects: `futex`, `epoll_*`, `eventfd2`,
   `signalfd4` (no thread/event model in the single-guest kernel).
-- `socketpair`, `sendmsg`, `recvmsg` (only the connected TCP subset is real).
+- **Not** `socketpair`/`sendmsg`/`recvmsg`: this list used to claim they were
+  unimplemented, which is stale. `53 socketpair` is owned by the adapter
+  (web/x64-alpine/web/adapter.mjs keeps the pair ends, blocking wait and
+  poll), and `46/47` are folded onto the already-real `44/45` by the guest
+  runtime patch — the live uya-agent network chain uses 41/42/44/45/54 and
+  never issues 46/47/53 at all.
 - Asynchronous signal delivery: `rt_sigreturn`, `sigaltstack` (the disposition
   table is real, but there is no delivery engine).
 - `sysinfo`/`getrusage` (no trustworthy host statistics to report).

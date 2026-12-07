@@ -71,8 +71,11 @@ x64lang/c6os 桥用真实 agent 验证通过。
    所需语义)；写入 `tools/c6os-linux-abi/agent-syscall-matrix.tsv`。
 2. **M1 启动/文件面**：`open`、`readlinkat`、`getcwd`、`fstat`、`poll`、
    `fcntl`、`dup*`、`gettimeofday` 等；启动不再依赖静默失败。
-3. **M2 网络面**：补 `setsockopt` 客户端 TCP 子集（以及 agent 实际用到
-   的 `getsockopt` 选项），保持 44/45 换号。
+3. **M2 网络面**：`socket(41)`/`connect(42)`/`sendto(44)`/`recvfrom(45)`/
+   `setsockopt(54)`/`getsockopt(55)` 都是真实宿主通道（TCP + 解析器用的
+   UDP/53）；`sendmsg(46)`/`recvmsg(47)` 由 x64lang 运行时经软 MMU 编组后
+   重新进入 44/45，不单独占 ABI 号；`socketpair(53)` 由 adapter 自己持有
+   两端对象与阻塞等待，不经过本 ABI 表。
 4. **M3 内存/进程面**：`brk`/`mmap`/`mprotect`/`munmap`、`arch_prctl`、
    `set_tid_address`、`set_robust_list`、`rseq`、`prlimit64`/`setrlimit`；
    明确哪些由 x64 运行时本地处理、哪些必须走规范桥。
@@ -111,6 +114,18 @@ x64lang/c6os 桥用真实 agent 验证通过。
 - 仍缺：服务端 socket 子集、文件变更类（unlink/rename/symlink/chmod/
   chdir/umask/pread64/statfs/statx）正在隔离副本实现；selftest-only 号、
   进程模型（fork/exec/wait/pipe2）单列，不能靠返回成功冒充。
+- **2026-12-07 校准（旧文曾把 53/46/47 列为未实现，已过时）**：
+  `socketpair(53)` 归 adapter 所有（两端对象、阻塞等待、poll 都在
+  `web/x64-alpine/web/adapter.mjs`），不经过本 ABI 表；`sendmsg(46)`/
+  `recvmsg(47)` 由 x64lang 运行时折叠进 44/45，真实 agent 的解析器读
+  走的就是这条路径。页面成品 agent 的完整链路已由
+  `web/x64-alpine/tests/check-agent-net-node.mjs` 固定：`open
+  /etc/resolv.conf` -> UDP/53 DNS -> `socket(41)`/`connect(42)`/
+  `sendto(44)`/`recvfrom(45)` -> TCP `connect(42)` -> 客机内 TLS（TOFU
+  固定叶子）-> `setsockopt(54)` -> `POST /v1/responses` HTTP 200。启动配置
+  侧（无 scheme 的 `--base-url`/`UYA_AGENT_BASE_URL` 归一化、agent 自带
+  默认端点、显式 `UYA_AGENT_OFFLINE=1`、无端点提示）由
+  `web/x64-alpine/tests/check-agent-argv.mjs` 固定。
 
 ## 验收命令
 

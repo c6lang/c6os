@@ -7753,16 +7753,36 @@ export class Runtime {
 	/* The page's prebuilt agent module is linked with X64_HOST_ARGV: its
 	 * x64_init_stack() asks env.__x64_host_argc/envc/arg/env for the process
 	 * image instead of using a compile-time vector.  These are the launch
-	 * defaults the offline page needs (no fork/exec/network in the guest):
-	 * the TUI, no session log, no DSH/MCP/sandbox/worktree probes, the
-	 * agent-home on the guest tmpfs, an unreachable loopback endpoint with a
-	 * bogus key, no retries, and a fixed 256-colour title-free terminal.
+	 * defaults the page needs (no fork/exec/network in the guest): the TUI,
+	 * no session log, no DSH/MCP/sandbox/worktree probes, the agent-home on
+	 * the guest tmpfs, no retries, and a fixed 256-colour title-free
+	 * terminal.
+	 *
+	 * THE ENDPOINT IS NOT INJECTED.  A bare `uya-agent` keeps the agent's own
+	 * default endpoint (`https://api.deepseek.com/v1`, no key).  The
+	 * historical "offline" triple (`http://127.0.0.1:9/v1` plus the bogus
+	 * key `sk-c6os-x4b-offline` and `--model deepseek-chat`) is now an
+	 * explicit opt-in through `UYA_AGENT_OFFLINE=1`; it used to be baked in
+	 * unconditionally, and a bare launch then ended at
+	 * connect(127.0.0.1, 9) = -ECONNREFUSED (relay 502 / WS 1006 in the
+	 * browser) with the agent's generic "network or TLS" report -- a dead
+	 * endpoint that read as a broken network stack.  A launch without a
+	 * user-configured endpoint is now *reported* once (one `[agent] …` line
+	 * plus stats().agent) instead of pretending the network failed.
 	 *
 	 * A user command line and/or a user env var for the endpoint replaces
 	 * the whole endpoint group (--base-url/--api-key/--model), so
 	 * `uya-agent --base-url …` and `UYA_AGENT_BASE_URL=… uya-agent` reach
-	 * the TUI instead of being shadowed by the baked defaults; user argv is
-	 * appended last, which is also how the CLI resolves duplicates.
+	 * the TUI instead of being shadowed; user argv is appended last, which
+	 * is also how the CLI resolves duplicates.
+	 *
+	 * Schemeless endpoint values are what users actually type
+	 * (`160.202.238.28:7866/v1`, `host/v1`, `127.0.0.1:8080/v1`), and the
+	 * agent's URL parser rejects them as `HcBadUrl` *before opening any
+	 * socket*.  Both the `--base-url VALUE` / `--base-url=VALUE` argv forms
+	 * and `UYA_AGENT_BASE_URL` are therefore normalized to `https://…`; an
+	 * explicit `http://…` (or any other scheme) is left byte-identical.
+	 * `planAgentModuleArgv()` at the end of this file owns that rule.
 	 *
 	 * TLS is pinned to `tofu` *explicitly*, not left to the build's default:
 	 * `chain` can never verify the endpoints this page is used with (a
@@ -7771,44 +7791,22 @@ export class Runtime {
 	 * caIssuers/AIA, so no CA file can be supplied at all), and a future
 	 * default change must not silently downgrade verification to `none`.
 	 * TOFU is a real trust decision here: the leaf is pinned into
-	 * /root/.uya-agent/tls_pins by the agent-home below, the same leaf is
-	 * trusted on later requests, and a rotated leaf fails closed with that
+	 * /root/.uya-agent/tls_pins by the launch's `--agent-home`, the same leaf
+	 * is trusted on later requests, and a rotated leaf fails closed with that
 	 * path printed.  A user can still override with `--tls-verify=chain
 	 * --ca-bundle <pem>` (tested: web/x64-alpine/tests/
 	 * check-agent-tls-policy-node.mjs) or make an explicit, deliberate
 	 * `--tls-verify=none` choice. */
 	_agentModuleArgv(userArgv, envp) {
-		const base = [
-			'uya-agent', '--tui', '--no-save', '--no-dsh-config', '--no-mcp',
-			'--no-sandbox', '--no-worktree', '--agent-home', '/root/.uya-agent',
-			'--tls-verify=tofu',
-			'--base-url', 'http://127.0.0.1:9/v1', '--api-key',
-			'sk-c6os-x4b-offline', '--model', 'deepseek-chat',
-			'--api-retry-max', '0', '--turn-retry-max', '0', '--color=256',
-			'--no-title',
-		];
-		const endpointArgs = ['--base-url', '--api-key', '--model'];
-		const endpointEnv = [
-			'UYA_AGENT_BASE_URL', 'UYA_AGENT_API_KEY', 'DEEPSEEK_API_KEY',
-			'OPENAI_API_KEY', 'UYA_AGENT_MODEL', 'UYA_AGENT_API', 'UYA_AGENT_PROVIDER',
-		];
-		const user = userArgv.slice(1);
-		const envNames = new Set(envp.map((entry) => {
-			const s = String(entry);
-			const i = s.indexOf('=');
-			return i < 0 ? s : s.slice(0, i);
-		}));
-		const endpointGiven = endpointEnv.some((k) => envNames.has(k)) ||
-			user.some((a) => endpointArgs.some((f) => a === f || a.startsWith(f + '=')));
-		const argv = [];
-		for (let i = 0; i < base.length; i += 1) {
-			if (endpointGiven && endpointArgs.includes(base[i])) {
-				i += 1; /* drop the flag and its value */
-				continue;
-			}
-			argv.push(base[i]);
-		}
-		return argv.concat(user);
+		const plan = planAgentModuleArgv(userArgv, envp);
+		this._agentLaunch = {
+			endpoint: plan.endpoint,
+			endpointSource: plan.endpointSource,
+			offline: plan.offline,
+			notice: plan.notice,
+		};
+		if (plan.notice) this.log(plan.notice);
+		return plan.argv;
 	}
 
 	/* One host string into the agent instance's linear memory (cap == 0 is the
@@ -8255,6 +8253,20 @@ export class Runtime {
 			moduleRuns: this.moduleRuns.slice(),
 			agentWasmEncoding: this.agentWasmEncoding,
 			agentWasmTransferBytes: this.agentWasmTransferBytes,
+			/* The last uya-agent launch's endpoint decision (see
+			 * _agentModuleArgv/planAgentModuleArgv).  `endpoint: null` means
+			 * no endpoint came from argv/env, so the agent runs on its own
+			 * default; `notice` is the one line the page shows in the
+			 * terminal/HUD.  Kept here so a gate can assert the decision
+			 * without scraping the guest's output. */
+			agent: this._agentLaunch
+				? {
+					endpoint: this._agentLaunch.endpoint,
+					endpointSource: this._agentLaunch.endpointSource,
+					offline: this._agentLaunch.offline,
+					notice: this._agentLaunch.notice,
+				}
+				: null,
 			forkCount: this.forkCount,
 			execCount: this.execCount,
 			processMemoryBytes: this.processMemoryBytes,
@@ -8393,4 +8405,166 @@ export async function createRuntime(options) {
 	rt._detectGuestMmu(rt._initialProcess);
 	rt._assertSoftMmu();
 	return rt;
+}
+
+/* --------------------------------------------------------------------- */
+/* uya-agent launch policy: endpoint normalization + the honest default  */
+/* --------------------------------------------------------------------- */
+/* Why this is not inside Runtime._agentModuleArgv(): the rule is pure and
+ * the argv/config gate (web/x64-alpine/tests/check-agent-argv.mjs) asserts
+ * it directly, without booting the ~173 MB agent module.  The method is a
+ * one-line delegate; function declarations hoist, so its position at the end
+ * of this file is irrelevant to the class body above. */
+
+/* The page's historical "offline" endpoint.  It is a *dead* loopback on
+ * purpose (nothing listens on port 9), so it is no longer the default: a
+ * bare launch used to end at connect(127.0.0.1, 9) = -ECONNREFUSED (relay
+ * 502 / WS 1006 in the browser) and the agent's generic "network or TLS"
+ * report.  It remains reachable as the documented opt-in
+ * `UYA_AGENT_OFFLINE=1` so an truly offline page still has a deterministic
+ * endpoint. */
+export const AGENT_OFFLINE_ENDPOINT = 'http://127.0.0.1:9/v1';
+const AGENT_OFFLINE_ARGS = Object.freeze([
+	'--base-url', AGENT_OFFLINE_ENDPOINT, '--api-key', 'sk-c6os-x4b-offline',
+	'--model', 'deepseek-chat',
+]);
+const AGENT_OFFLINE_ENV = 'UYA_AGENT_OFFLINE';
+
+/* Everything the page always passes, before the user's own argv.  No
+ * endpoint flags here: the agent's own default
+ * (https://api.deepseek.com/v1) is the honest default, and an endpoint is
+ * only injected for the explicit offline opt-in. */
+const AGENT_LAUNCH_ARGS = Object.freeze([
+	'--tui', '--no-save', '--no-dsh-config', '--no-mcp', '--no-sandbox',
+	'--no-worktree', '--agent-home', '/root/.uya-agent', '--tls-verify=tofu',
+	'--api-retry-max', '0', '--turn-retry-max', '0', '--color=256',
+	'--no-title',
+]);
+
+/* The endpoint group: a user value in either list means "configured
+ * endpoint", which suppresses the offline group so it can never shadow the
+ * user's choice (user argv is appended last, and the CLI resolves
+ * duplicates the same way). */
+const AGENT_ENDPOINT_ARGS = Object.freeze(['--base-url', '--api-key', '--model']);
+const AGENT_ENDPOINT_ENV = Object.freeze([
+	'UYA_AGENT_BASE_URL', 'UYA_AGENT_API_KEY', 'DEEPSEEK_API_KEY',
+	'OPENAI_API_KEY', 'UYA_AGENT_MODEL', 'UYA_AGENT_API', 'UYA_AGENT_PROVIDER',
+]);
+
+/* One user-facing line the page shows in its terminal/HUD (page.js renders
+ * every adapter log line that starts with `[agent]` through hostNotice()).
+ * It says what is actually true -- no endpoint was configured -- and does
+ * not blame the network stack. */
+export const AGENT_NO_ENDPOINT_NOTICE =
+	'[agent] uya-agent: no endpoint configured (the agent default ' +
+	'https://api.deepseek.com/v1 has no API key). Set UYA_AGENT_BASE_URL (or run ' +
+	'`uya-agent --base-url https://host/v1`) to reach your endpoint; ' +
+	'UYA_AGENT_OFFLINE=1 opts into the dead ' + AGENT_OFFLINE_ENDPOINT + ' default.';
+export const AGENT_OFFLINE_NOTICE =
+	'[agent] uya-agent: offline mode (UYA_AGENT_OFFLINE=1) uses the dead ' +
+	AGENT_OFFLINE_ENDPOINT + ' endpoint; set UYA_AGENT_BASE_URL or ' +
+	'--base-url to reach a real endpoint.';
+
+/* `160.202.238.28:7866/v1`, `host/v1`, `127.0.0.1:8080/v1` are the shapes
+ * users type.  The agent's URL parser rejects them as HcBadUrl before it
+ * opens a socket, so a value without a scheme gets `https://`.  An explicit
+ * `http://…`, `https://…` (or any other `scheme://`) is returned
+ * byte-identical, as is an empty/flag-like value. */
+export function normalizeAgentEndpoint(value) {
+	const s = value == null ? '' : String(value);
+	if (s === '' || s.includes('://') || s.startsWith('-')) return s;
+	return 'https://' + s;
+}
+
+function agentOfflineRequested(env) {
+	const prefix = AGENT_OFFLINE_ENV + '=';
+	for (const entry of env) {
+		const s = String(entry);
+		if (!s.startsWith(prefix)) continue;
+		const value = s.slice(prefix.length).trim().toLowerCase();
+		return !(value === '' || value === '0' || value === 'false' ||
+			value === 'no' || value === 'off');
+	}
+	return false;
+}
+
+/* Pure launch plan for the shell builtin: returns the argv the module gets,
+ * the (possibly rewritten in place) envp vector, and the endpoint decision
+ * recorded in stats().agent.  `endpoint: null` means the agent runs on its
+ * own default and `notice` explains how to configure one; when an endpoint is
+ * configured `notice` is a compact `endpoint=… (source: …)` line. */
+export function planAgentModuleArgv(userArgv, envp) {
+	const env = Array.isArray(envp) ? envp : [];
+	const user = Array.isArray(userArgv) ? userArgv.slice(1) : [];
+
+	/* 1. UYA_AGENT_BASE_URL is forwarded to the agent from *this* vector, so
+	 *    the normalization has to land in the vector itself. */
+	const envNames = new Set();
+	let endpointFromEnv = null;
+	for (let i = 0; i < env.length; i += 1) {
+		const s = String(env[i]);
+		const eq = s.indexOf('=');
+		const name = eq < 0 ? s : s.slice(0, eq);
+		envNames.add(name);
+		if (name !== 'UYA_AGENT_BASE_URL') continue;
+		const value = eq < 0 ? '' : s.slice(eq + 1);
+		const normalized = normalizeAgentEndpoint(value);
+		endpointFromEnv = normalized || null;
+		if (normalized !== value) env[i] = name + '=' + normalized;
+	}
+
+	/* 2. Same rule for both argv shapes: `--base-url VALUE` and
+	 *    `--base-url=VALUE`.  Everything else in the string is untouched. */
+	let endpointFromArgv = null;
+	for (let i = 0; i < user.length; i += 1) {
+		const a = String(user[i]);
+		if (a === '--base-url') {
+			if (i + 1 >= user.length) continue;
+			const value = String(user[i + 1]);
+			const normalized = normalizeAgentEndpoint(value);
+			endpointFromArgv = normalized || null;
+			user[i + 1] = normalized;
+			i += 1;
+			continue;
+		}
+		if (a.startsWith('--base-url=')) {
+			const value = a.slice('--base-url='.length);
+			const normalized = normalizeAgentEndpoint(value);
+			endpointFromArgv = normalized || null;
+			user[i] = '--base-url=' + normalized;
+		}
+	}
+
+	/* 3. A key/model alone still counts as a configured endpoint group: the
+	 *    offline triple must not be injected next to the user's own values. */
+	const endpointGiven = AGENT_ENDPOINT_ENV.some((k) => envNames.has(k)) ||
+		user.some((a) => AGENT_ENDPOINT_ARGS.some((f) => a === f || a.startsWith(f + '=')));
+
+	/* 4. Offline is opt-in and a user endpoint always wins over it. */
+	const offline = !endpointGiven && agentOfflineRequested(env);
+
+	const argv = ['uya-agent', ...AGENT_LAUNCH_ARGS];
+	if (offline) argv.push(...AGENT_OFFLINE_ARGS);
+	argv.push(...user);
+
+	const endpoint = endpointFromArgv || endpointFromEnv ||
+		(offline ? AGENT_OFFLINE_ENDPOINT : null);
+	const endpointSource = endpointFromArgv
+		? 'argv'
+		: endpointFromEnv ? 'env' : offline ? 'offline' : null;
+	/* Every launch reports its endpoint decision in one `[agent]` line, so
+	 * the page's HUD cannot keep a stale "no endpoint" marker after the user
+	 * follows the notice and configures one. */
+	const notice = endpoint === null
+		? AGENT_NO_ENDPOINT_NOTICE
+		: offline ? AGENT_OFFLINE_NOTICE
+			: agentEndpointNotice(endpoint, endpointSource);
+
+	return { argv, envp: env, endpoint, endpointSource, offline, notice };
+}
+
+/* One compact line for a launch whose endpoint *is* configured. */
+export function agentEndpointNotice(endpoint, source) {
+	return '[agent] uya-agent: endpoint=' + endpoint +
+		' (source: ' + (source || 'default') + ')';
 }
