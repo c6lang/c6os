@@ -114,6 +114,19 @@ const SUITES = [
 			'exp/ln/atan reference (no bc, no floats, nothing imported from the tool)',
 	},
 	{
+		id: 'x87-exact-golden',
+		file: 'tools/x64lang/check-x87-exact-golden.mjs',
+		args: [],
+		why: 'the exact x87 d9 f0..ff corpus cannot rot: gen must reproduce the committed ' +
+			'1216-row x87-exact-golden.json byte for byte (sha256 e0f072ed...), the shape ' +
+			'and the edge rows (151 C2=1 rows, frndint ties in all four rounding modes, ' +
+			'signed zeros, min-subnormal square roots, fxtract zero/denormal split, the ' +
+			'fdecstp/fincstp TOP transitions) must stay, the harness selftest must stay ' +
+			'green at 147 assertions, and the comparison must stay bit-identical to 64-bit ' +
+			'significands with RNE - 0 ULP, no tolerance - so a tampered row or a reference ' +
+			'change that moves one result fails',
+	},
+	{
 		id: 'x87-group-audit',
 		file: 'tools/x64lang/check-x87-group-audit.mjs',
 		args: [],
