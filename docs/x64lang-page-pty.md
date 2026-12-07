@@ -26,6 +26,13 @@ openLog=[{"p":"/dev/urandom","flags":"0x0","ret":-2},
 `2>/dev/null` → EROFS 并打死会话；uya-agent 的 wasm 模块没有 fork 桥
 （D1，见"仍然缺的"）。
 
+**2026-12-08 补一条**：页面**默认**启动的那条路（`image/image.c6img.gz` 里的
+`/bin/busybox sh`）当时并没有走到上面这套 pty 上——它的 0/1/2 是内核的控制台
+对象，所以 ash 每敲一条命令都打 `sh: can't access tty; job control turned off`，
+`ps` 还一行都不印。运行时现在在启动时给第一个进程一个 pty 从设备当 0/1/2
+（`adapter._installConsolePty()`），细节与 `ps` 仍然看不到的东西见
+"2026-12-08：默认 shell 的终端"一节。
+
 ## 分层与归属
 
 | 层 | 位置 | 归属 |
@@ -179,6 +186,7 @@ openLog=[{"p":"/dev/urandom","flags":"0x0","ret":-2},
 ```
 node web/x64-alpine/tests/check-pty-node.mjs        # A+B+C+E，pty 118ms / devfs 544ms
 node web/x64-alpine/tests/check-pty-shell-node.mjs  # 真实 ash 跑在 slave 上，27 条，346ms
+node web/x64-alpine/tests/check-default-image-node.mjs  # 页面默认镜像 70 条，含 2b 终端一节
 ```
 
 `check-pty-node.mjs --case pty` 的 C/E 断言（全部走导出的 `linux.syscall`，
@@ -200,7 +208,9 @@ slave 上 → 打一行、`cat` 回吐、`^C` 只杀 `cat`（`$?`=130，shell �
 `check-tty-nested-node.mjs`（`--case nested` 与 `--case agent`，见下一节）、
 `check-shell-netfs-node.mjs`、`check-vfs-fd-node.mjs`、`check-signal-node.mjs`、
 `check-top-ifconfig-node.mjs`、`GUEST=…/busybox-sh-uya.wasm
-check-ping-node.mjs`、`tests/x4d/test-x4d.mjs`。
+check-ping-node.mjs`、`tests/x4d/test-x4d.mjs`、
+`tools/ci/run-node-suites.mjs --only default-image|vfs-fd|pty|termios36|shell-netfs`、
+`tools/wasm-linux-abi/check-page-syscalls.mjs`（checks=7 failures=0）。
 
 ## 2026-12-07：`/tty` 在页面里的现场证据（`check-tty-nested-node.mjs`）
 
@@ -380,6 +390,165 @@ FAIL pty: wedged: stopped inside call(nr=0, fd=3, len=16), which ran for
 `pty` case 的 backstop 因此从 45 s 收到 15 s（它实测 ~130 ms），`devfs`
 （要启真 ash）保持 45 s。
 
+## 2026-12-08：默认 shell 的终端（`can't access tty` 修复）
+
+### 现场：页面默认镜像里的 ash 自己说没有终端
+
+用 `ImageFs` + `createRuntime({modules})` 起入库的 `web/x64-alpine/image/image.c6img.gz`
+（和 `check-default-image-node.mjs` 同一条路，不传 `argv`，所以 guest 是
+`/bin/busybox sh`），敲 `ls /`、`ps`、`exit`，修复前的输出逐字节是
+（末尾 ash 的 `\x1b[6n` 光标查询省略）：
+
+```
+sh: can't access tty; job control turned off\r\n
+/ # echo READY\r\nREADY\r\n
+/ # ls /\r\nsh: can't access tty; job control turned off\r\n
+/ # /bin/busybox ls /\r\nsh: can't access tty; job control turned off\r\n
+/ # echo RC=$?\r\nRC=0\r\n/ # exit\r\n
+```
+
+那行**不是宿主打印的**，是 guest 自己的 ash（fd 2）：`setjobctl(1)` 失败才会打。
+它的探测序列就是 `open("/dev/tty")` → `tcgetpgrp()` → `tcsetpgrp()`，而当时的
+fd 0/1/2 是内核的**控制台对象**：有 termios，没有会话，也没有前台组，所以
+`TIOCGPGRP` 只能 `-ENOTTY`，ash 于是"关掉作业控制"继续跑。同一份输出里还能看到
+第二个症状：`ps` 一行都没有 —— 那不是 `ps` 坏了，是这条 shell 的
+`fork`（`ls` 要 fork）走了回放路径并**跑偏**，子进程什么都没输出。
+
+修复后（同一条命令序列）：
+
+```
+/ # ls /\r\n\u001b[1;34mbin\u001b[m … \u001b[1;34musr\u001b[m\r\n
+/ # echo RC=$?\r\nRC=0\r\n
+/ # ps\r\nPID   USER     TIME  COMMAND\r\n    1 root      0:00 busybox sh\r\n    3 root      0:00 ps\r\n
+/ # exit\r\n
+```
+
+`echo JC=$-` 是这两个世界最干净的判别式：修复前 `JC=si`，修复后 `JC=smi`
+（`m` = monitor mode，只有 `setjobctl(1)` 成功才会有）。
+
+### 为什么不是镜像自己的 `/sbin/init` + inittab
+
+镜像里确实有 `/sbin/init`（busybox 的 init）和 `/etc/inittab`，但在**这个**
+运行时里那条路是错的层次：
+
+- c6os 的 pid 1 是**运行时自己挑的 guest 入口**（这里就是 `/bin/busybox sh`），
+  没有内核 `init` 任务、没有 `getty`/`login`、没有服务管理器去"拥有"一个终端；
+  镜像的 inittab 是给真 Linux 的 init 读的，这里没人读它。
+- 真正缺的东西在**运行时**这一侧：一个交互式 shell 需要 (a) 一个 pty 从设备当
+  0/1/2，(b) 它是该对的**控制终端**，(c) 一个前台进程组。这三件事在 Linux 上
+  由 `init`/`login` 交给 shell，在这里只能由宿主交给它 —— 也就是
+  `adapter._installConsolePty()`。
+
+所以选择是：**运行时的第一个进程在启动时拿到一个 pty 从设备作为 0/1/2**，
+和 Linux 把 getty 的 pty 交给 login shell 是同一件事，只是发生在 adapter 里。
+
+这条路径是 `worker.js` 显式打开的（`consolePty: true`），不是默认行为，而且它
+只**新增**一个终端，不改任何既有分支：
+
+- `?guest=` / 上传的 guest 若也是交互式 shell，会拿到同样的终端 —— 这正是
+  Linux 的答案，agent 那种自己 `open("/dev/ptmx")` 的 guest 不受影响（它开的
+  是自己那一对，fd 0/1/2 是终端本来也正常）；
+- 宿主给了 stdin 供给（`stdinBytes !== null`，上传框/管道那种）时**控制台优先**，
+  一个"不是终端"的 stdin 不会被换成 pty；
+- `/1` 回退只影响 guest 从哪来，和终端无关；
+- 宿主 tty 没有原始输入环（老版本 `tty-host.mjs`、Node 里的假 tty）时，
+  `_installConsolePty()` 直接放弃并打一行 `[console-pty] … keeping the console`，
+  行为和以前逐字节一致。
+
+### 默认 shell 怎么拿到 pty（`web/x64-alpine/web/adapter.mjs`）
+
+`_installConsolePty(proc)` 在 `run()` 里紧跟 `_installStdinPipe()` 之后调用一次，
+`worker.js` 用 `consolePty: true` 打开它：
+
+1. `fs.openPtyMaster()`（= `/dev/ptmx`）拿 master，`fs.ptySetLocked(pair, true)`
+   解锁从设备，`fs.ptySetWinsize(pair, rows, cols)` 用页面 SAB 的尺寸；
+2. 在 pid 1 的 slot 里 `open("/dev/pts/N", O_RDWR)`（**不带** `O_NOCTTY`），于是
+   E 阶段那条 `_ptyAutoCtty` 规则生效：会话首领打开自己的从设备 → 它成为该对的
+   控制终端，`pair.ctty = { sid, holder: 1, fgPgrp: 1 }`；
+3. `dup2(33, sfd, 0|1|2)` 把从设备装到 0/1/2，并 `fs.dupAssign(sfd, target)` 让
+   **VFS 的 fd 表**也指向那一行 —— 只改内核描述符表的话 `ioctl(0, TCGETS)` 仍会
+   落到"这个号不是 pty"，ash 就又回到没有终端的世界；
+4. `fs.consoleTty` 换成**桥接对象**：`readInto` 走 `_consolePtyRead`（从设备读，
+   空了就 `_pumpConsolePty()` + `_consolePtyWait()`），`writeGuest`/`write` 走
+   `pair.disc.writeGuest()` 再把从设备的输出泵回去。也就是说 `/dev/tty`、
+   `cat /dev/tty` 这些和 fd 0/1/2 是同一条路；
+5. master 和页面之间只有一条泵：`_pumpConsolePty()` 把 SAB 的 IN 环
+   （`tty.takeRawInput`）搬进 master，再把 master 的输出（`fs.read`）交给
+   `tty.write`。`vfs.onPtySlaveWrite` 让从设备一有输出就泵一次，所以提示符不会
+   等下一次 tick。
+
+阻塞语义按 Linux 分三种情况，全在 `_ptySlaveWait()` 里判定：
+
+- **控制台那一对** → `'console'`：`_consolePtyWait(ms)` 先 `_beat()`，有
+  `tty.waitRawInput` 就阻塞在 SAB 的 IN 环上（页面一敲键 `Atomics.notify` 立刻
+  醒），没有就退到 `idleHook`/`_idleOnce()`。**页面的 Worker 不装 `idle` 钩子**
+  （`worker.js` 只设 `tty.onIdle`），所以不能像 pane 那样靠帧槽等数据；
+- **别的 pty 从设备**（pane/agent） → `'busy'`，还是原来的 `_idleOnce()` 循环；
+- **没有帧源**（独立 Node harness 直接打 `_guestDispatch`） → `'skip'`，读返回
+  `-EAGAIN`，保持 D2 那条为可测性保留的入口。
+
+`poll(2)` 也跟着改了两处：`c6_wasm_poll_get(0)` 在 `consolePty` 存在时先泵一次
+再问 `fs.ptyPoll(0)`；内核按**宿主 fd** 轮询 `OBJ_FILE` 行，所以第二处是同一个
+判断加在 `fs.ptyFor(f)` 上 —— 否则一个"无限等待"的 poll 会拿到"什么都没准备好"
+就返回，交互式 shell 会把这当成 stdin EOF 然后退出。
+
+还有一条不是 pty 的坑，但它和 pty 一起才让 `ls` 有输出：**回放 fork 的幽灵 fd**。
+子进程的描述符行是从父进程 fork 那一刻克隆的，而历史里"父进程开过又关掉"的号
+（ash 的 `setjobctl()` 就是 `open("/dev/tty")` → `fcntl(F_DUPFD)` → `close`）在
+子进程里根本不存在，重放这条 `fcntl` 会得到 `-EBADF` 然后走另一条分支
+（`[x4d] fork replay pid=2 diverged at 26: recorded nr 72, replayed nr 3`）。
+现在 `replayClosedFds()` 收集历史里 `close` 成功的号，落在这些号上的调用**直接
+按记录回答**；`poll/ppoll` 的 `revents` 也随记录一起回填（否则"当时有数据、现在
+没有"会把 shell 带进另一条路）。
+
+### `ps` 到底能不能看
+
+`ps` 一直没坏：`web/procfs.mjs` 的 `/proc` 是真的（`/proc/<pid>/stat`、
+`/proc/self`、`/proc/net`、每个活着的 pid 一行），busybox 的 `ps` 读的就是它。
+修复前那张空表是上面那个 fork 回放跑偏的**同一个** bug（`ps` 自己要 fork），不是
+procfs 的问题。
+
+修复后 `ps` 打印 busybox 自己的四列：
+
+```
+PID   USER     TIME  COMMAND
+    1 root      0:00 busybox sh
+    3 root      0:00 ps
+```
+
+**仍然看不到的**（`check-default-image-node.mjs` 里是一条具名的断言，不是含糊的
+"没实现"）：
+
+- **`TIME` 永远是 `0:00`**。`/proc/<pid>/stat` 的 utime/stime 对已 lift 的 guest
+  没有意义（guest 的时钟是宿主推进的虚拟时钟），所以这里报 0 而不是编一个数。
+  哪天做了真实记账，先改 `procfs.mjs`，再改这条断言和本节；
+- **`%CPU`/`VSZ`/`RSS`/`STAT`/`WCHAN`**：`ps` 的 `-o` 这些列要 `statm`/`status`
+  里的字段，`procfs.mjs` 只提供 `stat` 里那几项（`pid (comm) S ppid …`），
+  busybox 的默认四列正好够用；
+- **`USER` 只有 `root`**：镜像里只有一个 uid（0），`/etc/passwd` 就一行。
+
+### 验收
+
+```
+node web/x64-alpine/tests/check-default-image-node.mjs
+  -> 70 checks, PASS: page default image (/2 container)
+     （含 2b：no "can't access tty"、JC=smi、ps 两行、0/1/2 是从设备、
+       pair.ctty={sid:1,holder:1,fgPgrp:1}、退出时 TIOCNOTTY）
+node web/x64-alpine/tests/check-pty-shell-node.mjs          -> PASS (27 assertions)
+node web/x64-alpine/tests/check-tty-nested-node.mjs         -> PASS (24 + 15 checks)
+node tools/ci/run-node-suites.mjs --only default-image|vfs-fd|pty|termios36|shell-netfs
+  -> 每个 PASS: 1 deterministic Node suite(s)
+node tools/wasm-linux-abi/check-page-syscalls.mjs            -> checks=7 failures=0, PASS
+```
+
+`check-pty-shell-node.mjs` 是这条改动的**边界**：它的 shell 用
+`exec 0</dev/pts/0 1>/dev/pts/0 2>/dev/pts/0` 把自己搬到一个 pane 上，那时
+`_ptyAt()` 必须**只**认 VFS 的答案。第一版给 `dup/dup2/F_DUPFD` 记了通用的
+"别名表"，结果 `dup2(4,0)` 之后 `ioctl(0, TCGETS)` 从"不是 pty"变成"是 pty"，
+ash 于是走了 `ppoll` 再读的那条路，而 pane harness 没有帧源喂它 —— 套件直接红
+（`stalled on script step 2/9`）。现在别名表只记**控制台那一对**（`_ptyAlias()`
+里判 `entry.pair === this.consolePty.pair`），guest 自己 dup 出来的 pty 行为不变。
+
 ## 仍然缺的
 
 - **D1：agent 模块没有 fork 桥**（asyncify + `__x64_host_fork/wait4/execve`，
@@ -397,6 +566,10 @@ FAIL pty: wedged: stopped inside call(nr=0, fd=3, len=16), which ran for
 - **ash 重定向失败的 lift 陷阱**（`bad guest address 0x1`）是独立的 guest
   构建缺陷：`/dev/null` 让最常见的那条路不再触发，但别的失败重定向仍会打死
   会话。
+- **`ps` 的 `TIME` 恒为 `0:00`**（`/proc/<pid>/stat` 没有真实的 utime/stime，
+  已 lift 的 guest 只有宿主推进的虚拟时钟）。默认四列 `PID/USER/TIME/COMMAND`
+  是真的（`web/procfs.mjs`），`-o` 那些要 `statm`/`status` 字段的列没有；
+  见"2026-12-08"一节，`check-default-image-node.mjs` 里是一条具名断言。
 - **pty 对不再占 SAB**：C 阶段把行规程抽成 `LineDiscipline` 之后，
   `PtyDiscipline` 只是两个 `Uint8Array` 环（`PTY_RING_CAP = 0x40000`），
   不再 `createTtySab()`，所以几十个 pane 也只有控制台一个 SAB。

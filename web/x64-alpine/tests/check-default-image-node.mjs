@@ -22,6 +22,15 @@
  *      NO upload and NO /1 pair — runs `busybox --list` byte-identically to
  *      the docker image's own busybox, and `busybox echo hello` prints hello
  *      and exits 0;
+ *   2b. that the default boot's *interactive* shell has a terminal: booted the
+ *      way worker.js boots it (no argv, `consolePty: true`, the page's SAB
+ *      tty), the first command prints no `sh: can't access tty; job control
+ *      turned off`, `echo JC=$-` reports monitor mode (`JC=smi`; the pristine
+ *      boot answered `JC=si`), `ps` lists the shell and itself, and pid 1's
+ *      0/1/2 really are the slave of a pty pair that is the shell's
+ *      controlling terminal (the pair's own state, not a log line).  What
+ *      `ps` still cannot show — TIME is 0:00 because /proc has no CPU
+ *      accounting — is pinned as a named exclusion;
  *   3. that a bad container is refused with a typed `FirmwareError` code
  *      before anything boots (corrupt magic, truncated payload, empty start
  *      message), and that a `/1` container carries no guest module (the
@@ -173,6 +182,184 @@ const echoRun = await runDefault(['/bin/busybox', 'echo', 'hello']);
 eq('default boot: busybox echo hello exit code', echoRun.exitCode, 0);
 eq('default boot: busybox echo hello stdout', echoRun.out.toString('utf8'), 'hello\n');
 
+/* ---- 2b. the terminal the default boot hands the shell -----------------
+ * The published regression: after the first command every line re-printed
+ * `sh: can't access tty; job control turned off` and `ps` printed no table.
+ * Both are the *guest's own* judgement about its terminal, so this section
+ * boots the image the way worker.js does -- no argv (the adapter's own
+ * `busybox sh`), `consolePty: true`, the page's SAB tty -- and reads the
+ * shell's answers back:
+ *
+ *   - `echo JC=$-` carries `m` only after ash's setjobctl(1) succeeded, i.e.
+ *     only when the shell really has a controlling terminal and a foreground
+ *     process group (the pristine boot answered `JC=si`);
+ *   - `ps` lists the shell, because /proc is real (web/procfs.mjs);
+ *   - neither answer is preceded by the warning.
+ *
+ * What `ps` still cannot show is pinned as a named exclusion below, not
+ * papered over: /proc/<pid>/stat carries no CPU accounting, so TIME is 0:00
+ * on every row (docs/x64lang-page-pty.md). */
+const { SabTty } = await load(path.join(PAGE, 'web', 'tty-host.mjs'));
+const ttyLayout = await load(path.join(PAGE, 'web', 'tty-layout.mjs'));
+const ANSI = /\x1b\[[0-9;?]*[ -/]*[@-~]/g;
+const plainText = (s) => String(s || '').replace(ANSI, '');
+const INTERACTIVE_MS = 60000;
+
+/* Type one line into the SAB's input ring, exactly as the page's keyboard
+ * does (IN_HEAD + notify; the worker's takeRawInput drains it). */
+function typeInto(tty, line) {
+	const bytes = Buffer.from(line + '\r', 'utf8');
+	const head = Atomics.load(tty.ctrl, ttyLayout.TTY_INDEX.IN_HEAD);
+	const tail = Atomics.load(tty.ctrl, ttyLayout.TTY_INDEX.IN_TAIL);
+	if (ttyLayout.TTY_LAYOUT.inputCap - (head - tail) < bytes.length) return false;
+	const at = head & ttyLayout.TTY_LAYOUT.inputMask;
+	const first = Math.min(bytes.length, ttyLayout.TTY_LAYOUT.inputCap - at);
+	tty.inRing.set(bytes.subarray(0, first), at);
+	if (bytes.length > first) tty.inRing.set(bytes.subarray(first), 0);
+	Atomics.store(tty.ctrl, ttyLayout.TTY_INDEX.IN_HEAD, head + bytes.length);
+	Atomics.notify(tty.ctrl, ttyLayout.TTY_INDEX.IN_HEAD);
+	return true;
+}
+
+/* Boot the image with no argv and type `lines` at the prompts.  The idle hook
+ * is the page's frame slot (see _consolePtyWait), so this is where a keyboard
+ * would be: it fires every 200 ms while the shell waits for input. */
+async function runInteractive(lines) {
+	const fsObj = new vfs.ImageFs(parsed.manifest, parsed.blob);
+	fsObj.cwd = '/';
+	const tty = new SabTty(ttyLayout.createTtySab(), { log: () => {} });
+	Atomics.store(tty.ctrl, ttyLayout.TTY_INDEX.COLS, 100);
+	Atomics.store(tty.ctrl, ttyLayout.TTY_INDEX.ROWS, 30);
+	let text = '';
+	const drain = () => {
+		const head = Atomics.load(tty.ctrl, ttyLayout.TTY_INDEX.OUT_HEAD);
+		const tail = Atomics.load(tty.ctrl, ttyLayout.TTY_INDEX.OUT_TAIL);
+		const n = Math.max(0, head - tail);
+		if (!n) return;
+		const cap = ttyLayout.TTY_LAYOUT.outputCap;
+		const at = tail & ttyLayout.TTY_LAYOUT.outputMask;
+		const first = Math.min(n, cap - at);
+		text += Buffer.from(tty.outRing.subarray(at, at + first)).toString('utf8');
+		if (n > first) text += Buffer.from(tty.outRing.subarray(0, n - first)).toString('utf8');
+		Atomics.store(tty.ctrl, ttyLayout.TTY_INDEX.OUT_TAIL, tail + n);
+	};
+	const write = tty.write.bind(tty);
+	tty.write = (bytes) => { const n = write(bytes); drain(); return n; };
+	let typed = 0;
+	let timedOut = false;
+	let rt = null;
+	/* The shell detaches its controlling terminal on the way out (ash's
+	 * setjobctl(0) is TIOCNOTTY, and ptyReleaseCtty() clears pair.ctty), so the
+	 * live state has to be snapshotted while the shell is still running. */
+	const seen = { ctty: null, locked: null };
+	const deadline = Date.now() + INTERACTIVE_MS;
+	tty.onIdle = () => {
+		drain();
+		const pair = rt && rt.consolePty ? rt.consolePty.pair : null;
+		if (pair && !seen.ctty && pair.ctty) seen.ctty = { ...pair.ctty };
+		if (pair && seen.locked === null) seen.locked = pair.locked;
+		if (typed >= lines.length) return;
+		if (Date.now() > deadline) {
+			/* Never wedge the suite: ask the shell to leave, and let the
+			 * assertions below report what did (not) happen. */
+			timedOut = true;
+			typed = lines.length;
+			typeInto(tty, 'exit');
+			return;
+		}
+		if (!/[#$] $/.test(plainText(text))) return;
+		typeInto(tty, lines[typed]);
+		typed += 1;
+	};
+	rt = await adapter.createRuntime({
+		c6osWasm: fs.readFileSync(path.join(PAGE, 'c6os', 'build', 'wasm-load', 'c6os.wasm')),
+		guestWasm: Buffer.from(guest.bytes),
+		image: { manifest: parsed.manifest, blob: parsed.blob, fs: fsObj },
+		modules: { manifest: parsed.manifest, modules: parsed.modules },
+		fs: fsObj,
+		tty,
+		envp: s5.ENVP.slice(),
+		/* Exactly what web/worker.js passes: the image's own interactive
+		 * shell gets the terminal Linux would give it. */
+		consolePty: true,
+		log: () => {},
+	});
+	typeInto(tty, lines[typed]);
+	typed += 1;
+	const exitCode = rt.run().exitCode;
+	drain();
+	return { exitCode, out: plainText(text), rt, fsObj, tty, timedOut, seen };
+}
+
+const shellRun = await runInteractive([
+	'ls /',
+	'echo JC=$-',
+	'ps',
+	'exit',
+]);
+const shellOut = shellRun.out;
+check('default boot: the interactive shell finishes', !shellRun.timedOut,
+	shellRun.timedOut ? 'the shell never reached a prompt within ' + INTERACTIVE_MS + ' ms' : '');
+eq('default boot: the interactive shell exits 0', shellRun.exitCode, 0);
+
+/* The reported line, byte for byte: ash prints it to fd 2 when setjobctl(1)
+ * cannot make a controlling terminal.  Neither the line nor its cause may
+ * come back. */
+check('the first shell interaction prints no "can\'t access tty"',
+	!/can'?t access tty/.test(shellOut),
+	(shellOut.match(/.*can'?t access tty.*/) || [''])[0]);
+check('no command re-prints "job control turned off"',
+	!/job control turned off/.test(shellOut), '');
+check('the shell runs commands (ls / lists the rootfs)',
+	/\bbin\b/.test(shellOut) && /\betc\b/.test(shellOut), '');
+/* `$-` is the shell's own report: `m` is monitor mode, set only by a
+ * successful setjobctl(1) -- the pristine boot answered `JC=si`. */
+const jc = /^JC=([a-z]*)$/m.exec(shellOut);
+check('job control is ON in the default shell (monitor mode in $-)',
+	!!jc && jc[1].includes('m'), jc ? 'JC=' + jc[1] : 'no JC= line');
+
+/* ps: the header busybox prints, a row for pid 1 (the shell) and a row for
+ * ps itself.  The table is built from /proc (web/procfs.mjs), not invented. */
+check('ps prints busybox\'s own header', /^PID\s+USER\s+TIME\s+COMMAND$/m.test(shellOut), '');
+check('ps lists the shell as pid 1',
+	/^\s*1\s+root\s+\d+:\d\d\s+busybox sh$/m.test(shellOut), '');
+check('ps lists the ps process itself', /^\s*\d+\s+root\s+\d+:\d\d\s+ps$/m.test(shellOut), '');
+/* The named exclusion: /proc/<pid>/stat has no utime/stime for this guest, so
+ * every row reports 0:00.  Pinned so the day it changes, this suite and the
+ * doc are what get updated -- nothing here fabricates a CPU time. */
+const psRows = shellOut.split('\n')
+	.filter((line) => /^\s*\d+\s+\S+\s+\d+:\d\d\s+\S/.test(line));
+check('ps does not invent CPU time (documented exclusion: every row is 0:00)',
+	psRows.length > 0 && psRows.every((line) => /\s0:00\s/.test(line)),
+	psRows.map((line) => line.trim()).join(' | '));
+
+/* The mechanism behind those three answers: pid 1's 0/1/2 are the slave of a
+ * pty pair, that pair is the shell's controlling terminal with a foreground
+ * group, and the master is bridged to the page's SAB. */
+const cp = shellRun.rt.consolePty;
+check('the default boot gave the shell a pty pair', !!cp && !!cp.pair,
+	cp ? '/dev/pts/' + cp.pair.n + ' (master fd ' + cp.mfd + ', slave fd ' + cp.sfd + ')' : 'none');
+const slaveAt = (fd) => shellRun.fsObj.ptyFor(fd);
+check('fd 0/1/2 are the pair\'s slave',
+	[0, 1, 2].every((fd) => {
+		const e = slaveAt(fd);
+		return !!e && e.role === 'slave' && cp && e.pair === cp.pair;
+	}), '');
+check('the pair is the shell\'s controlling terminal with a foreground group',
+	!!shellRun.seen.ctty && shellRun.seen.ctty.sid > 0 &&
+	shellRun.seen.ctty.holder === 1 && shellRun.seen.ctty.fgPgrp > 0,
+	shellRun.seen.ctty ? JSON.stringify(shellRun.seen.ctty) : 'no ctty');
+check('the shell detached the terminal on exit (TIOCNOTTY), as a real session does',
+	!!cp && cp.pair.ctty === null, '');
+check('the console pair\'s slave is not left locked', shellRun.seen.locked === false,
+	String(shellRun.seen.locked));
+check('the console\'s VFS side is bridged to the page\'s SAB',
+	!!cp && shellRun.fsObj.consoleTty !== shellRun.tty &&
+	typeof shellRun.fsObj.consoleTty.readInto === 'function' &&
+	typeof shellRun.fsObj.consoleTty.writeGuest === 'function', '');
+check('the master is the SAB\'s other end (page bytes in, slave bytes out)',
+	!!cp && typeof shellRun.fsObj.onPtySlaveWrite === 'function', '');
+
 /* ---- 3. a bad container is refused before anything boots --------------- */
 function codeOf(fn) {
 	try {
@@ -298,6 +485,8 @@ check('worker.js imports the container-guest helper',
 	/firmwareGuestModule/.test(workerJs) && /guestFromFirmware/.test(workerJs));
 check('worker.js wires the container modules into createRuntime',
 	/modules:\s*firmware\s*&&\s*firmware\.modules/.test(workerJs));
+check('worker.js asks for the console pty (the terminal the shell runs on)',
+	/consolePty:\s*true/.test(workerJs));
 check('index.html names the /2 container as the page default',
 	/firmwareUrl:\s*'\.\/image\/image\.c6img\.gz'/.test(pageHtml));
 check('the deploy staging list ships the container',
@@ -325,5 +514,8 @@ console.log('guest:     /bin/busybox ' + guest.bytes.length + ' B, module sha256
 	'… (image ' + manifest.source + ')');
 console.log('boot:      busybox --list ' + listRun.out.length + ' B (the docker image\'s own' +
 	' output), busybox echo hello -> ' + JSON.stringify(echoRun.out.toString('utf8')));
+console.log('terminal:  /dev/pts/' + cp.pair.n + ' slave on fd 0/1/2, master fd ' + cp.mfd +
+	' <-> the page\'s SAB; ' + (jc ? 'JC=' + jc[1] : 'no $- report') + ', ' + psRows.length +
+	' ps row(s), no "can\'t access tty"');
 console.log(checks + ' checks');
 console.log('PASS: page default image (/2 container)');

@@ -750,6 +750,56 @@ export class SabTty extends LineDiscipline {
 		return this.read(mem, ptr, len);
 	}
 
+	/* ---- raw side of the keyboard ring ----------------------------------
+	 * A host that owns its own line discipline consumes the page's bytes
+	 * *before* SabTty's canonical transform: the default boot's shell runs on
+	 * a pty slave (adapter.mjs `_installConsolePty`), and that pair's
+	 * PtyDiscipline is the only line discipline that may see the keys --
+	 * running them through this one as well would apply ICRNL/ECHO/ISIG
+	 * twice (two echoes, two signals).  `takeRawInput` moves bytes out of the
+	 * IN ring untouched; `waitRawInput` is the same wait `read` does, minus
+	 * the delivery, so a bridged reader still yields the page's frame slot
+	 * through `onIdle`. */
+	takeRawInput(dst, off, len) {
+		if (!(len > 0) || !dst) return 0;
+		const head = Atomics.load(this.ctrl, I.IN_HEAD);
+		const tail = Atomics.load(this.ctrl, I.IN_TAIL);
+		const avail = Math.min(Math.max(0, head - tail), TTY_LAYOUT.inputCap);
+		if (avail <= 0) return 0;
+		const n = Math.min(avail, len | 0);
+		const start = tail & TTY_LAYOUT.inputMask;
+		const first = Math.min(n, TTY_LAYOUT.inputCap - start);
+		dst.set(this.inRing.subarray(start, start + first), off | 0);
+		if (n > first) dst.set(this.inRing.subarray(0, n - first), (off | 0) + first);
+		Atomics.store(this.ctrl, I.IN_TAIL, tail + n);
+		Atomics.notify(this.ctrl, I.IN_TAIL);
+		Atomics.add(this.ctrl, I.GUEST_IN_BYTES, n);
+		return n;
+	}
+
+	/* Block until the IN ring has bytes (or the budget runs out).  Same
+	 * wakeup discipline as read/pollWait: the page's write notifies IN_HEAD,
+	 * and each idle turn calls `onIdle` (the Worker's host-control pump). */
+	waitRawInput(waitMs) {
+		if (this.inputPending() > 0) return true;
+		if (!(waitMs > 0)) return false;
+		const deadline = Date.now() + waitMs;
+		for (;;) {
+			if (this.inputPending() > 0) return true;
+			if (this.isClosed()) return false;
+			if (this.shouldInterrupt && this.shouldInterrupt()) return false;
+			this.beat();
+			if (this.onIdle) {
+				try { this.onIdle(); } catch { /* a hook failure must not break the tty */ }
+			}
+			const left = deadline - Date.now();
+			if (left <= 0) return this.inputPending() > 0;
+			const head = Atomics.load(this.ctrl, I.IN_HEAD);
+			Atomics.add(this.ctrl, I.WAIT_CALLS, 1);
+			Atomics.wait(this.ctrl, I.IN_HEAD, head, Math.min(left, this.waitMaxMs));
+		}
+	}
+
 	/* Drain the page's input ring even when the guest is not reading.
 	 * Used before/after a non-interactive `sh -c` run so typed keys still
 	 * traverse page -> SAB -> c6os TTY host (echo path) and are counted;

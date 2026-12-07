@@ -840,6 +840,13 @@ export class ImageFs {
 			/* The discipline applies c_oflag (OPOST/ONLCR/OCRNL/ONOCR) and
 			 * appends to the slave->master ring. */
 			pair.disc.writeGuest(src);
+			/* A host that owns the master side (the default boot's console
+			 * bridge) has to see these bytes now, not at the next idle turn:
+			 * the slave->master ring is bounded and a command's output must
+			 * not be dropped just because the shell has not read yet. */
+			if (typeof this.onPtySlaveWrite === 'function') {
+				try { this.onPtySlaveWrite(pair); } catch { /* a host hook must never break a write */ }
+			}
 			return len;
 		}
 		/* master -> slave: the line discipline, byte by byte, exactly as the

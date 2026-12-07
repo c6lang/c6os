@@ -789,6 +789,11 @@ async function boot(message) {
 			: null,
 		fs,
 		tty,
+		/* The default boot's first process is the image's own interactive
+		 * shell: give it a controlling terminal (a pty slave whose master is
+		 * this page's SAB) instead of the console object, which has no session
+		 * and therefore no job control.  See adapter.mjs _installConsolePty. */
+		consolePty: true,
 		net: net || null,
 		/* Opt-in enforcement: the page config `requireSoftMmu` turns a
 		 * non-MMU guest into a clean boot failure instead of silently
