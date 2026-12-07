@@ -117,6 +117,23 @@ LLVM IR / clang / wasm-ld / wasm-opt）能处理**带 `PT_INTERP` + `DT_NEEDED` 
    `Fatal: error validating input — all used types should be allowed`（4 s 失败），
    所以"拿 binaryen 补一刀"之前，模块的类型用法要先过验证器。
 
+**逐指令差距不是 MMU 造成的**（实测把两个变量分开）：同一份静态 busybox，
+1:1 模式 39,703,543 B、`--soft-mmu` 43,040,503 B —— 软 MMU 只占 8%。真正的
+大头是逐指令 lowering 本身。用同一个 fixture（`dblshift`，3,085 条 x86）对照
+原型 `/tmp/directwasm`（WAT → `wasm-opt`，GPR 全常驻 wasm local、慢路径 outline
+成 `slow()`、**没有** MMU）：
+
+| 同一 fixture | 字节 | B/指令 |
+|---|---:|---:|
+| c6 直出（`--soft-mmu`） | 247,129 | **80.1** |
+| 原型直出（无 MMU，`wasm-opt` 装配） | 28,877 | **9.4** |
+
+8.5× 的差距在 13 条指令的 `sumloop` 上更大（4,369 B 对 263 B，固定开销主导）。
+也就是说：设计里 9.4–20.2 B/指令的投影来自**一个没有 MMU、慢路径 outline、还过
+了一遍 binaryen 的原型**，拿它去推 busybox 的 6.5–8.1 MB 本身偏乐观；c6 发射器
+要兑现这个数字，先得把逐指令形态压到原型那一档（GPR 常驻 local、慢路径不内联、
+可选 `-Oz` 后处理），MMU 怎么 outline 只是其中一环。
+
 结论：**D3 负责"能跑动态程序"，D5 负责"比 IR 更小更快"**；两者之间还夹一个
 "模块先过 wasm 验证器"的前置项。S6 的验收不包含体积目标，页面默认产物在 D5
 完成前仍是 IR 链。
