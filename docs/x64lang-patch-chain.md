@@ -94,6 +94,21 @@ c6os 树的 `tools/x64-docker-dynamic.mjs`、`tools/x64-docker-guest.mjs`、
 `33,377,167` B / `ffd99df0…`、`--list` 2,031 B、`echo hello` 6 B 也不动。能证明它的
 只有新增的 `vex128` fixture（11 条记录、exit 0）与 `decode` 单测（129 → 139）。
 
+第 30 片是 `d3-s6c-fences`（S6c：`lfence`/`mfence`/`sfence` 在 direct 后端，见
+`docs/x64lang-direct-d3-plan.md` 9f.9），零 offset、零 fuzz 接在 `d3-s6a-vex-jrcxz`
+之后，碰 6 个文件（1 个新增）：`src/x64/wasm/lower.c6`、`src/x64/wasm/module.c6`、
+`src/x64/decode/tests.c6`、`tests/fixtures/fencesdirect.c`、`tests/run.sh`、
+`docs/semantics.md`。
+它与前 29 片的分界：**只对 `0f ae /5,/6,/7` 的 mod=3 发一条显式 wasm `nop`**（不是
+`WD_NOP`：fence 是"这条约束由本后端的单线程内存模型提供"，不是"没有指令"；两条后端
+只有一个口径，`docs/semantics.md` 2.12.2）。静态 busybox 与 alpine 那一对里 fence 都是
+0 处，所以静态四组旗标与真实对的两个产物**逐字节不动**（`42,215,441` B /
+`43f6c48a…`；`33,377,167` / `ffd99df0…` 与 `33,377,179` / `74047c88…`，`cmp` 验过）。
+能证明它的是新的 `fencesdirect` fixture（9 条记录、exit 0）、`wasm/module` 里
+"三条 fence 各发一条显式 nop"的钉子（196 → 199）与 `decode` 单测（139 → 141）；
+uya-agent 的 `--lift-all` 从 `0x89b62b [0f ae f8] sfence` 走到
+`0x8adf11 [0f ae 44 24 40] x87`（fxsave），`--survey` 的 `refused` 21 → 12。
+
 ## 2. 构建
 
 ```sh

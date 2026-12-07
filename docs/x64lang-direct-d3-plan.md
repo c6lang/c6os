@@ -1796,6 +1796,96 @@ x64lang: /usr/bin/node: guest image span too large for M2 at 0x000000000354e000
 - 版本化符号（`MD5Update@@LIBMD_0.0`、`SP`/`tgetnum` 等）在"未带版本引用 → 带版本定义"
   时仍报 "which no module defines"，`libbsd`/`libedit`/`libreadline`/`libjq` 因此进不来。
 
+### 9f.9 三条 fence 在 direct 后端（`d3-s6c-fences`，S6c）
+
+补丁是 `tools/x64lang/patches/d3-s6c-fences.patch`，接在 `d3-s6b-unbounded-modules`
+之后（本链第 30 片，零 offset、零 fuzz，6 个文件）：
+`src/x64/wasm/lower.c6`（+58 −0，`WM_LFENCE`/`WM_MFENCE`/`WM_SFENCE` 三个 mnemonic 值、
+`WD_FENCE` 与 `wl_fence`、三条 `WD_ROWS` 行、`wl_insn` 的一个 case）、
+`src/x64/wasm/module.c6`（+161 −6，`wm_t_build` 拆出 `wm_t_build_keep` 让测试直接拿产物，
+新增 LEB/body 解析助记与"三条 fence 各发一条显式 nop"的用例）、
+`src/x64/decode/tests.c6`（+104 −0，`0f ae` 组的正/负两张表）、
+`tests/fixtures/fencesdirect.c`（新，262 行 / 9 个记录）、
+`tests/run.sh`（+16 −0，一行 `build_fixture` 与一个 `d6_case`）、
+`docs/semantics.md`（+19 −1，§2.12.2 的"两个后端各发什么"）。
+
+#### 墙在哪
+
+`0f ae /5,/6,/7`（mod=3）三条 fence 的**解码一直都在**：`0f ae f8` 早就解成 `M_SFENCE`，
+IR 链的 `tests/fixtures/fences.c` 在三条后端上钉着它（§8m）。缺的是 direct 后端的体：
+`WMnem` 里没有这三个值、`WD_ROWS` 里没有这三行，于是 `wl_covers()` 说"不覆盖"，
+拒绝行就是它自己的名字：
+
+```
+x64lang: /home/winger/.local/bin/uya-agent: 0x000000000089b62b [0f ae f8] sfence unsupported by the direct backend
+```
+
+uya-agent 的 `--survey` 把这一笔数得很清楚：`refused=21`，其中 `sfence=9`
+（`lfence`/`mfence` 在这个闭包里没有），全部落在 musl 的
+`__memcpy_sse2_unaligned_erms` / `__memmove_sse2_unaligned_erms` 里
+（`0x898e5a`、`0x89b62b` …；`objdump -d` 全量清点是 19 处）。
+
+#### 改了什么
+
+- **`wl_fence` 只发一条 wasm `nop`，而且是显式的**。fence 约束的是**别的**线程观察本线程
+  访问的次序，不改任何 guest 能读回的值；这个 guest 是单线程的（direct 后端不发 wasm
+  threads、不发 shared memory、不发 atomics，每条 guest 访存就是普通 wasm load/store），
+  而 wasm32 的内存模型对单线程的每一条访问本来就给了次序。所以"这条指令什么都不用做"
+  在这里是**精确**的，不是省事。
+- **为什么不是 `WD_NOP`**：`0x90` 是"这条指令本来就没有语义"，fence 是"这条约束由本后端
+  的内存模型提供"。而且它**必须看得见**：一条被静默丢掉的指令，未来真做多线程 guest
+  （shared memory + wasm atomics）时，走 body 找 fence 点的那个遍历就会漏掉它；显式 nop
+  把次序点留在那里，同时声明"这一版已经提供了"。所以 `WD_FENCE` 是独立的一类。
+- **两条后端只有一个口径**（`docs/semantics.md` §2.12.2）：IR 链发 `fence seq_cst`
+  （三者里最强的那个，因为优化器可以围绕它重排），direct 发显式 `nop`。这一条写在
+  同一处，两边都不许各说各的。
+- **块模型一字不动**：fence 不是块出口（`wb_cond_flow` 只认 `WM_JCC`/`WM_JRCXZ`，
+  `src/x64/wasm/blocks.c6`），所以 leader、`wb_edges` 的默认臂（fall-through）与
+  reason 4 的 dispatcher 记账，都与"没有这条指令"时相同；变的只是那个 body 里的一个字节。
+  `tests/fixtures/fencesdirect.c` 把 fence 放进循环体（真回边）和 `cmpl`+`jne` 之前，
+  就是让这条成立性可观测。
+- **解码器只加测试，不改行为**：`0f ae /5,/6,/7` 的 mod=3 仍是三条 fence（r/m 与 REX
+  字段忽略）；`/0` `fxsave`、`/1` `fxrstor`、`/2` `ldmxcsr`、`/3` `stmxcsr` 的访存形式
+  与 `f3` 版的 `incssp` 各自保持原状；`/4` `xsave`、`/7` `clflush` 的访存形式仍是具名拒绝。
+
+#### 验证
+
+- **夹具**（`tests/fixtures/fencesdirect.c`）：原生跑与 direct 产物跑都是 9 行 `ok`、
+  exit 0，stdout **逐字节相同**；`--stats` 是 `unsupported_insns=0`、`bytes=14198`、
+  `instructions=138`。`tests/run.sh` 里 `build_fixture` 与 `d6_case` 各一行。
+- **单测**：`wasm/module 199`（+3：本条，加上被它 import 的两条 decode 用例）、
+  `decode 141`（+2）、`lift 512`、`link 53`、`elf 20`、`wasm/lower 4`、`wasm/blocks 13`、
+  `wasm/encode 4`、`wasm/flags 9`、`wasm/alu 23`，全 0 failure。
+- **模块级钉子**：`wasm/module` 的新用例把 `lfence;ret`、`mfence;ret`、`sfence;ret` 三个
+  产物与 `nopl (%rax);ret`（同样 3 字节）比：三个产物**逐字节相同**，各自比参照多**正好
+  1 字节**，且那 1 字节就是 `WOP_NOP`。
+- **静态钉值一位不动**：`/tmp/bb_static --argv busybox,--list --soft-mmu` →
+  `42,215,441` B、sha256 `43f6c48a…4f631`（这个闭包里没有 fence）。
+- **真实对**（alpine:3.22 busybox + musl，`--lift-all`）：`echo hello` 6 B、`--list`
+  2,031 B，都 exit 0；两个产物 `33,377,179` B / `74047c88…` 与 `33,377,167` B /
+  `ffd99df0…`，与打补丁前的两个产物 **`cmp` 逐字节相同**——这对闭包里同样没有 fence，
+  所以这一片在这两个产物上一位都没动，这本身就是"没碰别的东西"的证据。
+- **405/405**：`node tools/x64lang-parity.mjs suite --all-applets --backend direct --jobs 8`
+  → 405 个 applet、`mismatched 0`。
+- **几何两套不动**：`node tools/x64-docker-dynamic.test.mjs` 29/29、
+  `node tools/x64-docker-guest-dynamic.test.mjs` → `PASS 130 checks`。
+- **uya-agent**：`--lift-all` 不再死在 sfence 上，改死在
+  `0x00000000008adf11 [0f ae 44 24 40] x87`（`0f ae /0` 的访存形式 = `fxsave`，分类是
+  `M_X87`）；`--survey` 的 `refused` 从 21 降到 12（`sfence=9` 消失，剩
+  `xend=1 x87=1 rdtsc=1 xabort=1 tzcnt=1 incssp=1`），`blocks` 111,713 → 112,038、
+  `instructions` 757,793 → 759,188：多出来的是**原来整个函数被拒而没发**的那部分，
+  不只是 fence 自己。
+
+#### 还拒绝什么、下一道墙
+
+- **同一族的其余成员**：`/0` `fxsave`、`/1` `fxrstor`（`M_X87`：direct 的 x87 是逐指令
+  的栈机模型，没有 512 字节 `FXSAVE` 映像这个概念）、`/2` `ldmxcsr`、`/3` `stmxcsr`
+  （解码出来了，direct 没有 MXCSR 这个寄存器模型）。uya-agent 现在的前三道墙按顺序是
+  `0x8adf11 [0f ae 44 24 40] x87`（fxsave）、`0x8fead5 [f3 48 0f ae ea] incssp`，
+  以及 `xend`/`rdtsc`/`xabort`/`tzcnt` 各一。
+- **下一道最大的墙仍是 AVX**：VEX 的 L=1（YMM）与 EVEX 一律还在拒绝里（§9f.7 的清点：
+  uya-agent 1,148,438 条指令里 VEX 4,246、EVEX 1,637），这一片没碰它们。
+
 ## 10. D5 step 0 实测（`tools/x64lang/patches/d5-s0-data-carve.patch`，基线 `51efc9f` + S1 + S2 + S3 + S4 + S4a）
 
 编号照 §2.2 的优化清单：本节就是那份清单的**第 0 项**——"data 段不重发 `.text`"。

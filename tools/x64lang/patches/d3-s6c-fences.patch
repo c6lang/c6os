@@ -1,0 +1,783 @@
+# x64lang S6c: the three fences on the direct backend
+# (docs/x64lang-direct-d3-plan.md 9f.9)
+#
+# Apply with -p1 after d3-s6a-vex-jrcxz (chain piece 29), zero offset and zero
+# fuzz. Files: 6 (1 of them new); the docs half of this slice lives in the c6os
+# tree, which has no src/ and is not what this patch applies to.
+#   src/x64/decode/tests.c6        two 0f ae group tables: the five members this
+#                                  subset decodes (/2 /3 /5 /6 /7) and the named
+#                                  refusals (/4 xsave, /7 clflush, the mod=3
+#                                  /0../4 forms, 0x66 in front), +104 -0
+#   src/x64/wasm/lower.c6          WM_LFENCE/WM_MFENCE/WM_SFENCE, WD_FENCE, the
+#                                  explicit-nop body (wl_fence) and the three
+#                                  WD_ROWS entries, +58 -0
+#   src/x64/wasm/module.c6         wm_t_build_keep() (the emitter half, so a test
+#                                  can hold the artifact) and the "each fence
+#                                  emits one explicit nop" pin, +161 -6
+#   docs/semantics.md              section 2.12.2: both backends state the fence
+#                                  semantics in one place -- the IR chain's
+#                                  fence seq_cst and this backend's explicit nop,
+#                                  +19 -1
+#   tests/fixtures/fencesdirect.c  NEW. The three fences interleaved with loads,
+#                                  stores and a branch, +262 -0
+#   tests/run.sh                   build_fixture fencesdirect + the d6_case leg,
+#                                  +16 -0
+#
+# Generating diff follows.
+diff -ruN base/src/x64/decode/tests.c6 fixed/src/x64/decode/tests.c6
+--- base/src/x64/decode/tests.c6	2026-12-08 02:08:04.394809229 +0800
++++ fixed/src/x64/decode/tests.c6	2026-12-08 02:08:04.398809216 +0800
+@@ -898,3 +898,110 @@
+     };
+     return err(2, "an EVEX form must not decode");
+ }
++
++test "0f ae 组：/2 /3 是 ldmxcsr/stmxcsr，mod=3 /5 /6 /7 是三条 fence" {
++    /* The five 0F AE members this subset implements, decoded from their real
++     * encodings: the two m32 MXCSR forms (/2, /3) and the three fences (/5, /6,
++     * /7 with ModRM.mod = 3). The fences are operand-free and ignore ModRM.r/m
++     * and every REX field; ldmxcsr/stmxcsr take one m32, never a register, and
++     * REX.W does not widen them. The F3-prefixed form of the same ModRM byte is
++     * incssp (a different instruction), which is what makes the unprefixed row
++     * a fence row and not a CET row.
++     *
++     * Flat table, five bytes per row: `lens[i]` bytes from `bytes[i*5]`, the
++     * mnemonic, and 1 when the member takes a memory operand. */
++    u8 bytes[40] = {
++        0x0f, 0xae, 0x14, 0x24, 0x00,       /* ldmxcsr (%rsp) */
++        0x0f, 0xae, 0x5c, 0x24, 0x2c,       /* stmxcsr 0x2c(%rsp) */
++        0x0f, 0xae, 0xe8, 0x00, 0x00,       /* lfence */
++        0x0f, 0xae, 0xf0, 0x00, 0x00,       /* mfence */
++        0x0f, 0xae, 0xf8, 0x00, 0x00,       /* sfence */
++        0x0f, 0xae, 0xe9, 0x00, 0x00,       /* lfence, r/m = 1 */
++        0x41, 0x0f, 0xae, 0xf0, 0x00,       /* mfence with REX.B */
++        0x65, 0x0f, 0xae, 0x1c, 0x24,       /* stmxcsr %gs:(%rsp) */
++    };
++    u8 lens[8] = {4, 5, 3, 3, 3, 3, 4, 5};
++    u8 mnems[8] = {M_LDMXCSR, M_STMXCSR, M_LFENCE, M_MFENCE, M_SFENCE,
++                   M_LFENCE, M_MFENCE, M_STMXCSR};
++    u8 mems[8] = {1, 1, 0, 0, 0, 0, 0, 1};
++    u32 i = 0;
++    while (i < 8) {
++        u8[:] v = {bytes + i * 5, lens[i]};
++        Insn ins = {0};
++        x64.decode.decode(v, 0, 0x401000, &ins) catch ex {
++            return err(1 + (int)i, "a member of the 0f ae group must decode");
++        };
++        if (ins.len != lens[i])
++            return err(11 + (int)i, "the decoded length is the encoding's");
++        if (ins.mnem != (int)mnems[i])
++            return err(21 + (int)i, "the 0f ae row and /digit select the instruction");
++        if (mems[i] != 0) {
++            if (ins.dst.kind != (int)K_MEM || ins.dst.size != 4)
++                return err(31 + (int)i, "ldmxcsr/stmxcsr take one m32");
++        } else if (ins.dst.kind != (int)K_NONE || ins.src.kind != (int)K_NONE
++                   || ins.aux.kind != (int)K_NONE) {
++            return err(41 + (int)i, "a fence has no decoded operand");
++        }
++        i++;
++    }
++    /* The same ModRM byte under F3 is incssp, not a fence: the count register is
++     * the decoded source, so the prefix is what tells the two rows apart. */
++    u8 ic[4] = {0xf3, 0x0f, 0xae, 0xe8};
++    u8[:] icv = {ic, 4};
++    Insn iins = {0};
++    x64.decode.decode(icv, 0, 0x401000, &iins) catch ex {
++        return err(60, "f3 0f ae e8 must decode as incssp");
++    };
++    if (iins.mnem != (int)M_INCSSP || iins.len != 4)
++        return err(61, "f3 0f ae e8 is a four-byte incssp, not a fence");
++    if (iins.src.kind != (int)K_REG)
++        return err(62, "incssp reads its count from the ModRM.r/m register");
++}
++
++/* Test helper for the 0f ae refusal table below: `code` must fail with
++ * `want_id` and a diagnostic that names the group. 0 when it does, 1 when
++ * nothing failed, 2 when the error class is wrong and 3 when the text does not
++ * name the group. (The other files' expect_msg/expect_decode_error helpers are
++ * included after this one in the module's own order.) */
++static int expect_0fae_named(u8[:] code, u64 addr, int want_id)
++{
++    Insn ins = {0};
++    decode(code, 0, addr, &ins) catch ex {
++        if (ex.id != want_id)
++            return 2;
++        if (ex.msg == 0 || strstr(ex.msg, "0f ae") == 0)
++            return 3;
++        return 0;
++    };
++    return 1;
++}
++
++test "0f ae 组：/4 /7 的访存形式与 mod=3 /0../4 仍按名字拒绝" {
++    /* The members this subset does not implement stay named refusals instead of
++     * becoming a silently different instruction: /4 xsave and /7 clflush are
++     * extended state and a cache opcode the model does not carry (OPCODE, naming
++     * the group and the bytes), the register forms of /0../4 are #UD on hardware,
++     * and 0x66 selects the SSE forms of the group (also #UD there), so all of
++     * them are refused by name. */
++    u8 bytes[35] = {
++        0x0f, 0xae, 0x20, 0x00, 0x00,       /* /4 memory: xsave (%rax) */
++        0x0f, 0xae, 0x38, 0x00, 0x00,       /* /7 memory: clflush (%rax) */
++        0x0f, 0xae, 0xd1, 0x00, 0x00,       /* mod=3 /2: no register ldmxcsr */
++        0x0f, 0xae, 0xd9, 0x00, 0x00,       /* mod=3 /3: no register stmxcsr */
++        0x0f, 0xae, 0xc0, 0x00, 0x00,       /* mod=3 /0: no register fxsave */
++        0x66, 0x0f, 0xae, 0xf0, 0x00,       /* 66 + mfence is #UD */
++        0x66, 0x0f, 0xae, 0x14, 0x24,       /* 66 + ldmxcsr is #UD */
++    };
++    u8 lens[7] = {3, 3, 3, 3, 3, 4, 5};
++    int ids[7] = {(int)x64.decode.OPCODE, (int)x64.decode.OPCODE,
++                  (int)x64.decode.OPCODE, (int)x64.decode.OPCODE,
++                  (int)x64.decode.OPCODE, (int)x64.decode.PREFIX,
++                  (int)x64.decode.PREFIX};
++    u32 i = 0;
++    while (i < 7) {
++        u8[:] v = {bytes + i * 5, lens[i]};
++        if (expect_0fae_named(v, 0x401000, ids[i]) != 0)
++            return err(1 + (int)i, "an unimplemented 0f ae form must be refused by name");
++        i++;
++    }
++}
+diff -ruN base/src/x64/wasm/lower.c6 fixed/src/x64/wasm/lower.c6
+--- base/src/x64/wasm/lower.c6	2026-12-08 02:08:04.403809201 +0800
++++ fixed/src/x64/wasm/lower.c6	2026-12-08 02:08:04.407809189 +0800
+@@ -195,6 +195,12 @@
+     WM_RET_IMM = 45,
+     WM_CALL_IND = 60,
+     WM_JMP_IND = 61,
++    /* mfence (x64.decode.M_MFENCE): one of the three fences of the 0f ae
++     * group. The decoder leaves it operand-free (dst/src/aux all K_NONE), and
++     * the direct backend emits one explicit wasm nop for it -- see wl_fence
++     * below and docs/semantics.md 2.12.2, which is where both backends'
++     * statement of the fence semantics lives. */
++    WM_MFENCE = 62,
+     WM_HLT = 63,
+     WM_CMPXCHG = 64,
+     /* The string family and the direction flag. The decoder reports the
+@@ -224,6 +230,12 @@
+     WM_SSE = 75,
+     WM_LDMXCSR = 101,
+     WM_STMXCSR = 102,
++    /* lfence and sfence (x64.decode.M_LFENCE/M_SFENCE): the other two members of
++     * the 0f ae fence row, the same body as mfence (wl_fence). The values are
++     * the decoder's, because wm_view copies Insn.mnem into WInsn.mnem
++     * unchanged. */
++    WM_LFENCE = 105,
++    WM_SFENCE = 106,
+     WM_MOVNTI = 107,
+     WM_CMC = 108,
+     /* The two direct carry writes (x64.decode.M_CLC..M_STC): CF only, every
+@@ -2697,6 +2709,41 @@
+     return w_op_global_set(m, (u32)WG_DF);
+ }
+ 
++/* lfence/mfence/sfence (0f ae /5,/6,/7 with ModRM.mod = 3): the three x86-64
++ * memory-ordering fences, and the one family whose honest body in this model is
++ * a no-op.
++ *
++ * **Why a no-op is exact.** A fence constrains the order in which *other*
++ * threads observe this thread's accesses; it changes no value the guest can read
++ * back. This guest is single-threaded -- the direct backend emits no wasm
++ * threads, no shared memory and no atomics, so every guest load/store is a plain
++ * wasm load/store -- and the wasm32 memory model already orders every access one
++ * thread makes. No reordering a fence forbids can therefore be observed by the
++ * guest, and the instruction touches no register, no flag and no memory word:
++ * exactly what the IR chain's `fences` fixture models (tests/fixtures/fences.c
++ * pins it on all three backends).
++ *
++ * **Both backends state it in one place**: docs/semantics.md 2.12.2. The IR
++ * chain emits the LLVM primitive that carries the constraint (`fence seq_cst`,
++ * the strongest of the three, src/x64/lower/x87.c6's M_LFENCE/M_MFENCE/M_SFENCE
++ * arm) because an optimizer may reorder around it. This backend emits an
++ * *explicit* wasm `nop` rather than nothing at all, so that the instruction is
++ * decoded, carried through the block model and present in the body. A future
++ * multi-threaded guest (shared memory, wasm atomics) has to find every fence
++ * site by walking the body; an instruction that was silently dropped would make
++ * that walk wrong, while an explicit nop marks the ordering point and states
++ * that this build's memory model already provides it. That is also why the fence
++ * is not WD_NOP: 0x90 really is nothing, a fence is a constraint this backend
++ * discharges rather than an instruction it lacks.
++ *
++ * The decoder hands the instruction over with no operands (dst/src/aux all
++ * K_NONE, ModRM.r/m and the REX fields ignored) and with `rep` cleared, so
++ * there is nothing to read and no state to sync. */
++static void!error wl_fence(WModule *m)
++{
++    return w_op_nop(m);
++}
++
+ /* not r/m: the one's complement inside the operand width. No flag moves, so
+  * the lazy flag state of the producer before it is left untouched. */
+ static void!error wl_not(WModule *m, WLower *l, WInsn *ins)
+@@ -11965,6 +12012,9 @@
+     WD_DBL, WD_CPUID,
+     /* xgetbv: the one extended-control-register read the model answers. */
+     WD_XGETBV,
++    /* The three fences (lfence/mfence/sfence, 0f ae /5,/6,/7 with ModRM.mod =
++     * 3): one explicit wasm nop each, never nothing -- wl_fence says why. */
++    WD_FENCE,
+     /* The x87 stack (src/x64/wasm/x87.c6): one dispatcher for all 0xd8..0xdf
+      * escapes, because the encoding inside them is already resolved into
+      * Insn.x87_op and Insn.aux by the decoder. */
+@@ -12083,6 +12133,11 @@
+     {WM_X87, WD_X87, 0, 0, 0},
+     /* 9b: nothing to wait for, so the whole instruction is a no-op. */
+     {WM_FWAIT, WD_NOP, 0, 0, 0},
++    /* The three fences: one explicit wasm nop each, not the WD_NOP "nothing to
++     * emit" row -- wl_fence carries the statement of why. */
++    {WM_LFENCE, WD_FENCE, 0, 0, 0},
++    {WM_MFENCE, WD_FENCE, 0, 0, 0},
++    {WM_SFENCE, WD_FENCE, 0, 0, 0},
+     {WM_NOP, WD_NOP, 0, 0, 0},
+     {WM_UD2, WD_TRAP_UD, 0, 0, 0},
+     {WM_INT3, WD_TRAP_UD, 0, 0, 0},
+@@ -12275,6 +12330,10 @@
+         /* 90, 0f 1f /0 and the endbr64 no-op are all decoded as WM_NOP: no
+          * state, no flags, no memory. Nothing to emit. */
+         break;
++    case WD_FENCE:
++        /* lfence/mfence/sfence: an explicit nop, never nothing. */
++        try wl_fence(m);
++        break;
+     case WD_TRAP_UD:
+         /* An explicit trap: the guest asked for #UD/#BP, which is the IR
+          * chain's reason 3. */
+diff -ruN base/src/x64/wasm/module.c6 fixed/src/x64/wasm/module.c6
+--- base/src/x64/wasm/module.c6	2026-12-08 02:08:04.411809176 +0800
++++ fixed/src/x64/wasm/module.c6	2026-12-08 02:08:04.415809164 +0800
+@@ -4146,9 +4146,11 @@
+ 
+ /* Build a one-function program from a raw byte blob and report the error id (0
+  * on success), so a test can assert on a refusal without a `catch` body that has
+- * to end in `return`. */
+-static int wm_t_build(u8[:] code, u64 addr, u64 entry, u32 lifter_blocks,
+-                      char *msg, usize nmsg, WDirectStats *st)
++ * to end in `return`. `out` is left zeroed on failure and owned by the caller on
++ * success (wm_free), which is what lets a test compare two emitted modules byte
++ * for byte. */
++static int wm_t_build_keep(u8[:] code, u64 addr, u64 entry, u32 lifter_blocks,
++                           char *msg, usize nmsg, WDirectStats *st, WBytes *out)
+ {
+     WImage img = {0};
+     img.blob = code;
+@@ -4156,17 +4158,81 @@
+     WFunc f = {0};
+     f.addr = addr;
+     f.size = code.len;
+-    WBytes out = {0};
+     WSoft soft = {0};
+-    wm_build_program(&img, &f, 1, 0, lifter_blocks, 0, entry, soft, 0, st, &out) catch ex {
++    wm_build_program(&img, &f, 1, 0, lifter_blocks, 0, entry, soft, 0, st, out) catch ex {
+         if (msg != 0 && ex.msg != 0)
+             snprintf(msg, nmsg, "%s", ex.msg);
+         return (int)ex.id;
+     };
+-    wm_free(out);
+     return 0;
+ }
+ 
++/* The same builder for a test that only needs the success/failure answer. */
++static int wm_t_build(u8[:] code, u64 addr, u64 entry, u32 lifter_blocks,
++                      char *msg, usize nmsg, WDirectStats *st)
++{
++    WBytes out = {0};
++    int rc = wm_t_build_keep(code, addr, entry, lifter_blocks, msg, nmsg, st, &out);
++    wm_free(out);
++    return rc;
++}
++
++/* Read one LEB128 at *p and advance it. */
++static u64 wm_t_uleb(u8[:] b, u64 *p)
++{
++    u64 v = 0;
++    u32 sh = 0;
++    while (*p < b.len && sh < 64) {
++        u8 x = b.data[*p];
++        *p = *p + 1;
++        v |= (u64)(x & 0x7f) << sh;
++        sh += 7;
++        if ((x & 0x80) == 0)
++            break;
++    }
++    return v;
++}
++
++/* The `want`-th function body of a finished module, size prefix stripped: the
++ * code section (id 10) is a body count and then one length-prefixed body per
++ * function. Test-only, and only for the two pins below that need to compare an
++ * instruction stream instead of a whole module (a module's section and body size
++ * fields move with any length change, so a module diff cannot say *which* byte a
++ * lowering added). Returns 0 and fills `out`, or non-zero when there is no such
++ * body. */
++static int wm_t_body(u8[:] wasm, u32 want, u8[:] *out)
++{
++    u64 i = 0;
++    while (i < wasm.len) {
++        u8 id = wasm.data[i];
++        i++;
++        u64 size = wm_t_uleb(wasm, &i);
++        if (i + size > wasm.len)
++            return 1;
++        if (id != 10) {
++            i += size;
++            continue;
++        }
++        u64 p = i;
++        u64 count = wm_t_uleb(wasm, &p);
++        u64 k = 0;
++        while (k < count && p < i + size) {
++            u64 blen = wm_t_uleb(wasm, &p);
++            if (k == want) {
++                if (p + blen > wasm.len)
++                    return 2;
++                out->data = wasm.data + p;
++                out->len = blen;
++                return 0;
++            }
++            p += blen;
++            k++;
++        }
++        return 3;
++    }
++    return 4;
++}
++
+ /* The same blob builder with a --soft-mmu window set, so a test can assert the
+  * soft module's extra function, its table and its memory size without an ELF. */
+ static int wm_t_build_soft(u8[:] code, u64 addr, u64 entry, u32 lifter_blocks,
+@@ -4250,6 +4316,99 @@
+         return err(6, "the refusal was not counted as one unsupported instruction");
+ }
+ 
++test "0f ae /5,/6,/7 三条 fence 各发一条显式 nop，而不是什么都不发" {
++    /* lfence/mfence/sfence reach the lowering operand-free, and the direct
++     * backend emits one explicit wasm nop per fence (wl_fence) instead of the
++     * WD_NOP "nothing to emit" row. Three byte-level pins make that visible:
++     *
++     *   - the three fence modules are byte-identical to each other, so the three
++     *     encodings really share one body and none of them is special-cased;
++     *   - each is exactly one byte longer than the same program built from a
++     *     three-byte no-op (0f 1f 00, nopl (%rax), which lowers to nothing at
++     *     all) -- so the fence emits exactly one byte;
++     *   - in the function bodies themselves the fence's is that reference body
++     *     with one byte inserted, and the byte is the encoder's nop opcode.
++     *
++     * The reference is deliberately the same length as a fence: the body's
++     * off-the-end trap materialises the guest address after its last
++     * instruction, so a 0x90 reference (1 byte) would also change that address
++     * and the diff would no longer be one byte. Comparing the *bodies* and not
++     * the modules is what makes the pin exact -- a module also carries the
++     * section and body size fields the extra byte lengthens.
++     *
++     * `c3` closes every body with a `ret`, so the fence is not the block's last
++     * instruction and this test pins the body, not the block exit. A fence at a
++     * block edge is the ordinary fall-through (blocks.c6's wb_edges default
++     * arm): it is not a block exit, so it can never mark a leader or change a
++     * successor, which is what keeps the reason-4/dispatcher bookkeeping of a
++     * fence-carrying function identical to the same function without it. */
++    u8 lf[4] = {0x0f, 0xae, 0xe8, 0xc3};   /* lfence;      ret */
++    u8 mf[4] = {0x0f, 0xae, 0xf0, 0xc3};   /* mfence;      ret */
++    u8 sf[4] = {0x0f, 0xae, 0xf8, 0xc3};   /* sfence;      ret */
++    u8 np[4] = {0x0f, 0x1f, 0x00, 0xc3};   /* nopl (%rax); ret */
++    u8[:] lv = {lf, 4};
++    u8[:] mv = {mf, 4};
++    u8[:] sv = {sf, 4};
++    u8[:] nv = {np, 4};
++    WBytes lo = {0};
++    WBytes mo = {0};
++    WBytes so = {0};
++    WBytes no = {0};
++    WDirectStats st = {0};
++    char msg[192] = {0};
++    if (wm_t_build_keep(lv, 0x401000, 0x401000, 1, msg, sizeof(msg), &st, &lo) != 0)
++        return err(1, msg[0] == 0 ? "lfence did not build" : msg);
++    defer wm_free(lo);
++    if (st.unsupported != 0 || st.insns != 2)
++        return err(2, "lfence is one claimed instruction plus the ret");
++    if (wm_t_build_keep(mv, 0x401000, 0x401000, 1, msg, sizeof(msg), &st, &mo) != 0)
++        return err(3, msg[0] == 0 ? "mfence did not build" : msg);
++    defer wm_free(mo);
++    if (wm_t_build_keep(sv, 0x401000, 0x401000, 1, msg, sizeof(msg), &st, &so) != 0)
++        return err(4, msg[0] == 0 ? "sfence did not build" : msg);
++    defer wm_free(so);
++    if (wm_t_build_keep(nv, 0x401000, 0x401000, 1, msg, sizeof(msg), &st, &no) != 0)
++        return err(5, msg[0] == 0 ? "the nopl body did not build" : msg);
++    defer wm_free(no);
++    if (lo.len != mo.len || lo.len != so.len)
++        return err(6, "the three fences emitted bodies of different lengths");
++    if (memcmp(lo.data, mo.data, lo.len) != 0 || memcmp(lo.data, so.data, lo.len) != 0)
++        return err(7, "the three fences did not emit the same body");
++    if (lo.len != no.len + 1)
++        return err(8, "a fence did not emit exactly one byte more than the no-op");
++    u32 changed = 0;
++    u32 n = 0;
++    u8[:] lb = {0};
++    u8[:] nb = {0};
++    while (wm_t_body(lo, n, &lb) == 0) {
++        if (wm_t_body(no, n, &nb) != 0)
++            return err(9, "the two modules do not have the same function count");
++        if (lb.len == nb.len && memcmp(lb.data, nb.data, lb.len) == 0) {
++            n++;
++            continue;
++        }
++        /* The one body that differs: the fence's, exactly one nop longer. */
++        if (lb.len != nb.len + 1)
++            return err(10, "the fence body is not one byte longer than the no-op body");
++        u32 k = 0;
++        bool found = 0;
++        while (k <= nb.len) {
++            if (lb.data[k] == (u8)WOP_NOP
++                    && memcmp(lb.data + k + 1, nb.data + k, nb.len - k) == 0) {
++                found = 1;
++                break;
++            }
++            k++;
++        }
++        if (!found)
++            return err(11, "the extra body byte is not a wasm nop at the fence's position");
++        changed++;
++        n++;
++    }
++    if (changed != 1)
++        return err(12, "the fence did not add exactly one nop to exactly one body");
++}
++
+ test "覆盖表来自下发的分派表：sse 在覆盖内，不是全部助记符" {
+     if (wl_coverage() == 0)
+         return err(1, "the dispatch table has no rows");
+diff -ruN base/docs/semantics.md fixed/docs/semantics.md
+--- base/docs/semantics.md	2026-12-08 02:08:04.419809152 +0800
++++ fixed/docs/semantics.md	2026-12-08 02:08:04.423809139 +0800
+@@ -878,6 +878,19 @@
+   `K_NONE`），下降只发射一条 `fence seq_cst`。`seq_cst` 比 `lfence`/
+   `sfence` 更强，只会多排序、不会少排序；无 wasm threads 的后端可以把它
+   降成空指令。
++- **两个后端各发什么（fence 语义的唯一口径就是这一条）**：IR 链发
++  `fence seq_cst`（`src/x64/lower/x87.c6` 的 `M_LFENCE/M_MFENCE/M_SFENCE`
++  分支），因为优化器会围着它重排，约束必须交给后端；direct 后端发**一条显式
++  的 wasm `nop`**（`src/x64/wasm/lower.c6` 的 `wl_fence`），而不是"什么都
++  不发"。理由：单线程 guest 里 fence 不改变任何可观察的值（wasm32 的内存模型
++  已经排好单线程的每一次访存），但这条指令必须被解码、进块模型、并在 body 里
++  留下一个显式的排序点——将来接 wasm threads / shared memory 时，靠走查 body
++  找齐 fence 站点是唯一可行的做法，被静默丢掉的指令会让那次走查出错。所以它
++  也不复用 `WD_NOP`：`0x90` 与 `0f 1f /0` 是真的什么都不发，fence 是"本后端
++  已经满足的约束"，不是"本后端缺的指令"。块模型这边 fence 是普通直落指令
++  （不是块出口，`wb_edges` 走 default 分支给一条直落边），所以它既不会标出
++  leader、也不会改后继，reason-4/dispatcher 的账与没有 fence 的同形函数完全
++  相同。
+ - **同组其它形式仍是硬错误**：`/0`/`/1` 的访存形式是 fxsave/fxrstor，
+   `/2`/`/3` 的访存形式是 ldmxcsr/stmxcsr（§2.12.1）；`/4../7` 的访存形式
+   （xsave/xrstor/xsaveopt/clflush）和 `/0../4` 的 mod=3 形式都报
+@@ -889,7 +902,12 @@
+   与其它成员拒绝；`src/x64/lower/atomics.c6` 钉住三条都只发射一条
+   `fence seq_cst`；`tests/fixtures/fences.c` 在已知寄存器/flags、fence 前
+   store 与 fence 后 reload 的条件下打印 9 条记录，`tests/run.sh` 比较
+-  native、提升 native 与 wasm32 的 stdout 与退出码。
++  native、提升 native 与 wasm32 的 stdout 与退出码。direct 侧另有两条：
++  `src/x64/wasm/module.c6` 把三条编码各建一次模块，要求三个模块逐字节相同、
++  每个比同长度的 `0f 1f 00` 体正好多一个字节、且多出来的那个字节是
++  `WOP_NOP`（`0x01`）；`tests/fixtures/fencesdirect.c` 是 direct 后端的
++  端到端腿（`tests/run.sh` 的 `d6_case`），把三条 fence 与 load/store、
++  分支、循环交错，native 与 direct 的 stdout 逐字节比较。
+ 
+ ### 2.13 `xorps` / `xorpd`（`0f 57`、`66 0f 57`）
+ 
+diff -ruN base/tests/fixtures/fencesdirect.c fixed/tests/fixtures/fencesdirect.c
+--- base/tests/fixtures/fencesdirect.c	1970-01-01 08:00:00.000000000 +0800
++++ fixed/tests/fixtures/fencesdirect.c	2026-12-08 02:08:04.427809127 +0800
+@@ -0,0 +1,262 @@
++/* fencesdirect: lfence/mfence/sfence on the *direct* backend, from bytes to
++ * output.
++ *
++ * tests/fixtures/fences.c is the IR chain's leg for the same three encodings
++ * (native, lifted native, wasm32 via tests/run.sh 8m). This is the direct
++ * backend's leg: the same 0f ae /5,/6,/7 row, but lowered by
++ * src/x64/wasm/lower.c6's wl_fence, which emits one explicit wasm nop per fence
++ * instead of dropping the instruction (docs/semantics.md 2.12.2 states both
++ * backends' semantics in one place).
++ *
++ * What the fixture pins, per record, is the *observable* outcome of the shape the
++ * fence appears in rather than the fence itself (a fence changes no value a
++ * single-threaded guest can read):
++ *
++ *   - a store, the fence, then the load that reads the store back;
++ *   - the fence inside a loop body whose back edge is a branch, so the block
++ *     model has to keep the fence in the middle of a block and the loop edge
++ *     intact (8 iterations, a sum that must come out exact);
++ *   - lfence between two loads whose results are added;
++ *   - mfence, then a `cmpl` + `jne` whose taken edge is decided by the loaded
++ *     word: the branch after the fence must still see the store before it;
++ *   - the three fences between a known `cmp` and the `setcc`s that read it, so a
++ *     fence that wrote a flag would change the record;
++ *   - the three fences between two known register writes and their reads;
++ *   - two stores with a fence between them, then both loads;
++ *   - the ModRM.r/m = 1 spellings (0f ae e9/f1/f9) and the REX.B spellings
++ *     (41 0f ae e8/f0/f8), which hardware executes as the same three fences.
++ *
++ * Every record is printed as "tag ok" or "tag BAD", and the exit status is 0
++ * only when all of them pass, so the native run is the oracle: tests/run.sh's
++ * d6_case compares the direct module's stdout and exit status with it byte for
++ * byte. The encodings are written as .byte so the bytes are this file's choice
++ * and not gcc's.
++ */
++#define SYS_write 1
++#define SYS_exit 60
++
++static long sys_write(const char *p, unsigned long n)
++{
++    long ret = 0;
++    __asm__ volatile ("syscall"
++                      : "=a"(ret)
++                      : "a"((long)SYS_write), "D"(1L), "S"(p), "d"(n)
++                      : "rcx", "r11", "memory");
++    return ret;
++}
++
++static unsigned long slen(const char *s)
++{
++    unsigned long n = 0;
++    while (s[n] != 0)
++        n++;
++    return n;
++}
++
++static int failures = 0;
++
++static void rec(const char *label, int ok)
++{
++    sys_write(label, slen(label));
++    if (ok) {
++        sys_write(" ok\n", 4);
++    } else {
++        sys_write(" BAD\n", 5);
++        failures++;
++    }
++}
++
++/* The two store/load targets, volatile so the reload is a real access. */
++static volatile unsigned int shared;
++static volatile unsigned int shared2;
++
++/* store -> sfence -> the load that reads it back */
++static unsigned int store_sfence_load(unsigned int v)
++{
++    unsigned int got = 0;
++    __asm__ volatile (
++        "movl %1, shared(%%rip)\n\t"
++        ".byte 0x0f,0xae,0xf8\n\t"           /* sfence */
++        "movl shared(%%rip), %0\n\t"
++        : "=r"(got)
++        : "r"(v)
++        : "memory");
++    return got;
++}
++
++/* The fence inside a loop body: store, sfence, reload, and a back edge that is
++ * a real conditional branch. A fence that changed the word, or that made the
++ * block model lose the loop edge, changes the sum or the iteration count. */
++static unsigned int fence_loop(unsigned int n)
++{
++    unsigned int sum = 0;
++    unsigned int i = 0;
++    while (i < n) {
++        unsigned int want = i * 0x01010101u;
++        unsigned int got = 0;
++        __asm__ volatile (
++            "movl %1, shared(%%rip)\n\t"
++            ".byte 0x0f,0xae,0xf8\n\t"       /* sfence */
++            "movl shared(%%rip), %0\n\t"
++            : "=r"(got)
++            : "r"(want)
++            : "memory");
++        if (got != want)
++            return 0xffffffffu;
++        sum = sum + got;
++        i++;
++    }
++    return sum;
++}
++
++/* lfence between two loads whose results are added */
++static unsigned int lfence_between_loads(unsigned int a, unsigned int b)
++{
++    unsigned int r = 0;
++    shared = a;
++    shared2 = b;
++    __asm__ volatile (
++        "movl shared(%%rip), %%eax\n\t"
++        ".byte 0x0f,0xae,0xe8\n\t"           /* lfence */
++        "addl shared2(%%rip), %%eax\n\t"
++        "movl %%eax, %0\n\t"
++        : "=r"(r)
++        :
++        : "rax", "memory");
++    return r;
++}
++
++/* mfence, then a `cmpl` + `jne` whose taken edge reads the word the store
++ * before the fence wrote */
++static int mfence_then_branch(unsigned int v)
++{
++    unsigned int r = 0;
++    __asm__ volatile (
++        "movl %1, shared(%%rip)\n\t"
++        ".byte 0x0f,0xae,0xf0\n\t"           /* mfence */
++        "cmpl %1, shared(%%rip)\n\t"
++        "jne 1f\n\t"
++        "movl $1, %0\n\t"
++        "jmp 2f\n\t"
++        "1:\n\t"
++        "movl $0, %0\n\t"
++        "2:\n\t"
++        : "=r"(r)
++        : "r"(v)
++        : "cc", "memory");
++    return (int)(r & 1u);
++}
++
++/* The three fences between a known `cmp` and the setcc's that read it: a fence
++ * that wrote a flag turns the record into BAD. */
++static int fence_keeps_flags(void)
++{
++    unsigned int zf = 0;
++    unsigned int cf = 0;
++    __asm__ volatile (
++        "movl $0x11223344, %%eax\n\t"
++        "cmpl $0x11223344, %%eax\n\t"        /* ZF = 1, CF = 0 */
++        ".byte 0x0f,0xae,0xe8\n\t"           /* lfence */
++        ".byte 0x0f,0xae,0xf0\n\t"           /* mfence */
++        ".byte 0x0f,0xae,0xf8\n\t"           /* sfence */
++        "sete %b0\n\t"
++        "setc %b1\n\t"
++        : "=r"(zf), "=r"(cf)
++        :
++        : "rax", "cc", "memory");
++    return (zf & 1u) == 1u && (cf & 1u) == 0u;
++}
++
++/* The three fences between two known register writes and their reads. */
++static int fence_keeps_registers(void)
++{
++    unsigned long a = 0;
++    unsigned long b = 0;
++    __asm__ volatile (
++        "movl $0x11223344, %%eax\n\t"
++        "movl $0x88776655, %%ebx\n\t"
++        ".byte 0x0f,0xae,0xe8\n\t"           /* lfence */
++        ".byte 0x0f,0xae,0xf0\n\t"           /* mfence */
++        ".byte 0x0f,0xae,0xf8\n\t"           /* sfence */
++        "movl %%eax, %k0\n\t"
++        "movl %%ebx, %k1\n\t"
++        : "=r"(a), "=r"(b)
++        :
++        : "rax", "rbx", "memory");
++    return a == 0x11223344ul && b == 0x88776655ul;
++}
++
++/* Two stores with an sfence between them, then both loads: the order the guest
++ * wrote must be the order it reads back. */
++static int fence_store_order(void)
++{
++    unsigned int a = 0;
++    unsigned int b = 0;
++    __asm__ volatile (
++        "movl $0x11111111, shared(%%rip)\n\t"
++        ".byte 0x0f,0xae,0xf8\n\t"           /* sfence */
++        "movl $0x22222222, shared2(%%rip)\n\t"
++        ".byte 0x0f,0xae,0xf8\n\t"           /* sfence */
++        "movl shared(%%rip), %0\n\t"
++        "movl shared2(%%rip), %1\n\t"
++        : "=r"(a), "=r"(b)
++        :
++        : "memory");
++    return a == 0x11111111u && b == 0x22222222u;
++}
++
++/* ModRM.r/m = 1: `0f ae e9/f1/f9` are lfence/mfence/sfence with the r/m field
++ * ignored, so the same three fences must leave the word alone. */
++static int fence_rm1(void)
++{
++    unsigned int got = 0;
++    __asm__ volatile (
++        "movl $0x5a5a5a5a, shared(%%rip)\n\t"
++        ".byte 0x0f,0xae,0xe9\n\t"           /* lfence, r/m = 1 */
++        ".byte 0x0f,0xae,0xf1\n\t"           /* mfence, r/m = 1 */
++        ".byte 0x0f,0xae,0xf9\n\t"           /* sfence, r/m = 1 */
++        "movl shared(%%rip), %0\n\t"
++        : "=r"(got)
++        :
++        : "memory");
++    return got == 0x5a5a5a5au;
++}
++
++/* REX.B in front of the same three: `41 0f ae e8/f0/f8` (the prefix extends an
++ * r/m field the fence does not use, so it is still the same instruction). */
++static int fence_rexb(void)
++{
++    unsigned int got = 0;
++    __asm__ volatile (
++        "movl $0xa5a5a5a5, shared(%%rip)\n\t"
++        ".byte 0x41,0x0f,0xae,0xe8\n\t"      /* lfence */
++        ".byte 0x41,0x0f,0xae,0xf0\n\t"      /* mfence */
++        ".byte 0x41,0x0f,0xae,0xf8\n\t"      /* sfence */
++        "movl shared(%%rip), %0\n\t"
++        : "=r"(got)
++        :
++        : "memory");
++    return got == 0xa5a5a5a5u;
++}
++
++void _start(void)
++{
++    rec("fence_store_load", store_sfence_load(0x89abcdefu) == 0x89abcdefu);
++    /* 8 iterations of 0x01010101*i: 0x01010101 * 28 = 0x1c1c1c1c (wraps). */
++    rec("fence_loop", fence_loop(8) == 0x1c1c1c1cu);
++    rec("fence_lfence_loads", lfence_between_loads(0x01020304u, 0x05060708u)
++                                  == 0x06080a0cu);
++    rec("fence_mfence_branch", mfence_then_branch(0x13579bdfu) == 1);
++    rec("fence_flags", fence_keeps_flags());
++    rec("fence_registers", fence_keeps_registers());
++    rec("fence_store_order", fence_store_order());
++    rec("fence_rm1", fence_rm1());
++    rec("fence_rexb", fence_rexb());
++
++    long status = failures == 0 ? 0 : 1;
++    __asm__ volatile ("syscall"
++                      :
++                      : "a"((long)SYS_exit), "D"(status)
++                      : "rcx", "r11", "memory");
++    __builtin_unreachable();
++}
+diff -ruN base/tests/run.sh fixed/tests/run.sh
+--- base/tests/run.sh	2026-12-08 02:08:04.431809114 +0800
++++ fixed/tests/run.sh	2026-12-08 02:08:04.436809099 +0800
+@@ -459,6 +459,14 @@
+ # would compute dst ^ dst and the VEX reading vvvv ^ dst, and the fixture prints
+ # which one it got.
+ build_fixture vex128.c vex128 -mavx
++# fencesdirect: lfence/mfence/sfence on the *direct* path. tests/fixtures/fences.c
++# is the IR chain's leg for the same three encodings (section 8m); this one is the
++# direct backend's, where the fence lowers to one explicit wasm nop
++# (docs/semantics.md 2.12.2). The three fences are interleaved with loads, stores
++# and a branch: a store then sfence then the load that reads it back, the fence
++# inside a loop body with a real back edge, lfence between two loads, mfence
++# before a `cmpl`+`jne`, and the r/m=1 and REX.B spellings of the same row.
++build_fixture fencesdirect.c fencesdirect
+ # addr67: the 0x67 address-size prefix -- the 32-bit base forms (mov (%eax),%rax,
+ # its store, a disp8, a 16-bit immediate store) and the string family with
+ # ESI/EDI/ECX, every case carrying a poison value above bit 31 of the base so an
+@@ -5740,6 +5748,14 @@
+ # fixture's own records are the oracle, and they are the same program natively,
+ # so a VEX form lowered with the wrong source order prints BAD and exits 1.
+ d6_case vex128 "$FIXTURES/vex128"
++# fencesdirect: lfence/mfence/sfence on the direct path (the IR chain's leg for
++# the same three encodings is section 8m). The fences are interleaved with loads,
++# stores and a branch, so the records pin that a fence leaves every register, flag
++# and word alone *and* that the store/load order around it survives lowering; the
++# fence inside a loop body also pins that the block model keeps a fence in the
++# middle of a block with its back edge intact. Without a body for M_SFENCE the
++# lift refuses the fixture by name, so this leg fails loudly rather than skipping.
++d6_case fencesdirect "$FIXTURES/fencesdirect"
+ 
+ say "D6: the multiply/divide, bit, scan, shift, cmpxchg and flag families"
+ # `wide16` used to belong to this note: it spells a 0x67 form, which the direct
