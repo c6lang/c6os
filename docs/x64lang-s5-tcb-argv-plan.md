@@ -1290,7 +1290,7 @@ wasm 工具链、网络或特定的宿主 PATH。这个闸门需要 docker，因
 
 | 事项 | 为什么没测 |
 |---|---|
-| 栈行尾部那处 `bad guest address` 的根因 | fault rip 恒为 `0x11065c8e`（libc+0x65c8e，`push 0x20(%rsp)`）；被压的值随 argv 变：默认 argv `0x1e8dde8`、`--argv busybox,echo,hello` `0x1e8dd18`，两者都在栈行（host `0x168d000` + 0x801000）末尾之下 0x218/0x2e8 字节，即形状是 `stack_host + <栈内偏移>`——**只是形状吻合**，没有证明；谁把 host 偏移写进那块栈、谁又在 `rsp+0x20` 上留下它，都未定位。要定位得在 spill/reload 边界上打桩，超出本轮时间盒 |
+| ~~栈行尾部那处 `bad guest address` 的根因~~ **已定位 → §6.1** | 原记录：fault rip 恒为 `0x11065c8e`（libc+0x65c8e，`push 0x20(%rsp)`）；被压的值随 argv 变：默认 argv `0x1e8dde8`、`--argv busybox,echo,hello` `0x1e8dd18`，两者都在栈行（host `0x168d000` + 0x801000）末尾之下 0x218/0x2e8 字节。**结论见 §6.1**：不是窗口没铺、不是 spill/reload、也不是初始 rsp——是 `wl_push` 先减 rsp、再读内存源，`wl_load` 把**源操作数的 host 偏移**留在 `WL_TMP`，`wl_store` 又把它当 guest 地址翻译一次（`lower.c6:2308`）；disp 改一个字节即 −8（§6.1.2），最小复现的两种形状都给反例（§6.1.3），补丁与验收命令见 §6.1.6 |
 | `--stats` 的 `relocs=1541`（S5c 直出侧） | 种子补丁只在本会话的 wrapper-store 探针里等效验证了**运行期效果**，没有把 `seed.c6` 真的编进直出树跑 `lf_count_rows`；1541 是按"IR 侧实测 + 两侧共用 `lf_count_rows`"推的 |
 | Docker 侧四条命令的字节 | 本会话无网络、也不跑 docker；§5 只定义通道与判定，不冒充实测 |
 | S5d 之后 `echo hello` 的 stdout | 墙在 §6 第 1 行那处，写系统调用一次都没到 |
@@ -1298,6 +1298,264 @@ wasm 工具链、网络或特定的宿主 PATH。这个闸门需要 docker，因
 | `busybox+0xc4850` 表的目标条目 | `wl_call_table` 的探针在 `wl_flags_materialise` 之后读 `TMP2`，值被覆盖（读到 0x71bd 是污染值）；要精确得在 `wl_slot_of_target` 之后立刻落盘，本轮没做 |
 | 390 个 synth seed 里有多少是"数据误判成函数" | 只看了总量与新墙位置，没有逐条对 `--survey` 的函数边界做人工审计 |
 | `uname`/`openat`/`getdents64` 在 `--wasm-case` 通道里的现状 | 没有固件与 alpine rootfs 的本地副本可跑，属于 §5 的施工前提 |
+
+### 6.1 栈行墙根因（诊断）
+
+> 本节把 §6 表第 1 行从"只是形状吻合"改成实测结论。本会话是**只诊断**：没有改任何代码（并发 worker 正在改 `lower.c6`/`module.c6`），补丁以可盲贴的 diff 给出（§6.1.6）。
+> 树：`/tmp/ch19` = lifter `51efc9f` + 已落的十八片，`/tmp/c6v/superc/c6c/build/c6c-v2` 构建；探针对 = `/tmp/dynroot/bin/busybox` + `/tmp/s5probe/libc.musl-x86_64.so.1`（sha `d30843e0…`）。
+
+**一句话**：不是窗口行没铺、不是 spill/reload 丢值、也不是初始 rsp 没种。`wl_push`（`src/x64/wasm/lower.c6:2308`）先把 rsp 减 8、并把**目的地址**停在 `WL_TMP`，**然后才读源操作数**；读内存源必经 `wl_read_rm`→`wl_load`（`lower.c6:1099`），而 `wl_load` 的契约是"把翻译后的 **host 偏移**留在 `WL_TMP`"；`wl_store`（`lower.c6:1112`）接着把 `WL_TMP` 当 **guest 地址**再翻译一次。于是这次 push 的目的地址变成了**源操作数的 host 偏移**：它在任何窗口行里都不等于某个 base，`__w_xlate` 选中的候选行（最大 base ≤ addr，就是栈行）减法下溢，接受规则不成立，落到 `wl_emit_xfail`→`env.__x64_bad_addr`——报出来的正是那个 host 偏移。
+
+同一处还有第二个错：x86 的 `push m` 在 rsp 移动**之前**读操作数（`wl_call_table` 的注释 `lower.c6:4264-4265` 把这一条写得很清楚："Intel reads the target operand *before* the return address is pushed"），而 `wl_push` 先 `local_tee WK_RSP` 再读，所以读到的基址是 `rsp-8`，比正确地址低 8 字节。两个错都在 `wl_push` 一个函数里，一个改动同时修掉。
+
+#### 6.1.1 数据流（逐步，带可复现数值）
+
+1. **guest 指令**：`libc+0x65c8e`，字节 `ff 74 24 20` = `push 0x20(%rsp)`；所在函数体起于 `0x65c60`（`push %rbp; push %rbx; … mov %rdi,%rbx; … sub $0x8,%rsp`），`0x20(%rsp)` 是它第 7 个入栈实参（entry 时在 `[rsp+8]`，24 字节的帧之后正好是 `rsp+0x20`）。
+2. **那个槽是谁写的**：是**调用者**在 `call` 之前压第 7 个实参（寄存器或立即数形式），走 `wl_push` 的 IMM/REG 分支。那条分支没有读覆写 `WL_TMP`，`wl_store` 的 wat 里只出现**一次**翻译——所以**写是对的**，槽是正常铺好的 guest 栈内存。这不是"读没铺而写铺了"，是"读的那一半把目的地址弄丢了"。
+3. **`wl_push` 的发射**（`lower.c6:2308-2323`，未修）：
+```c
+static void!error wl_push(WModule *m, WLower *l, WInsn *ins, WOperand *op)
+{
+    u8 size = op->size == 2 ? 2 : 8;
+    try wl_set_rip(m, ins->addr);
+    try wl_get_gpr(m, WK_RSP);              /* 先动 rsp */
+    try w_op_i64_const(m, (i64)size);
+    try w_op(m, WOP_I64_SUB);
+    try w_op_local_tee(m, wl_local(WK_RSP));
+    try w_op_local_set(m, (u32)WL_TMP);     /* 目的地址 = rsp-size */
+    if (op->kind == (int)WKO_IMM) {
+        try w_op_i64_const(m, (i64)op->imm);
+    } else {
+        try wl_read_rm(m, l, ins, op, 0);   /* 读源：末尾 wl_load 覆写 WL_TMP */
+    }
+    return wl_store(m, l, size);            /* 再翻译 WL_TMP：此刻它是 host 偏移 */
+}
+```
+4. **两份互相打架的契约**：
+```c
+/* lower.c6:1099 —— wl_load：地址在栈上，值压回；地址经 wl_guard/wl_xlate_tmp
+ * 翻译后**留在 WL_TMP**（soft-mmu 下是 host 偏移）。 */
+static void!error wl_load(WModule *m, WLower *l, u8 size, bool sign)
+{
+    try wl_guard(m, l, size);
+    try w_op_local_get(m, (u32)WL_TMP);
+    try w_op(m, WOP_I32_WRAP_I64);
+    return w_op_load(m, wl_load_opcode(size, sign), wl_align(size), 0);
+}
+/* lower.c6:1112 —— wl_store："Every caller computes the address with
+ * wl_addr_into_tmp first"：它要的是 guest 地址。 */
+static void!error wl_store(WModule *m, WLower *l, u8 size)
+{
+    try w_op_local_set(m, (u32)WL_TMP2);
+    try wl_xlate_tmp(m, l, size);
+    try w_op_local_get(m, (u32)WL_TMP);
+    try w_op(m, WOP_I32_WRAP_I64);
+    try w_op_local_get(m, (u32)WL_TMP2);
+    try w_op_store(m, wl_store_opcode(size), wl_align(size), 0);
+    return 0;
+}
+```
+5. **别的调用点都绕开了这个坑，只有 `wl_push` 没绕**：
+   - `wl_pop` 的 `pop r/m`（`lower.c6:2342-2347`）在 `wl_load` 之后用 `wl_addr_into_tmp` **重算**目的地址；
+   - `wl_xchg`（`lower.c6:2638-2640` 的注释）明说："The address is recomputed for the store instead of reusing the loaded one: under --soft-mmu the load has already replaced WL_TMP with a host offset"；
+   - `wl_mem_store_tmp`（`lower.c6:1146-1160`）专门开了一条"不要再翻译"的 store；
+   - `wl_push_ret`（`lower.c6:4176-4189`）压的是常量，`WL_TMP` 不被读覆写。
+   
+   `wl_push` 是唯一"把目的地址停在 `WL_TMP`、再让**自己的读**去覆写它"的调用点。
+6. **未修产物的 wat**（`wasm-dis /tmp/pm_up_soft.wasm`，`push (%rsp)` 那一条；`$4`=WK_RSP、`$17`=WL_TMP、`$18`=WL_TMP2）——两次翻译看得见：
+```wat
+(local.set $17 (local.tee $4 (i64.sub (local.get $4) (i64.const 8))))   ;; 目的地址=rsp-8，rsp 已改
+(local.set $17 (local.get $4))                                         ;; 源基址 = 已减 8 的 rsp
+…
+(local.set $17 (if (result i64) … (then (i64.add (local.get $26) (global.get $8)))
+     (else (call $__w_xlate (local.get $17) (i64.const 8)))))          ;; 第 1 次翻译
+(local.set $18 (i64.load (i32.wrap_i64 (local.get $17))))              ;; 值读出，$17 现在是 host 偏移
+…
+(local.set $17 (if (result i64) … (else (call $__w_xlate (local.get $17) (i64.const 8)))))  ;; 第 2 次翻译
+(i64.store (i32.wrap_i64 (local.get $17)) (local.get $18))
+```
+7. **窗口表**（从 `/tmp/w.wasm` 的 `__w_win_table` 读回；`module.c6:168-179` 的 kind 0/1/2/3/4）：
+
+| 行 | base | size | host | kind |
+|---|---|---|---|---|
+| 0 | `0x0000000100` | `0x00000f00` | `0x0` | 0 scratch |
+| 1 | `0x0004000000` | `0x00400000` | `0x10000` | 4 brk |
+| 2 | `0x0006000000` | `0x00010000` | `0x410000` | 2 rt |
+| 3 | `0x0010000000` | `0x000c7000` | `0x420000` | 1 busybox image |
+| 4 | `0x0011000000` | `0x000a6000` | `0x4e7000` | 1 libc image |
+| 5 | `0x0020000000` | `0x00100000` | `0x58d000` | 2 TLS |
+| 6 | `0x0080000000` | `0x01000000` | `0x68d000` | 3 mmap |
+| 7 | `0x7fffff010000` | `0x00801000` | `0x168d000` | 2 stack |
+
+栈行 host 区间是 `[0x168d000, 0x1e8e000)`，`0x1e8dd18` 正落在里面——它是个**线性内存偏移**（模块线性内存 32,047,104 B = `0x1e90000`，栈行末尾 `0x1e8e000` 之下还有两页），不是 guest 地址。作为 guest 地址查表时，`__w_xlate` 找到的候选行是栈行（最大 base ≤ addr），`off = addr - base` 无符号下溢，`width > 0 && width <= size && off <= size - width`（`lower.c6:1252-1266`）不成立 → `wl_emit_xfail`（`lower.c6:1280`）→ `bad_addr(0x1e8dd18, 8)`。
+8. **数值闭环**：初值 rsp = `mem->stack_top` = 栈行 base + 0x801000 − 0x100 = **`0x7fffff810f00`**（`module.c6:603-604`；1:1 形状下是 `wm_stack_top()`，`module.c6:490`；wat 里就是 `(local.set $4 (i64.const 140737480036096))`）；报的地址是源操作数的 host 偏移 → 源 guest 地址 = `0x7fffff010000 + (0x1e8dd18 − 0x168d000)` = `0x7fffff810d18`；未修的读基址是 `rsp_old − 8`、位移 `0x20` → `rsp_old = 0x7fffff810d00`，距初值 `0x200` = 512 B。默认 argv 的 `0x1e8dde8`（§6 表第 1 行）是同一公式、深度 `0x130` = 304 B：两行的差 `0xd0` 全部来自深度。
+
+#### 6.1.2 站点的判决性实验（把"推断"变成"测量"）
+
+除了 24 个 x87 中和位（`87 c0`）之外**只改一个字节**：把 `libc+0x65c8f`（`push` 的 disp 字节）从 `0x20` 改成 `0x18`（`/tmp/s5probe/libc.65c8e-disp18.so`），仍用**未修**的树 lift：
+
+```
+# --argv busybox,echo,hello，disp=0x20：bad guest address 0x0000000001e8dd18 width 8   (134)
+# --argv busybox,echo,hello，disp=0x18：bad guest address 0x0000000001e8dd10 width 8   (134)
+# 默认 argv，          disp=0x20：bad guest address 0x0000000001e8dde8 width 8   (134)
+# 默认 argv，          disp=0x18：bad guest address 0x0000000001e8dde0 width 8   (134)
+```
+
+两组都正好 **−8**。一条命令同时钉住三件事：(i) 站点确实是 `libc+0x65c8e` 这条 push；(ii) 报出的地址是**源操作数**的 host 偏移（不是 `rsp-8` 的目标地址）；(iii) 读用的基址是**减 8 之后**的 rsp。默认 argv 与 `--argv` 的差只是深度，不是常量。
+
+#### 6.1.3 最小复现（单模块、静态、无 libc、无 `--lift-all`、无 x87）
+
+`/tmp/pr_pm.c`（gcc `-nostdlib -static -no-pie -O0 -e _start`）：
+
+```c
+__attribute__((naked)) void _start(void)
+{
+    __asm__ volatile (
+        "movl $0x88, %eax\n"   /* 136 */
+        "pushq %rax\n"         /* 寄存器形式：发射正确，[rsp-8] = 136 */
+        "pushq (%rsp)\n"       /* 必须在 rsp 移动前读 [rsp] = 136 */
+        "popq %rdi\n"
+        "movq $60, %rax\n"
+        "syscall\n");
+}
+```
+
+native 退出码 136。未修直出两种形状都错，修后两种都对：
+
+| 形状 | 未修 | 修后 |
+|---|---|---|
+| 1:1（默认，无 `--soft-mmu`） | exit **0**（错值，静默） | exit 136 ✓ |
+| `--soft-mmu` | `bad guest address 0x0000000001c23ef0 width 8`（134） | exit 136 ✓ |
+
+- **1:1 为什么是 exit 0**：那条路径里 `wl_guard_tmp` 检查完把**同一地址**留在 `WL_TMP`（guest 地址 = 内存偏移），`wl_store` 于是把刚读到的值写回**源槽**（等于没写），`[rsp-8]` 保持旧内容，`pop` 读到垃圾 → 静默错。这条错**不依赖 `--soft-mmu`**。
+- **soft 的 `0x1c23ef0`**：该模块栈行 host `0x1423000`、size `0x801000`；第一次 push 后 rsp 的 host 是 `0x1c23ef8`，读基址 `rsp-8` → `0x1c23ef0`，逐位吻合。
+- 这个程序只有 6 条指令、一个模块，`--lift-all` 与 x87/TCB/argv 都不在场，所以 §3 的三层（x87、TCB、栈行尾）与它无关。
+
+#### 6.1.4 类别判定与排除清单
+
+**判定：(d) 其它**——具体是"发射器的 scratch 槽别名"：`WL_TMP` 在同一函数里既当"待写目的地址"又当"刚翻译过的读地址"，读覆写了写。它**不是** (a) 窗口没铺、(b) spill/reload 丢值、(c) 初始 sp 没种。
+
+| 假设 | 反证命令 | 输出/结论 |
+|---|---|---|
+| (a) scratch 行（kind 0）没为本模块铺 | `node /tmp/winprobe.mjs` | 表第 0 行在：base `0x100` / size `0xf00` / host `0x0`；报错地址在栈行 host 段，不在 0x100 段 |
+| (b) spill/reload 丢值 | `grep -n 'W_STATE_BASE = 0x100' src/x64/wasm/module.c6`（= `:96`）+ 上表 | 溢出块是 `0x100` 起的 scratch 行；`wl_spill`/`wl_reload` 只碰 `0x100..` 与 XMM 块；报错地址是栈行 host 偏移 |
+| (c) 初始 rsp 没种 / 种成 host 值 | `grep -n 'local.set \$4' /tmp/f3.wat` | `(i64.const 140737480036096)` = `0x7fffff810f00` = guest 栈顶 −0x100，**是正确的 guest 值**；`wm_initial_stack`（`module.c6:2050` 注释）只把 argv/auxv 写到栈行的 host 偏移，不写 rsp |
+| 栈行太小 / 少一行 | `node /tmp/winprobe.mjs`（打印 `mem bytes 32047104`）+ 6.1.1 第 7 条的表 | 栈行覆盖 guest `0x7fffff010000..0x7fffff811000`；源 `0x7fffff810d18` 在行内 |
+| soft-mmu 快路径缓存脏 | `grep -c '__w_xlate' /tmp/f3.wat` | miss 路径确实调 `$__w_xlate`，候选行就在表里；缓存只影响命中，不影响接受规则 |
+| x87 中和（`87 c0`）引入 | 6.1.3 复现 | 最小复现不含 x87 |
+| `--lift-all` 引入 | 6.1.3 的 1:1 行 | 默认形状、无 `--lift-all` 也错（且是静默错） |
+| `--argv` 只是常量变化 | 6.1.2 两组 disp | 地址 = 深度 + 位移；argv 只改深度（`0x130` vs `0x200`） |
+| `--soft-mmu` 引入 | 6.1.3 两行 | 1:1 形状错在"不报错"；soft 只是把它变成可诊断的 trap |
+
+#### 6.1.5 与 `--lift-all` 的关系（决定先修谁）
+
+实测（未修的树，`--backend=direct --soft-mmu --argv busybox,echo,hello`）：
+
+| 构建 | `--stats` | 产物 | 结果 |
+|---|---|---|---|
+| 默认可达性 | `reachable=3860 plan=4192 direct_functions=3860` | 30,368,518 B | **132**：`guest trap at 0x0000000011041453 reason 4`——`libc+0x41453` 的 `call *%r12`（musl 启动桩把 `main` 间接调过去），目标不在已发射的 3860 个函数里 |
+| `--lift-all` | `reachable=3860 plan=4192 direct_functions=4192` | 32,920,211 B | **134**：本节这堵墙（`0x1e8dd18`） |
+
+所以：
+
+- **`--lift-all` 只是提前暴露它**。那条 lowering 不受 `lift_all` 影响（`wl_push` 里没有 `l->lift_all` 的任何分支），任何直出产物运行到 `push m*` 就错；6.1.3 已用"单个静态 ELF、默认形状"直接证明。
+- **默认路径当前的门是那处 reason 4，不是这堵墙**。修了 push 之后默认构建照样 132、同一 trap 地址（实测 `wdef_fix` vs `wdef_up`：产物同为 30,368,518 B、sha 不同、退出码与 trap 地址逐字节相同）。
+- 因此优先级：**push 修复不是 S5e 的前置，也不能拿 §5 的四条命令给它验收**；它是每条直出产物的语义 bug，应当单独、立刻落地（改一个函数、两侧都有反例、可测）。默认路径那 332 个未发射函数（4192−3860）仍归 S5b/S5d 的可达性，S5e 之前必须先解决它——两堵墙**并行**，不是同一堵。
+
+#### 6.1.6 补丁提案（可盲贴）
+
+文件 `src/x64/wasm/lower.c6`，函数 `wl_push`（`lower.c6:2307` 起）。只挪 5 行代码（外加注释）：rsp 的减/写放到读源操作数**之后**，值留在 wasm 操作数栈上（下面压的是地址计算的三个 i64），`WL_TMP` 只用于真正的目的地址。不新增 local、不改别处。
+
+```diff
+--- a/src/x64/wasm/lower.c6
++++ b/src/x64/wasm/lower.c6
+@@ -2304,21 +2304,32 @@
+     return 0;
+ }
+ 
+-/* push r/m/imm and pop r/m: the guest stack, not the wasm stack. */
++/* push r/m/imm and pop r/m: the guest stack, not the wasm stack.
++ *
++ * The operand is read *before* rsp moves, which is Intel's order: `push (%rsp)`
++ * pushes the word rsp points at and `push 0x20(%rsp)` the caller's slot at
++ * +0x20, not the slots below them. Reading it after the decrement also lost the
++ * destination address: wl_read_rm ends in wl_load, which leaves the *host*
++ * offset of the source in WL_TMP, and wl_store then translated that offset as a
++ * guest address -- a window miss that traps on an address the guest never named
++ * under --soft-mmu, and in the 1:1 shape a store back to the source, so the
++ * pushed word never reached [rsp-8]. Keeping the value on the wasm stack under
++ * the address computation (both are i64) leaves WL_TMP free for the real
++ * destination. */
+ static void!error wl_push(WModule *m, WLower *l, WInsn *ins, WOperand *op)
+ {
+     u8 size = op->size == 2 ? 2 : 8;
+     try wl_set_rip(m, ins->addr);
+-    try wl_get_gpr(m, WK_RSP);
+-    try w_op_i64_const(m, (i64)size);
+-    try w_op(m, WOP_I64_SUB);
+-    try w_op_local_tee(m, wl_local(WK_RSP));
+-    try w_op_local_set(m, (u32)WL_TMP);
+     if (op->kind == (int)WKO_IMM) {
+         try w_op_i64_const(m, (i64)op->imm);
+     } else {
+         try wl_read_rm(m, l, ins, op, 0);
+     }
++    try wl_get_gpr(m, WK_RSP);
++    try w_op_i64_const(m, (i64)size);
++    try w_op(m, WOP_I64_SUB);
++    try w_op_local_tee(m, wl_local(WK_RSP));
++    try w_op_local_set(m, (u32)WL_TMP);
+     return wl_store(m, l, size);
+ }
+ 
+```
+
+（上面 diff 最后一行是**只有一个空格的空上下文行**，很多编辑器会吃掉行尾空白；若被吃掉，`patch`/`git apply` 照样能从 `@@` 头与前面的上下文定位，也可以直接用 6.1.1 第 3 条列出的"未修函数体"手工替换。）
+
+为什么不动 `wl_load`/`wl_store` 的契约：`wl_mov`、`wl_pop`、`wl_xchg`、`wl_mem_store_tmp`、`wl_str_store`、`wl_push_ret` 都依赖它；`wl_push` 是唯一违反契约的调用点（6.1.1 第 5 条）。窗口表、`wm_initial_stack`、spill/reload 一律不动。
+
+**证明命令（本会话都跑过）**：
+
+```sh
+# 1) 最小复现（单模块、静态）
+gcc -nostdlib -static -no-pie -O0 -e _start -o /tmp/pr_pm.elf /tmp/pr_pm.c
+./build/x64lang /tmp/pr_pm.elf --backend=direct            -o /tmp/pm.wasm
+node tests/direct_host.mjs /tmp/pm.wasm --expect-exit 136
+./build/x64lang /tmp/pr_pm.elf --backend=direct --soft-mmu  -o /tmp/pm2.wasm
+node tests/direct_host.mjs /tmp/pm2.wasm --expect-exit 136
+#   未修：exit 0 / bad guest address 0x1c23ef0(134)；修后：136 / 136
+
+# 2) probe pair（--lift-all）
+./build/x64lang /tmp/dynroot/bin/busybox --lib /tmp/s5probe/libc.musl-x86_64.so.1 \
+  --backend=direct --soft-mmu --lift-all --argv busybox,echo,hello -o /tmp/w.wasm
+node tests/direct_host.mjs /tmp/w.wasm --expect-exit 0 --expect-out /tmp/want_hello.txt
+#   未修：bad guest address 0x0000000001e8dd18 width 8（134）
+#   修后：exit code 0；stdout 与 "hello\n" 逐字节相同（6 B）
+
+# 3) 静态产物闸门 + guest 行为
+./build/x64lang /tmp/bb/busybox --argv busybox,--list --soft-mmu --stats -o /tmp/bb.wasm
+sha256sum /tmp/bb.wasm ; stat -c%s /tmp/bb.wasm
+node tests/direct_host.mjs /tmp/bb.wasm --expect-exit 0 --save-out /tmp/bb.out
+#   未修 42,202,113 B / fb2f5fa3…；修后 42,202,113 B / 7a6530ed…
+#   5 行 --stats 逐字节相同；bb.out 2,777 B 两棵树 `cmp` 相同、exit 0
+
+# 4) d6 式差分（34 个 fixture：native vs 直出 --soft-mmu，比较退出码与 stdout）
+#    两棵树都是 33/34 通过；唯一不合格的是 tests/fixtures/insns.c，见 §6.1.7
+```
+
+**对三件事的影响**：
+
+- (i) **静态产物** `42,202,113 B`：**大小不变**，sha `fb2f5fa3…` → `7a6530ed3f100532b8acdce086613cd99283e59f951383196c192980dee1920e`；5 行 `--stats` 逐字节不变（`funcs=3921 … bytes=42202113 … unsupported_insns=0`）；guest 侧 `--list` 输出 2,777 B 逐字节不变、exit 0。**钉着 `fb2f5fa3…` 的地方必须重新钉**（`docs/x64lang-lifter-memory.md` 的 §8/§12 等）：语义变的是"会执行 `push m*` 的程序"，静态产物里必然有这种站点，所以 sha 一定变——这是修 bug，不是回归。
+- (ii) **405 applet parity**：补丁只改"真正执行 `push m*`"的程序语义，不碰窗口表、syscall 模型、argv 布局；`--list` 通道实测 guest 输出不变。405 全量要按 §5.1 的通道重跑（本地没有 alpine rootfs 副本，原因同 §6）。另注：附录 **C9** 记的 43,040,452 B / `94dce234…` 是 S5a 之前那棵树的数；本节的 42,202,113 B / `fb2f5fa3…` 与 `docs/x64lang-lifter-memory.md` §8 的钉值一致，是 `/tmp/ch19`（十八片全落）实测。
+- (iii) **probe pair 产物**：`32,920,211 B` 不变（重排，指令条数与字节数不变），sha `40ee2107231d594345ef0dc63d064ca00d3c847861cb38a140c9ce5b0b5d971f` → `b00965d64172c06ce03c53be25593eeb3db27335259f879814025f2576e7a059`；guest 从 134 变成 exit 0 + stdout `hello\n`。
+
+#### 6.1.7 顺带发现（不在本补丁范围）
+
+`wl_cmovcc`（`lower.c6:2289`）在条件**不成立**时整条跳过，但 x86 的 32 位 `cmov r32` 即使不成立也要清高 32 位（写宽度语义）。实测 `/tmp/pr_cmov.c`：native exit 0，未修树与修后树**都** 170（高半 `0xAA` 没清）——两棵树完全相同，属既有 bug、与本补丁无关，需另开一片。它也是 6.1.6 第 4 条里 `insns` 差分"修后还剩一处差异"的原因（`cmov32n` 一条记录，偏移 1643）。
+
+#### 6.1.8 若要继续审计同类问题
+
+根因已可测，不需要打桩才能定位。若要把"还有哪些 lowering 会把 host 偏移当 guest 地址"一次查干净，最小仪器化是：在 `wl_store`/`wl_mem_store_tmp` 的 `wl_xlate_tmp` **之前**加一个 `soft_mmu`-专用断言——`WL_TMP` 落在任一窗口的 `[host, host+size)` 内就 `bad_addr(WL_TMP, size)`（或直接 trap 一个专用 reason）。它不改任何合法路径（合法的 guest 地址不会落在 host 段），命中数就是剩余的 double-translate 站点数；配一条 `grep -n 'WL_TMP' lower.c6` 的静态清单（"set 之后又被读覆写、再被 store 用"）交叉验证，两条都为零才收工。
 
 ## 7. 风险与不做的事
 
