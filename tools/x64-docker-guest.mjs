@@ -464,6 +464,24 @@ export function x64langIrArgs({ elf, out, libs = [], libPaths = [], stats = true
 	return args;
 }
 
+/**
+ * Pick the `stats backend=direct` line that describes the artifact's program
+ * model.
+ *
+ * x64lang prints that prefix on **two** lines for one direct build: the
+ * instruction/function counters first (`funcs=… instructions=…
+ * unsupported_insns=…`) and the program-plan counters second
+ * (`modules=… relocs=… copies=… plts=…`, added by D3 S1/S3).  A
+ * `String.match` keeps the first match, so the summary used to record the
+ * counters line and silently drop the module/relocation facts.  The plan line
+ * is the one a dynamic or multi-module build is read for, so it wins; against
+ * a toolchain that prints only the counters line, that line is still returned.
+ */
+export function directStatsLine(stderr) {
+	const lines = String(stderr || '').match(/^x64lang: stats backend=direct.*$/gm) || [];
+	return lines.find((line) => /\bmodules=/.test(line)) || lines[0] || null;
+}
+
 /** One module's window in the shared funcref table: 4096 slots per module,
  * the first module at 4096 (0..4095 is the process main window).  The same
  * decimal number goes to `x64lang --table-base` and `wasm-ld --table-base`. */
@@ -531,6 +549,7 @@ export const HINT_CLASSES = {
 	STRIPPED: 'stripped-entry',
 	UNSUPPORTED_INSN: 'unsupported-instruction',
 	DYNAMIC: 'dynamic-elf',
+	D3: 'd3',
 	STALE: 'stale-x64lang',
 	UNKNOWN: 'unknown',
 };
@@ -551,20 +570,38 @@ const DYNAMIC_HINT_MULTI =
 const STALE_HINT =
 	'this x64lang predates --soft-mmu on the direct backend (D5 closed): rebuild x64lang, ' +
 	'see docs/x64lang-backend-default.md';
+/* The emitter tags its own program-model refusals with this prefix: S1 emitted
+ * `d3: multi-module emission/survey not implemented`, S2 `d3: the remaining gap
+ * is the .plt alias` and `d3: a multi-module program needs --soft-mmu`, S3
+ * retired the emission ones.  Every one of them is the compiler saying "this
+ * stage cannot emit this program yet", so the hint must stop suggesting the
+ * ELF or the guest is broken -- the guest is fine, the direct program model is
+ * what is unfinished (docs/x64lang-direct-d3-plan.md). */
+const D3_HINT =
+	'the direct backend cannot emit dynamic programs yet; this is D3, not a guest defect ' +
+	'(the ELF and its DSOs are fine -- the direct program model still refuses the multi-module ' +
+	'plan; use --backend=ir for a dynamic image until D3/S5 lands)';
 
 /**
  * Classify a failed `x64lang` run from its stderr.  The returned `diagnostic`
  * is the (untouched) tail of that stderr; `hints` is empty for anything we do
- * not recognise, because a wrong suggestion is worse than none.  Order:
- * unsupported instruction, dynamic ELF, stripped synthesis, stale toolchain,
- * then unknown.  There is no "no soft-MMU model yet (D5)" class: both backends
- * take `--soft-mmu` now (D5 closed), so the old "--soft-mmu is IR-only"
- * diagnostic can only come from an x64lang built before that.
+ * not recognise, because a wrong suggestion is worse than none.  Order: the
+ * emitter's own `d3:` program-model tag, unsupported instruction, dynamic ELF,
+ * stripped synthesis, stale toolchain, then unknown.  There is no "no soft-MMU
+ * model yet (D5)" class: both backends take `--soft-mmu` now (D5 closed), so
+ * the old "--soft-mmu is IR-only" diagnostic can only come from an x64lang
+ * built before that.
  */
 export function classifyX64langFailure(stderr, { backend = 'direct' } = {}) {
 	const text = String(stderr || '');
 	const diagnostic = text.trim().split('\n').slice(-STDERR_TAIL_LINES).join('\n');
 	const result = (level, hints) => ({ class: level, backend, diagnostic, hints });
+	/* First, because the prefix is the emitter's explicit stage tag: whatever
+	 * the rest of the line says, this refusal is about the program model, and
+	 * naming that is more useful than matching an instruction or ELF shape. */
+	if (/^x64lang: d3: /m.test(text)) {
+		return result(HINT_CLASSES.D3, [D3_HINT]);
+	}
 	if (/unsupported by the direct backend|unsupported instruction|direct backend[^\n]*(?:cannot|does not|doesn't) (?:encode|cover|support)/i.test(text)) {
 		return result(HINT_CLASSES.UNSUPPORTED_INSN, [UNSUPPORTED_INSN_HINT]);
 	}
@@ -2314,7 +2351,7 @@ export async function buildGuest(inputOpts) {
 			if (direct.status === 0 && fs.existsSync(directOut) && fs.statSync(directOut).size > 0) {
 				fs.renameSync(directOut, wasmTmp);
 				directArgvUsed = directArgv;
-				directStats = (directErr.match(/^x64lang: stats backend=direct.*$/m) || [null])[0];
+				directStats = directStatsLine(directErr);
 				/* the direct backend is one process: its lift is this spawn */
 				timings.liftMs = now() - t;
 				log(`direct  emitted the guest without LLVM IR or wasm-ld  ${toSecs(timings.liftMs)}`);

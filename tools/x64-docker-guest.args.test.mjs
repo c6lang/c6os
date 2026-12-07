@@ -25,7 +25,10 @@
  *      has no auto and neither does the tool;
  *   6. hint classification for all six classes from captured/documented stderr
  *      fixtures, including the stale-toolchain one that used to say "rerun with
- *      --backend=ir";
+ *      --backend=ir" and the emitter's own `d3:` program-model tag (D3 S1-S4);
+ *   6b. the `stats backend=direct` capture: x64lang prints two such lines and
+ *      the program-plan one (`modules=`/`relocs=`) is the artifact fact, not
+ *      the instruction counters that `String.match` used to keep;
  *   7. `--help` states the default, the soft-MMU/argv recipe and the IR escape
  *      hatch;
  *   8. the tool actually calls the builders, and passes `--soft-mmu` to both;
@@ -48,6 +51,7 @@ const {
 	BACKEND_MODES,
 	HINT_CLASSES,
 	classifyX64langFailure,
+	directStatsLine,
 	formatSummary,
 	parseArgs,
 	resolveBackend,
@@ -326,6 +330,62 @@ check(
 	'(e) empty stderr is unknown with no diagnostic and no hint',
 	empty.class === HINT_CLASSES.UNKNOWN && empty.hints.length === 0 && empty.diagnostic === '',
 	JSON.stringify(empty)
+);
+
+/* (f) the emitter's own `d3:` program-model tag (D3 S1-S4).  Sample: verbatim
+ * from the S4 build, `x64lang fixmain --lib libdso.so` without --soft-mmu.
+ * Before the D3 class existed this fell through to `unknown` with no hint, so
+ * a compiler-stage refusal read like an unexplained guest problem. */
+const D3_STDERR = 'x64lang: stats backend=direct modules=2 relocs=3 copies=0 plts=1\n' +
+	'x64lang: d3: a multi-module program needs --soft-mmu: module 1 is placed at ' +
+	'MODULE_BASE 0x10000000 (src/x64/link.c6:65), outside the 1:1 shape\'s 453 pages ' +
+	'(src/x64/wasm/module.c6:W_GUEST_PAGES)';
+const d3 = classifyX64langFailure(D3_STDERR, { backend: 'direct' });
+check('(f) a d3 program-model refusal is classified d3', d3.class === HINT_CLASSES.D3, d3.class);
+check(
+	'(f) the hint says this is D3, not a guest defect',
+	d3.hints.length === 1 && /not a guest defect/.test(d3.hints[0]) && /D3/.test(d3.hints[0]),
+	JSON.stringify(d3.hints)
+);
+check(
+	'(f) the d3 hint blames neither the ELF nor the runtime loader',
+	!d3.hints.some((h) => /stripped-entry\.patch|no dynamic loader/i.test(h)),
+	JSON.stringify(d3.hints)
+);
+check(
+	'(f) the d3 diagnostic keeps both real lines untouched',
+	d3.diagnostic === D3_STDERR,
+	JSON.stringify(d3.diagnostic)
+);
+
+/* (g) two `stats backend=direct` lines: the program-plan one is the artifact
+ * fact (modules=/relocs=), the instruction counters are not.  Both samples are
+ * verbatim from the S4 build of the S3 pair (/tmp/d3s3/fix). */
+const STATS_COUNTERS = 'x64lang: stats backend=direct funcs=7 blocks=4 instructions=17 ' +
+	'syscalls=3 bytes=6655 structured=2 dispatcher=0 reachable=2 plan=2 ' +
+	'direct_functions=2 direct_insns=17 unsupported_insns=0';
+const STATS_PLAN = 'x64lang: stats backend=direct modules=2 relocs=3 copies=0 plts=1';
+const STATS_STDERR = [
+	'x64lang: wrote fixmain (6655 bytes of wasm)',
+	STATS_COUNTERS,
+	'x64lang: stats coverage=83 opcodes',
+	'x64lang: stats soft_mmu=1 windows=7 mem_pages=451 mem_bytes=29556736',
+	STATS_PLAN,
+].join('\n');
+check(
+	'(g) the plan line (modules=/relocs=) is captured, not the first match',
+	directStatsLine(STATS_STDERR) === STATS_PLAN,
+	JSON.stringify(directStatsLine(STATS_STDERR))
+);
+check(
+	'(g) a toolchain that prints only the counters line keeps it',
+	directStatsLine(STATS_COUNTERS) === STATS_COUNTERS,
+	JSON.stringify(directStatsLine(STATS_COUNTERS))
+);
+check(
+	'(g) no stats line at all is null, never a fabricated string',
+	directStatsLine('x64lang: internal error: out of memory') === null,
+	JSON.stringify(directStatsLine('x64lang: internal error: out of memory'))
 );
 
 /* ------------------------------------------------ 7. --help documents it -- */

@@ -433,3 +433,22 @@ x64lang: /tmp/dyn/busybox: busybox: relocation at 0x00000000000c5418
 | `tls-tcb` | **一半迁移**：`src/x64/link/tls.c6` 那半（没有 `PT_TLS` 也发布 TCB-only 布局）与后端无关，直出模块的 `tls` 窗口行就是 `x64.link.TLS_BASE`；`wasm/x64_runtime.c` 那半（`x64_tls_setup` 写 `%fs:0` 自指）是 IR 运行时专属；直出模块的 `arch_prctl` 由模块自己的全局 `fs_base`/`gs_base` 回答（`src/x64/wasm/module.c6:702`–`734`），所以 D3 要补的是「谁往 TCB 里写 `%fs:0`」这一行，不是 `arch_prctl` 本身。 |
 | `loader-seed-musl-dso-list` | **IR-only**：它把一行 seed 塞进 `lf_collect_rows` 的重定位表，而直出后端没有重定位表；D3 建起来之后同样的"一行数据字"要落在新的重定位/loader 数据路径上。 |
 | `native-argv0` | **IR-only**：改的是 `__x64_host_arg`；直出后端用 lift 期的 `--argv`（`wm_set_proc`/`wm_initial_stack`，`src/x64/wasm/module.c6:1178`/`1212`），不需要它。 |
+
+### 12.5 宿主侧契约（D3 S1–S4 实测，2026-12-07）
+
+§12.3 记的是 S1 的状态；S3 之后动态对已经能发射（`fixmain` + `libdso.so` → 6,655 B，
+`modules=2 relocs=3 copies=0 plts=1`），宿主侧需要跟上的只有三条：
+
+- **`stats backend=direct` 有两行**：先是指令/函数计数行（`funcs=… unsupported_insns=0`），
+  后是程序计划行（`modules=… relocs=… copies=… plts=…`）。`tools/x64-docker-guest.mjs`
+  的 `directStatsLine()` 取后者——`String.match` 的首次匹配会静默丢掉 `modules=`/`relocs=`。
+- **`d3:` 是一个独立失败类**：S4 构建里只剩一条
+  `x64lang: d3: a multi-module program needs --soft-mmu: …`；`classifyX64langFailure()`
+  把它归成 `d3`，hint 明确"不是 guest 的缺陷"，不再落进 `unknown`。
+- **多模块窗口表**：`__w_win_table` 仍是 7 行——scratch、**每个模块一行 kind=1 镜像行**、
+  brk、RAM、mmap、stack（S3 fixture 的两个镜像行是 `0x10000000`/`0x5000` 与
+  `0x11000000`/`0x4000`）。页面适配层按行遍历、不假设模块数：同一份 fixture 走
+  `createRuntime()` 得到 stdout `42\n`、exit 7；静态直出 busybox（43,040,452 B，
+  sha256 `94dce234…`）跑 `busybox --list` 退出 0（404 个 applet），`df -h` 也走完，
+  `ps`/`free`/`ifconfig` 停在 guest 内 `0x4d8547` 的 reason-4（未知控制流目标：
+  `call *0x30(%rdi)` 这类数据表里的函数指针），属发射/发现缺口，不是宿主契约。
