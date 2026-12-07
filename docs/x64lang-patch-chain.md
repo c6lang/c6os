@@ -17,10 +17,11 @@ d5-s2-block-pool      d5-s3-plan            d3-s5a-tcb
 d3-s4c-fpatan         d5-s5-heap-ownership  d3-s4a2-frndint
 d3-s5b-lea-reach      d3-s5c-loader-seed    d3-s5d-relative-reach
 d3-s5e-tcb-rest       d3-s4b-fyl2x          d3-s5f-push-mem
-d3-s4a2-exact         d3-s5g-cmov-width
+d3-s4a2-exact         d3-s5g-cmov-width     d3-s4b2-fyl2xp1-singular
+d3-s5f-value-names
 ```
 
-**这 23 片是一条链**；`patches/` 目录里另有 27 个更早的补丁（`tls.patch`、
+**这 25 片是一条链**；`patches/` 目录里另有 27 个更早的补丁（`tls.patch`、
 `signal-engine.patch`、`smp-threads.patch` 等），它们属于别的基线、**不在本链**，
 不要按文件名排序一股脑地贴。
 
@@ -36,6 +37,12 @@ d3-s4a2-exact         d3-s5g-cmov-width
 成为本链第 24 片——它**对静态产物不可见**（静态 busybox 里 0 个 `fyl2xp1` 站点，
 静态 sha 不变），能证明它的只有动态真实对与 876 行语料，见 §3 的注。
 
+第 25 片是 `d3-s5f-value-names`（S5f 的值命名发射，`module.c6` 的可达性走查 +
+`tests/run.sh` 的 `M2 L15`）：它接在 `d3-s4b2-fyl2xp1-singular` 之后零 offset、零 fuzz
+应用，碰的是多模块的可达性判定，与 `lower.c6` 上的 `d3-s5f-push-mem`/`d3-s4b-fyl2x`/
+`d3-s4b2-fyl2xp1-singular` 都不相交。它**只动多模块**：静态单模块走查在
+`wm_nmod(img) <= 1` 直接返回，静态产物/静态 `--stats`/`--list` 一个字节不变。
+
 ## 2. 构建
 
 ```sh
@@ -50,12 +57,12 @@ C6C=/tmp/c6v/superc/c6c/build/c6c-v2 PATH=/usr/bin:/bin sh build.sh
 | 项 | 值 |
 |---|---|
 | 静态单模块产物 | `42,203,967` B |
-| 静态产物 sha256 | `45e9b643f42c32ec3dc87165d4ca6fca39e2085fe4216077de4638de71560f17`；沿革：S5g 之前 42,202,113 B / `7a6530ed…`（S5f 的重排），再之前 42,202,113 B / `fb2f5fa3…` |
+| 静态产物 sha256 | `45e9b643f42c32ec3dc87165d4ca6fca39e2085fe4216077de4638de71560f17`；沿革：S5g 之前 42,202,113 B / `7a6530ed…`（S5f 的重排），再之前 42,202,113 B / `fb2f5fa3…`。`d3-s5f-value-names` 没有动它（单模块时值命名返回 NONE，见 `docs/x64lang-s5-tcb-argv-plan.md` 4.2c） |
 | `--stats` | 5 行，只有 `bytes=` 随产物大小走（`funcs=3921 … bytes=42203967 … unsupported_insns=0`） |
 | guest `busybox --list` | `2,777` B、exit 0、字节不变（S5f/S5g 两次都验过） |
 | 峰值 RSS（静态 `--list`） | `98.7 MiB`（646.6 → 98.7 的收敛见 `docs/x64lang-lifter-memory.md`） |
 | S3 fixture | `7,358` B、exit 7、stdout `42\n` |
-| 动态真实对（镜像自带 busybox + libc） | `--survey refused=0`；lift `unsupported_insns=0`，产物约 30.5 MB（S4a′ 之后） |
+| 动态真实对（镜像自带 busybox + libc） | `--survey refused=0`、`refused=0` 不变；lift `unsupported_insns=0`，产物 `32,640,342` B（S5f 值命名之后；之前 `30,370,505` B） |
 
 产物 sha 变化不一律是回归，要按"谁动了什么"读：
 
@@ -65,6 +72,24 @@ C6C=/tmp/c6v/superc/c6c/build/c6c-v2 PATH=/usr/bin:/bin sh build.sh
 - **S4b2**（`fyl2xp1` 的 `x = -1` 分支）**静态侧一个字都不该变**：`objdump -d` 里静态
   busybox 的 `fyl2xp1` 站点数为 0，所以静态产物仍是 `42,203,967` B / `45e9b643…`。
   这一片若让静态 sha 动了，说明改到了别的路径，是真回归。
+- **S5f 值命名**（`d3-s5f-value-names`）只改**多模块**的可达性走查：动态真实对
+  `reachable 3860 → 4159`，产物 `30,370,505 → 32,640,342` B（+2,269,837，+7.47%），
+  而静态单模块那一列三位一体——产物、`--stats` 五行、`--list` 字节——全不变。
+
+产物大小只在**同一个 argv** 下可比：同一棵 25 片树，探针 argv 换成
+`busybox,echo,hello` 时是 `32,739,610` B，与上表的 `32,640,342` B 差约 99 KB，两个数
+都对，只是内嵌的初始进程镜像不同。跨 argv 比大小没有意义，要比就先固定 argv。
+
+更要紧的是这一片把**默认路径的墙**真正推过去了：24 片时默认产物（不带 `--lift-all`）
+跑 `busybox echo hello` 会在 `0x11041453` 撞 `reason 4`，25 片后同一对真实镜像
+（镜像自带 busybox + 自带 libc）输出 `hello`、exit 0，且与镜像自带 busybox 用自带
+`ld-musl` 原生跑出来的字节完全相同；`--list` 仍是 `2,031` B exit 0。
+
+另外，`/tmp` 曾在本会话中被整棵清空（`/tmp/bb`、`/tmp/dynroot`、`/tmp/s5probe` 与最早
+的构建树一起消失），所以 §3 里静态产物的钉值是**清空之前实测**的；之后只能用单模块
+结构闸（`wm_value_entry` 在 `wm_nmod(img) <= 1` 时返回 `WBN_NONE`）复核它不该动。
+要重测静态钉值，必须先把那个静态 busybox 重新取回来（`busybox:1.36.1-uclibc` 是本机
+已有的镜像，它是这条闸的输入），否则拿另一个 busybox 量出来的数没有可比性。
 
 ## 4. 四条硬闸（每次落补丁都跑）
 
@@ -121,7 +146,10 @@ node tools/x64lang/goal-acceptance.mjs --image alpine:3.22 --dry-run   # 只打�
 node tools/x64lang/goal-acceptance.mjs --image alpine:3.22             # 真跑
 ```
 
-lifter 默认 `/tmp/ch23/build/x64lang`，可用 `--x64lang` 或 `$X64LANG_BIN` 覆盖；镜像只用
+lifter 默认是**仓库根目录下的 `build/x64lang`**（按工具自身文件位置解析，与当前目录无关；
+§2 构建出来的就是它），可以用 `--x64lang <bin>` 或 `$X64LANG_BIN` 覆盖，优先级
+`--x64lang` > `$X64LANG_BIN` > 默认。解析到的 lifter 不存在或不可执行时，第 2 行是
+`BLOCKED` 并原样打出试过的路径和这两种覆盖方式，不是崩溃。镜像只用
 **本机已有**的（`--no-pull`，工具不联网）。`--work` 目录默认保留，所以每行打印的命令都能
 在仓库根目录直接复制重跑。
 

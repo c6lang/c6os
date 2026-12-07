@@ -544,6 +544,202 @@ plan=1916`，那是"一律成边"的树（且无 D5）；本链落地的是控�
 "值"形式命名，没有 body；它们是下一批 reason-4 的候选（§3.4 的 34 MB 级要到 S5d
 才出现），但要不要现在就把它们拉进来，取决于上面那个静态基线决定。
 
+### 4.2c value-named 函数发射实测
+
+**这一片兑现 §4.2b 最后留下的那个问题**：`plan=4192` 里有 **332** 个计划内函数只被"值"
+命名（没有立即数、没有控制流边），S5e 之后动态对的墙正好落在其中一个上。结论先说：
+**值命名在默认直出路径上发射**（不需要 `--lift-all`），墙从 `0x11041453 reason 4` 移开
+（客人跑完 `main`，退出码 127 = 原生同一个调用的行为）；单模块路径由
+`wm_nmod(img) <= 1` 挡住，登记值 `42,203,967 B / sha 45e9b643…` 逐字节不变。
+
+**墙上的地址是怎么来的**（`/tmp/dynroot/bin/busybox` + 中立化 libc，`--soft-mmu`，默认直出）
+
+```
+$ build/x64lang /tmp/dynroot/bin/busybox --lib <libc> --soft-mmu -o dyn.wasm --stats
+x64lang: stats backend=direct funcs=3865 blocks=54774 instructions=211370 syscalls=454
+         bytes=30370505 structured=2899 dispatcher=961 reachable=3860 plan=4192
+         direct_functions=3860 direct_insns=211370 unsupported_insns=0
+$ node tests/direct_host.mjs dyn.wasm --expect-exit 0
+x64lang: guest trap at 0x0000000011041453 reason 4 (unknown control-flow target)      # 132
+```
+
+`0x11041453` 是 libc `__cstart` 里那条 `call *%r12`。`%r12` 的值一路这样进来（反汇编原文，
+bb 是剥符号的，反汇编器只能给出 `__libc_start_main@plt+…` 的偏移）：
+
+```
+busybox  0x6ed7: lea 0xbe332(%rip),%rsi      # c5210 <stderr+0x8>
+         0x6ee7: mov (%rdi),%esi             # argc
+         0x6ee9: lea 0x8(%rdi),%rdx          # argv
+         0x6eed: lea 0x982d5(%rip),%r8       # 9f1c9 <_fini>
+         0x6ef4: xor %r9d,%r9d
+         0x6ef7: lea -0xefe(%rip),%rcx       # 6000 <_init>
+         0x6efe: lea 0x600(%rip),%rdi        # 7505  <- main，放进第一个实参
+         0x6f05: jmp 6020 <__libc_start_main@plt>
+
+libc     0x4145d: push %r12
+         0x4145f: movslq %esi,%rax
+         0x41462: mov %rdi,%r12              # main 进了 %r12
+         0x41466: lea 0x8(%rdx,%rax,8),%rdi  # __init_array 游标（%rax = argc）
+         0x41475: call 26d40
+         0x4147f: mov %r12,%rdi              # main 又回到第一个实参
+         0x41482: lea -0x5e(%rip),%rax       # 4142b <__cstart>
+         0x4148d: jmp *%rax
+
+libc     0x4142b: push %r13
+         0x4142d: movslq %esi,%rax           # argc
+         0x41430: push %r12
+         0x41432: lea 0x8(%rdx,%rax,8),%r13  # __init_array 游标
+         0x41437: mov %rdi,%r12              # 第三次 %rdi -> %r12
+         0x4143a: push %rbp
+         0x4143b: mov %rdx,%rbp              # argv
+         0x4143e: push %rbx
+         0x4143f: mov %rax,%rbx              # argc
+         0x41442: sub $0x8,%rsp
+         0x41446: call 6acac
+         0x4144b: mov %ebx,%edi
+         0x4144d: mov %r13,%rdx
+         0x41450: mov %rbp,%rsi
+         0x41453: call *%r12                 # <- 墙
+         0x41456: mov %eax,%edi
+         0x41458: call 14096 <exit>
+```
+
+要看清的两点：
+
+1. **`main` 的地址不是从任何指针表里读出来的**，它走**实参**：busybox `_start` 用
+   `lea` 把它放进 `%rdi`（SysV 第一个实参）然后跳 PLT；libc 侧 `%rdi → %r12`，最后
+   `call *%r12`。`%rdx` 那张表是 `__init_array`（`lea 0x8(%rdx,%rax,8),%r13`，`%rax`
+   是 argc），与 `main` 无关。所以"查重定位槽/查指针表"这条命名路线**在这堵墙上不存在**；
+   唯一可能的规则是"转移时这个值还在 ABI 实参寄存器里"。
+2. **地址跨了两个模块、三次寄存器拷贝和一个 PLT**：`lea` 在模块 0 的 `_start` 里，
+   `call` 在模块 1 的 `__cstart` 里，中间的 `%rdi→%r12` 是普通 64 位拷贝。
+   任何"函数内、单寄存器"的跟法（S5b）都看不到它——这就是为什么这堵墙在
+   S5b/S5c/S5d/S5e 之后才露头。
+
+**跟哪些形式、各多少条（同一走查上加计数器实测，探针同上）**
+
+| 形式 | 跟不跟 | 看到的候选 | 新增可达 | 不是计划起点被拒 | `skip` 拒 |
+|---|---|---|---|---|---|
+| (b) 转移时值仍在 ABI 实参寄存器（rdi/rsi/rdx/rcx/r8/r9） | **跟** | 16,586 | **157** | 15,834 | 0 |
+| (c) 值被写进内存 / `push` | **跟** | 581 | **64** | 476 | 0 |
+| (d) 64 位 `mov %r,%r` 拷贝（只搬运，不自己命名） | **跟** | 1,364 次拷贝带着值 | 0（留给 (b)/(c) 消费） | — | — |
+| 重定位行（宽 8）的 `value` | **不跟** | 1,540 行（835 行指向计划起点） | 0 | 705 | 0 |
+| `cmov` 等条件搬运、跨函数的寄存器携带、非实参寄存器的 `lea`、32 位 `lea` | 不跟 | — | 0 | — | — |
+
+"候选"是一条形式在**已可达**函数里看到的、确实带着代码地址的值；同一个值会在多条转移上
+重复出现（所以"新增"远少于"候选"）。值命名直接新增 157+64 = **221** 个 body，另外
+**78** 个是它们体内直接 `call rel32` 的级联，`reachable` 一共 3860 → 4159（**+299**），
+正好对上 §4.2b 的 332：332 − 299 = **33** 个仍然只被值命名（见下）。
+
+**重定位行那条为什么被拒绝**：1,540 行里 835 行的 `value` 是计划起点，但**没有一行带来
+新 body**。`wm_mark_data_ptrs` 按 `modbase - image_base` 平移**整段 PT_LOAD 的每个字**，
+而 RELA 的 addend（`.rela.dyn` 在 PT_LOAD 里）、RELR 的隐式 addend、`.dynsym` 的
+`st_value` 都在其中，平移后正好等于计划地址：也就是说"行里的地址"今天已经被这条**粗
+规则**捡到了。它依赖"链接器把值写进文件"和"shift 恰好是模块基址差"两个巧合，但把行的
+`value` 再走一遍是零收益死代码，所以不进代码；命名的权威仍是行本身
+（`@x64_apply_relocs` 存的就是它），注释里留一句。
+
+**默认路径，不是 `--lift-all`**：本片改的是 `wm_mark_reachable`，`--backend=direct` 的
+默认路径直接受益；`--survey` 的 `reached=` 与 `--stats` 的 `reachable=` 同步变化，
+`plan=` / `emitted=` / `functions=` / `blocks=` / `refused=` 一字不变：
+
+```
+前: survey backend=direct plan=4192 reached=3860 emitted=4192 functions=4197 blocks=59369
+    structured=3143 dispatcher=1049 cfgs_irreducible=673 cfgs_indirect=269 refused=0
+    instructions=231740 syscalls=504 blocks_model=59369 lifter_blocks=55177
+    module=0 name=busybox plan=2345 reached=2070 /
+    module=1 name=libc.musl-x86_64.so.1 plan=1847 reached=1790
+后: survey backend=direct plan=4192 reached=4159 emitted=4192 functions=4197 blocks=59369
+    structured=3143 dispatcher=1049 cfgs_irreducible=673 cfgs_indirect=269 refused=0
+    instructions=231740 syscalls=504 blocks_model=59369 lifter_blocks=55177
+    module=0 name=busybox plan=2345 reached=2320 /
+    module=1 name=libc.musl-x86_64.so.1 plan=1847 reached=1839
+```
+
+**没有设 fan-out 上限**：+299 body、产物 `30,370,505 → 32,640,342 B`
+（**+2,269,837，+7.47%**），其中 busybox 2070→2320（+250）、libc 1790→1839（+49）。
+S4 那个"≤16 模块 × 约 20 KiB"是另一类量级；这里是 299 个**已经在计划里**的函数，每个
+body 的大小由它自己的指令数决定，走查只认计划起点、不会凭空造函数，级联也被计划表限住。
+加一个"每模块最多 N 个"的帽子只会把 body 悄悄漏掉，而漏 body 在运行期表现为 reason-4
+trap（正是本片要消灭的东西），不是编译错误——所以不设；代价就是这 2.27 MB，明码记在这里。
+
+**假阳性护栏（每条都对着一个实测数字）**
+
+1. **只认计划里函数的精确起点**（`wm_fn_slot`），`skip` 行照旧拒绝：候选 17,167 个里
+   **16,310** 个被拒（(b) 15,834 / (c) 476），`skip` 拒绝 **0** 个。被拒的绝大部分是
+   数据地址、`.text` 里的非起点、以及别的窗口里的地址——它们不在计划表里，所以
+   "数据看起来像名字"不可能变成函数；
+2. **单模块返回 NONE**：`wm_value_entry` 在 `wm_nmod(img) <= 1` 时直接返回 `WBN_NONE`，
+   静态产物 `42,203,967 B / sha 45e9b643…`（`cmp` 逐字节相同）、`--stats` 逐字不变；
+3. **`mat[]` 的失效规则沿用 S5b**：任何其它写（dst 是 GPR 且不是这条 `lea`/拷贝）清空
+   该寄存器，`jmp/call *reg` 消费后也清空，所以陈旧的地址不可能变成名字；
+4. **只认 ABI 实参寄存器**（不用"全部寄存器"）：否则每个函数的局部 `lea`（数组基址、
+   字符串基址）都会被当成名字；`lea` 落点不是计划起点就什么也不发生。
+
+**剩下 33 个为什么仍不可达**（`plan 4192 − reached 4159`）：它们是**发现侧**种子
+（`lea` 落点在 `.text`／重定位 addend）而已，发射侧的四种值形式都看不到：
+
+- **例子 1**（busybox）：`0x21dfd` 这个片段里 `0x21e15 lea -0xd87(%rip),%rbx # 21095`、
+  `0x21e69 lea -0xe65(%rip),%rbx # 2100b`，`0x21fe0 call *%rbx` 确实消费它；但
+  `0x21dfd` **本身不在计划里**（没有任何东西命名这个片段），走查根本不解这条片段。
+  这不是值规则的漏，是片段没人命名——`0x2100b` 只是被"落点在 `.text` 的 `lea`"种下的。
+- **例子 2**（libc `glob`）：`0x1ab80 lea 0x413f4(%rip),%rax # 5bf7b` 之后
+  `0x1ab8a cmove %rax,%r9`：条件搬运不是普通拷贝（一个分支是这个地址，另一个是旧的
+  `%r9`），要跟就得做跨基本块的值合并，超出 `mat[]` 的"每函数、直线"模型。
+
+**验收**
+
+| 项 | 前（23 片基线） | 后 |
+|---|---|---|
+| `--stats`（默认直出，`--soft-mmu`） | `reachable=3860 plan=4192 direct_functions=3860 direct_insns=211370 bytes=30370505 blocks=54774 instructions=211370 syscalls=454 structured=2899 dispatcher=961 funcs=3865` | `reachable=4159 plan=4192 direct_functions=4159 direct_insns=229803 bytes=32640342 blocks=58910 instructions=229803 syscalls=501 structured=3117 dispatcher=1042 funcs=4164`（`unsupported_insns=0` 两列都是） |
+| 产物 | `30,370,505 B` | `32,640,342 B`（+2,269,837；sha `5eddb1cc…`，重出 `cmp` 相同） |
+| 运行 | `guest trap at 0x11041453 reason 4`，**132** | **`prog: applet not found`，127**（原生 `ld-musl … busybox prog` 同样是这两行、127） |
+| `--survey` | `plan=4192 reached=3860 emitted=4192 functions=4197 blocks=59369 refused=0` | `plan=4192 reached=4159 emitted=4192 functions=4197 blocks=59369 refused=0` |
+| 静态单模块 `--argv busybox,--list` | `42,203,967 B`、sha `45e9b643…`、`reachable=3916 plan=3932 direct_functions=3916`、`data_bytes=294227 dropped_code_bytes=840248 data_segments=264` | **一字不变**（`cmp` 逐字节相同） |
+| 405 applet parity | — | `applets 405, cases 405, byte-identical 405, mismatched 0, excluded 184`（26.1 s，jobs=8） |
+| 单元测试 | — | `module 186/0`、`lift 512/0`、`link 52/0`、`decode 129/0`、`elf 20/0`、`blocks 13/0`、`lower 4/0`、`encode 4/0` |
+
+静态那颗钉子的沿革（三处都是各自链位上的绿值，本片一个都没动）：
+`42,202,113 B / fb2f5fa3…`（S5f 重排之前）→ `42,202,113 B / 7a6530ed…`（`d3-s5f-push-mem`
+之后）→ **`42,203,967 B / 45e9b643…`**（`d3-s5g-cmov-width` +1,854 B 之后，也就是本片
+接上的位置）。
+
+**fixture（钉行为，两个方向都有）**：`tests/fixtures/s5f/` 四个源文件 + `tests/run.sh`
+的 `M2 L15` 十三条 ok。`vn_main` 让 `_start` 把 `cb_value` 放进 `%rdi` 交给模块 1、模块 1
+用 `call *%rax` 调它；另外模块 1 自己还有一张表槽，指向一个静态回调（DSO 用 `-s` 链接：
+剥过的镜像才走 S5d 的 RELATIVE addend 种子，那个回调也才进计划——发行版的 DSO 同样是
+剥过的）→ **本片出 42（= cb_value(43)，表槽那一路返回 6 也加进来了），基线出
+`guest trap at 0x1100100f reason 4`（132），缺的正是 `cb_value` 的 body**。
+`vn_main_data` / `vn_main_mid` 先跑正例（所以 `plan=6`、`direct_functions=6` 与正例
+一致），再把"数据对象地址"和"真函数 +1 的地址"用同样的实参形式递过边界再调用 → 必须
+**仍是 reason 4（132）**。这条负例挡的是"把值按所在函数向下取整"的善意放宽：那样数据就
+会被当成函数跑起来。
+
+**补丁与文件**：`tools/x64lang/patches/d3-s5f-value-names.patch`（`-p1`，接在
+`d3-s4b2-fyl2xp1-singular` 之后，是本链第 25 片）。`src/x64/wasm/module.c6` **+147**（三个新 helper：
+`WM_ARG_REG`/`wm_value_entry`/`wm_reach_slot`/`wm_value_args`/`wm_value_stored`/
+`wm_reg_copy`，加 `wm_mark_reachable` 的指令循环里三处值形式；`plan`、函数编号、块表、
+编码一个字节没动），`tests/run.sh` **+106**，`tests/fixtures/s5f/*.c` 新增 **116** 行
+（33+28+28+27）。**本片唯一越界**是 `module.c6`——可达性判定就在那里
+（`wm_mark_reachable`），没有更小的合法落点；`src/x64/lift/`、`lower.c6`、`blocks.c6`、
+`encode.c6` 一个字节没动。验证：全新 `51efc9f` + 23 片 → 本片零 offset/零 fuzz 应用 →
+`diff -r src tests` 与施工树相同 → 构建出同一个二进制（`23,244,321 B / 64,937 符号`，
+与施工树 `cmp` 逐字节相同）→ 静态 `42,203,967 B / sha 45e9b643…`、动态 `32,640,342 B /
+sha 5eddb1cc…` 都不动。
+
+**测量位置**：上面这些数字取自链位 `… + d3-s5g-cmov-width`（23 片）。之后
+`d3-s4b2-fyl2xp1-singular` 落库成为第 24 片，本片在它**之后**干净应用（零 offset/零
+fuzz），并在那个链位上重跑了闸：静态单模块 fixture 两个构建的产物 `cmp` 逐字节相同
+（值命名在 `wm_nmod(img) <= 1` 就返回 NONE）、八个单测模块全 0 失败、405 applet 仍
+405/405 逐字节相同（27.6 s）。`d3-s4b2-fyl2xp1-singular` 只动 `lower.c6` 的
+`xb_fyl2xp1`，而这两个镜像里没有一条 `fyl2xp1`，所以 `plan`/`reachable`/产物三列不受
+它影响。
+
+**下一堵墙**：不再是 reason 4——客人跑完 `main`，退出码 **127** 并打出
+`prog: applet not found`（`direct_host` 给的 `argv[0]` 是 `prog`）。原生同一个调用
+（`ld-musl … busybox prog`）也是这一行 + 127，所以这是**行为对上了**、不是新墙：
+剩下的墙在 applet 调度/argv 那一侧（`argv[0]` 得是一个真的 applet 名才跑得下去）。
+
 ### 4.3 S5c — loader 域数据种子（`libc+0xa4f08 ← libc+0xa4800`）
 
 - **改哪些文件**：把 `tools/x64lang/patches/loader-seed-musl-dso-list.patch` 的
@@ -1447,6 +1643,310 @@ wasm 工具链、网络或特定的宿主 PATH。这个闸门需要 docker，因
 那份动态 busybox 去 lift，按施工上下文 lifter 还停在 libc 的 `0x1105428a [d9 fd]`
 （`fscale`，§0）——那一条本工具不测（它不 lift），只负责把 lifter 的行照读。
 两种红都落在 x87/TCB 那些切片上，不是闸门的比较逻辑。
+
+### 5.6 A/B 引导差异（诊断）
+
+**要解释的矛盾**：同一对真实镜像（`alpine:3.22` 自己的 `/bin/busybox` +
+`libc.musl-x86_64.so.1`，未中和、未重编）、同一个 lifter 产物族，两种引导给出不同结果：
+
+- **A**：`x64lang … --backend=direct --soft-mmu --argv busybox,cat,/etc/os-release` 直出，
+  `tests/direct_host.mjs` 起 → `guest trap at 0x0000000011041453 reason 4`、exit 132、0 字节
+  （`cat`、`ls`、`uname`、`df`、`echo` 全一样）。
+- **B**：同一镜像对打出的 `/tmp/dg3-out` 走 `web/x64-alpine` 的 adapter，
+  `s5-four-commands.mjs --guest … --firmware …` 报 `cat /etc/os-release` PASS（188 B 逐字节）、
+  `busybox --list` PASS（2031 B），而 `ls /`、`uname -a` 是 0 字节 / exit 0。
+
+**三句话结论**：
+
+1. **A 与 B 的差别不是 argv、不是宿主、不是初始栈，是产物的发射计划。** A 的手写 lift 命令
+   **漏了 `--lift-all`**：`--stats` 一边 `direct_functions=3860`、一边 `4192`，差值 332 正好是
+   `plan=4192` 减 `reachable=3860`；busybox 的 `main`（guest `0x10007505`）只在 B 的
+   `__w_slot` 表里。`0x11041453` 是 `__cstart` 里那条 `call *%r12`，`%r12` 就是 `main`。
+2. **B 的 `cat`/`--list` 是真执行**，不是"重写 argv 绕开了没发射的函数"：把 A 的同一个产物
+   放进 B 的宿主、用三种 argv 各起一次，三次都是同一个 trap（§5.6.6）。
+3. **B 的 `ls /`、`uname -a` 的 0 字节不是 trap、不是 applet 没跑，是 `writev(2)` 在直出链路
+   上没有任何一层实现**：`WM_SYS_PTR` 没有 20、adapter 的 `DIRECT_PRETRANSLATED` 没有 20、
+   `dispatchInner` 没有 `case 20`，c6os 内核落到 `-ENOSYS`
+   （`abi/wasm-linux/wasm_syscall.c6:1653`），而 musl 的 `__stdio_write` 把 `cnt<0` 当写失败、
+   置 `F_ERR` 并**把缓冲区扔掉**、返回 0，于是 applet 正常 exit 0、字节一个也没落地。
+
+#### 5.6.1 差异表（每个数都是实测）
+
+| | **A**：lift-time `--argv` + `direct_host.mjs` | **B**：adapter + 运行时重写 argv |
+|---|---|---|
+| lift 命令行 | `--backend=direct --soft-mmu --argv …`（**无** `--lift-all`） | `tools/x64-docker-guest.mjs` 的默认命令行（`:508`，**带** `--lift-all`） |
+| `--stats` 关键三项 | `reachable=3860 plan=4192 direct_functions=3860` | `reachable=3860 plan=4192 direct_functions=4192` |
+| funcref 表（elem 段） | **3860** 项 | **4192** 项 |
+| func 段函数数 | 3891（elem + 31：发射器自己的 helper/包装，两侧同为 31） | 4223（elem + 31） |
+| `__w_slot` 选择链里的地址 | 3863 项（3860 + 3 条字节模式误命中），`0x10007505` **不在** | 4195 项，`0x10007505` **在** |
+| 产物 | 30,469,782 B | 33,021,616 B（`/tmp/dg3-out`）/ 33,021,637 B（同 argv 重打） |
+| `cat` / `--list` / `uname` / `ls` | 四条全在 `0x11041453` reason 4，132，0 字节 | `cat` 188 B、`--list` 2031 B 真字节；`ls`/`uname` 0 字节 exit 0 |
+
+`--lift-all` 在同一份 argv 上多花 2,551,855 B（+8.4%）：`data_bytes 630170 → 563184`、
+`data_segments 928 → 794`、`dropped_code_bytes 827321 → 894307`（体多了，被丢弃的不可达
+代码反而少了）；`reachable` 与 `plan` 一字不变，变的只有 `direct_functions`。
+
+**argv 只动过程镜像那几十个字节**，这点可以量化钉住：同一条 A 命令只把 `--argv` 从
+`busybox,cat,/etc/os-release` 换成 `busybox,--list`，产物 **30,469,782 → 30,469,761 B**，
+差 **21 B** = 字符串少 13 B（`cat\0/etc/os-release` 28 B → `--list` 15 B）+ 指针块少一个
+argv 字 8 B；`--stats` 的 `plan`/`reachable`/`direct_functions`/`dispatcher` 全不变。
+B 侧同样：`dg3-out`（烘 `--list`）与 `b_cat_liftall`（烘 `cat`）也正好差 21 B。
+
+#### 5.6.2 Q1：`directProcessImage` 改的是什么、初始栈在哪
+
+`_applyDirectProcessImage`（`web/x64-alpine/web/adapter.mjs:6547`）在 `_createGuestProcess`
+的末尾、`_start` 之前调用（`:6767`），它只做两件事（栈行增长是第三件，本次没触发）：
+
+```js
+/* adapter.mjs:6579 */
+const image = directProcessImage({
+    argv: proc.argv || [], envp: proc.envp || [],
+    scratchBase: scratch.base, auxv,
+});
+const stringsAt = scratch.host + DIRECT_ARGV_BASE;      /* 0x200 */
+/* 必要时把栈行按 directStackRowGrowth 拉长（240 B < 0x100 偏置，不触发）*/
+bytes.set(image.text, stringsAt);                        /* ① 字符串 + 16 B AT_RANDOM 种子 */
+for (let i = 0; i < image.words.length; i += 1)
+    view.setBigUint64(rsp + i * 8, image.words[i], true); /* ② [argc][argv…][envp…][auxv…] */
+```
+
+`directProcessImage`（`:310`）本身只有两处"重指"，其余 auxv 原样搬（`for (const pair of auxv)`
+循环，只有 `AT_RANDOM=25` 换成 `scratchBase+0x200+textLen`、`AT_EXECFN=31` 换成新 `argv[0]` 的
+指针）；`W_*` 常量是发射器的（`DIRECT_ARGV_BASE=0x200`=`W_ARGV_BASE`、
+`DIRECT_STACK_BIAS=0x100`=`W_STACK_TOP_BIAS`、`DIRECT_XMM_BASE=0x800`=`W_XMM_BASE`、
+`DIRECT_AT_RANDOM=0x9e3779b97f4a7c15`=`W_AT_RANDOM_SEED`，
+`/tmp/ch24/src/x64/wasm/module.c6:2217`）。
+
+**两条通道里初始栈的实况（直接读实例的内存与窗口表，不靠假设）**：
+
+| | A（烘进去的） | B（adapter 重写后，argv=`/bin/busybox,cat,/etc/os-release`） |
+|---|---|---|
+| 窗口表 | 8 行：`scratch 0x100+0xf00`、`busybox 0x10000000+0xc7000`、`libc 0x11000000+0xa6000`、`stack 0x7fffff010000+0x801000` | 同左（同一份发射器布局） |
+| guest `rsp` | **0x7fffff810f00**（栈行顶 − 0x100） | **同一个值**（rsp 是烘在代码里的常量，adapter 不移动它） |
+| `argc` | 3 | 3 |
+| `argv[0..2]` | `0x300/"busybox"`、`0x30d/"cat"`、`0x311/"/etc/os-release"` | `0x300/"/bin/busybox"`、`0x30d/"cat"`、`0x311/"/etc/os-release"` |
+| `envp` | **`["FOO=bar"]`**（发射器唯一的默认，`module.c6:2216`；没有 `--env`） | `["PATH=/bin:/sbin:/usr/bin:/usr/sbin","ENV=/etc/profile.d/c6os-curl.sh"]` |
+| auxv | `3=0x40 4=0x38 5=0xc 6=0x1000 7=0x11000000 9=0x6ed1 17=0x64 23=0x0 25=0x324 31=0x300` + `AT_NULL` | 同左，**只有** `25=0x364`、`31=0x300`（值不变、指向的字符串变了） |
+| 字符串区 `scratch+0x200` | `"busybox\0cat\0/etc/os-release\0FOO=bar\0"` + 种子 `15 7c 4a 7f b9 79 37 9e` ×2 | `"/bin/busybox\0cat\0/etc/os-release\0PATH=…\0ENV=…\0"` + 同一个种子 |
+| 块大小 | 29 字 = 232 B | 30 字 = 240 B（adapter 日志 `block=240B`） |
+
+所以 Q1 的答案是：**adapter 只重写过程镜像那一块**——字符串区（`0x200` 起、到 `0x800` 的 XMM
+spill 块为硬边界，`:324` 抛错）、`[argc][argv…][NULL][envp…][NULL][auxv…]` 指针块（写在**烘进
+代码的那个 rsp**上，不搬栈）、以及必要时把栈行按 `directStackRowGrowth`（`:427`）拉长。
+它**不发布 TCB**、不改 `%fs` base、不改 `AT_BASE`/`AT_ENTRY`/`AT_PHDR`：TCB（`%fs:0` 自指针、
+TLS 行、FS base）是 S5a 在**模块自己的代码**里写的，两条通道跑的是同一段 wasm，字节相同。
+它唯一"补"的另一件事是 envp——lift-time 那条通道**根本没法表达**环境（`--argv` 之外没有
+`--env`，烘死 `FOO=bar`），所以 envp 重写是必要的，argv 重写只是方便。
+
+**A 的 trap 与 argv 无关，可以当场证伪**：把 A 的产物（`a_cat.wasm`）交给 **B 的宿主**，
+`createRuntime({argv})` 分别给 `["/bin/busybox","busybox","--list"]`、
+`["/bin/busybox","echo","hello"]`、`["/bin/busybox","cat","/etc/os-release"]`，三次结果：
+
+```
+A-artifact ["busybox","--list"]      rc=132 bytes=0 traps=["x64lang: guest trap at 0x11041453 reason 4"] syscalls={}
+A-artifact ["echo","hello"]          rc=132 bytes=0 traps=["x64lang: guest trap at 0x11041453 reason 4"] syscalls={}
+A-artifact ["cat","/etc/os-release"] rc=132 bytes=0 traps=["x64lang: guest trap at 0x11041453 reason 4"] syscalls={}
+```
+
+`syscalls={}` 说明 trap 早于第一条系统调用——即它发生在 `main` **之前**，所以在 A 的产物上
+"`--argv busybox,--list` 能跑通"这个观察不可能来自 argv（那条观察用的是 `--lift-all` 打出来的
+产物，见 §5.6.6）。
+
+#### 5.6.3 Q3：`0x11041453` 是 `call *%r12`，目标是 busybox 的 `main`
+
+`libc+0x4142b`（无名符号，紧跟在 `_init` 之后；`0x4145d` 才是导出符号 `__libc_start_main`）：
+
+```
+4142b: 41 55         push %r13 ; movslq %esi,%rax ; push %r12
+41432: 4c 8d 6c c2 08  lea 0x8(%rdx,%rax,8),%r13    ; r13 = &envp
+41437: 49 89 fc      mov %rdi,%r12                  ; r12 = main（第 1 个实参）
+41446: e8 61 98 02 00  call 6acac
+4144b: 89 df / 4c 89 ea / 48 89 ee                 ; edi=argc, rdx=envp, rsi=argv
+41453: 41 ff d4      call *%r12                    ; ← A 的 trap 行指的 where（调用点）
+41456: 89 c7         mov %eax,%edi
+41458: e8 39 2c fd ff  call 14096 <exit>
+```
+
+`%r12` 来自 busybox 的 `_start`：`6efe: 48 8d 3d 00 06 00 00  lea 0x600(%rip),%rdi  # 7505`
+（下一条 `6f05: jmp 6020 <__libc_start_main@plt>`），`0x7505` 是 busybox `main` 的函数首字节
+（`push %rbx; lea 0x9be5e(%rip),%rdi; …; cmpb $0x2d,(%rdi)`——剥离 argv[0] 前导 `-` 那一段）。
+本产物的模块基址是 `0x10000000`（窗口表 kind 1 的两行就是 busybox 与 libc），所以 **guest 地址
+= `0x10007505`**。
+
+`0x11041453` 在 trap 行里指的是**调用点**（不是目标）：`wl_call_table`（`lower.c6:4328`）在
+miss 时用的是 `wl_set_rip(ins->addr)` 留下的 rip，而 `wl_dispatch_miss`（`lower.c6:4443`）用的是
+**目标地址**（`WL_RIP = WL_TMP2`）。这条区别很重要：A 的行给的是调用点，§5.6.5 的 `sh` 那行给
+的是目标。
+
+**目标有没有体，直接查产物的 `__w_slot` 选择链**（`wl_emit_slot_helper`，`lower.c6:1296`；每一项
+的字节形状是 `20 01 20 00 42 <sleb addr> 51 1b 21 01`，所以地址可以从 code 段里精确取出来）：
+
+```
+a_cat.wasm    : __w_slot 3863 项（3860 + 3 条误命中）；_start 0x10006ed1 在；__cstart 0x1104142b 在；
+                busybox main 0x10007505 不在
+b_cat_liftall : __w_slot 4195 项；同上三项：在、在、在
+/tmp/dg3-out  : __w_slot 4195 项；同上三项：在、在、在
+```
+
+elem 段与 func 段给同一结论：A `elem=3860 / func=3891`，B `elem=4192 / func=4223`。
+`plan=4192` 里那 332 个被 `skip`/`cand` 规则挡住的体，就是 `--lift-all` 打开的那一批；`main`
+属于它，因为 `main` 只被**值命名**（`_start` 的 `lea 0x600(%rip),%rdi` 把函数地址当**实参**交给
+`__libc_start_main`，没有任何直接分支指向它），而 §4.2b 的 `wm_mark_reachable` 只跟"同一函数
+内、被 `call *r`/`jmp *r` 真正转移的那一个寄存器"，跨函数传出去的函数指针不跟
+（`module.c6:2860` 起的注释）。所以这是**§4.2b 记过的基线决定的直接后果**，不是新 bug：只有
+`--lift-all` 会把这批可选的体一起发射。
+
+#### 5.6.4 Q2：B 的 0 字节是 `writev(2)` 无人实现（输出真的进了下水道）
+
+闸门原样重跑（本机 docker 可用，native 腿 4/4 绿）：
+
+```
+s5-four-commands: wasm leg — dg3-out (33021616 B) through the adapter, one boot per case, no rebuild
+  1  ls /                 FAIL     0 B  exit 0   first difference at byte 0; lengths 283 B (native) vs 0 B (wasm)
+  2  cat /etc/os-release  PASS   188 B  exit 0   merged write-order bytes + exit code identical
+  3  uname -a             FAIL     0 B  exit 0   lengths 118 B (native) vs 0 B (wasm)
+  4  busybox --list       PASS  2031 B  exit 0   merged write-order bytes + exit code identical
+s5-four-commands: 4 cases — native 4/4 PASS; wasm 2/4 PASS, 2 FAIL, 0 BLOCKED
+```
+
+同一份产物、同一个 adapter，按 case 打出 `rt.stats().syscalls`，规律一次就现形：
+
+| 命令 | 相关 syscall | 字节 | 判定 |
+|---|---|---|---|
+| `cat /etc/os-release` | `open, fstat, read×2, **write×1**, close` | 188 | 真字节 |
+| `busybox --list` | `dup2, **write×608**` | 2031 | 真字节（busybox 把 fd 1 dup 到 2，两 fd 同是 console） |
+| `echo hello` | `**write×1**` | 6（`hello\n`，native 同 6 B） | 真字节 |
+| `uname -a` | `uname, **writev×1**` | **0** | 失败 |
+| `df -h` | `open, fstat, read×2, **writev×1**, close` | **0** | 失败 |
+| `ls /` | `clock_gettime, stat, open, fstat, getdents64×2, newfstatat×17, close, **writev×2**` | **0** | 失败 |
+
+`writev` 就是那条分界线：**走 `write(2)` 的 applet 出字节，走 musl stdio 的 applet 一个字节都
+不出**。原因是四层都缺 20：
+
+- 发射器：`WM_SYS_PTR`（`module.c6:1020`）没有 20，所以 `writev` 的缓冲区参数**不被翻译**，
+  `a1`（iovec 数组）原样是 guest 地址；
+- adapter：`DIRECT_PRETRANSLATED`（`adapter.mjs:225`）没有 20，所以 `ptrOf` 也不翻；
+  `dispatchInner` 的 switch（`:6119` 起）没有 `case 20`，于是落到 `kernelCall`；
+- c6os 内核：`wasm_syscall_impl` 没有 writev 分支，落到
+  `return (i64)(-WASM_ENOSYS)`（`abi/wasm-linux/wasm_syscall.c6:1653`），返回 **−38**；
+- musl：`__stdio_write`（`build/wasm-linux/musl-src/src/stdio/__stdio_write.c`）在 `cnt < 0` 时
+  `f->wpos = f->wbase = f->wend = 0; f->flags |= F_ERR; return 0;`——**缓冲区直接扔掉，错误不外
+  传**，`printf`/`fputs` 的返回值被 applet 忽略，applet 继续跑完并 `exit 0`。
+
+所以那 0 字节既不是"applet 悄悄死了"（syscall 直方图里 `getdents64×2`、`newfstatat×17`、`uname`
+都在，applet 真的跑到了业务代码），也不是"另一条代码路径"（同样的派发、同样的
+`applet_main[]`），而是**字节在 applet 之下、stdio 与内核之间被吞掉**。`c6WriteCalls=0 /
+c6WriteBytes=0` 也印证：内核的写通道一次都没被走到。"输出去了 nowhere"，不是"没有输出"。
+
+#### 5.6.5 `sh -c 'echo hi'`：第二处墙，`longjmp` 的续点没有被命名
+
+B 的宿主上 `sh -c 'echo hi'` 打出 `hi\n`（3 B，native 也是 3 B / rc 0），随后
+`guest trap at 0x10047ed9 reason 4`，rc=132。逐层钉住：
+
+```
+busybox 0x47ed3: ff 15 8f d5 07 00   call *0x7d58f(%rip)   # GOT 槽 0xc5468 <setjmp>
+busybox 0x47ed9: 89 c3               mov %eax,%ebx         # setjmp 的返回点（= trap 的 where）
+GOT[0xc5468] 运行时值（读活实例内存）= 0x1105dc13 = libc+0x5dc13 = setjmp/_setjmp（已在 __w_slot 表里）
+libc 0x5dc13 __setjmp: … 48 8b 14 24 mov (%rsp),%rdx ; 48 89 57 38 mov %rdx,0x38(%rdi)
+libc 0x5dc10 _longjmp 尾：ff 67 38   jmp *0x38(%rdi)        # 跳回 0x47ed9
+```
+
+也就是说：`setjmp` **在**表里、调用**成功**；是 `longjmp` 那条 `jmp *0x38(%rdi)` 把控制权送回
+ash 的 `evaltree` 中部，而 `0x47ed9` 既不是函数入口、也不在 `__w_resume` 的续点表里，于是
+`wl_dispatch_miss` 用**目标**当 `where` 报 reason 4。为什么没被命名：`lf_setjmp_call`
+（`/tmp/ch24/src/x64/lift/scan.c6:274`）只认 `ins->mnem == M_CALL && ins->dst.kind == K_REL`——
+**直接 `call rel32`**；ash 这里是 `call *0x7d58f(%rip)`（内存间接），于是"接下来那条指令是
+续点"这条规则没触发，`lf_mark_leaders` 不给它 leader、`lf_note_setjmp_cont` 也不记它。
+这与 IR 参考实现记录的现象同形（`tools/x64lang/README.md:625`：`sh -c 'echo hi'` 打出 `hi`
+之后 reason-4 trap，rc=132）——**两边卡在同一处语义，不是直出后端独有的坑**。
+
+同一镜像里还有一条同类的未发射项，值得记一笔：`sigsetjmp`（`libc+0x5e587`）在 A/B 两个产物的
+`__w_slot` 表里**都不在**（`setjmp`/`longjmp` 在），ash 若走到信号相关路径会以同样方式 reason 4。
+
+#### 5.6.6 Q4：B 的 PASS 是用户 `docker run` 那条路上的真执行
+
+**是，但要看清"是"的是什么。**
+
+- `cat` 的 188 B 不可能在不执行派发的情况下产生：它要 `openat("/etc/os-release")` + `read` +
+  `write`，输出与容器里 `/bin/busybox cat` 逐字节相同；`--list` 要 608 次 `write` 打出 304 行
+  applet 表。整条链是 `__cstart` 的 `call *%r12` → busybox `main` →
+  `run_applet_no_and_exit` → `applet_main[applet_no]`，与原生同一个入口、同一张表。
+- adapter 里**没有任何按 applet 的特例**：`_applyDirectProcessImage` 无分支地只写过程镜像；
+  同一产物、同一宿主、只换 argv 就分别得到 `cat` 188 B / `--list` 2031 B / `echo` 6 B /
+  `uname` 0 B——差别全部来自 guest 自己的 argv 与它走的代码路径。
+- **但 B 之所以过，是产物带了 `--lift-all`**：`main` 不在 A 的 `__w_slot` 表里（§5.6.3），所以
+  A 在第一条间接转移上就死；B 的表里有它，`call *%r12` 落到真体上。这不是"adapter 的重写恰好
+  避开了没发射的函数"——重写只动过程镜像那 240 B；反而 A 的产物在 B 的宿主上用三种 argv 全是
+  同一个 trap。
+- `--lift-all` 正是**产品路径**的默认：`tools/x64-docker-guest.mjs:508`
+  `args.push('--backend=direct', '--soft-mmu', '--lift-all')`，README 的"从 Docker 镜像构建
+  guest"一节与 `x64-docker-guest.args.test.mjs:105` 都把 `--lift-all` 钉在命令行里；
+  `/tmp/dg3-out.stamp.json` 也记着它出自这个工具。换句话说：**A 那条手写命令不是用户路径**，
+  它是 §4.2b 特意没有跟的"值命名"形状在默认计划下的必然结果。
+
+结论：B 的 PASS 可以当验收证据，**前提是验收钉住产物的构造方式**（`direct_functions == plan`，
+或直接要求 `--lift-all` 的 stamp），否则同一套判定会在一份"看起来一样"的产物上给出一半的绿。
+
+#### 5.6.7 Q5：四条命令（`echo hello`、`--list`、`sh -c 'echo hi'`、`df -h`）的剩余缺口与通道
+
+这四条出自 `tools/x64lang/README.md:623-626`（IR/native 参考实现的验收行），今天在直出 +
+adapter 通道上逐条是：
+
+| 命令 | 今天 | 剩余缺口 | 归谁 |
+|---|---|---|---|
+| `echo hello` | **绿**：6 B `hello\n`（native 6 B），`write×1` | 无 | — |
+| `busybox --list` | **绿**：2031 B / 304 行（native 同），`dup2 + write×608` | 无 | — |
+| `sh -c 'echo hi'` | 3 B `hi\n` 之后 reason 4 @ `0x10047ed9`，rc 132 | `longjmp` 续点没被命名（§5.6.5）：setjmp 的身份识别只认直接 `call rel32` | lifter 发现期（`scan.c6::lf_setjmp_call`） |
+| `df -h` | 0 B，rc 0（`writev×1`） | ① `writev(2)` 无人实现（§5.6.4）；② 修完 writev 才会露出 `df` 本身的问题——IR 参考实现记的是 libc `mbsrtowcs` 里的空指针访问（rc 134，`README.md:626`），直出侧**未测**；③ `df` 打印的是 statfs 的容量/占用，wasm 侧 `/` 是 ImageFs、容器侧是 overlay，**数值不同源**，字节比对前必须先按 §5.3 定"排除数值列/只比形状" | adapter（writev）、lifter（`mbsrtowcs` 那次 null）、§5.3 的定义 |
+
+**能不能用今天的验收通道表达这四条？** 分两层：
+
+- **运行时层（adapter）能**：`createRuntime({argv:[…]})` 就是任意 argv——`s5-four-commands.mjs`
+  给的是 `argv: ['/bin/busybox', ...caseDef.argv]`（`:1437`），`all-applets.mjs --wasm-case`
+  给的是 `argv: ['/bin/busybox', ...spec.argv]`（`tools/parity/all-applets.mjs:320`）。运行时与
+  adapter 都不需要改。
+- **闸门层不能**：`tools/x64lang/s5-four-commands.mjs` 的 `CASES`（`:175`）是**写死的四条**，
+  `parseArgs`（`:244`）没有能加 case 的开关，`--self-test` 又钉住 `CASES.length === 4` 与四条
+  argv 的精确向量（`:673-676`）。所以 `echo hello` / `sh -c 'echo hi'` / `df -h` **今天没法通过
+  这个闸门跑**，要加一次工具改动：
+  - **文件**：`tools/x64lang/s5-four-commands.mjs`。
+  - **改法**：`parseArgs` 里加可重复的 `--argv 'echo,hello'`（或 `--case`），收集成
+    `opts.extra = [{ id, command, argv, compare: 'bytes' }]`；把现在遍历 `CASES` 的地方
+    （`:1609`、`:1636`、`:1679`、`:1792`、`:1816`、`:1865-1887`、`:1948`）换成一个
+    `const list = opts.extra.length ? [...CASES, ...opts.extra] : CASES`。
+    `native` 腿的 `runNative(caseDef.argv)`、`runWasmCase(caseDef, …)`、`judge()`、
+    `printWasmTable`、`tallyVerdicts` 已经全部按 `caseDef` 参数化，不用改；`compare` 传
+    `'bytes'`（只有 `uname -a` 需要 `'uname-fields'`）。
+  - **不要**做的事：别把新 case 塞进导出的 `CASES`——那会同时改 `--self-test` 的 4 条断言、
+    §5.2 的表和 `tools/x64lang-parity.test.mjs` 的对拍口径。
+
+#### 5.6.8 建议（哪条是验收通道，必须改什么）
+
+1. **验收通道 = `--lift-all` 产物 + adapter 判定**（即 B 的形状），并把它变成**断言**而不是
+   默契：闸门要么拒绝没有 `--lift-all` 痕迹的产物（读同目录的 `*.stamp.json`），要么自带一次
+   `--stats` 对拍断言 `direct_functions == plan`。`--argv`/`--env` 的运行时重写是通道的一部分
+   （envp 在 lift-time 根本无法表达），但它不是"能跑/不能跑"的变量，别再把 A 的结果当"同一门
+   手艺的另一条引导"。
+2. **文档与脚本里删掉 A 那条命令行**（或就地标注"不是产品路径：漏 `--lift-all`，`main` 无体，
+   必定 `0x11041453`）。`tools/x64lang/README.md` 与 `x64-docker-guest.args.test.mjs` 已经是
+   `--lift-all` 口径，只有本会话的手写命令不是。
+3. **writev 在 adapter 一层修**（最小、不动 ABI、不动 lifter、不动内核）：`dispatchInner` 加
+   `case 20`——用 `ptrOf(a1)` 得到 iovec 数组的线性偏移，按内核上限（1024）读 `cnt` 个 16 B 项，
+   每一项的 `iov_base` **是 guest 地址**（三层都没翻过），过 `_directOffset` 后逐段
+   `sysWrite(a[0], base, len)`，返回总字节或 `-EFAULT`；`recordSyscall` 与
+   `c6WriteCalls/c6WriteBytes` 照现在的 `sysWrite` 路径自然记账。另一条路（`WM_SYS_PTR` 补
+   `{20,2,3}` + 内核补 writev）跨两个仓库、还要同步 `DIRECT_PRETRANSLATED`，慢且更容易漂，
+   不推荐。
+4. **`sh -c` 的续点在 lifter 修**：`lf_setjmp_call` 增加 `M_CALL_IND` 分支——操作数是
+   RIP-relative 的 8 B 槽时，用 plan 已经解出的 `GLOB_DAT`/`JUMP_SLOT` 行
+   （`x64/link/relocs.c6:216`、`main.c6:1446` 记的"JUMP_SLOT/GLOB_DAT 行已在计划里"）查它的
+   定义；定义是 setjmp 形状的函数体（`lf_setjmp_shape`）就照现有路径把返回点标成 leader 并
+   `lf_note_setjmp_cont`。这条修完，`sh -c 'echo hi'` 才可能只差"ash 自己的 `write` 路径"
+   （它已经在工作）。
+5. **`df -h` 先定定义再谈字节**：数值来自 statfs，wasm 侧 `/` 是 ImageFs、容器侧是 overlay，
+   按 §5.3 的同一逻辑这是**前置条件**（排除数值列、只比表头与行/列形状），不是归一化；
+   `mbsrtowcs` 那次 null 访问是修完 writev 之后的下一个未知，直出侧未测，写进 §6 而不是在这里
+   下结论。
 
 ## 6. 未测量（每条给原因）
 
