@@ -745,6 +745,98 @@ S4a′/S4b/S4c/S4d 的先后顺序要按镜像里的真实用量排，不能按 
   `d9 f1..ff` 里非超越的成员（`fsqrt`/`fscale`/`frndint`/`fprem`/…）仍按名拒绝，
   归 S4b 之前那批"可精确计算"的实现。
 
+## 9c. S4c 实测（fpatan）
+
+（本节紧接 §9，占用编号 `9c`；§10 起的编号与内容一律不动。补丁是
+`tools/x64lang/patches/d3-s4c-fpatan.patch`，基线 `51efc9f` + S1 + S2 + S3 + S4 + S4a
++ S4a-fix-tests，即 `patch -p1` 链上紧跟 `d3-s4a-fix-tests.patch` 的那一张。本切片只动
+`lower.c6` 与 `module.c6`，与 S4b/S4d 的行区域不重叠。）
+
+以下全部是对 `51efc9f` 干净副本按上述顺序 `patch -p1`、`sh build.sh` 通过之后的实测
+（`PATH=/usr/bin:/bin`；黄金向量 fixture 由宿主 `/usr/lib/llvm-19/bin/clang` 编出，被举证的
+发射/运行路径全程零 clang）。
+
+### 9c.1 做了什么（`fpatan` + 拒绝账）
+
+- **算法**：`atan2(y, x)` 归约成"`|y|`、`|x|` 中较小者对较大者的比值"的反正切——先按指数比
+  和尾数比定 `BIG = |y| > |x|`，把指数差 `d` 单独留出（`d ≤ 0`，内核只见 `|t| ≤ 1`），再按
+  16 段表心 `c_k = (2k+1)/16` 做最近归约 `u = (t − c)/(1 + t·c)`（`|u| ≤ 1/16`），
+  用 dd 系数 Horner 级数 `atan(u) = u·P(u²)`（12 项，首个丢弃项相对 ≈ 2^-127）加
+  `atan(c_k)` 的 dd 常数，最后 `BIG` 时取 `π/2 − A`、`x < 0` 时取 `π − A`、乘上 `y` 的符号，
+  一次 64 位舍入。参考标准与 §9.1 相同：**正确舍入到 64 位尾数、RNE**，不是"与硬件逐位相同"。
+- **复用 S4a**：dd 层（`xt_dadd`/`xt_dmul`/`xt_ddiv`…）与"106 位收成 `XF_ROUND` 要的
+  `(hi, lo)`"那段尾巴原样复用；尾巴抽成 `xt_round128` 由 `f2xm1` 与 `fpatan` 共用。这是本
+  切片唯一动到 S4a 代码的地方，`f2xm1` 的 200 条已提交行回归 0 失配（见下表）。
+- **边角**：`y = ±0`（`x > 0` 给 `±0`，`x < 0` 给 `±π`）、`x = ±0 → ±π/2`、两者都是 0、
+  `±Inf` 的四种组合（`π/4`、`3π/4`、`±π/2`）、NaN 与 unnormal 编码（payload 置 quiet 位、
+  signaling/unnormal 置 IE）、比值 < 2^-899 的三条极端路径（`BIG → π/2`、`x < 0 → π`、
+  否则 `t` 本身按 `d` 的指数）。`|y| > |x|` 的反折必须写成 `π/2 − A` 的 dd 减法（`A` 接近
+  `π/2` 时先算 `A` 再取补会丢有效位）。
+- **拒绝账（只减不增）**：`WX87_TRANS_REG` 里只放行 member `0`（`f2xm1`）与 `3`（`fpatan`），
+  其余 `d9 f1..ff` **仍是硬错误**——没有 `--allow-*`、没有警告、没有可达性白名单。
+  `module.c6` 的 `wm_scan_f2xm1` 改名 `wm_scan_trans`，字节过滤接受 `d9 f0` 与 `d9 f3`，
+  仍由解码器确认 member 为 0 或 3（纯字节扫描会让静态产物多 5 字节，理由与实测见 §9.1）。
+- **四处实现级的坑**（都实测踩到，记给 S4b/S4d）：
+  1. **`XF_ROUND` 的第三参数是 80-bit 的偏置指数**（`E = 16383` 起算，helper 直接把它当
+     payload 的指数域存，`E < 1` 才走 denormal 的右移路径），不是无偏指数。按无偏传进去会
+     被当成 denormal（右移 `1 − ea` 位、指数置 0），表象是"尾数整体移位、指数回到 0"：
+     `atan2(1,1) = π/4` 输出成 `00003243f6a8885a308d`。
+  2. **`xw_empty_guard` 从局部变量 1 和 2 取两个操作数地址**（它们正是算术 helper 的第二/
+     第三个形参位置），不是从调用时传进去的 `pa`/`pb` 取（`pa`/`pb` 只当写结果的临时槽）。
+     `fpatan` 只有两个形参，所以必须把目的槽先停到 `XT_MANT`（= 局部 2）；否则第二个检查
+     读到垃圾、守卫误触发，整条指令返回 indefinite（`ffffc000000000000000`）。`f2xm1`
+     没踩到只是因为它的 dst 与 src 是同一个槽、局部 1 天然就是对的。
+  3. **`xw_cmpk(m, op, t, a, k)` 的第 5 个参数是常量**；比较两个局部变量必须用 `xw_cmp`。
+     `xw_cmpk(…, XA_EY, XA_EX)` 实际比的是"局部 `EY` 和枚举常量 `XA_EX`(= 71)"，
+     `|y| > |x|` 恒真，于是一半向量跑到反方向的比值上，表象是"结果差 2 倍、象限反了"。
+  4. **尾巴的借位必须是一补数**：异号（`rl` 与 `rh` 不同号）时
+     `hi = hia − hib − [frac≠0]`、`lo = −lo − [frac≠0]`。原来写的 `lo = −lo` 在
+     "`lo == 0` 但 `frac != 0`"时把 sticky 丢掉，而这种情况正好包括"高词恰是 2^63"的结果
+     （`atan(2^-100)`、`atan2(minsub, minnormal)`）：精确值本该进位改指数，丢 sticky 后停在
+     差 1 ulp 处。改成 `lo = −lo − stk` 后两者都对，且 `f2xm1` 的 200 条一条不动。
+
+### 9c.2 验收
+
+| 验收 | 命令 / 事实 |
+|---|---|
+| **仓库里已提交的 200 条 `fpatan` 行 0 失配** | `node tools/x64lang/x87-golden.mjs check --vectors /tmp/s4c/check/vec200.json --got /tmp/s4c/check/a200.txt` → **`N=200 mismatches=0`**（退出 0）。`vec200.json` 就是从仓库 `tools/x64lang/x87-golden.json` 摘出来的 200 条 `fpatan` 行（`out` 列原样保留）；fixture `/tmp/s4c/check/a200.c`（`fldt y` / `fldt x` / `fpatan` / `fstpt`，200 条一组，`-mstackrealign`）→ 直出 **54,916 B** wasm，`node tests/direct_host.mjs a200.wasm --expect-exit 0 --save-out a200.txt` 退出 0、200 行与 `out` 逐字节相同 |
+| **自建边角向量 0 失配** | `/tmp/s4c/check/edge64.json`：**N = 64**，`node tools/x64lang/x87-golden.mjs check --vectors /tmp/s4c/check/edge64.json --got /tmp/s4c/check/a64.txt` → **`N=64 mismatches=0`**。覆盖整套象限表（`(±1,±1)`、`(±1,∓1)`）、`y = ±0`/`x = ±0` 的四种组合、两者都 0、`±Inf` 四种组合、NaN/unnormal 编码、`±` 最小 denormal 与最小 normal、`2^±16000` 级巨大/极小比值、`1 − 2^-64` 与近等值、`atan(2^-100)` 这类 sticky 边界。期望值**不用宿主 x87、也不用 JS 浮点**：`/tmp/s4c/proto/gen-edge.mjs` 用 `bc -l`（scale 120）给十进制参考、BigInt 精确有理数运算、最后一次 RNE 舍入到 64 位尾数；该参考先在 200 条已提交行上自校为 `N=200 mismatches=0`，之后才生成这 64 条 |
+| **真机执行逐位相同** | 200 + 64 合成一个 fixture `/tmp/s4c/fix/vec.c`（**NV = 264**）→ 直出 **56,124 B** wasm；`node tests/direct_host.mjs /tmp/s4c/fix/vec.wasm --expect-exit 0 --save-out /tmp/s4c/fix/got.txt` 退出 0，**264 行**逐字节等于期望文件（`diff /tmp/s4c/fix/expect.txt /tmp/s4c/fix/got.txt` 空输出）。样本（`y, x → 结果`）：`3fff8000000000000000, 3fff8000000000000000 → 3ffec90fdaa22168c235`（`atan2(1,1) = π/4`）、`3fff8000000000000000, 40638000000000000000 → 3f9b8000000000000000`（`atan(2^-100) = 2^-100`，正确舍入后与输入同值）、`00000000000000000001, 00018000000000000000 → 3fc08000000000000000` |
+| **S4a 回归（共用尾巴）** | 同一套 `fldt`/`f2xm1`/`fstpt` fixture 跑仓库里 200 条 `f2xm1` 行：**52,453 B** wasm，`x87-golden.mjs check --vectors /tmp/s4c/check/f2xm1-200.json --got /tmp/s4c/check/c200.txt` → **`N=200 mismatches=0`** |
+| **`--survey` 的 x87 桶实测 −1（不是 −4）** | 基线（S1+S2+S3+S4+S4a+S4a-fix-tests）：`refused=12`、`survey refusal x87=12`、`first_refusal=0x00000000110541df`、`refusal_first 0x11054a7a [d9 fa]`；加本切片：`refused=11`、**`survey refusal x87=11`**、`first_refusal=0x000000001105422b`。行数变化：`blocks 19985 → 19986`、`structured 1594 → 1595`、`instructions 80265 → 80267`；其余（`plan=1916 reached=1813 emitted=1916 functions=1921 dispatcher=310 cfgs_irreducible=258 cfgs_indirect=39 syscalls=503 blocks_model=19986 lifter_blocks=18113`）一字不动。**−1 而不是 −4 的原因**：统计单位是 **function**（`st.nfn_refused`），每个 function 只报它 lowering 里第一处被拒 block 的助记符（§9.2 记作"按 block 记"，说的是后者）。4 个 `fpatan` 站点在 `acosl`(0x541c9)、`asinl`(0x541dc)、`atan2l`(0x541e7)、`atanl`(0x541f0)：`acosl`/`asinl` 里 `fpatan` 之前还有 `fsqrt`（`d9 fa`，0x541c3/0x541da）仍被拒；`atanl` 在可达计划之外（`objdump` 全镜像无 `atanl` 调用点，`catanl` 只调 `atan2l`）——所以只清掉 `atan2l` 这一个 function 的拒绝 |
+| **越过了 `0x110541e7`** | 同一镜像直出（不带 `--survey`）：补丁前 `busybox: 0x00000000110541e7 [d9 f3] x87 unsupported by the direct backend`（`atan2l` 整个函数就是 `fldt`/`fldt`/`fpatan`/`ret`，卡在 `fpatan`）；补丁后**不再提 `[d9 f3]`**，下一处拒绝是 `0x0000000011054280 [d9 fc]` = `frndint`（在 `expm1l` 体内，属 S4a′ 那批"可精确计算"的成员，不在本切片范围）——即 4 个 `fpatan` 站点全部离开拒绝清单 |
+| 静态单模块逐字节不变 | `/tmp/bb/busybox --argv busybox,--list --soft-mmu`：链上第 6 张之后（补丁前）与加本补丁后都是 **43,040,452 B / sha256 `94dce2347b03dac75e3c05f8152c2b4789dabc9b2d77fc4359a3f26f50e15f7f`**（与 §9.2 记的值一致；该程序不含 `fpatan`，helper 一条都不声明，补丁前后逐字节相同） |
+| 单元测试不动 | `c6c -I src -test src/x64/wasm/module.c6` → **`186 test(s), 0 failure(s)`**；另 `blocks` 13、`lower` 4、`encode` 4、`flags` 9、`alu` 23，全 0 failure |
+| D2 子集（**这次没跑**） | 提示里的 `bash /tmp/d3s1/out/d2-subset.sh <build>` **已不存在**：`/tmp/d3s1` 整个目录没有，`find /tmp -name d2-subset.sh` 无命中；`51efc9f` 副本的树里也没有（该脚本由 D2 那一轮的构建树自带，不进仓库） |
+| 补丁本身 | 全新 `51efc9f` 副本 `patch -p1` S1 → S2 → S3 → S4 → S4a → S4a-fix-tests 全部干净，再接本补丁也干净（**2 文件 +641/−120**，其中 `lower.c6` +605/−104、`module.c6` +36/−16）；`sh build.sh` 通过，`diff -r src` 与施工树**完全相同**；用这份新构建重跑上面三条黄金向量仍全部 `mismatches=0`（wasm 与施工树逐字节相同：54,916 / 52,196 / 52,453 B），静态产物仍 43,040,452 B / 同 sha |
+
+**监控方独立复核**（S4c，另建 `/tmp/ch14`：十一张补丁 + `d3-s5a-tcb` +
+`d3-s4c-fpatan` 十三张 `-p1` 全干净、`sh build.sh` 通过；用仓库自带的 200 条
+`fpatan` 行重新生成 fixture，`fldt x; fldt y; fpatan; fstpt` 循环 200 行）：
+`direct_host.mjs --save-out` 退出 0，**200/200 行与 `out` 逐字节相同（失配 0）**；
+同一 fixture 跑宿主 x87 **2/200 与正确舍入不同**。动态对的字面墙前进一格：
+`0x110541e7 [d9 f3]` → **`0x11054280 [d9 fc]`（`frndint`）**；静态单模块产物
+42,202,113 B / sha256 `fb2f5fa3…` 不变；`wasm/module` 186/0。
+（`refused` 12→11、`x87` 12→11：只有一个以 `fpatan` 为首的 block 因此整块通过；
+其余 3 个站点所在 block 仍然被别的成员挡着，墙只是往后挪——理由与 §9 的"按 block
+记"相同。）
+
+**已记录的一条跨仓约束**：把 `d3-s4c-fpatan` 与 `tools/c6c/rt-free.patch`（真 `free()`）
+同时装上时，x64lang 会在静态 busybox 上多打 5 条双释放诊断并段错误（同一棵树用旧
+c6c 正常）。也就是说真分配器**暴露了 x64lang 里潜伏的双释放/释放后使用**，这是
+x64lang 侧要修的问题，不是 c6c 的分配器错。
+
+### 9c.3 剩下的（S4b/S4d 的起手点）
+
+- **`fyl2x`/`fyl2xp1` 仍是硬错误**（S4b），`fptan`/`fsin`/`fcos`/`fsincos` 归 S4d；
+  S4a′ 那批"可精确计算"的成员（`fsqrt`/`fscale`/`frndint`/`fprem`/`fprem1`/`fxtract`/
+  `fdecstp`/`fincstp`）是本镜像 `x87=11` 剩下的主因（单 `fsqrt` 就挡住 `acosl`/`asinl`），
+  它们清完之后 `atan2l` 这条链才真正贯通。
+- **可复用**：§9c.1 的四处坑对 S4b/S4d 全部适用——尤其 `XF_ROUND` 的偏置指数口径与
+  `xw_empty_guard` 的局部 1/2 约定，这两个只看结果不看源码查不出来。
+- **准确性口径**：本切片对 200 条已提交行 + 64 条自建边角行合计 **264 条全部正确舍入
+  （0 ulp）**，与 §9.3 的口径一致。
+
 ## 10. D5 step 0 实测（`tools/x64lang/patches/d5-s0-data-carve.patch`，基线 `51efc9f` + S1 + S2 + S3 + S4 + S4a）
 
 编号照 §2.2 的优化清单：本节就是那份清单的**第 0 项**——"data 段不重发 `.text`"。
