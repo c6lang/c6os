@@ -23,9 +23,10 @@ d3-s6-ifunc-irelative d3-s6b-unbounded-modules
 d3-s6a-vex-jrcxz      d3-s6c-fences          d3-s6d-fxsave-mxcsr
 d3-s6e-misc-opcodes   d3-s6f-block-boundaries d3-s6g-long-names
 d3-s6h-needed-limit   d3-s6i-reloc-budget
+d3-s6j-dt-symbolic
 ```
 
-**这 36 片是一条链**；`patches/` 目录里另有 27 个更早的补丁（`tls.patch`、
+**这 37 片是一条链**；`patches/` 目录里另有 27 个更早的补丁（`tls.patch`、
 `signal-engine.patch`、`smp-threads.patch` 等），它们属于别的基线、**不在本链**，
 不要按文件名排序一股脑地贴。
 
@@ -327,6 +328,69 @@ decode 143、lift 512、`wasm/module` 206 全 0 失败；405/405、docker 29/29 
 `rm -rf build && sh build.sh` 得 **26,000,864** B / sha256
 `27dd7bf65aeccbbf02405060b343049be9b06b474069b43947fab072caa5ffac`（与施工树的
 `build/x64lang` 逐字节相同）。
+
+第 37 片是 `d3-s6j-dt-symbolic`（S6j：`DT_SYMBOLIC` 链接期建模、运行期那一半按名字
+拒绝，见 `docs/x64lang-direct-d3-plan.md` 9f.16），零 offset、零 fuzz 接在
+`d3-s6i-reloc-budget` 之后，碰 10 个文件：`src/x64/elf.c6`、`src/x64/link.c6`、
+`src/x64/link/model.c6`、`src/x64/link/relocs.c6`、`src/x64/lift.c6`、
+`src/x64/link/tests.c6`、`tests/run.sh`，以及 `docs/m2-design.md`、
+`docs/m3-design.md`、`docs/semantics.md`（后三个只把"`DT_SYMBOLIC` 直接拒绝"改成
+"建模"）。它与前 36 片的分界：**没有动解码器、没有动下降表、没有动块模型，也没有让
+任何结构体变大**——`Module` 只多一个 `bool`；发射侧只多一道拒绝闸。它回答的是一个
+语义问题：**存在标签时哪一处定义赢，以及哪里答不了**。要紧的是把标签的两半分开：
+加载器的重定位解析（"引用方先搜自己"）是**链接期**决定，`x64.link` 自己就是那个
+加载器，所以**完全可实现**，而且不必新造路径——预载但不在全局作用域的模块本来就走
+`[self] + 全局作用域，self 在前`（`lk_own_global`），标签只是它的第二个触发条件，
+`lk_symbol` 里因此只多一个析取项 `if (m->symbolic || !lk_in_scope(lk, mid))`，
+`Module.symbolic` 在 `link_add_input()` 里从 `elf->dyn.has_symbolic` 取一次；TLS 引用
+（`lk_tls_def → lk_symbol`）与 PLT 桩（`reloc_value → lk_symbol`）自动跟着一致，
+而"先搜自己"不等于"只搜自己"，析取项刻意不短路，未定义的名字照样落回全局作用域。
+另一半是运行期 `dlsym(RTLD_DEFAULT, name)`：glibc 按**调用者**所在作用域解析，同一个
+调用从 libb 内发出得到 libb 自己的 `foo`、从 main 发出得到全局赢家——这是**调用者
+相关**的查询，而平表只有 `(name, module)` 两个维度，所以 IR 链的 `@x64_sym_*`
+**表达不了**，于是一对 (模块, 符号) 上**按名字拒绝**，而不是按全局序给错答案：
+`DT_SYMBOLIC makes dlsym(RTLD_DEFAULT, "<name>") answer with this module's own
+definition, but the @x64_sym_* table is caller-blind and answers with the global-scope
+winner; that lookup is not reproducible`，拒绝点就在发布那张表的
+`lf_emit_globals` 开头（挨着会答错的表），判定是新增的
+`x64.link.link_symbolic_conflict()`，导出过滤与 `lf_collect_exports` 完全一致
+（`STT_FUNC`/`STT_OBJECT`、已定义、`GLOBAL`/`WEAK`、`STV_DEFAULT`），两序答案处处相同
+时返回 0 不拒绝——node 闭包就是这种。直连后端则干脆没有这一半：`grep -rn "x64_sym"
+src/x64/wasm/` 是空的，直连工件**不发布符号表**也没有 dlsym 蹦床，能观测到的只有
+"每条重定位绑到哪一处定义"，而那一处正是本片实现的部分；何况目标 libc 是 musl，
+musl 根本不读 `DT_SYMBOLIC`。**其它拒绝原样保留**：多模块 `PT_TLS` 布局与版本化符号
+仍是各自的切片（没碰 `link_assign_tls` 与 `DT_VERSYM` 匹配）。这一片能被**运行期**证明
+而不是靠声明：`DT_SYMBOLIC` 是"哪一处赢"的规则，所以夹具让同一名字在两个模块里各定义
+一次——liba `foo()=1`、libb `foo()=2` 且 `call_foo()=foo()`、`-la -lb` 让 liba 当全局
+赢家、裸 syscall 退出 `foo()*10 + call_foo()`。`ld -Bsymbolic` 造不出这个形状（它顺手
+静态绑定，`readelf -rW | grep -w foo` 为空），所以 `tests/run.sh` 的 M2 L21 自己写标签：
+从 `readelf -SW` 取 `.dynamic` 的 offset/size，扫 16 字节条目找第一个 tag 为 0 的槽，`dd`
+十六个字节进去，补丁因此不带任何硬编码布局。八条断言钉住三件事：**次序真的改了结果**
+（原生 untagged **exit 11**、tagged **exit 12**）、**直连工件复现了它**（plain 11 /
+tagged 12，与原生同）、**IR 链拒绝而不是答错**（untagged 仍能提升、tagged 按名字拒绝
+并打出那行报文）。单测同一件事更便宜：`link DT_SYMBOLIC：模块先搜自己，再搜全局作用域`
+只翻 `lk.mods[1].symbolic` 就让同一条重定位从 `0x400100` 变成 `0x11000200`（含"未定义
+落回全局""弱定义压过前面的强定义"两条腿），`link DT_SYMBOLIC：扁平符号表表达不了的
+那一对` 钉 `link_symbolic_conflict`，`elf` 的两条腿从"必须拒绝"改成"必须解析并记录
+`has_symbolic`"（连 `DF_SYMBOLIC` 的另一种写法一起）。因为没有一个结构体变大，§3 的
+每个钉值**逐字节不动**：静态四组 `38,923,663` / `42,215,441`（`43f6c48a…`）/
+`38,992,925` / `42,291,912` B，真实对 `33,377,179` / `33,377,167` B（stdout 6 B 与
+2,031 B），uya-agent `95,687,817` B / `be1007db…` 且 guest 打印 `uya-agent 1.1.0`、
+exit 0（`--argv uya-agent,--version` 是这个钉值的一部分，少了它就是 `95,687,821` B）；
+405/405、docker 29/29、guest 130 checks 全不动；单元测试 elf 21、**link 57 → 59**、
+decode 143、lift 512、`wasm/module` 206 全 0 失败。node 的 `DT_SYMBOLIC` 拒绝消失，闭包
+20 个模块 / 74,911,232 B 现在**全部解析并链接成功**，露出来的下一道墙**没有指令地址**
+——它是模块级属性 `NO_TEXT`：`ELF has no executable section to lift`，元凶是闭包里唯一
+的数据型 DSO `libicudata.so.76`（9,040 B，`.rodata` 0x40 B + 零长 `.eh_frame`，没有
+`.text`），单独提它一行复现同一句；顺带记一个下一片该修的小毛病：该报文的前缀是**主
+程序**路径而不是失败的模块（`NO_TEXT` 走 `diag.plain`，不带位置）。有标签的 5/20 个模块
+恰恰全部自指行数为 0（`ld -Bsymbolic` 已静态绑定），所以运行期那半边在 node 上是惰性的，
+这也是接受标签就能直接过关的原因；`PT_TLS` 的多模块布局与版本化符号因此往后挪一位，
+排在"数据型 DSO 没有代码可提"之后。补丁在全新 `/tmp/v6i` 副本上 `patch -p1 -F0` 干净
+（10 个文件、零 offset、零 fuzz、无 reject），`rm -rf build && sh build.sh` 得
+**24,255,932** B / 67,581 符号 / sha256
+`e9aadadca184eb5aaeb2a5027d29b6c6f034878332b86b2e1fff275c5775806f`（与施工树的
+`build/x64lang` 逐字节相同），用它重出的静态 `--soft-mmu` 与 uya-agent 两个钉值完全相同。
 
 ## 2. 构建
 

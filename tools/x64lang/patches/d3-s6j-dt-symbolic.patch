@@ -1,0 +1,700 @@
+--- a/src/x64/elf.c6
++++ b/src/x64/elf.c6
+@@ -328,6 +328,10 @@
+     bool has_rel;
+     bool has_relr;
+     bool has_textrel;
++    /* DT_SYMBOLIC (16) or DF_SYMBOLIC in DT_FLAGS: the module searches itself
++     * first for a symbol before the global scope. Recorded, not refused -- the
++     * linker models the order (x64.link's Module.symbolic, S6j) and x64.lift
++     * refuses by name the one lookup the artifact cannot reproduce. */
+     bool has_symbolic;
+ };
+ 
+@@ -1223,9 +1227,16 @@
+     if (e->dyn.has_textrel)
+         return err(UNSUPPORTED, diag.plain("DT_TEXTREL is not supported "
+                                            "(M2 never writes executable pages)"));
+-    if (e->dyn.has_symbolic)
+-        return err(UNSUPPORTED, diag.plain("DT_SYMBOLIC is not supported "
+-                                           "(it changes the symbol lookup order)"));
++    /* DT_SYMBOLIC / DF_SYMBOLIC is a *lookup-order* rule, not a table shape, so
++     * the reader records it and the linker models it (S6j). A module carrying
++     * it searches itself first for a symbol before the global scope, which
++     * changes which definition a relocation binds to -- a link-time decision
++     * this reader cannot make and must not fake. `has_symbolic` is what
++     * x64.link's Module.symbolic is set from; the refusal that survives is the
++     * one for a lookup the emitted artifact cannot reproduce (a run-time
++     * dlsym(RTLD_DEFAULT) issued from inside the tagged module, whose answer
++     * depends on the *caller*), and it lives in x64.lift next to the symbol
++     * table that would answer it wrongly. */
+     if (e->dyn.symtab != 0) {
+         if (e->dyn.syment != 24)
+             return err(DYN_TAG, diag.at_addr("DT_SYMENT is not 24", e->dyn.syment));
+@@ -2870,6 +2881,11 @@
+ 
+ test "坏动态元数据逐条给出带地址的错误码" {
+     int got = fake_parse_code(FK_BAD_FILESZ);
++    /* S6j: the two DT_SYMBOLIC spellings are the only legs of this test that
++     * parse a *good* image, because the flag is now recorded rather than
++     * refused; fake_parse_image hands back the Elf so has_symbolic can be
++     * checked directly. */
++    Elf sym_e = {0};
+     if (got != (int)x64.elf.DYNAMIC)
+         return err(1, "p_filesz % 16 must be DYNAMIC");
+     got = fake_parse_code(FK_NO_NULL);
+@@ -2956,12 +2972,22 @@
+     got = fake_parse_code(FK_DF_TEXTREL);
+     if (got != (int)x64.elf.UNSUPPORTED)
+         return err(23, "DF_TEXTREL must be rejected as unsupported");
+-    got = fake_parse_code(FK_SYMBOLIC);
+-    if (got != (int)x64.elf.UNSUPPORTED)
+-        return err(24, "DT_SYMBOLIC must be rejected as unsupported");
+-    got = fake_parse_code(FK_DF_SYMBOLIC);
+-    if (got != (int)x64.elf.UNSUPPORTED)
+-        return err(25, "DF_SYMBOLIC must be rejected as unsupported");
++    /* S6j: DT_SYMBOLIC / DF_SYMBOLIC is a *lookup-order* rule, so the reader
++     * records it instead of refusing. Both spellings must parse cleanly and
++     * set has_symbolic; the refusal that survives is x64.lift's, next to the
++     * symbol table that would answer the caller-scoped lookup wrongly. */
++    got = fake_parse_image(&sym_e, FK_SYMBOLIC);
++    if (got != 0)
++        return err(24, "DT_SYMBOLIC must parse (the linker models the order)");
++    if (!sym_e.dyn.has_symbolic)
++        return err(24, "DT_SYMBOLIC must be recorded in has_symbolic");
++    release(&sym_e);
++    got = fake_parse_image(&sym_e, FK_DF_SYMBOLIC);
++    if (got != 0)
++        return err(25, "DF_SYMBOLIC must parse (the linker models the order)");
++    if (!sym_e.dyn.has_symbolic)
++        return err(25, "DF_SYMBOLIC must be recorded in has_symbolic");
++    release(&sym_e);
+     got = fake_parse_code(FK_SYMTAB_SHNDX);
+     if (got != (int)x64.elf.UNSUPPORTED)
+         return err(26, "DT_SYMTAB_SHNDX must be rejected as unsupported");
+--- a/src/x64/link.c6
++++ b/src/x64/link.c6
+@@ -324,6 +324,16 @@
+     u64 tls_init;
+     u64 tls_filesz;
+     u32 tls_id;
++    /* DT_SYMBOLIC / DF_SYMBOLIC (S6j): this module searches *itself* first for
++     * a symbol before the global scope, so its own default-visibility
++     * definition wins for references made from inside it even when an earlier
++     * module in the scope order defines the same name. That is the same "self
++     * first" rule the preloaded-not-in-scope path already applies
++     * (lk_own_global), reached by a different trigger: the tag *says* so,
++     * where the module's absence from the scope said so before. Set once from
++     * the parsed Elf in link_add_input; x64.elf records the tag instead of
++     * refusing it. */
++    bool symbolic;
+ };
+ 
+ /* A resolved COPY relocation: copy `size` bytes from src_mod:src to dst_mod:dst.
+--- a/src/x64/link/model.c6
++++ b/src/x64/link/model.c6
+@@ -379,6 +379,10 @@
+     m->active = m->is_main;
+     m->nneeded = 0;
+     m->nneeded_names = 0;
++    /* S6j: the tag is a property of the header, not of the dependency list, so
++     * it is recorded whether or not there is a DT_NEEDED block below. An image
++     * with no .dynamic cannot carry either spelling. */
++    m->symbolic = (elf->has_dyn && elf->dyn.has_symbolic) ? 1 : 0;
+     if (elf->has_dyn) {
+         u32 k = 0;
+         /* Both bounds are the same constant, and x64.elf refuses a file with
+--- a/src/x64/link/relocs.c6
++++ b/src/x64/link/relocs.c6
+@@ -118,10 +118,17 @@
+         lk_abs(m, s, addr) catch ex { return err(ex.id, ex.msg); };
+         return;
+     }
+-    /* Defined, global/weak, default visibility. A module outside the global
+-     * scope (preloaded, not DT_NEEDED) sees itself first; an active module is
+-     * preempted by earlier modules in the scope order. */
+-    if (!lk_in_scope(lk, mid)) {
++    /* Defined, global/weak, default visibility. Two triggers put the module's
++     * *own* definition ahead of the scope order:
++     *   - the module is outside the global scope (preloaded, not DT_NEEDED);
++     *   - the module carries DT_SYMBOLIC / DF_SYMBOLIC (S6j).
++     * Both mean "search myself first, then the global scope", which is exactly
++     * what lk_own_global does, so the tag reuses that path instead of growing a
++     * second lookup. An ordinary active module is still preempted by earlier
++     * modules in the scope order. Note the tag does *not* stop the search: a
++     * module that does not define the name falls through to the global scope
++     * below, which is what "self first" means. */
++    if (m->symbolic || !lk_in_scope(lk, mid)) {
+         bool own_def = 0;
+         own_def = lk_own_global(m, sname, view) catch ex {
+             return err(ex.id, ex.msg == 0 ? "symbol lookup failed" : ex.msg);
+@@ -148,6 +155,74 @@
+     lk_abs(m, s, addr) catch ex { return err(ex.id, ex.msg); };
+ }
+ 
++/* S6j: the *runtime* half of DT_SYMBOLIC / DF_SYMBOLIC, and the one thing a
++ * flat symbol table cannot reproduce.
++ *
++ * The tag states two rules. (1) A reference *made from inside* the module
++ * searches the module first. That is a link-time decision: lk_symbol above
++ * makes it, every relocation becomes a constant in the artifact, and the
++ * emitted program reproduces it exactly. (2) A run-time
++ * dlsym(RTLD_DEFAULT, name) *issued from inside* the module answers with the
++ * module's own definition, because glibc resolves RTLD_DEFAULT against the
++ * caller's scope.
++ *
++ * (2) is not a link-time decision -- the answer depends on who asks. A backend
++ * that publishes one flat name->address table cannot express it: the IR
++ * chain's @x64_sym_* rows are sorted by (name, module) and __x64_dlsym returns
++ * the first match, which is always the global-scope winner. So this reports the
++ * first module/symbol pair where the module's own definition and the global
++ * scope's answer come from different modules -- exactly the pair such a table
++ * would answer wrongly. 0 means the tag changes no answer the closure exports,
++ * i.e. the flat table is right for every name and the runtime half is inert on
++ * this input (which is the measured shape of node's closure: all five tagged
++ * modules were bound statically by ld, so they carry no self-naming
++ * relocation).
++ *
++ * Cost is one scan over the tagged modules' exports, each name probed against
++ * the scope, stopping at the first conflict. The caller only reaches it when a
++ * module carries the tag *and* the chain publishes the table. */
++bool!error link_symbolic_conflict(Linker *lk, u32 *out_mod, const char **out_name)
++{
++    u32 mid = 0;
++    while (mid < lk->nmod) {
++        Module *m = &lk->mods[mid];
++        if (!m->symbolic || !lk_in_scope(lk, mid)) {
++            mid++;
++            continue;
++        }
++        u32 k = 0;
++        while (k < m->elf->ndynsym) {
++            Symbol *s = &m->elf->dynsyms[k];
++            u8 vis = lk_vis(m->elf, k);
++            k++;
++            /* The same filter lf_collect_exports uses to build the table: only
++             * a name the table actually carries can be answered wrongly. */
++            if (s->name == 0 || s->name[0] == 0)
++                continue;
++            if (s->shndx == (u16)SHN_UNDEF || s->bind == (u8)STB_LOCAL)
++                continue;
++            if (vis != (u8)STV_DEFAULT)
++                continue;
++            if (s->type != (u8)STT_FUNC && s->type != (u8)STT_OBJECT)
++                continue;
++            SymbolView win = {0};
++            bool have = 0;
++            have = find_global(lk, s->name, &win) catch ex {
++                return err(ex.id, ex.msg == 0 ? "symbol lookup failed" : ex.msg);
++            };
++            if (have && win.mod != mid) {
++                if (out_mod != 0)
++                    *out_mod = mid;
++                if (out_name != 0)
++                    *out_name = s->name;
++                return 1;
++            }
++        }
++        mid++;
++    }
++    return 0;
++}
++
+ /* ---- TLS symbol references ----------------------------------------------- */
+ 
+ /* Resolve the definition a TLS relocation names (docs/m2-design.md §13).
+--- a/src/x64/link/tests.c6
++++ b/src/x64/link/tests.c6
+@@ -678,6 +678,123 @@
+         return err(13, "an in-image ET_DYN ABS symbol is RELOC");
+ }
+ 
++/* S6j: DT_SYMBOLIC / DF_SYMBOLIC. The fixture is the preemption leg of the
++ * test above: `name` is defined twice, once in main (0x400100) and once in the
++ * DSO (0x11000200). The *same* relocation, in the same module, through the
++ * same linker resolves to a different address depending only on whether the
++ * referencing module carries the tag. That difference is the point of the
++ * slice -- the rule changes an answer, so the linker has to model it instead of
++ * accepting the flag. */
++test "link DT_SYMBOLIC：模块先搜自己，再搜全局作用域" {
++    Linker lk = {0};
++    Elf me = {0};
++    Elf le = {0};
++    Symbol ms[2] = {0};
++    Symbol ls[2] = {0};
++    Segment segs[2] = {0};
++    Reloc rels[16] = {0};
++    try t_world(&lk, &me, &le, ms, ls, segs, rels, "name", 16);
++    /* Main also defines the name, so it wins the global scope. */
++    ms[1].shndx = 1;
++    ms[1].value = 0x400100;
++    ms[1].size = 16;
++    Reloc r = {0};
++    u64 v = 0;
++    u8 w = 0;
++    u8 k = 0;
++    r.sym = 1;
++    r.type = (u32)LR_64;
++    r.offset = 0x1800;
++    /* Order 1 -- no tag: the DSO's own reference is preempted by main. */
++    if (!t_reloc_ok(&lk, 1, &r, &v, &w, &k))
++        return err(1, "the untagged DSO resolves");
++    if (v != 0x400100)
++        return err(2, "without the tag the global scope wins");
++    /* Order 2 -- the tag: the DSO's reference binds to the DSO itself. Only
++     * Module.symbolic changed between these two calls. */
++    lk.mods[1].symbolic = 1;
++    if (!t_reloc_ok(&lk, 1, &r, &v, &w, &k))
++        return err(3, "the tagged DSO resolves");
++    if (v != 0x11000200)
++        return err(4, "DT_SYMBOLIC makes the module search itself first");
++    /* "Self first" is not "self only": a name the module does not define still
++     * falls through to the global scope. */
++    ls[1].shndx = (u16)SHN_UNDEF;
++    if (!t_reloc_ok(&lk, 1, &r, &v, &w, &k))
++        return err(5, "an undefined reference in a tagged module resolves");
++    if (v != 0x400100)
++        return err(6, "a tagged module still searches the global scope");
++    /* Self-first beats an earlier *strong* definition even when the module's
++     * own definition is weak: the module's scope is searched before strength
++     * is compared across scopes (the order glibc implements). */
++    ls[1].shndx = 1;
++    ls[1].bind = (u8)STB_WEAK;
++    if (!t_reloc_ok(&lk, 1, &r, &v, &w, &k))
++        return err(7, "a weak self-definition resolves");
++    if (v != 0x11000200)
++        return err(8, "a tagged module's weak definition still wins self-first");
++    ls[1].bind = (u8)STB_GLOBAL;
++    /* The tag is per-module: main carries none, so its own reference keeps the
++     * scope order. r_offset must be inside main's image for this leg. */
++    r.offset = 0x402000;
++    if (!t_reloc_ok(&lk, 0, &r, &v, &w, &k))
++        return err(9, "a reference in the untagged main resolves");
++    if (v != 0x400100)
++        return err(10, "the tag does not leak into the referencing module");
++}
++
++/* S6j: link_symbolic_conflict names the (module, symbol) pair where the flat
++ * (name, module) table a backend may publish would answer
++ * dlsym(RTLD_DEFAULT, name) differently from the DT_SYMBOLIC rule. Same
++ * two-module world: both modules define `name`, main wins the global scope, and
++ * the tag on the DSO makes the DSO its own answer instead -- so the table would
++ * return main's definition to a caller inside the DSO. */
++test "link DT_SYMBOLIC：扁平符号表表达不了的那一对" {
++    Linker lk = {0};
++    Elf me = {0};
++    Elf le = {0};
++    Symbol ms[2] = {0};
++    Symbol ls[2] = {0};
++    Segment segs[2] = {0};
++    Reloc rels[16] = {0};
++    try t_world(&lk, &me, &le, ms, ls, segs, rels, "name", 16);
++    ms[1].shndx = 1;
++    ms[1].value = 0x400100;
++    ms[1].size = 16;
++    u32 bad_mod = 0;
++    const char *bad_name = 0;
++    bool got = 0;
++    /* No tag: the two orders agree (both answer with main), so there is
++     * nothing for a table to get wrong. */
++    got = link_symbolic_conflict(&lk, &bad_mod, &bad_name) catch ex {
++        return err(1, "link_symbolic_conflict must not fail");
++    };
++    if (got)
++        return err(2, "an untagged closure has no DT_SYMBOLIC conflict");
++    /* Tagging the DSO makes its own definition win self-first while the flat
++     * table still answers main: that is exactly the pair to refuse on. */
++    lk.mods[1].symbolic = 1;
++    got = link_symbolic_conflict(&lk, &bad_mod, &bad_name) catch ex {
++        return err(3, "link_symbolic_conflict must not fail");
++    };
++    if (!got)
++        return err(4, "a tagged module shadowed by the scope is a conflict");
++    if (bad_mod != 1)
++        return err(5, "the conflict names the tagged module");
++    if (bad_name == 0 || strcmp(bad_name, "name") != 0)
++        return err(6, "the conflict names the shadowed symbol");
++    /* A tag on the module whose own definition already *is* the global winner
++     * changes no answer -- for instance the executable, which is first in the
++     * scope -- so it is not a conflict. */
++    lk.mods[1].symbolic = 0;
++    lk.mods[0].symbolic = 1;
++    got = link_symbolic_conflict(&lk, &bad_mod, &bad_name) catch ex {
++        return err(7, "link_symbolic_conflict must not fail");
++    };
++    if (got)
++        return err(8, "a tag that changes no answer is not a conflict");
++}
++
+ test "link 未定义符号、弱未定义与 IFUNC" {
+     Linker lk = {0};
+     Elf me = {0};
+--- a/src/x64/lift.c6
++++ b/src/x64/lift.c6
+@@ -193,6 +193,42 @@
+ {
+     Lifter *l = p->l;
+     Elf *e = mod->elf;
++    /* S6j: DT_SYMBOLIC's *runtime* half -- the one thing a table of this shape
++     * cannot reproduce.
++     *
++     * This function publishes the flat @x64_sym_* table, and the runtime's
++     * __x64_dlsym answers RTLD_DEFAULT out of it in (name, module) order: the
++     * global-scope winner, with no notion of who called. A module carrying
++     * DT_SYMBOLIC / DF_SYMBOLIC must answer dlsym(RTLD_DEFAULT, name) with its
++     * *own* definition when the caller is inside it, because glibc resolves the
++     * default handle against the caller's scope. Measured on a tagged DSO whose
++     * GLOB_DAT survived linking: a dlsym from inside it returned its own foo
++     * while the same call from main returned the global one. Where those two
++     * answers are different definitions, no caller-blind table can express the
++     * rule, so refuse by name instead of answering the wrong one.
++     *
++     * The link-time half -- which definition a relocation binds to -- is
++     * modelled in x64.link (Module.symbolic) and is already applied by the time
++     * this runs; the direct backend publishes no symbol table at all and never
++     * calls this function, so it accepts the tag outright and the rule it can
++     * honour is the one it emits. */
++    if (p->lk != 0) {
++        u32 sym_mod = 0;
++        const char *sym_name = 0;
++        bool clash = 0;
++        clash = x64.link.link_symbolic_conflict(p->lk, &sym_mod, &sym_name) catch ex {
++            return err(ex.id, ex.msg == 0 ? "cannot check DT_SYMBOLIC" : ex.msg);
++        };
++        if (clash) {
++            snprintf(lf_msg, sizeof(lf_msg),
++                     "%s: DT_SYMBOLIC makes dlsym(RTLD_DEFAULT, \"%s\") answer "
++                     "with this module's own definition, but the @x64_sym_* "
++                     "table is caller-blind and answers with the global-scope "
++                     "winner; that lookup is not reproducible",
++                     p->mods[sym_mod].mod->name, sym_name);
++            return err(x64.elf.UNSUPPORTED, lf_msg);
++        }
++    }
+     try x64.machine.line(l, "; x64lang M2 -- x86-64 machine code lifted to LLVM IR");
+     try x64.machine.line(l, f"; program: {path}");
+     u32 i = 0;
+--- a/tests/run.sh
++++ b/tests/run.sh
+@@ -7230,6 +7230,210 @@
+     fi
+ fi
+ 
++# --- M2 L21 (S6j): DT_SYMBOLIC / DF_SYMBOLIC --------------------------------
++# docs/x64lang-direct-d3-plan.md 9f.16. The tag is a *lookup-order* rule, not a
++# table shape: a module carrying it searches ITSELF first for a symbol before
++# the global scope. So accepting it is not enough -- the two orders have to
++# produce different results on a fixture where one name is defined in two
++# modules, and here they do:
++#
++#   liba.so -> int foo(void) { return 1; }           the global-scope winner
++#   libb.so -> int foo(void) { return 2; }           also defines foo
++#              int call_foo(void) { return foo(); }  and calls it
++#   prog    -> _start exits  foo() * 10 + call_foo()
++#
++# `-la -lb` puts liba first in the scope order, so libb's own call is preempted
++# and the untagged program exits 11. Adding the tag to libb binds that same
++# reference to libb itself, so the same program exits 12: same modules, same
++# relocation, only the flag differs.
++#
++# Why the tag is written here instead of asked for with `-Bsymbolic`: GNU ld's
++# -Bsymbolic sets the tag *and* binds the reference statically, so the DSO keeps
++# no dynamic relocation naming its own symbol and the rule has nothing left to
++# act on. All five tagged modules in the alpine `node` closure are in exactly
++# that state (libcrypto, libssl, libicui18n, libicuuc, libicudata: zero
++# self-naming rows between them), which is why *accepting* the tag is what moves
++# the wall. This fixture is the other state the spec allows -- tag present,
++# relocation still dynamic -- and that is the state the linker has to model.
++# The patch finds the first DT_NULL in .dynamic through readelf -SW, so it
++# carries no hardcoded layout.
++#
++# Two legs, one fixture, and they are the two halves of the honest answer:
++#   * --backend=direct emits no symbol table at all, so the only observable is
++#     which definition each relocation binds to. It honours the rule and both
++#     orders boot (11 and 12, matching native).
++#   * --backend=ir publishes a flat @x64_sym_* table whose __x64_dlsym answers
++#     RTLD_DEFAULT in (name, module) order -- caller-blind. glibc answers that
++#     same call from the *caller's* scope, so a dlsym issued inside the tagged
++#     module returns its own foo (measured). No table of that shape can express
++#     it, so the IR chain refuses by name rather than answering wrongly. The
++#     untagged closure still lifts, so the refusal is the tag, not the fixture.
++say "M2 L21: DT_SYMBOLIC searches the module first and both orders boot (S6j)"
++S6JFIX="$FIXTURES/s6j"
++lock rm -rf "$S6JFIX"
++lock mkdir -p "$S6JFIX/plain" "$S6JFIX/tagged"
++
++s6j_ok=1
++# s6j_tag <src> <dst>: copy a DSO and write a DT_SYMBOLIC (tag 16) entry into
++# its first spare DT_NULL slot, so the module carries the tag while its
++# relocation stays dynamic. GNU ld cannot produce that state (-Bsymbolic binds
++# statically too), hence the byte patch. Both the section offset and its size
++# come from readelf -SW and the first zero tag word is found by scanning the
++# entries, so nothing here restates the DSO's layout.
++s6j_tag() {
++    lock cp "$1" "$2" || return 1
++    s6j_dyn=$(LC_ALL=C readelf -SW "$2" 2>/dev/null | awk '
++        { for (i = 1; i <= NF; i++)
++              if ($i == ".dynamic") { printf "%s %s", $(i + 3), $(i + 4); exit } }')
++    [ -n "$s6j_dyn" ] || return 1
++    s6j_off=$((0x${s6j_dyn% *}))
++    s6j_size=$((0x${s6j_dyn#* }))
++    s6j_i=0
++    while [ "$s6j_i" -lt $((s6j_size / 16)) ]; do
++        s6j_at=$((s6j_off + s6j_i * 16))
++        s6j_t=$(od -An -tu8 -N8 -j "$s6j_at" "$2" | tr -d ' ')
++        if [ "$s6j_t" = "0" ]; then
++            printf '\020\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000' \
++                | dd of="$2" bs=1 seek=$((s6j_at)) conv=notrunc status=none
++            return 0
++        fi
++        s6j_i=$((s6j_i + 1))
++    done
++    return 1
++}
++
++lock printf 'int foo(void) { return 1; }\n' >"$S6JFIX/a.c" \
++    || { s6j_ok=0; bad "s6j: cannot write liba.so's source"; }
++lock printf 'int foo(void) { return 2; }\nint call_foo(void) { return foo(); }\n' \
++    >"$S6JFIX/b.c" || { s6j_ok=0; bad "s6j: cannot write libb.so's source"; }
++lock printf 'extern int foo(void);\nextern int call_foo(void);\nvoid _start(void)\n{\n    long r = (long)foo() * 10 + (long)call_foo();\n    __asm__ volatile("syscall" : : "a"(60), "D"(r));\n}\n' \
++    >"$S6JFIX/m.c" || { s6j_ok=0; bad "s6j: cannot write the program's source"; }
++if [ "$s6j_ok" -eq 1 ]; then
++    if ! lock "$GCC" -shared -fPIC -nostdlib -Wl,-soname,liba.so \
++            "$S6JFIX/a.c" -o "$S6JFIX/plain/liba.so"; then
++        s6j_ok=0
++        bad "s6j: cannot build liba.so"
++    fi
++    if ! lock "$GCC" -shared -fPIC -nostdlib -Wl,-soname,libb.so \
++            "$S6JFIX/b.c" -o "$S6JFIX/plain/libb.so"; then
++        s6j_ok=0
++        bad "s6j: cannot build libb.so"
++    fi
++    # `-la -lb` fixes the scope order; -rpath $ORIGIN lets the native run find
++    # the two DSOs in whichever directory it was copied into.
++    if ! lock "$GCC" -pie -nostdlib -Wl,-e,_start -Wl,-rpath,\$ORIGIN \
++            -L"$S6JFIX/plain" "$S6JFIX/m.c" -o "$S6JFIX/plain/prog" \
++            -Wl,--no-as-needed -la -lb; then
++        s6j_ok=0
++        bad "s6j: cannot link the two-DSO program"
++    fi
++fi
++if [ "$s6j_ok" -eq 1 ]; then
++    # The fixture is only worth running if libb really does carry a dynamic
++    # relocation naming the symbol it also defines: that row is the one the
++    # rule acts on, and without it the two orders cannot differ.
++    s6j_self_rows=$(LC_ALL=C readelf -rW "$S6JFIX/plain/libb.so" 2>/dev/null \
++        | awk '$5 == "foo" { n++ } END { print n + 0 }')
++    if [ "$s6j_self_rows" -ge 1 ]; then
++        ok "s6j: libb.so carries $s6j_self_rows dynamic relocation row(s) naming its own foo"
++    else
++        s6j_ok=0
++        bad "s6j: libb.so has no dynamic relocation naming foo, so the tag would be untestable"
++    fi
++fi
++if [ "$s6j_ok" -eq 1 ]; then
++    s6j_tag "$S6JFIX/plain/libb.so" "$S6JFIX/tagged/libb.so" \
++        || { s6j_ok=0; bad "s6j: cannot write DT_SYMBOLIC into libb.so"; }
++    lock cp "$S6JFIX/plain/liba.so" "$S6JFIX/tagged/liba.so" \
++        || { s6j_ok=0; bad "s6j: cannot copy liba.so into the tagged directory"; }
++    lock cp "$S6JFIX/plain/prog" "$S6JFIX/tagged/prog" \
++        || { s6j_ok=0; bad "s6j: cannot copy prog into the tagged directory"; }
++fi
++if [ "$s6j_ok" -eq 1 ]; then
++    if readelf_has "$S6JFIX/tagged/libb.so" -d 'SYMBOLIC'; then
++        ok "s6j: the tagged DSO carries DT_SYMBOLIC and still its dynamic foo row"
++    else
++        s6j_ok=0
++        bad "s6j: the DT_SYMBOLIC patch did not take"
++    fi
++fi
++if [ "$s6j_ok" -eq 1 ]; then
++    s6j_n=0
++    lock env LD_LIBRARY_PATH="$S6JFIX/plain" "$S6JFIX/plain/prog" \
++        >/dev/null 2>&1 || s6j_n=$?
++    if [ "$s6j_n" -eq 11 ]; then
++        ok "s6j: untagged, the native program exits 11 (liba wins the global scope)"
++    else
++        s6j_ok=0
++        bad "s6j: the untagged native program exits $s6j_n, want 11"
++    fi
++    s6j_n=0
++    lock env LD_LIBRARY_PATH="$S6JFIX/tagged" "$S6JFIX/tagged/prog" \
++        >/dev/null 2>&1 || s6j_n=$?
++    if [ "$s6j_n" -eq 12 ]; then
++        ok "s6j: tagged, the same program exits 12 (libb searches itself first)"
++    else
++        s6j_ok=0
++        bad "s6j: the tagged native program exits $s6j_n, want 12"
++    fi
++fi
++if [ "$s6j_ok" -eq 1 ]; then
++    for s6j_v in plain tagged; do
++        s6j_want=11
++        if [ "$s6j_v" = tagged ]; then
++            s6j_want=12
++        fi
++        s6j_out="$D2OUT/s6j.direct.$s6j_v"
++        if lock ./"$BUILD/x64lang" "$S6JFIX/$s6j_v/prog" \
++                --lib "$S6JFIX/$s6j_v/liba.so" --lib "$S6JFIX/$s6j_v/libb.so" \
++                --soft-mmu --backend=direct -o "$s6j_out.wasm" --stats \
++                >"$s6j_out.emit.out" 2>"$s6j_out.emit.err"; then
++            if lock "$NODE" tests/direct_host.mjs "$s6j_out.wasm" \
++                    --expect-exit "$s6j_want" >"$s6j_out.host.log" 2>&1; then
++                ok "s6j direct/$s6j_v: the direct image exits $s6j_want, matching native"
++            else
++                cat "$s6j_out.host.log"
++                s6j_ok=0
++                bad "s6j direct/$s6j_v: the direct image did not exit $s6j_want"
++            fi
++        else
++            cat "$s6j_out.emit.err"
++            s6j_ok=0
++            bad "s6j direct/$s6j_v: --backend=direct refused the fixture"
++        fi
++    done
++fi
++if [ "$s6j_ok" -eq 1 ]; then
++    s6j_out="$D2OUT/s6j.ir.plain"
++    if lock ./"$BUILD/x64lang" "$S6JFIX/plain/prog" \
++            --lib "$S6JFIX/plain/liba.so" --lib "$S6JFIX/plain/libb.so" \
++            --backend=ir -o "$s6j_out.ll" \
++            >"$s6j_out.emit.out" 2>"$s6j_out.emit.err"; then
++        ok "s6j ir/plain: an untagged closure still lifts on the IR chain"
++    else
++        cat "$s6j_out.emit.err"
++        s6j_ok=0
++        bad "s6j ir/plain: the IR chain refused an untagged closure"
++    fi
++    s6j_out="$D2OUT/s6j.ir.tagged"
++    if lock ./"$BUILD/x64lang" "$S6JFIX/tagged/prog" \
++            --lib "$S6JFIX/tagged/liba.so" --lib "$S6JFIX/tagged/libb.so" \
++            --backend=ir -o "$s6j_out.ll" \
++            >"$s6j_out.emit.out" 2>"$s6j_out.emit.err"; then
++        s6j_ok=0
++        bad "s6j ir/tagged: a caller-blind table was published for a tagged module"
++    elif grep -q 'DT_SYMBOLIC makes dlsym(RTLD_DEFAULT' "$s6j_out.emit.err" \
++            && grep -q 'libb.so' "$s6j_out.emit.err" \
++            && grep -q '"foo"' "$s6j_out.emit.err"; then
++        ok "s6j ir/tagged: refused by name, pointing at the caller-scoped lookup:" \
++            "$(sed -n '1p' "$s6j_out.emit.err")"
++    else
++        cat "$s6j_out.emit.err"
++        s6j_ok=0
++        bad "s6j ir/tagged: the refusal does not name the module, the symbol and the reason"
++    fi
++fi
++
+ # M3 legs (docs/m3-design.md §8.1-§8.6, §10 M3-A). The M1 legs above are
+ # unchanged and the M2 legs above are unchanged: every new failure also sets
+ # FAILED=1, so M3 cannot pass while M1 or M2 is red.
+--- a/docs/m2-design.md
++++ b/docs/m2-design.md
+@@ -61,7 +61,9 @@
+ - TLS 的通用动态部分（`R_X86_64_TLSGD/TLSLD`、`TLSDESC`、`__tls_get_addr`、
+   每线程 DTV）、线程、信号、`fork`；静态 TLS 在 §13 的范围内。
+ - IFUNC（`STT_GNU_IFUNC`、`R_X86_64_IRELATIVE`）、版本化符号选择、`DT_REL`、
+-  `DT_TEXTREL`、`DT_FILTER`/`DT_AUXILIARY`、`DT_SYMBOLIC`。
++  `DT_TEXTREL`、`DT_FILTER`/`DT_AUXILIARY`。（`DT_SYMBOLIC`/`DF_SYMBOLIC` 曾在
++  这一列；S6j 起改为**建模**——链接期“自优先”由 `x64.link` 实现，见 §1.5、§4.2
++  与 `docs/x64lang-direct-d3-plan.md` §9f.16。）
+ - `PT_GNU_RELRO` 的页保护（GOT 仍是普通可写客户机内存）、`mprotect`。
+ - 真实 libc：M2 的“程序”是自包含二进制 + 本文夹具；`libc.so.6` 出现在
+   `DT_NEEDED` 时会在符号解析处报缺失符号，不假装能跑。
+@@ -140,7 +142,7 @@
+     bool has_rel;                   /* DT_REL：拒绝 */
+     bool has_relr;                  /* DT_RELR：解码成 RELATIVE 行（§1.5） */
+     bool has_textrel;               /* DT_TEXTREL / DF_TEXTREL：拒绝 */
+-    bool has_symbolic;              /* DT_SYMBOLIC / DF_SYMBOLIC：拒绝 */
++    bool has_symbolic;              /* DT_SYMBOLIC / DF_SYMBOLIC：记录（S6j） */
+ };
+ 
+ struct Reloc {
+@@ -209,7 +211,7 @@
+ | `DT_INIT`/`DT_FINI` | 12/13 | 单个函数指针，§7.2 |
+ | `DT_SONAME` | 14 | 模块名（缺失时用 basename） |
+ | `DT_RPATH`/`DT_RUNPATH` | 15/29 | 只支持字面 `$ORIGIN` 前缀（§2.3） |
+-| `DT_SYMBOLIC` | 16 | 拒绝（会改变查找序） |
++| `DT_SYMBOLIC` | 16 | 记录；链接期“自优先”由 `x64.link` 建模（S6j，§1.5/§4.2） |
+ | `DT_REL` 等 | 17–19 | 拒绝：`DT_REL is not supported` |
+ | `DT_PLTREL` | 20 | 必须是 `DT_RELA` |
+ | `DT_TEXTREL` | 22 | 拒绝（代码页永不改写） |
+@@ -239,8 +241,17 @@
+   （`DT_RELR slot is outside the loadable image`）。
+ - **`DT_REL`**：x86-64 Linux 用 RELA；REL 直接拒绝。
+ - **`DT_TEXTREL`/`DF_TEXTREL`**：M2 不写可执行页（§9），文本重定位没有落点。
+-- **`DT_SYMBOLIC`/`DF_SYMBOLIC`**：会改变符号查找序，M2 不实现“自优先”作用域，
+-  拒绝比静默按全局序解析安全。
++- **`DT_SYMBOLIC`/`DF_SYMBOLIC`**：**支持**（S6j）。它是一条*查找序*规则，不是表
++  形状：带标签的模块在搜索全局作用域之前先搜自己。所以“哪一处定义赢”是链接期
++  决定，`x64.link` 在 `lk_symbol` 里按 `Module.symbolic` 建模，和“预载但不在全局
++  作用域”共用同一条 `lk_own_global` 路径（§4.2）。直连后端不发布符号表，这条规则
++  就是它对外可观测的全部，因此完全兑现。唯一不能复现的是**运行期**
++  `dlsym(RTLD_DEFAULT, name)` 由*调用者*所在的模块决定答案（glibc 按调用者作用域
++  解析；实测：从带标签的 DSO 内部 dlsym 得到它自己的 `foo`，同一调用从 main 发出
++  得到全局那一个）。IR 链的 `@x64_sym_*` 表按 (name, module) 排序、与调用者无关，
++  表达不了这条，于是在那一对 (模块, 符号) 上**按名字拒绝**，而不是按全局序给出
++  一个错答案。标签存在但两序答案处处相同（node 闭包里五个带标签模块全部如此，
++  因为 ld 的 `-Bsymbolic` 已静态绑定、没有自指重定位残留）时，运行期那半边是惰性的。
+ - **版本化符号**：只解析 `.gnu.version` 的存在性（`DT_VERSYM`），**按无版本名匹配**。
+   同名不同版本的符号在 M2 里等价；夹具不使用版本化依赖。
+ - **IFUNC**：`STT_GNU_IFUNC` 与 `R_X86_64_IRELATIVE` 在 `x64.link` 处硬错误
+@@ -504,7 +515,8 @@
+ - **模块局部作用域**：`STB_LOCAL`、`STV_HIDDEN` 的定义只在定义它的模块内可见；
+   `STV_PROTECTED` 的定义**导出但不可被抢占**（永远绑定自己）；`--lib` 预载但未被
+   `dlopen(RTLD_GLOBAL)` 的模块**不在**全局作用域。
+-- M2 只有这两层；没有 `RTLD_NEXT`、没有 `-Bsymbolic`（`DT_SYMBOLIC` 直接拒绝）。
++- M2 只有这两层；没有 `RTLD_NEXT`。`DT_SYMBOLIC`/`DF_SYMBOLIC`（S6j）在链接期把
++  “自身”插到这两层之前：带标签的模块先搜自己，再搜全局作用域。
+ 
+ ### 4.2 查找算法（一次重定位的视角）
+ 
+@@ -1572,7 +1584,9 @@
+   链接器把它留成需要改写的动态重定位，报 `unsupported relocation` 而不是猜。
+ - **PLT stub 地址作为数据**（`lea foo@plt`）：M2 不支持（§6.2），GLOB_DAT 槽里
+   放的是定义地址。
+-- **`DT_SYMBOLIC`/版本化**：拒绝或忽略（§1.5），不要“看起来能跑”。
++- **`DT_SYMBOLIC`**：别只接受标签——链接期必须真的换成自优先（§1.5、S6j）。
++  可观测的那处运行期差别（调用者相关 `dlsym`）按名字拒绝，不要静默按全局序。
++  **版本化**：拒绝或忽略（§1.5），不要“看起来能跑”。
+ - **libc**：M2 的验收夹具自包含；真实 libc 的 TLS/IFUNC/大量符号会撞上 §0.4 的
+   边界，属于 M3。
+ 
+--- a/docs/m3-design.md
++++ b/docs/m3-design.md
+@@ -73,8 +73,10 @@
+ - TLS（`%fs`、`R_X86_64_TLS*`、`TLSDESC`）、线程、信号、`fork`/`exec`、
+   `clone`、`/proc`、`io_uring`、socket、文件打开/`stat`。
+ - 真实 libc userland；M3 的“程序”仍是自包含二进制 + `--lib` 闭集。
+-- `STT_GNU_IFUNC` 符号查找、版本化符号选择、`DT_REL`、`DT_TEXTREL`、
+-  `DT_SYMBOLIC`；这些仍是硬错误。（`DT_RELR` 的 packed bitmap 自 M2 起解码成
++- `STT_GNU_IFUNC` 符号查找、版本化符号选择、`DT_REL`、`DT_TEXTREL`；
++  这些仍是硬错误。（`DT_SYMBOLIC`/`DF_SYMBOLIC` 自 M2 的 S6j 起改为建模：
++  链接期自优先由 `x64.link` 实现，运行期调用者相关的那一半在 IR 链按名字拒绝。
++  `DT_RELR` 的 packed bitmap 自 M2 起解码成
+   `R_X86_64_RELATIVE` 行，畸形的表仍是硬错误；`R_X86_64_IRELATIVE` 槽也已支持，
+   入口前运行客户机 resolver 填槽，见 `docs/semantics.md` §12.7。）
+ - 完整内核保真：`mmap` 仅匿名私有，`munmap` 仅整段，地址不复用；
+--- a/docs/semantics.md
++++ b/docs/semantics.md
+@@ -2108,7 +2108,11 @@
+ `DT_RELR` 支持：packed bitmap 解码成 `R_X86_64_RELATIVE` 行，追加在
+ `.rela.dyn`/`.rela.plt` 之后，计数进 `--stats relocs=`；只有畸形的表是硬错误
+ （bitmap 先于地址字、槽落在 `PT_LOAD` 之外、`DT_RELRSZ` 不是 8 的倍数、
+-`DT_RELRENT` 不是 8）。`DT_REL`/`TEXTREL`/`DT_SYMBOLIC`/版本化符号都不支持。
++`DT_RELRENT` 不是 8）。`DT_REL`/`TEXTREL`/版本化符号都不支持。`DT_SYMBOLIC`/
++`DF_SYMBOLIC` 自 S6j 起**支持**：它是一条查找序规则，链接期“自优先”由
++`x64.link` 建模（`Module.symbolic`），直连后端不发符号表，所以能观测到的部分
++全部兑现；唯一不可复现的是运行期 `dlsym(RTLD_DEFAULT)` 的调用者相关答案，
++那一对 (模块, 符号) 在 IR 链**按名字拒绝**。
+ 符号解析失败（`DT_NEEDED` 找不到、重复 SONAME、
+ 未定义强符号）在提升期报错，消息带模块名、重定位类型、
+ 偏移与符号名，例如：
+@@ -2147,7 +2151,7 @@
+   `dlopen`；卸载后重新加载；
+ - TLS、线程、信号、`fork`/`exec`、guest argv/env；
+ - `STT_GNU_IFUNC` 符号查找、版本化符号、`DT_REL`、`TEXTREL`、
+-  `DT_SYMBOLIC`、`DT_PREINIT_ARRAY`、`DT_FILTER`/`DT_AUXILIARY`；
++  `DT_PREINIT_ARRAY`、`DT_FILTER`/`DT_AUXILIARY`；
+ - 惰性绑定、非 IFUNC 的 `foo@plt` 作为函数指针（IFUNC 桩地址见 §12.3）、
+   `jmp` 进入另一个函数中间；
+ - `PROT_EXEC` 的取指执行保护、RELRO 页保护；真实 libc 的完整符号面。

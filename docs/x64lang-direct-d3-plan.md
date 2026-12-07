@@ -2716,6 +2716,209 @@ x64lang: /tmp/ga_node/rootfs/usr/lib/libcrypto.so.3: DT_SYMBOLIC is not supporte
 （`33,377,179` / `33,377,167` B）与基线相同，node 的下一道墙也复现成同一行。
 单测在同一棵应用树上同样是 elf 21 / link 57 / decode 143 / `wasm/module` 206、0 失败。
 
+### 9f.16 `DT_SYMBOLIC`：链接期建模，运行期那一半按名字拒绝（`d3-s6j-dt-symbolic`，S6j）
+
+#### 问题锚点
+
+§9f.15 结尾把 node 闭包的墙定位到语义上，而不是预算上：
+
+```text
+x64lang: /tmp/ga_node/rootfs/usr/lib/libcrypto.so.3: DT_SYMBOLIC is not supported (it changes the symbol lookup order)
+```
+
+那条拒绝在 `src/x64/elf.c6:1226`，紧挨着 `DT_TEXTREL`。它写的是实话：标签确实改变
+查找序，而当时 `x64.link` 只有“全局作用域序”一种查找。问题在于它把标签当成**表形状**
+来对待——`DT_SYMBOLIC` 不是表形状，是一条*哪处定义赢*的规则，而“哪处定义赢”在
+这个后端里恰恰是**链接期**就能定死的事：每一条重定位最终都变成一个常量写进工件。
+所以“拒绝比静默按全局序解析安全”这句话本身没错，但它拒绝的是一个**可以实现**的东西。
+
+#### 先测清楚标签到底改什么
+
+20 个模块的 node 闭包里恰好 5 个带标签：
+
+| 模块 | 字节 | 动态重定位行 | 其中“命名自己定义”的行 |
+|---|---:|---:|---:|
+| `/usr/lib/libcrypto.so.3` | 5,002,000 | 156 | **0** |
+| `/usr/lib/libssl.so.3` | 847,736 | 603 | **0** |
+| `/usr/lib/libicui18n.so.76` | 2,959,616 | 1,836 | **0** |
+| `/usr/lib/libicuuc.so.76` | 1,751,040 | 395 | **0** |
+| `/usr/lib/libicudata.so.76` | 9,040 | 0 | **0** |
+
+最后一列全是 0 不是巧合：这五个都是 `ld -Bsymbolic` 造的，而 `ld` 的 `-Bsymbolic`
+**同时**做两件事——置 `DF_SYMBOLIC`/`DT_SYMBOLIC`，以及把本模块内的引用**静态绑定**。
+于是结果里根本没有一条“命名自己定义的动态重定位”留给加载器，规则在链接期就已经
+被消化掉了。`readelf -rW libb.so | grep -w foo` 在 plain / `+ -fno-plt` /
+`+ -Wl,-z,now` / `+ 未定义数据` 四种组合下都是空。
+
+标签的**另一**半只能靠手工构造才能看见，而这正是必须建模的形状：拿一个**不带**
+`-Bsymbolic` 建的 DSO（它保留 `R_X86_64_JUMP_SLOT foo`），再往 `.dynamic` 里一个
+多余的 `DT_NULL` 槽写一个 tag 16。原生 glibc 上：
+
+```text
+liba: foo()=1                                    # 全局作用域赢家（-la 在前）
+不带标签: main foo()=1  call_foo_b()=1           # libb 的引用被抢占
+带  标签: main foo()=1  call_foo_b()=2           # libb 的引用绑到自己
+```
+
+带标签时 `dlsym(RTLD_DEFAULT,"foo")` **从 libb 内部**发出得到 libb 自己的
+`0x…109`，**从 main 发出**得到 liba 的 `0x…0f9`。弱定义也一样：libb 里
+`__attribute__((weak)) int foo` 加标签，仍然压过 liba 的强定义（`via_b=2`），
+因为自作用域先被搜完，强度比较根本轮不到跨作用域。
+
+还有一条反证：COPY 重定位**不**被标签统一。`main` 有 `shared_var` 的 COPY、
+`libb` 带标签且自己也定义 —— `main &shared_var` 拿到 liba 的值 111，
+`libb get_b()` 拿到自己的 222。这与 glibc 的 `skip_map = main` 一致，
+本片因此不动 `link_copy_plan` 的 `skip` 参数。
+
+#### 于是本片的分界
+
+标签有两个消费者，能不能兑现必须分开回答：
+
+1. **加载器的重定位解析**——“引用方模块先搜自己”。这是链接期决定，
+   `x64.link` 就是这里的加载器，**完全可实现**。实现方式刻意复用了已有的路径：
+   预载但不在全局作用域的模块本来就走 `[self] + 全局作用域，self 在前`
+   （`lk_own_global`），标签只是同一个规则的另一个触发条件。
+   `lk_symbol` 里因此只多一个析取项：
+
+   ```c
+   if (m->symbolic || !lk_in_scope(lk, mid)) { … lk_own_global … }
+   ```
+
+   `Module.symbolic` 在 `link_add_input` 里从 `elf->dyn.has_symbolic` 取一次。
+   TLS 引用走 `lk_tls_def → lk_symbol`，PLT 桩走 `reloc_value → lk_symbol`，
+   所以两条路自动一致。“先搜自己”不等于“只搜自己”：模块不定义的名字照样落回
+   全局作用域，这是那行析取项刻意没有短路的原因。
+
+2. **运行期 `dlsym(RTLD_DEFAULT, name)`**——glibc 按**调用者**所在的作用域解析。
+   上面的实测已经证明同一个调用从不同模块发出答案不同。这是一个**调用者相关**的
+   查询，而本后端能发布的只是一张 `(name, module)` 排序的平表：IR 链的
+   `@x64_sym_*` 由 `wasm/x64_runtime.c::__x64_dlsym` 按序遍历，取第一条匹配，
+   也就是**全局作用域赢家**，它没有“谁在问”这个维度。所以这一半**不能**复现，
+   本片在 IR 链里**按名字拒绝**，而不是按全局序给出一个错答案。
+
+直连后端则是另一回事，而且这不是辩解：`grep -rn "x64_sym" src/x64/wasm/` 是空的，
+直连工件**根本不发布符号表**，也没有 dlsym 蹦床（`lf_runtime_sym` 对未定义的
+dlopen 一族按名字拒绝）。因此“调用者相关查询”在直连工件里没有落点——能观测到的
+只有“每条重定位绑到哪一处定义”，而那一处正是本片实现的部分。补一句更硬的事实：
+目标 libc 是 musl，musl **完全不理 `DF_SYMBOLIC`**（`ldso/dynlink.c` 里只有
+`REL_SYMBOLIC`/`REL_USYMBOLIC` 两种重定位类型，没有一处读 `dyn[DT_SYMBOLIC]`），
+所以在 alpine 上运行期这一半本来也是惰性的。
+
+具体落在 `src/x64/lift.c6::lf_emit_globals` 的开头——那个函数正是发布 `@x64_sym_*`
+的地方，拒绝就放在会答错的表旁边。判定由 `x64.link.link_symbolic_conflict()` 给出：
+扫带标签模块的导出，只看 `lf_collect_exports` 会收进表的那一类（`STT_FUNC`/
+`STT_OBJECT`、已定义、`GLOBAL`/`WEAK`、`STV_DEFAULT`），对每个名字问一次
+`find_global`；命中第一个“自己定义 ≠ 全局赢家”的 (模块, 符号) 就拒绝并点名：
+
+```text
+x64lang: <input>: libb.so: DT_SYMBOLIC makes dlsym(RTLD_DEFAULT, "foo") answer with
+this module's own definition, but the @x64_sym_* table is caller-blind and answers with
+the global-scope winner; that lookup is not reproducible
+```
+
+两序答案处处相同时（node 闭包就是这种：五个标签模块的自指行全是 0）这个函数返回 0，
+运行期那半边惰性，不拒绝。**其它拒绝原样保留**：多模块 `PT_TLS` 布局与版本化符号
+仍是各自的切片（本片没碰 `link_assign_tls` 与 `DT_VERSYM` 匹配）。
+
+#### 夹具：同一名字、两个模块、两种次序给出不同结果
+
+`tests/run.sh` 新增 `M2 L21`，形状就是上面那个原生实验，只是 `-nostdlib` + 裸
+syscall 收尾，好让直连工件自己说结果：
+
+```text
+liba.so -> int foo(void){return 1;}          # 全局作用域赢家（-la 在前）
+libb.so -> int foo(void){return 2;}          # 也定义 foo，且保留 JUMP_SLOT foo
+           int call_foo(void){return foo();}
+prog    -> _start 退出 foo()*10 + call_foo()
+```
+
+`-Bsymbolic` 造不出这个形状（它顺手静态绑定了），所以标签由夹具自己写：从
+`readelf -SW` 取 `.dynamic` 的 offset/size，扫 16 字节条目找第一个 tag 为 0 的槽，
+`dd` 十六个字节进去（tag 16 + 值 0）。补丁因此不带任何硬编码布局。八条断言：
+
+```text
+ok: s6j: libb.so carries 1 dynamic relocation row(s) naming its own foo
+ok: s6j: the tagged DSO carries DT_SYMBOLIC and still its dynamic foo row
+ok: s6j: untagged, the native program exits 11 (liba wins the global scope)
+ok: s6j: tagged, the same program exits 12 (libb searches itself first)
+ok: s6j direct/plain: the direct image exits 11, matching native
+ok: s6j direct/tagged: the direct image exits 12, matching native
+ok: s6j ir/plain: an untagged closure still lifts on the IR chain
+ok: s6j ir/tagged: refused by name, pointing at the caller-scoped lookup: <上面那行>
+```
+
+直连两条是“工件复现了规则”，IR 两条是“表达不了时说清楚而不是答错”，而且
+untagged 依然能提升，证明拒绝的是**标签**不是夹具。单测里同一件事更便宜地钉住：
+`link DT_SYMBOLIC：模块先搜自己，再搜全局作用域` 用同一个 `t_world` 夹具，
+只翻 `lk.mods[1].symbolic` 就让同一条重定位从 `0x400100` 变成 `0x11000200`；
+`link DT_SYMBOLIC：扁平符号表表达不了的那一对` 钉 `link_symbolic_conflict`。
+`elf` 的两条腿从“必须拒绝”改成“必须解析并记录 `has_symbolic`”。
+
+#### 验收
+
+- **没有一处结构体变大**：`Module` 只多一个 `bool`，`Elf`/`Symbol`/`Section`/
+  `Linker`/`Copy`/`ImportRef` 逐字节同尺寸。所以钉值一位不动：
+  `/tmp/bb_static --argv busybox,--list --soft-mmu` → `42,215,441` B / sha256
+  `43f6c48a6fed283f89768528181c0bc7e06fd46bf43978cf114a86f66e94f631`；
+  四组（plain `38,923,663` / soft `42,215,441` / `--lift-all` `38,992,925` /
+  两者 `42,291,912`）与基线构建**逐字节相同**。
+- **真实对**（alpine:3.22，`--lift-all --soft-mmu`）：`--list` `33,377,167` B、
+  stdout 2,031 B；`echo hello` `33,377,179` B、stdout 6 B；两件都与基线
+  **逐字节相同**，`modules=2 relocs=1540 copies=7 plts=7`。
+- **uya-agent**：`95,687,817` B / `be1007db28535bf6fd181fae1e4260a81a897e8870a242a028d1de9987b5eece`，
+  与基线逐字节相同；`node tests/direct_host.mjs … --expect-exit 0` → exit 0、
+  stdout `uya-agent 1.1.0`（16 B）。**注意**：`--argv uya-agent,--version` 是
+  这个钉值的一部分，少了它就变成 `95,687,821` B（16 B 的初始栈不同）。
+- **405/405**：`node tools/x64lang-parity.mjs suite --all-applets --backend direct
+  --jobs 8` → 405 个 applet 全 byte-identical、`mismatched 0`、`excluded 184`、24.8 s。
+- **几何两套**：`node tools/x64-docker-dynamic.test.mjs` 29/29；
+  `node tools/x64-docker-guest-dynamic.test.mjs` → `PASS 130 checks`。
+- **单元测试全 0 失败**：`elf` **20 → 21**、`link` **57 → 59**（`+2` = 本片两条
+  新用例；`link -test` 会把 `elf` 的用例也注册进来）、`decode` 143、`lift` 512、
+  `wasm/module` 206、`wasm/lower` 4、`wasm/blocks` 13、`wasm/encode` 4、
+  `wasm/flags` 9、`wasm/alu` 23、`machine` 192、`lower` 454、`ir` 12、`types` 3、
+  `diag` 6、`hash` 5。
+
+#### node 的**下一道**墙
+
+标签这道墙**确实塌了**：闭包 20 个模块 / 74,911,232 B 现在**全部解析并链接成功**
+（`DT_SYMBOLIC` 是这条闭包里最后一个解析期/链接期拒绝）。停下来的地方变成提升扫描：
+
+```text
+x64lang: /tmp/ga_node/rootfs/usr/bin/node: ELF has no executable section to lift
+```
+
+`NO_TEXT`（`src/x64/elf.c6:1678`）。**这道墙没有指令地址**，它是整模块属性：闭包里
+唯一的元凶是 `libicudata.so.76`（**9,040 B**，就是上表里那个 0 行、0 自指行的
+ICU 数据块），它的节只有 `.rodata` 0x40 B、零长的 `.eh_frame`、`.comment`，
+**没有 `.text`**。单独提它一行就复现同一条：
+
+```text
+x64lang: /tmp/ga_node/rootfs/usr/lib/libicudata.so.76: ELF has no executable section to lift
+```
+
+顺带一个应当下一片修的小毛病：报错前缀是**主程序**路径而不是失败的那个模块
+（`NO_TEXT` 走 `diag.plain`，不带位置）。闭包因此仍然给不出 `plan=`/`lift=`
+数字——它在 `lift` 的第一个模块扫描就返回了，还没进计划阶段。
+
+所以 §9f.15 预测的“之后是多模块 `PT_TLS` 布局、版本化符号”要往后挪一位：
+`--lift-all` 下**先把“数据型 DSO 没有代码可提”这件事处理掉**（跳过它的扫描、
+仍然映射它的 `.rodata`，它的导出只有数据符号），才轮得到 `PT_TLS` 与版本化。
+`libicudata.so.76` 同时带 `DT_SYMBOLIC` 与 `DT_FLAGS: SYMBOLIC BIND_NOW`，
+是本片刚解锁的那个模块——解锁之后它立刻换了个理由拒绝，这正是“一道墙塌了、
+下一道露出来”的正常形状。
+
+#### 补丁本身
+
+`tools/x64lang/patches/d3-s6j-dt-symbolic.patch`：在全新 `/tmp/v6i` 副本上
+`patch -p1 -F0` 干净（**10 个文件**全 `patching file`，无 reject、零 offset、零
+fuzz），`rm -rf build && sh build.sh` 通过（**24,255,932 B / 67,581 符号**，sha256
+`e9aadadca184eb5aaeb2a5027d29b6c6f034878332b86b2e1fff275c5775806f`，与施工树的
+`build/x64lang` **逐字节相同**），用它重出的静态 `--soft-mmu`（`42,215,441` B /
+`43f6c48a…`）与 uya-agent（`95,687,817` B / `be1007db…`）与基线相同。
+补丁同时更新 `docs/m2-design.md`、`docs/m3-design.md`、`docs/semantics.md` 里
+“`DT_SYMBOLIC` 直接拒绝”的那几行——否则文档会与代码互相打脸。
+
 ## 10. D5 step 0 实测（`tools/x64lang/patches/d5-s0-data-carve.patch`，基线 `51efc9f` + S1 + S2 + S3 + S4 + S4a）
 
 编号照 §2.2 的优化清单：本节就是那份清单的**第 0 项**——"data 段不重发 `.text`"。
