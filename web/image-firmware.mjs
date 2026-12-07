@@ -752,3 +752,51 @@ export function parseFirmwareContainerAny(bytes) {
 	if (probe && typeof probe === 'object' && probe.format === FIRMWARE_FORMAT_V2) return parseFirmwareContainerV2(u8);
 	return parseFirmwareContainer(u8);
 }
+
+/**
+ * The container's own guest: the module row for the image's entry ELF.
+ *
+ * A `/2` container built by `tools/x64-docker-guest.mjs` carries ONE module
+ * row for the lifted `/bin/busybox` (`kind: "image"`), whose bytes are
+ * therefore the guest wasm itself: booting that container does not need a
+ * separate `busybox-sh-uya.wasm` download at all.  `needed`/`carries` list the
+ * DSO(s) linked into the same module (`/lib/libc.musl-x86_64.so.1` here), and
+ * `elfSha256` is the digest of the *native* ELF that was lifted, which is how
+ * a reader proves the guest came from the docker image and not from some
+ * other build.
+ *
+ * The declared `sha256` of the module bytes is carried through, not re-hashed
+ * here: this function is synchronous and runs in the Worker, and the bytes are
+ * either already validated by the page (`parseFirmwareContainerAny`) or, for
+ * the default container, by the deploy gate (`tools/wasm-browser/
+ * build-x64-alpine.mjs`) and the pre-publish acceptance run.  A `/1` container
+ * (no modules table) returns `null`, and the caller keeps its old separate
+ * guest path.
+ *
+ * @param {{manifest:object, modules:Map<string,Uint8Array>}|null} parsed
+ *   result of `parseFirmwareContainerAny()`
+ * @returns {{path:string, bytes:Uint8Array, sha256:string, elfSha256:string,
+ *   needed:string[], carries:string[], tableBase:number}|null}
+ */
+export function firmwareGuestModule(parsed) {
+	if (!parsed || typeof parsed !== 'object') return null;
+	const rows = parsed.manifest && Array.isArray(parsed.manifest.modules)
+		? parsed.manifest.modules
+		: null;
+	if (!rows || rows.length === 0) return null;
+	if (!(parsed.modules instanceof Map) || parsed.modules.size === 0) return null;
+	const row = rows.find((m) => m && m.kind === 'image') || rows[0];
+	if (!row || typeof row !== 'object') return null;
+	const key = row.path || row.module;
+	const bytes = (key && parsed.modules.get(key)) || null;
+	if (!bytes || !bytes.byteLength) return null;
+	return {
+		path: String(key),
+		bytes,
+		sha256: typeof row.sha256 === 'string' ? row.sha256 : '',
+		elfSha256: typeof row.elfSha256 === 'string' ? row.elfSha256 : '',
+		needed: Array.isArray(row.needed) ? row.needed.slice() : [],
+		carries: Array.isArray(row.carries) ? row.carries.slice() : [],
+		tableBase: Number.isSafeInteger(row.tableBase) ? row.tableBase : 0,
+	};
+}

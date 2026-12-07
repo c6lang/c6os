@@ -32,11 +32,16 @@
  * observable progress, so they show the phase name and elapsed ms only. */
 export const LOAD_PHASES = [
 	{ id: 'prepare', label: '准备 (net bridge)', kind: 'spinner' },
+	/* The default image (and any page-supplied firmware): one `/2` container
+	 * that also carries the guest, so it is downloaded/parsed before the kernel
+	 * row.  It is a real transfer (or a real 0-byte page hand-over), measured by
+	 * the Worker, never a placeholder that advances on a timer. */
+	{ id: 'firmware', label: '镜像 (image.c6img.gz)', kind: 'download' },
 	{ id: 'kernel', label: '内核 (c6os.wasm)', kind: 'download' },
 	{ id: 'kernel-compile', label: '编译内核', kind: 'spinner' },
 	{ id: 'guest', label: '客户机 (busybox wasm)', kind: 'download' },
 	{ id: 'guest-compile', label: '编译客户机', kind: 'spinner' },
-	{ id: 'image', label: '镜像 (image.bin/manifest)', kind: 'download' },
+	{ id: 'image', label: '镜像 (manifest/blob)', kind: 'download' },
 	{ id: 'instantiate', label: '实例化', kind: 'spinner' },
 	{ id: 'shell', label: '启动 shell', kind: 'spinner' },
 ];
@@ -50,6 +55,9 @@ export const LOAD_ASSETS = [
 	{ id: 'guest', label: '客户机 (busybox wasm)', phase: 'guest' },
 	{ id: 'agent', label: '附加资源 (uya-agent gz)', phase: 'guest' },
 	{ id: 'agent-inflate', label: '解压 uya-agent (inflate)', phase: 'guest' },
+	/* The default image container: the only image row the published page
+	 * fills, and the one that carries the guest module. */
+	{ id: 'firmware', label: '镜像 (image.c6img.gz)', phase: 'firmware' },
 	{ id: 'manifest', label: '镜像清单 (manifest.json)', phase: 'image' },
 	{ id: 'image', label: '镜像 (image.bin)', phase: 'image' },
 ];
@@ -111,6 +119,16 @@ export function formatAssetRow(entry) {
 			: '来自 OPFS 缓存 · 无需下载';
 		if (entry.done && entry.ms) text += ' · 还原 ' + formatMs(entry.ms);
 		if (entry.savedMs > 0) text += ' · 省去解压 ' + formatMs(entry.savedMs);
+		return text;
+	} else if (entry.carried === true) {
+		/* The bytes arrived inside the image container: they crossed the
+		 * network once, as the container, so this row must not claim its own
+		 * transfer ("… 已接收" would double-count the guest in the byte
+		 * totals).  Say where they came from and how big the module is. */
+		text = entry.loaded
+			? '镜像内自带 · 无需单独下载 (' + formatBytes(entry.loaded) + ')'
+			: '镜像内自带 · 无需单独下载';
+		if (entry.done && entry.ms) text += ' · ' + formatMs(entry.ms);
 		return text;
 	} else if (determinate) {
 		text = formatBytes(entry.loaded) + ' / ' + formatBytes(entry.total) +
@@ -832,6 +850,9 @@ export class LoadProgressUi {
 					 * sentence. */
 					cached: entry.cached === true,
 					savedMs: Math.round(entry.savedMs || 0),
+					/* The bytes came in with the image container, not as this
+					 * row's own download (a /2 container carries the guest). */
+					carried: entry.carried === true,
 				};
 			}),
 			error: this.error ? { ...this.error } : null,
@@ -978,19 +999,24 @@ export function decideInterrupt(probe = {}) {
 /* ------------------------------------------------------------------------- *
  * Boot source: a guest wasm / firmware the user supplies
  *
- * The page boots one bundled pair (`build/busybox-sh-uya.wasm` +
- * `image/manifest.json` + `image/image.bin`).  D6 lets a user point the same
- * page at their own artifacts -- most importantly at the *dynamic* guest
- * (`docs/x64lang-dynamic-linking.md` §9), which is being fixed in parallel and
- * is not committed here.
+ * The page boots ONE bundled artifact pair by default, and since the /2
+ * container it is a single file: `image/image.c6img.gz` carries the rootfs AND
+ * the docker image's own lifted `/bin/busybox`, so neither
+ * `build/busybox-sh-uya.wasm` nor the /1 `image/manifest.json` +
+ * `image/image.bin` pair is fetched by a default boot any more (the wasm is
+ * still published as the fallback for a `/1` container).  D6 lets a user point
+ * the same page at their own artifacts -- most importantly at the *dynamic*
+ * guest (`docs/x64lang-dynamic-linking.md` §9).
  *
  * Two sources per artifact, plus the bundled default:
  *
  *   1. `?guest=<url>` / `?firmware=<url>` -- a URL parameter, resolved against
  *      `document.baseURI` by the page (the Worker always receives an absolute
  *      URL, exactly like the bundled assets);
- *   2. an upload / drag-drop in the page (guest `.wasm`, firmware `.c6img.gz`);
- *   3. the bundled default.
+ *   2. an upload / drag-drop in the page (guest `.wasm`, firmware `.c6img.gz`),
+ *      including a firmware restored from the OPFS image cache;
+ *   3. the bundled default: the `/2` container (`PAGE.firmwareUrl`), whose own
+ *      module IS the guest unless step 1 or 2 chose another one.
  *
  * The selection and the validation are pure functions here, not in page.js,
  * for the same reason `decideInterrupt` is: load-progress.mjs is the only page
@@ -1007,7 +1033,11 @@ export function decideInterrupt(probe = {}) {
  * `image-firmware.mjs` the upload box uses, so a `/2` firmware carries its
  * `/lib/c6os/*.c6wasm` modules through the *existing* module store
  * (worker.js -> `createRuntime({modules})` -> `createModuleStore` ->
- * `__x64_host_load_module`); there is no second loader.
+ * `__x64_host_load_module`); there is no second loader.  The bundled default
+ * container takes the same route, except that the Worker downloads it itself
+ * (`firmwareUrl`) so the transfer is measured and retryable like every other
+ * boot asset, and `firmwareGuestModule()` picks its `/bin/busybox` row as the
+ * guest wasm.
  * ------------------------------------------------------------------------- */
 
 /** What `chooseBootSource()` picked.  `kind` is always one of these three. */
