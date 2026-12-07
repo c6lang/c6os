@@ -295,6 +295,17 @@ const SUITES = [
 			'from stderr fixtures (no docker, no x64lang, no wasm toolchain)',
 	},
 	{
+		id: 'dynamic-resolver',
+		file: 'tools/x64-docker-dynamic.test.mjs',
+		args: [],
+		why: 'the dynamic-image resolver (stage D2): ELF64 PT_INTERP/DT_NEEDED/SONAME/' +
+			'RUNPATH parsing, in-memory rootfs SONAME index (musl path file included), and a ' +
+			'refused-not-partial module plan for a missing NEEDED (the zig libc.so vs musl ' +
+			'SONAME near-miss stays an error), >16 modules, a >16 MiB module and a glibc ' +
+			'loader — the four hard limits a lifter must never discover at lift time ' +
+			'(synthesized ELFs, no docker, no x64lang, no network)',
+	},
+	{
 		id: 'c6app-sign',
 		file: 'tools/c6app-sign.test.mjs',
 		args: [],
