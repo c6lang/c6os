@@ -1,0 +1,953 @@
+--- a/src/x64/elf.c6
++++ b/src/x64/elf.c6
+@@ -139,6 +139,52 @@
+     BUILD_ID_MAX = 64,
+ };
+ 
++/* The module's own statement about where its functions begin and end: the
++ * PT_GNU_EH_FRAME unwind index (S6n, docs/x64lang-direct-d3-plan.md 9f.20).
++ *
++ * `.eh_frame` is a list of CFI records, one per function, emitted by the
++ * compiler that emitted the body: `FDE pc_begin..pc_end` says "this PC range is
++ * one call frame, and unwinding it starts at pc_begin". `.eh_frame_hdr` is the
++ * loader's binary-search index over the same records -- a sorted array of
++ * (initial_location, FDE address) pairs -- so one lookup answers "which function
++ * contains this address" without reading the whole section.
++ *
++ * This reader only extracts that extent. It parses the index header, then one
++ * table row and one FDE per query, and it decodes nothing else: the CFA program
++ * inside the FDE is skipped, because the lift wants a boundary, not a stack
++ * walk. Every read is bounded by the image, and every shape this reader does
++ * not claim (a variable-width table row, an encoding outside the DWARF subset
++ * below, a truncated CIE) makes the index unusable rather than wrong: the
++ * caller then has no assertion to use and says so.
++ *
++ * DWARF exception-handling encodings (DW_EH_PE_*), the subset real compilers
++ * emit: absolute/udata/sdata of 2, 4 and 8 bytes, uleb128/sleb128, and the
++ * pcrel/datarel application bases. `omit` and the func/aligned bases are
++ * recognised only to be refused. */
++enum UnwindConst {
++    /* PT_GNU_EH_FRAME (gABI/ELF extension): p_vaddr/p_filesz of .eh_frame_hdr. */
++    PT_GNU_EH_FRAME = 0x6474e550,
++    /* Hard bound on the index's own row count, not an allocation: nothing is
++     * allocated per row, the table is read in place. node's 55 MB image has
++     * 65,253 rows, so 1M is 16x the largest measured table and keeps a hostile
++     * fde_count from making a binary search run for 2^64 iterations. */
++    UW_ENTRIES_MAX = 1048576,
++    DW_EH_PE_absptr = 0x00,
++    DW_EH_PE_uleb128 = 0x01,
++    DW_EH_PE_udata2 = 0x02,
++    DW_EH_PE_udata4 = 0x03,
++    DW_EH_PE_udata8 = 0x04,
++    DW_EH_PE_sleb128 = 0x09,
++    DW_EH_PE_sdata2 = 0x0a,
++    DW_EH_PE_sdata4 = 0x0b,
++    DW_EH_PE_sdata8 = 0x0c,
++    DW_EH_PE_pcrel = 0x10,
++    DW_EH_PE_datarel = 0x30,
++    DW_EH_PE_omit = 0xff,
++    DW_EH_PE_FORMAT = 0x0f,
++    DW_EH_PE_APPLY = 0x70,
++};
++
+ /* DT_* tags the dynamic reader understands (docs/m2-design.md 1.4). The tag
+  * word is 64 bits in the file; every documented tag fits in 32 bits, which is
+  * why the switch below can safely narrow after the range check. */
+@@ -349,6 +395,25 @@
+     bool plt;
+ };
+ 
++/* S6n: the module's function-extent index, from PT_GNU_EH_FRAME. See
++ * parse_unwind and unwind_extent below, and enum UnwindConst above for why a
++ * compiler's CFI records are an assertion and not a heuristic. */
++struct Unwind {
++    bool has;                       /* a usable index: all fields below valid */
++    u64 hdr;                        /* .eh_frame_hdr vaddr and size */
++    u64 hdr_size;
++    u64 table;                      /* vaddr of row 0 of the sorted table */
++    u64 row_bytes;                  /* fixed row width; 0 means unusable */
++    u64 fde_count;
++    u64 eh_frame;                   /* .eh_frame vaddr, the FDEs' own section */
++    u8 tab_enc;                     /* DW_EH_PE_* encoding of both row fields */
++    /* One-entry memo for the CIE the last query used: every FDE in a module
++     * normally shares one CIE, and re-walking its augmentation string per query
++     * is the only per-query cost that is not already O(log n). */
++    u64 cie;
++    u8 cie_enc;
++};
++
+ struct Elf {
+     u8 *raw;
+     u64 raw_len;
+@@ -400,6 +465,13 @@
+     u64 tls_filesz;
+     u64 tls_memsz;
+     u64 tls_align;
++    /* S6n: the module's own function extents, from PT_GNU_EH_FRAME. `has` is
++     * false for every image without a usable index -- a stripped busybox has
++     * .eh_frame but no .eh_frame_hdr, musl's loader has a four-row one -- and
++     * that false is what keeps the lift's pre-S6n bound rule in force for every
++     * image that does not carry the assertion. Nothing is allocated: the table
++     * is read in place out of `raw`, one row and one FDE per query. */
++    Unwind unwind;
+ };
+ 
+ /* ---- bounded reads ------------------------------------------------------- */
+@@ -1647,6 +1719,389 @@
+     e->build_id_len = 0;
+     memset(e->build_id_bytes, 0, sizeof(e->build_id_bytes));
+     memset(&e->dyn, 0, sizeof(Dynamic));
++    memset(&e->unwind, 0, sizeof(Unwind));
++}
++
++/* ---- the module's own function extents (PT_GNU_EH_FRAME) ------------------
++ *
++ * S6n. A stripped image has no `.symtab`, so nothing names the local function a
++ * synthesised seed lands on and nothing states its size (docs/x64lang-direct-
++ * d3-plan.md 9f.20). The image does still state where its functions *are*: the
++ * compiler emits one CFI record (an FDE) per function it emitted code for, and
++ * `.eh_frame_hdr` is the sorted (initial_location -> FDE) index the unwinder
++ * itself binary-searches. `FDE pc_begin..pc_end` is therefore an assertion by
++ * the module, not a heuristic: it is the range the unwinder must be able to
++ * step through, i.e. exactly one call frame.
++ *
++ * The readers below extract that one number and nothing else. The CFA program
++ * inside an FDE is skipped, because the lift wants a boundary and not a stack
++ * walk. Every read is bounded by the image; a shape this reader does not claim
++ * -- a variable-width table row, an encoding outside enum UnwindConst, a
++ * truncated CIE, an unknown augmentation character -- leaves `unwind.has` false
++ * and the caller without an assertion, which it then reports by name. Nothing
++ * is guessed and nothing is allocated: the table is read in place. */
++
++/* Bytes one fixed-width DW_EH_PE_* format occupies, or 0 for a variable-width
++ * or unsupported one. The header's table can only be binary-searched when both
++ * of its fields are fixed width, so this is also the "usable index" test. */
++static u8 uw_width(u8 enc)
++{
++    u8 fmt = enc & (u8)DW_EH_PE_FORMAT;
++    if (fmt == (u8)DW_EH_PE_absptr || fmt == (u8)DW_EH_PE_udata8
++        || fmt == (u8)DW_EH_PE_sdata8)
++        return 8;
++    if (fmt == (u8)DW_EH_PE_udata4 || fmt == (u8)DW_EH_PE_sdata4)
++        return 4;
++    if (fmt == (u8)DW_EH_PE_udata2 || fmt == (u8)DW_EH_PE_sdata2)
++        return 2;
++    return 0;
++}
++
++/* One LEB128 value at *p, bounded by `end`; advances *p. At most 10 bytes, so a
++ * malformed record cannot make this loop run to the end of the image. */
++static bool uw_leb(Elf *e, u64 *p, u64 end, u64 *out)
++{
++    u64 i = 0;
++    u64 acc = 0;
++    u64 shift = 0;
++    while (i < 10) {
++        if (*p + i >= end || *p + i >= e->raw_len)
++            return 0;
++        u8 b = e->raw[*p + i];
++        acc |= (u64)(b & 0x7f) << (u8)shift;
++        i++;
++        shift += 7;
++        if ((b & 0x80) == 0) {
++            if ((b & 0x40) != 0 && shift < 64)
++                acc |= (~(u64)0) << (u8)shift;
++            *p = *p + i;
++            *out = acc;
++            return 1;
++        }
++    }
++    return 0;
++}
++
++/* Read one DW_EH_PE_* encoded value at file offset `fo`. `pcrel` is the address
++ * a pcrel value is relative to (the field itself) and `datarel` the section base
++ * a datarel one is relative to. False for an encoding this reader does not
++ * claim, for a value that runs past the image, and for the func/aligned bases,
++ * which no compiler emits in .eh_frame_hdr. */
++static bool uw_read(Elf *e, u64 fo, u8 enc, u64 pcrel, u64 datarel, u64 *out,
++                    u8 *used)
++{
++    u8 fmt = enc & (u8)DW_EH_PE_FORMAT;
++    u8 app = enc & (u8)DW_EH_PE_APPLY;
++    u64 v = 0;
++    u64 n = 0;
++    if (fmt == (u8)DW_EH_PE_omit)
++        return 0;
++    if (fmt == (u8)DW_EH_PE_uleb128 || fmt == (u8)DW_EH_PE_sleb128) {
++        u64 p = fo;
++        u64 end = fo + 10;
++        if (end > e->raw_len)
++            end = e->raw_len;
++        if (!uw_leb(e, &p, end, &v))
++            return 0;
++        n = p - fo;
++    } else {
++        n = (u64)uw_width(enc);
++        if (n == 0)
++            return 0;
++        if (fo > e->raw_len || n > e->raw_len - fo)
++            return 0;
++        u64 k = 0;
++        while (k < n) {
++            v |= (u64)e->raw[fo + k] << (u8)(8 * k);
++            k++;
++        }
++        /* Sign-extend the signed forms; absptr/udata are already the value. */
++        if (fmt == (u8)DW_EH_PE_sdata2 && (v & 0x8000) != 0)
++            v |= 0xffffffffffff0000;
++        else if (fmt == (u8)DW_EH_PE_sdata4 && (v & 0x80000000) != 0)
++            v |= 0xffffffff00000000;
++    }
++    if (app == (u8)DW_EH_PE_pcrel)
++        v = v + pcrel;
++    else if (app == (u8)DW_EH_PE_datarel)
++        v = v + datarel;
++    else if (app != 0)
++        return 0;
++    *out = v;
++    *used = (u8)n;
++    return 1;
++}
++
++/* The FDE-pointer encoding an FDE inherits from its CIE at vaddr `cva`. The
++ * augmentation string decides which fields follow the return-address register,
++ * in the order its characters appear ('L' an LSDA encoding byte, 'P' a
++ * personality encoding byte plus a pointer, 'R' the FDE encoding byte, 'S' a
++ * signal frame with no data), so this walks the string instead of assuming an
++ * offset. A character it does not claim makes the index unusable rather than
++ * mis-read. The answer is memoised per module: every FDE in an image normally
++ * shares one CIE. */
++static bool uw_cie_enc(Elf *e, u64 cva, u8 *enc)
++{
++    Unwind *u = &e->unwind;
++    if (u->cie == cva && cva != 0) {
++        *enc = u->cie_enc;
++        return 1;
++    }
++    u64 fo = vaddr_to_file(e, cva, 8) catch ex { return 0; };
++    u32 len = rd32(e, fo) catch ex { return 0; };
++    if (len < 8 || len == 0xffffffffu)
++        return 0;
++    u32 id = rd32(e, fo + 4) catch ex { return 0; };
++    if (id != 0)
++        return 0;
++    u64 aend = fo + 4 + (u64)len;
++    if (aend > e->raw_len)
++        return 0;
++    u8 ver = rd8(e, fo + 8) catch ex { return 0; };
++    u64 ap = fo + 9;
++    u64 i = 0;
++    while (ap + i < aend && e->raw[ap + i] != 0)
++        i++;
++    if (ap + i >= aend)
++        return 0;
++    u64 p = ap + i + 1;
++    if (ver >= 4)
++        p += 2;                     /* address_size, segment_size */
++    u64 skip = 0;
++    if (!uw_leb(e, &p, aend, &skip))    /* code alignment */
++        return 0;
++    if (!uw_leb(e, &p, aend, &skip))    /* data alignment */
++        return 0;
++    if (ver >= 3) {
++        if (!uw_leb(e, &p, aend, &skip))    /* return-address register */
++            return 0;
++    } else {
++        p += 1;
++    }
++    u8 fenc = (u8)DW_EH_PE_absptr;
++    if (i > 0 && e->raw[ap] == 'z') {
++        u64 alen = 0;
++        if (!uw_leb(e, &p, aend, &alen))
++            return 0;
++        u64 dend = p + alen;
++        if (dend > aend)
++            return 0;
++        u64 k = 1;
++        while (k < i) {
++            u8 c = e->raw[ap + k];
++            k++;
++            if (c == 'L') {
++                p += 1;
++            } else if (c == 'P') {
++                if (p >= dend)
++                    return 0;
++                u8 penc = e->raw[p];
++                u64 pv = 0;
++                u8 pused = 0;
++                p += 1;
++                if (!uw_read(e, p, penc, cva + (p - fo), 0, &pv, &pused))
++                    return 0;
++                p += (u64)pused;
++            } else if (c == 'R') {
++                if (p >= dend)
++                    return 0;
++                fenc = e->raw[p];
++                p += 1;
++            } else if (c == 'S') {
++                /* signal frame: no augmentation data */
++            } else {
++                return 0;
++            }
++        }
++        if (p > dend)
++            return 0;
++    }
++    u->cie = cva;
++    u->cie_enc = fenc;
++    *enc = fenc;
++    return 1;
++}
++
++/* The [pc_begin, pc_end) one FDE at vaddr `fva` asserts. */
++static bool uw_fde_range(Elf *e, u64 fva, u64 *begin, u64 *end)
++{
++    u64 fo = vaddr_to_file(e, fva, 12) catch ex { return 0; };
++    u32 len = rd32(e, fo) catch ex { return 0; };
++    if (len < 8 || len == 0xffffffffu)
++        return 0;
++    u32 cieptr = rd32(e, fo + 4) catch ex { return 0; };
++    if ((u64)cieptr > fva + 4)
++        return 0;
++    u64 cva = fva + 4 - (u64)cieptr;
++    u8 enc = 0;
++    if (!uw_cie_enc(e, cva, &enc))
++        return 0;
++    u64 p = fo + 8;
++    u64 pva = fva + 8;
++    u64 pc = 0;
++    u8 used = 0;
++    if (!uw_read(e, p, enc, pva, e->unwind.eh_frame, &pc, &used))
++        return 0;
++    p += (u64)used;
++    pva += (u64)used;
++    /* pc_range carries the format only: the application base is the encoding's
++     * own business and is not applied to a length. */
++    u64 rng = 0;
++    if (!uw_read(e, p, enc & (u8)DW_EH_PE_FORMAT, pva, 0, &rng, &used))
++        return 0;
++    if (rng == 0)
++        return 0;
++    *begin = pc;
++    *end = pc + rng;
++    return 1;
++}
++
++/* The function extent the module asserts for the function that covers `vaddr`:
++ * the FDE whose initial_location is the greatest one at or below it. False when
++ * the module carries no usable index or when no FDE covers the address, which
++ * is the same statement: this module says nothing about that address. */
++bool unwind_extent(Elf *e, u64 vaddr, u64 *begin, u64 *end)
++{
++    if (e == 0)
++        return 0;
++    Unwind *u = &e->unwind;
++    if (!u->has || u->fde_count == 0 || u->row_bytes == 0)
++        return 0;
++    u64 w = (u64)uw_width(u->tab_enc);
++    if (w == 0)
++        return 0;
++    /* Last row whose initial_location is <= vaddr. The table is sorted by that
++     * field (gABI), so a binary search over fixed-width rows is exact. */
++    u64 lo = 0;
++    u64 hi = u->fde_count;
++    while (lo < hi) {
++        u64 mid = lo + (hi - lo) / 2;
++        u64 rva = u->table + mid * u->row_bytes;
++        u64 rfo = vaddr_to_file(e, rva, u->row_bytes) catch ex { return 0; };
++        u64 loc = 0;
++        u8 used = 0;
++        if (!uw_read(e, rfo, u->tab_enc, rva, u->hdr, &loc, &used))
++            return 0;
++        if (loc <= vaddr)
++            lo = mid + 1;
++        else
++            hi = mid;
++    }
++    if (lo == 0)
++        return 0;
++    u64 idx = lo - 1;
++    u64 rva = u->table + idx * u->row_bytes;
++    u64 rfo = vaddr_to_file(e, rva, u->row_bytes) catch ex { return 0; };
++    u64 loc = 0;
++    u64 fde = 0;
++    u8 used = 0;
++    if (!uw_read(e, rfo, u->tab_enc, rva, u->hdr, &loc, &used))
++        return 0;
++    if (!uw_read(e, rfo + w, u->tab_enc, rva + w, u->hdr, &fde, &used))
++        return 0;
++    if (vaddr < loc || fde == 0)
++        return 0;
++    return uw_fde_range(e, fde, begin, end);
++}
++
++/* The largest extent the module's index asserts, or false when it has none.
++ * One linear pass, and the only reason it exists: x64.lift sizes its per-
++ * function decode arrays from the largest body the input states (lf_insn_cap),
++ * and in a stripped module the index *is* that statement -- node's 55 MB image
++ * has one FDE of 139,626 B and a floor of 16 KiB would otherwise cut every
++ * body over that. Reading the table once here keeps that a number the module
++ * asserted rather than a bigger constant. */
++bool unwind_max_extent(Elf *e, u64 *out)
++{
++    if (e == 0)
++        return 0;
++    Unwind *u = &e->unwind;
++    if (!u->has || u->fde_count == 0 || u->row_bytes == 0)
++        return 0;
++    u64 w = (u64)uw_width(u->tab_enc);
++    if (w == 0)
++        return 0;
++    u64 best = 0;
++    u64 i = 0;
++    while (i < u->fde_count) {
++        u64 rva = u->table + i * u->row_bytes;
++        u64 rfo = vaddr_to_file(e, rva, u->row_bytes) catch ex { return 0; };
++        u64 loc = 0;
++        u64 fde = 0;
++        u8 used = 0;
++        if (!uw_read(e, rfo, u->tab_enc, rva, u->hdr, &loc, &used))
++            return 0;
++        if (!uw_read(e, rfo + w, u->tab_enc, rva + w, u->hdr, &fde, &used))
++            return 0;
++        u64 b = 0;
++        u64 en = 0;
++        if (fde != 0 && uw_fde_range(e, fde, &b, &en) && en > b && en - b > best)
++            best = en - b;
++        i++;
++    }
++    if (best == 0)
++        return 0;
++    *out = best;
++    return 1;
++}
++
++/* Parse PT_GNU_EH_FRAME into e->unwind. Never fails the image: a module without
++ * an index (or with one this reader does not claim) simply asserts no function
++ * extents, and the lift falls back to the symbol/section rule and says so. */
++static void parse_unwind(Elf *e)
++{
++    u64 seg = 0;
++    u64 segsz = 0;
++    u32 i = 0;
++    while (i < e->nseg) {
++        Segment *s = &e->segs[i];
++        i++;
++        if (s->type == (u32)PT_GNU_EH_FRAME && s->filesz >= 8) {
++            seg = s->vaddr;
++            segsz = s->filesz;
++            break;
++        }
++    }
++    if (seg == 0)
++        return;
++    u64 fo = vaddr_to_file(e, seg, segsz) catch ex { return; };
++    u8 ver = rd8(e, fo) catch ex { return; };
++    if (ver != 1)
++        return;
++    u8 pe = rd8(e, fo + 1) catch ex { return; };
++    u8 ce = rd8(e, fo + 2) catch ex { return; };
++    u8 te = rd8(e, fo + 3) catch ex { return; };
++    u64 p = fo + 4;
++    u64 pva = seg + 4;
++    u64 eh = 0;
++    u8 used = 0;
++    if (!uw_read(e, p, pe, pva, seg, &eh, &used))
++        return;
++    p += (u64)used;
++    pva += (u64)used;
++    u64 cnt = 0;
++    if (!uw_read(e, p, ce, pva, seg, &cnt, &used))
++        return;
++    pva += (u64)used;
++    if (cnt == 0 || cnt > (u64)UW_ENTRIES_MAX)
++        return;
++    if (uw_width(te) == 0)
++        return;
++    /* .eh_frame must be readable too: the rows point into it, and a header
++     * whose FDEs are outside the image asserts nothing this reader can use. */
++    if (eh == 0)
++        return;
++    u64 ef = vaddr_to_file(e, eh, 8) catch ex { return; };
++    if (ef >= e->raw_len)
++        return;
++    e->unwind.has = 1;
++    e->unwind.hdr = seg;
++    e->unwind.hdr_size = segsz;
++    e->unwind.table = pva;
++    e->unwind.row_bytes = (u64)uw_width(te) * 2;
++    e->unwind.fde_count = cnt;
++    e->unwind.eh_frame = eh;
++    e->unwind.tab_enc = te;
+ }
+ 
+ 
+@@ -1698,6 +2153,10 @@
+     try parse_dynamic(e);
+     try parse_dynsym(e);
+     try parse_relocs(e);
++    /* S6n: last, because it needs nothing the parsers above produce and must
++     * never turn a readable image into an error -- a module with no index (or
++     * one this reader does not claim) simply asserts no function extents. */
++    parse_unwind(e);
+ }
+ 
+ void!error load(Elf *e, const char *path)
+--- a/src/x64/lift/discover.c6
++++ b/src/x64/lift/discover.c6
+@@ -447,7 +447,14 @@
+  * end when there is none. Aliases at the same value are not a bound; a symbol
+  * outside its own section is malformed and ignored rather than used to shrink
+  * the range. `lf_section_end` keeps an overlapping alloc section from leaking
+- * into the decode. */
++ * into the decode.
++ *
++ * S6n adds one more bound of the same kind, and only for a module with no
++ * .symtab: the extent the module's own unwind index asserts for the function
++ * covering the symbol (x64.elf.unwind_extent). It is the same rule lf_synth_bounds
++ * applies to a synthesised seed, applied to the sibling path -- a stripped
++ * module's `.dynsym` may name a function and still give it no size -- and it can
++ * only ever make the bound smaller, never larger. */
+ static u64 lf_zero_func_bound(Elf *e, Symbol *s, Section *sec)
+ {
+     u64 end = lf_section_end(e, sec);
+@@ -467,6 +474,12 @@
+     }
+     if (next != 0 && next < end)
+         end = next;
++    if (!e->has_symtab) {
++        u64 ub = 0;
++        u64 ue = 0;
++        if (x64.elf.unwind_extent(e, s->value, &ub, &ue) && ue > s->value && ue < end)
++            end = ue;
++    }
+     return end;
+ }
+ 
+@@ -941,6 +954,25 @@
+             max_addr = 0;
+             max_main = lk->mods[i].is_main;
+         }
++        /* S6n: in a module with no .symtab the bodies are synthesised, and the
++         * only statement about their extent is the module's own unwind index
++         * (lf_synth_bounds). The arrays must be able to hold the longest body
++         * that index asserts, or a bound the module states would be cut off by
++         * an array size derived from a floor -- the exact "bigger constant"
++         * this rule replaces. An extent over MAX_INSNS is not folded: that body
++         * cannot be decoded at all, and the seed is refused by name where it is
++         * seeded instead of failing the whole program here. */
++        if (!e->has_symtab) {
++            u64 uext = 0;
++            if (x64.elf.unwind_max_extent(e, &uext) && uext > max
++                && uext <= (u64)MAX_INSNS) {
++                max = uext;
++                max_mod = lk->mods[i].name;
++                max_name = 0;
++                max_addr = 0;
++                max_main = lk->mods[i].is_main;
++            }
++        }
+         i++;
+     }
+     if (max > (u64)MAX_INSNS) {
+@@ -1125,17 +1157,54 @@
+     return next;
+ }
+ 
++/* S6n: the extent the module itself asserts for the function that covers
++ * `vaddr`, or 0 when it asserts nothing a lift can be held to. See
++ * docs/x64lang-direct-d3-plan.md 9f.20.
++ *
++ * Two gates, both deliberate:
++ *
++ *   - only a module with no .symtab is asked. An unstripped image already states
++ *     every function's size in a table the linker wrote, and this rule must not
++ *     be able to change one body there -- that is what keeps the pinned
++ *     artifacts byte-identical *by construction* rather than by luck.
++ *   - the answer comes from the module's own CFI records
++ *     (PT_GNU_EH_FRAME -> the FDE covering the seed, x64.elf.unwind_extent),
++ *     never from a marker inside a body. An FDE start is a function entry the
++ *     compiler emitted a frame for; the lift uses that extent only to *bound* a
++ *     seed that is already one, so the rule cannot invent a boundary inside a
++ *     function and split it.
++ *
++ * `begin`, when asked for, is the FDE's pc_begin: equal to the seed for a seed
++ * that really is an entry, and below it for a seed that lands inside another
++ * function's frame (which the bound still has to respect). */
++static u64 lf_unwind_end(LiftMod *m, u64 vaddr, u64 *begin)
++{
++    if (!lf_symtab_stripped(m))
++        return 0;
++    u64 b = 0;
++    u64 e = 0;
++    if (!x64.elf.unwind_extent(m->elf, vaddr, &b, &e))
++        return 0;
++    if (e <= vaddr)
++        return 0;
++    if (begin != 0)
++        *begin = b;
++    return e;
++}
++
+ /* The size of the function that starts at absolute `abs`. The body is decoded
+  * linearly from the seed with lf_bound_linear, bounded by the nearest STT_FUNC
+- * symbol above it, the end of its own executable section, `byte_cap` bytes and
+- * `insn_max` instructions, whichever comes first, so a seed that never reaches
+- * a terminator (a noreturn call as the last instruction, or a jump table the
+- * decoder walks into) is a hard error naming the address and the cap instead of
+- * a size invented from data. `gap` turns a body that fails on a skippable class
++ * symbol above it, the extent the module asserts for it (S6n: the FDE covering
++ * it, in a module with no .symtab), the end of its own executable section,
++ * `byte_cap` bytes and `insn_max` instructions, whichever comes first, so a seed
++ * that never reaches a terminator (a noreturn call as the last instruction, or a
++ * jump table the decoder walks into) is a hard error naming the address, the
++ * bound it computed and what the module was missing instead of a size invented
++ * from data. `gap` turns a body that fails on a skippable class
+  * (lf_skip_feature) into a report for the caller: size 0 and the opcode filled
+  * in, never an error. */
+ static void!error lf_synth_bounds(LiftMod *m, u64 abs, u64 byte_cap, u32 insn_max,
+-                                  u64 *size, SkipGap *gap)
++                                  u32 arrays, u64 *size, SkipGap *gap)
+ {
+     if (!lf_has_abs(m, abs)) {
+         snprintf(lf_msg, sizeof(lf_msg),
+@@ -1165,13 +1234,56 @@
+     u64 next = lf_next_func_vaddr(m->elf, sec, vaddr);
+     if (next > vaddr && next < end)
+         end = next;
+-    if (end > vaddr && end - vaddr > byte_cap)
+-        end = vaddr + byte_cap;
++    /* S6n: what the module itself says the function's extent is. A CFI record
++     * is the compiler's own statement about the frame it emitted, so it beats
++     * both fallbacks above and, unlike them, it is not a cap: it replaces the
++     * byte and instruction caps rather than being clamped by them. What is left
++     * is the decode arrays, whose size lf_insn_cap derives from the input. */
++    u64 ubegin = 0;
++    u64 uend = lf_unwind_end(m, vaddr, &ubegin);
++    bool asserted = uend != 0;
++    if (asserted && uend < end)
++        end = uend;
++    u32 limit_insns = insn_max;
++    const char *bound_what = "decode cap";
++    char note[288] = {0};
++    if (asserted) {
++        bound_what = "unwind bound";
++        limit_insns = 0;
++        if (arrays != 0 && end > vaddr + (u64)arrays) {
++            end = vaddr + (u64)arrays;
++            snprintf(note, sizeof(note),
++                     "; the module asserts 0x%016llx but the decode arrays hold "
++                     "%u instructions", uend, arrays);
++        }
++    } else {
++        if (end > vaddr && end - vaddr > byte_cap)
++            end = vaddr + byte_cap;
++        /* The refusal has to say what the module was missing, not only which
++         * number it hit: "no boundary exists" and "the boundary exists but this
++         * module threw it away" are different problems for whoever reads it. */
++        snprintf(note, sizeof(note),
++                 "; the module asserts no extent for it: no .symtab row above "
++                 "it, no FDE covering it in its PT_GNU_EH_FRAME index, so "
++                 "%llu bytes of LF_SEED_CAP_BYTES is the only bound",
++                 (unsigned long long)byte_cap);
++    }
+     char desc[MAX_NAME + 48] = {0};
+     snprintf(desc, sizeof(desc), "synthesized seed sub_%016llx at 0x%016llx",
+              (unsigned long long)abs, (unsigned long long)vaddr);
+-    try lf_bound_linear(m, vaddr, sec, end, desc, "decode cap",
+-                        (u32)LF_BOUND_SYNTH, insn_max, size, gap);
++    lf_bound_linear(m, vaddr, sec, end, desc, bound_what,
++                    (u32)LF_BOUND_SYNTH, limit_insns, size, gap) catch ex {
++        /* Append the anchor note only when the bound the walk hit really was a
++         * cap or the clamped FDE end: a decode error has its own reason and the
++         * note would be noise. */
++        bool at_bound = end == vaddr + byte_cap
++            || (asserted && arrays != 0 && end == vaddr + (u64)arrays);
++        if (!at_bound || note[0] == 0)
++            return err(ex.id, ex.msg);
++        snprintf(lf_msg2, sizeof(lf_msg2), "%s%s",
++                 ex.msg == 0 ? "synthesised entry" : ex.msg, note);
++        return err(ex.id, lf_msg2);
++    };
+     return 0;
+ }
+ 
+@@ -1211,7 +1323,8 @@
+         byte_cap = (u64)p->l->insn_cap;
+     u64 size = 0;
+     SkipGap gap = {0};
+-    try lf_synth_bounds(m, abs, byte_cap, (u32)LF_SEED_CAP_INSNS, &size, &gap);
++    try lf_synth_bounds(m, abs, byte_cap, (u32)LF_SEED_CAP_INSNS,
++                        p->l->insn_cap, &size, &gap);
+     char name[MAX_NAME] = {0};
+     snprintf(name, sizeof(name), "sub_%016llx", (unsigned long long)abs);
+     if (size == 0 && gap.feature != 0) {
+@@ -1223,7 +1336,8 @@
+          * registered so no later pass retries it, and a call to it is the
+          * reason-4 trap a skipped function always is. */
+         if ((!p->lift_all && !cand) || (m->id == 0 && abs == p->l->entry)) {
+-            try lf_synth_bounds(m, abs, byte_cap, (u32)LF_SEED_CAP_INSNS, &size, 0);
++            try lf_synth_bounds(m, abs, byte_cap, (u32)LF_SEED_CAP_INSNS,
++                                p->l->insn_cap, &size, 0);
+             return 0;
+         }
+         try lf_add_func_named(p, m, name, abs, 0);
+--- a/src/x64/lift/driver.c6
++++ b/src/x64/lift/driver.c6
+@@ -443,6 +443,14 @@
+  * repo convention (x64.link uses the same size). */
+ static char lf_msg[512];
+ 
++/* S6n: the second slot. A synthesised-body refusal has to carry both the
++ * decoder's own line (seed, section, bound, opcode bytes) and the anchor note
++ * that says what the module was missing, so the note is formatted into this
++ * buffer and appended to a copy of lf_msg. It is separate from lf_msg because
++ * err() keeps the pointer it is given and lf_msg is where the first half
++ * lives. */
++static char lf_msg2[768];
++
+ /* --soft-mmu (X2d): emit the software-MMU access path instead of the four
+  * window bounds checks.  The flag is process-wide because the emitter helpers
+  * have no Prog parameter; the CLI sets it before lift_program and the default
+--- a/tests/run.sh
++++ b/tests/run.sh
+@@ -7782,6 +7782,238 @@
+     fi
+ fi
+ 
++# --- M2 L24 (S6n): a stripped module's own unwind index bounds its functions --
++# docs/x64lang-direct-d3-plan.md 9f.20. A stripped image has no .symtab, so
++# every function the lift seeds in it is synthesised (lf_synth_seed), and a
++# synthesised body used to be bounded by three things: the nearest STT_FUNC
++# above it (in .dynsym, which names exports only), its section's end (node's
++# .text is 27,971,584 B) and two caps -- LF_SEED_CAP_BYTES (8,192) and
++# LF_SEED_CAP_INSNS (2,048). Real functions are bigger, so alpine `node` stopped
++# with
++#   synthesized seed sub_00000000105d0a20 at 0x00000000005d0a20 in .text runs
++#   past its decode cap 0x00000000005d2a20 [66 0f ef c9 48 8d bd 00]
++# The bound this leg is about is the module's *own* statement: the CFI record
++# (FDE) the compiler emitted for the function, found through the binary-search
++# index in PT_GNU_EH_FRAME. It is not a bigger constant, and it is not a marker
++# inside a body -- the four assertions below are exactly that difference:
++#   * a 119,783-byte function (14.6x the byte cap, 60x the instruction cap)
++#     whose body carries an internal `endbr64` and an internal 16-byte alignment
++#     run lifts as ONE body, and the guest's own sum proves all 20,000 addends
++#     ran: dropping, splitting or duplicating any of them changes it;
++#   * plan= and direct_functions= stay at 2, so no boundary was invented inside
++#     the body -- a rule that split at the `endbr64`, or that ran the walk into
++#     the next function with a bigger constant, changes one of those numbers or
++#     the sum;
++#   * the same source linked without an unwind index (--no-eh-frame-hdr) is
++#     refused by name: the seed, its address, the bound it computed, and the
++#     anchor the module is missing;
++#   * the extent the fixture really carries is read back out of the binary with
++#     readelf and compared with the cap the refusal quotes, so this leg goes red
++#     if the toolchain stops emitting .eh_frame_hdr or the caps move.
++# The unstripped build of the same source is lifted too: it must produce the
++# same two functions, which is the "a module that HAS a .symtab is unchanged"
++# half of the rule.
++say "M2 L24: a stripped module's own unwind index bounds its functions (S6n)"
++S6NFIX="$FIXTURES/s6n"
++lock rm -rf "$S6NFIX"
++lock mkdir -p "$S6NFIX"
++
++s6n_ok=1
++# s6n_gen <n> <out.S>: one function `check` of 2n distinct `addq $i, %rax` with
++# an internal `endbr64` and an internal 16-byte alignment run at the halfway
++# point, the in-guest check that their sum is n(2n+1), and a `_start` that exits
++# 42 on a match. The CFI directives are what make the assembler emit an FDE for
++# each function -- without them a hand-written .S has no unwind records at all,
++# and this leg would be testing a module that asserts nothing.
++s6n_gen() {
++    lock awk -v n="$1" 'BEGIN {
++        print "    .text"
++        print "    .globl check"
++        print "    .type check, @function"
++        print "check:"
++        print "    .cfi_startproc"
++        print "    xorl %eax, %eax"
++        for (i = 1; i <= n; i++) printf "    addq $%d, %%rax\n", i
++        print "    .p2align 4, 0x90"
++        print "    endbr64"
++        for (i = n + 1; i <= 2 * n; i++) printf "    addq $%d, %%rax\n", i
++        print "    cmpq $" (n * (2 * n + 1)) ", %rax"
++        print "    movl $1, %eax"
++        print "    jne 1f"
++        print "    movl $42, %eax"
++        print "1:  ret"
++        print "    .cfi_endproc"
++        print "    .size check, .-check"
++        print ""
++        print "    .globl _start"
++        print "    .type _start, @function"
++        print "_start:"
++        print "    .cfi_startproc"
++        print "    call check"
++        print "    movl %eax, %edi"
++        print "    movl $60, %eax"
++        print "    syscall"
++        print "    .cfi_endproc"
++        print "    .size _start, .-_start"
++    }' >"$2"
++}
++# s6n_fde_max <elf>: the largest pc_range any FDE in the image asserts, in
++# decimal. 0 when the image carries no index at all.
++s6n_fde_max() {
++    s6n_m=0
++    for s6n_p in $(LC_ALL=C readelf --debug-dump=frames "$1" 2>/dev/null \
++            | sed -n 's/.*pc=\([0-9a-f]*\)\.\.\([0-9a-f]*\).*/\1:\2/p'); do
++        s6n_d=$(( 0x${s6n_p##*:} - 0x${s6n_p%%:*} ))
++        if [ "$s6n_d" -gt "$s6n_m" ]; then
++            s6n_m=$s6n_d
++        fi
++    done
++    printf '%s\n' "$s6n_m"
++}
++if [ "$s6n_ok" -eq 1 ]; then
++    s6n_gen 10000 "$S6NFIX/big.S" \
++        || { s6n_ok=0; bad "s6n: cannot write the 20,000-instruction fixture"; }
++fi
++if [ "$s6n_ok" -eq 1 ]; then
++    # -Wl,-s strips at link time, so the fixture is a stripped image exactly
++    # like alpine's busybox and node: no .symtab, .dynsym only.
++    for s6n_v in big noeh sym; do
++        case $s6n_v in
++            # noeh is stripped too: without .symtab the seed has to be
++            # synthesised, which is the only path this leg is about. An
++            # unstripped build would take the sized-symbol path and never
++            # reach the bound rule at all.
++            noeh) s6n_extra="-Wl,-s -Wl,--no-eh-frame-hdr" ;;
++            sym)  s6n_extra="" ;;
++            *)    s6n_extra="-Wl,-s" ;;
++        esac
++        # shellcheck disable=SC2086
++        if ! lock "$GCC" -nostdlib -no-pie -Wl,-e,_start $s6n_extra \
++                "$S6NFIX/big.S" -o "$S6NFIX/$s6n_v"; then
++            s6n_ok=0
++            bad "s6n: cannot build the $s6n_v fixture"
++        fi
++    done
++fi
++if [ "$s6n_ok" -eq 1 ]; then
++    s6n_fde=$(s6n_fde_max "$S6NFIX/big")
++    if [ "${s6n_fde:-0}" -gt 8192 ]; then
++        ok "s6n fixture: its unwind index asserts one $s6n_fde-byte function, over the 8,192-byte cap"
++    else
++        s6n_ok=0
++        bad "s6n fixture: the largest FDE asserts ${s6n_fde:-0} bytes, want over 8,192"
++    fi
++fi
++if [ "$s6n_ok" -eq 1 ]; then
++    # The index, not the FDEs: --no-eh-frame-hdr keeps .eh_frame (the records are
++    # still there) and drops only .eh_frame_hdr / PT_GNU_EH_FRAME, which is the
++    # exact shape the rule has to refuse -- the module still asserts extents, but
++    # nothing tells the lift where to find them without reading the whole section
++    # on every query.
++    if LC_ALL=C readelf -SW "$S6NFIX/big" 2>/dev/null | grep -q '\.eh_frame_hdr'; then
++        ok "s6n fixture: the stripped build carries a .eh_frame_hdr index (PT_GNU_EH_FRAME)"
++    else
++        s6n_ok=0
++        bad "s6n fixture: the stripped build has no .eh_frame_hdr, so it asserts nothing this leg is about"
++    fi
++fi
++if [ "$s6n_ok" -eq 1 ]; then
++    if LC_ALL=C readelf -SW "$S6NFIX/noeh" 2>/dev/null | grep -q '\.eh_frame_hdr'; then
++        s6n_ok=0
++        bad "s6n fixture: the --no-eh-frame-hdr build still carries an index"
++    else
++        ok "s6n fixture: the --no-eh-frame-hdr build keeps its FDEs and drops the index"
++    fi
++fi
++if [ "$s6n_ok" -eq 1 ]; then
++    s6n_n=0
++    lock "$S6NFIX/big" >/dev/null 2>&1 || s6n_n=$?
++    if [ "$s6n_n" -eq 42 ]; then
++        ok "s6n native: the 20,000-instruction function sums to 200010000 and exits 42"
++    else
++        s6n_ok=0
++        bad "s6n native: exits $s6n_n, want 42"
++    fi
++fi
++if [ "$s6n_ok" -eq 1 ]; then
++    s6n_out="$D2OUT/s6n.big"
++    if lock ./"$BUILD/x64lang" "$S6NFIX/big" --soft-mmu --backend=direct \
++            -o "$s6n_out.wasm" --stats >"$s6n_out.emit.out" 2>"$s6n_out.emit.err"; then
++        s6n_plan=$(sed -n 's/.* plan=\([0-9]*\) .*/\1/p' "$s6n_out.emit.err" | head -1)
++        s6n_direct=$(sed -n 's/.* direct_functions=\([0-9]*\) .*/\1/p' "$s6n_out.emit.err" | head -1)
++        s6n_insns=$(sed -n 's/.*direct_insns=\([0-9]*\).*/\1/p' "$s6n_out.emit.err" | head -1)
++        if [ "${s6n_plan:-0}" -eq 2 ] && [ "${s6n_direct:-0}" -eq 2 ] \
++                && [ "${s6n_insns:-0}" -ge 20000 ]; then
++            ok "s6n direct: one $s6n_fde-byte body, plan=$s6n_plan functions, $s6n_insns instructions"
++        else
++            s6n_ok=0
++            bad "s6n direct: plan=${s6n_plan:-none} direct_functions=${s6n_direct:-none} direct_insns=${s6n_insns:-none}, want plan=2 direct_functions=2 insns>=20000"
++        fi
++    else
++        cat "$s6n_out.emit.err"
++        s6n_ok=0
++        bad "s6n direct: the $s6n_fde-byte function was refused"
++    fi
++fi
++if [ "$s6n_ok" -eq 1 ]; then
++    if lock "$NODE" tests/direct_host.mjs "$s6n_out.wasm" --expect-exit 42 \
++            >"$s6n_out.host.log" 2>&1; then
++        ok "s6n direct: the direct image exits 42, so all 20,000 addends stayed in one body"
++    else
++        cat "$s6n_out.host.log"
++        s6n_ok=0
++        bad "s6n direct: the direct image did not exit 42"
++    fi
++fi
++if [ "$s6n_ok" -eq 1 ]; then
++    # The same source, unstripped: the symbol path must reach the same two
++    # functions, i.e. the new rule changes nothing where a .symtab exists.
++    s6n_out="$D2OUT/s6n.sym"
++    if lock ./"$BUILD/x64lang" "$S6NFIX/sym" --soft-mmu --backend=direct \
++            -o "$s6n_out.wasm" --stats >"$s6n_out.emit.out" 2>"$s6n_out.emit.err"; then
++        s6n_plan=$(sed -n 's/.* plan=\([0-9]*\) .*/\1/p' "$s6n_out.emit.err" | head -1)
++        if [ "${s6n_plan:-0}" -eq 2 ]; then
++            ok "s6n symtab: the unstripped build plans the same 2 functions from its symbols"
++        else
++            s6n_ok=0
++            bad "s6n symtab: plan=${s6n_plan:-none}, want 2"
++        fi
++    else
++        cat "$s6n_out.emit.err"
++        s6n_ok=0
++        bad "s6n symtab: the unstripped build was refused"
++    fi
++fi
++if [ "$s6n_ok" -eq 1 ]; then
++    s6n_out="$D2OUT/s6n.noeh"
++    if lock ./"$BUILD/x64lang" "$S6NFIX/noeh" --soft-mmu --backend=direct \
++            -o "$s6n_out.wasm" >"$s6n_out.emit.out" 2>"$s6n_out.emit.err"; then
++        s6n_ok=0
++        bad "s6n no-index: a seed with no asserted extent was accepted"
++    elif grep -qE 'synthesized seed sub_[0-9a-f]{16} at 0x[0-9a-f]{16} in \.text runs past its decode cap 0x[0-9a-f]{16}.*no FDE covering it in its PT_GNU_EH_FRAME index' \
++            "$s6n_out.emit.err"; then
++        s6n_cap=$(sed -n 's/.*, so \([0-9]*\) bytes of LF_SEED_CAP_BYTES.*/\1/p' "$s6n_out.emit.err" | head -1)
++        ok "s6n no-index: refused by name, with its address, its bound and the missing anchor:" \
++            "$(sed -n '1p' "$s6n_out.emit.err")"
++    else
++        cat "$s6n_out.emit.err"
++        s6n_ok=0
++        bad "s6n no-index: the refusal does not name the seed, the bound and the missing anchor"
++    fi
++fi
++if [ "$s6n_ok" -eq 1 ]; then
++    # The cap the binary quotes must straddle the fixture: the FDE the stripped
++    # build carries is over it (so that build lifts) and the build without one
++    # is refused at it. A tree that raised LF_SEED_CAP_BYTES over the fixture,
++    # or a fixture whose FDE shrank under the cap, fails here.
++    if [ -n "${s6n_cap:-}" ] && [ "${s6n_fde:-0}" -gt "$s6n_cap" ]; then
++        ok "s6n ceiling: LF_SEED_CAP_BYTES is $s6n_cap, under the fixture's $s6n_fde-byte FDE"
++    else
++        s6n_ok=0
++        bad "s6n ceiling: LF_SEED_CAP_BYTES=${s6n_cap:-none} does not sit under the $s6n_fde-byte FDE"
++    fi
++fi
++
+ # M3 legs (docs/m3-design.md §8.1-§8.6, §10 M3-A). The M1 legs above are
+ # unchanged and the M2 legs above are unchanged: every new failure also sets
+ # FAILED=1, so M3 cannot pass while M1 or M2 is red.
