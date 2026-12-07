@@ -62,9 +62,44 @@ const DEFAULT_ENV = {
 };
 
 /* Declared normalizers: only inherently non-reproducible bytes may be
- * normalized, and every case that uses one must carry a `reason`. */
+ * normalized, and every case that uses one must carry a `reason`.
+ *
+ * The flag-bearing cases added for `df -h`, `du -h`, `ls -lh` and `free -m`
+ * are about *whether the binary accepts the flag and which format it then
+ * chose*, not about the capacity/memory of the machine they run on.  The
+ * numbers those applets print come from statvfs(2)/stat(2) block accounting
+ * and /proc/meminfo, so they differ between the docker host, the guest ImageFs
+ * and any other machine -- `df` even sees a different mount table (hundreds
+ * of rows on the docker host, one `rootfs /` row or none in the guest).
+ * Each rule keeps the bytes that encode the program's decision (the header,
+ * the labels, the paths) and replaces only the host measurements.  A guest
+ * that refuses the flag prints usage text instead of a table and fails these
+ * cases, which is the regression they exist for. */
 export const NORMALIZERS = {
-	'total-line': (text) => text.replace(/^total \d+$/gm, 'total <N>'),
+	/* `ls -l`: the `total N` line is allocated-block accounting (bytes on
+	 * the docker host vs ImageFs); with -h it is also unit-suffixed
+	 * (`total 56K`), so the whole line is normalized. */
+	'total-line': (text) => text.replace(/^total .*$/gm, 'total <N>'),
+	/* `df -h`: keep only the header line, i.e. the format the applet chose
+	 * for -h ("Filesystem ... Size ... Used ... Available ... Use% ...
+	 * Mounted on").  The body is not comparable at all: the docker host
+	 * reports hundreds of mount-table rows, the guest's rootfs reports one
+	 * `rootfs /` row or none, and every number is statvfs(2) capacity of that
+	 * machine.  A guest that rejects -h prints usage text, whose *first*
+	 * line ("df: unrecognized option: h") is not the header, so it fails. */
+	'df-table': (text) => (text.split('\n')[0] || '') + '\n',
+	/* `free -m`: keep the header labels and the "Mem:"/"Swap:" rows, replace
+	 * every measurement with <N> and collapse the column padding (the
+	 * padding is a function of the digit count, which is the host's memory
+	 * size).  Label set, column count and line count still have to match. */
+	'free-table': (text) => text.replace(/\d+/g, '<N>')
+		.replace(/[ \t]+/g, ' ').replace(/^ | $/gm, ''),
+	/* `du -h`: keep the path; `<size>` is allocated-block accounting
+	 * (ImageFs vs overlayfs) and the human unit is exactly what -h chose,
+	 * which the applet-format check below still verifies is not usage text.
+	 * Only the size column of a real `du` row is touched (`<size>\t<path>`),
+	 * so a guest that rejected -h keeps its usage text and fails. */
+	'du-size': (text) => text.replace(/^\S+(?=\t)/gm, '<size>'),
 };
 
 /* ------------------------------------------------------------------------ *

@@ -124,6 +124,56 @@ try {
 		failures.push('ping --help rc=' + ping.rc + ' output=' + JSON.stringify(ping.out.slice(0, 200)));
 	}
 
+	/* Flag surface of the shipped guest (`df -h` printed usage text while
+	 * Docker printed human-readable sizes).
+	 *
+	 * The kernel is not at fault: `df -k`, `df -P` and the statvfs(2) numbers
+	 * are right, and the guest's own `df --help` says `df [-PkT]`, i.e. the -h
+	 * flag was compiled out.  The shipped guest is the lifted static BusyBox
+	 * 1.38.0 from docs/PROVENANCE.md, configured without
+	 * CONFIG_FEATURE_HUMAN_READABLE; the image's /bin/busybox is Alpine 3.22's
+	 * dynamic-musl v1.37.0, which has it.  The page execs the lifted module,
+	 * never the image's /bin/busybox (it is dynamic, so it cannot be lifted
+	 * without an ELF loader).
+	 *
+	 * This table is the gate: it pins what the shipped artifact does today, so
+	 * (a) losing a flag that works now is a failure, and (b) a rebuild that
+	 * restores -h fails here loudly instead of shipping silently -- flip the
+	 * entry and delete the TODO then.  Rebuild: docs/PROVENANCE.md build_command
+	 * on the x86_64-musl tree, with CONFIG_FEATURE_HUMAN_READABLE=y; the
+	 * parity corpus already gates `df -h`/`du -h`/`ls -lh`/`free -m`
+	 * (tools/parity/gen-applets.mjs FLAG_CASES). */
+	const FLAG_SURFACE = [
+		{ argv: ['busybox', 'df', '-h'], accepts: false, usage: /Usage: df \[-PkT\]/,
+			todo: 'CONFIG_FEATURE_HUMAN_READABLE is off in the lifted guest build' },
+		{ argv: ['busybox', 'du', '-h', '/etc/hostname'], accepts: false, usage: /Usage: du \[-aHLdclsxk\]/,
+			todo: 'CONFIG_FEATURE_HUMAN_READABLE is off in the lifted guest build' },
+		{ argv: ['busybox', 'ls', '-h', '/etc/hostname'], accepts: false, usage: /Usage: ls \[/,
+			todo: 'CONFIG_FEATURE_HUMAN_READABLE is off in the lifted guest build' },
+		{ argv: ['busybox', 'df', '-k'], accepts: true, usage: null,
+			todo: '' },
+		{ argv: ['busybox', 'free', '-m'], accepts: true, usage: null,
+			todo: '' },
+	];
+	for (const spec of FLAG_SURFACE) {
+		const r = await run(spec.argv);
+		const label = spec.argv.join(' ');
+		record(r, 'flag surface: ' + (spec.accepts ? 'accepted' : 'rejected (known build divergence)'));
+		const text = r.out.replace(/\r\n/g, '\n');
+		if (spec.accepts) {
+			if (r.rc !== 0) failures.push(label + ': expected the flag to be accepted, rc=' + r.rc);
+			if (/unrecognized option|Usage: /.test(text)) {
+				failures.push(label + ': expected real output, got usage text');
+			}
+		} else {
+			if (r.rc === 0) failures.push(label + ': expected the flag to be rejected (known divergence), rc=0');
+			if (!/unrecognized option/.test(text)) failures.push(label + ': expected "unrecognized option" in ' + JSON.stringify(text.slice(0, 160)));
+			if (spec.usage && !spec.usage.test(text)) failures.push(label + ': usage line changed: ' + JSON.stringify(text.slice(0, 160)));
+			console.log('KNOWN DIVERGENCE (needs guest rebuild): ' + label + ' -> ' +
+				JSON.stringify(text.split('\n')[0]) + ' [' + spec.todo + ']');
+		}
+	}
+
 	for (const r of results) {
 		if (r.traps.length) failures.push(r.argv.join(' ') + ' traps=' + r.traps.join('|'));
 	}

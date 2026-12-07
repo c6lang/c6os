@@ -327,6 +327,34 @@ Not built in (the same probe checks each name is absent): `awk` `base64` `bzip2`
 
 ## Known limitations (2026-12-05)
 
+- **The guest is not the image's `/bin/busybox`** (applet surface differs).
+  The page execs the *lifted* static BusyBox 1.38.0 from
+  `build/busybox-sh-uya.wasm` (docs/PROVENANCE.md, `busybox-tty-lift.elf`,
+  48 applets), never the image's `/bin/busybox` -- that one is Alpine 3.22's
+  `v1.37.0`, `ELF 64-bit LSB pie ... dynamically linked, interpreter
+  /lib/ld-musl-x86_64.so.1`, and there is no ELF loader in the wasm runtime,
+  so it cannot be lifted as-is.  "A program lifted from the image behaves like
+  the same binary natively" therefore holds for the *same* binary (that is what
+  `tools/parity/applets.json` gates) but not between this guest build and
+  Alpine's; measured divergences of that config:
+
+  | invocation | Docker (`alpine:3.22`) | this page's guest |
+  | --- | --- | --- |
+  | `df -h` | human-readable table, rc 0 | `df: unrecognized option: h` + usage `df [-PkT]`, rc 1 |
+  | `du -h` | human-readable size, rc 0 | `du: unrecognized option: h` + usage `du [-aHLdclsxk]`, rc 1 |
+  | `ls -h` | human-readable size, rc 0 | `ls: unrecognized option: h` + usage `ls [-1AaCxdlins]`, rc 1 |
+  | `df -k` / `df -P` / `free -m` | table | same table shape (statvfs(2)//proc work) |
+  | `id -u` | `0` | `id: applet not found` (applet not in the 48) |
+
+  The cause is the guest's `.config`, not the kernel: `df --help` prints
+  `df [-PkT]` (no `h`/`m`/`a`/`i`/`B`), `getopt32` rejects the flag before any
+  syscall, and the same BusyBox 1.38.0 built natively with
+  `CONFIG_FEATURE_HUMAN_READABLE` unset reproduces both the usage line and the
+  rejection (`df [-PkmhT]` + a working `df -h` once the symbol is on).
+  Restoring it needs a guest rebuild (recipe: docs/PROVENANCE.md
+  `build_command`, plus `CONFIG_FEATURE_HUMAN_READABLE=y` in the x86_64-musl
+  `.config`); `web/x64-alpine/tests/check-full-applets-node.mjs` pins the
+  current surface (`FLAG_SURFACE`) so the rebuild cannot land silently.
 - **BusyBox `wget` HTTPS works through an adapter-owned socketpair**:
   `FEATURE_WGET_HTTPS` (internal TLS, `BB_MMU`) makes `wget` call
   `socketpair(AF_UNIX, SOCK_STREAM, 0, sp)`, fork, and run the TLS copier
