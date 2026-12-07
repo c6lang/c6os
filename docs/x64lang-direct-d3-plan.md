@@ -837,6 +837,93 @@ x64lang 侧要修的问题，不是 c6c 的分配器错。
 - **准确性口径**：本切片对 200 条已提交行 + 64 条自建边角行合计 **264 条全部正确舍入
   （0 ulp）**，与 §9.3 的口径一致。
 
+### 9d S4a′（frndint）实测
+
+补丁是 `tools/x64lang/patches/d3-s4a2-frndint.patch`，基线 `51efc9f` 加上 `d3-s1-libs` →
+`d3-s2-modules` → `d3-s3-relocs` → `d3-s4-xadd` → `d3-s4a-f2xm1` → `d3-s4a-fix-tests` →
+`d5-s0-data-carve` → `d5-s1-memory` → `d5-s2-code-chunks` → `d5-s2-block-pool` → `d5-s3-plan` →
+`d3-s5a-tcb` → `d3-s4c-fpatan` → `d5-s5-heap-ownership` 十四张，即 `patch -p1` 链上紧跟
+`d5-s5-heap-ownership.patch` 的那一张（本补丁 10 个 hunk 全部无 offset、无 fuzz）。
+它只动 `lower.c6`（+230/−10）与 `module.c6`（+10/−9），不碰 `lift/`、`blocks.c6`、`encode.c6`、
+`flags.c6`、`tools/` 与任何既有补丁。以下实测的命令行一律 `PATH=/usr/bin:/bin`、`c6c` 用
+`/tmp/c6v/superc/c6c/build/c6c-v2`（它与 `~/.local/bin/c6c` 编出的 `x64lang` 二进制本身不同：
+22,549,613 B / 64,403 符号 vs 22,534,023 B / 64,330 符号，但**吐出的 wasm 逐字节相同**——
+静态产物同 sha、两份 fixture 同字节，本切片两条路都验过），黄金/边角 fixture
+由宿主 `/usr/lib/llvm-19/bin/clang` 编出，被举证的发射与运行路径全程零 clang。
+
+#### 9d.1 做了什么（`frndint` + 拒绝账 + 控制字）
+
+- **参考标准照旧**：80-bit 扩展精度、64-bit 尾数、正确舍入。`frndint` 的答案是整数，本来就
+  在 64-bit 尾数里精确可表示，所以这里"正确舍入"与"和硬件逐位相同"第一次重合：200 条已提交
+  行同一 fixture 跑宿主 x87 也 **200/200 全同**（对比 §9.2 的 `f2xm1` 是 12/280 不同）。
+- **算法：整数算术，不是 f64 近似**。`ST(0) = M·2^(E−16446)` 三个区间自己掉出来：
+  `E ≥ 16446` 已是指数非负的整数，**原样返回**（"每个 `|x| ≥ 2^63` 不动"就是这条，不需要
+  另设特例）；`E ≤ 16382` 即 `|x| < 1`（denormal 含在内，因为它的字段 0 按架构读作 1），
+  整数部分恒为 0，答案只能是 ±0 或 ±1；其余 `f = 16446−E ∈ 1..63`，payload 精确劈成
+  `I = M >> f` 与 `rem = M & (2^f−1)`，按 RC 决定 `up`，`res = I + up` 再规范化成
+  `res << clz(res)` / 指数 `16446−clz(res)`（`res = 0` 时指数 0，所以 **±0 保留符号**）。
+- **仍然走 `XF_ROUND`**：结果精确，`lo = 0`，没有 guard/round/sticky 可舍入，但 payload、
+  目的槽的 tag 与异常位依旧从同一个 helper 出来（`res = 0` 对它就是 denormal/zero 路径，
+  tag 自动落 ZERO）。`frndint` 自己的 **PE**（丢掉的余项）与 **C1**（幅度变大）在这一步
+  并进 `XF_ROUND` 的返回位（bit 5 / bit 9）。
+- **控制字（本题的"硬点"，实测结论：不需要新状态）**：direct 后端**早就建模了 x87 控制字**。
+  `XM_CW = 0x980` 在模型低地址状态页里，`module.c6` 的复位镜像写 `0x037f`（nearest、64 位
+  精度、异常全屏蔽），`fldcw`/`fldenv` 按 `0x1f3f` 掩码写入（RC 在 bit 10..11，掩码保得住），
+  `fnstcw`/`fnstenv` 从同一字读回，`XF_ROUND` 的四条算术指令一直是从它取 RC 的。所以
+  `frndint` **只是读同一个 `XM_CW`**：没有新增 guest 状态槽，也没有按向量造 RC。代价是
+  **fixture 必须先用 `fldcw` 编程**（架构本来如此：`frndint` 没有逐指令舍入模式）。
+  实测证据：同一组 6 行（`2.5 / −2.5 / 0.5 / −0.5 / 1.5 / −3.5`，语料里 rc 分别是
+  down/down/up/truncate/nearest）**去掉 `fldcw`** 后全部按复位值 nearest 出结果
+  （`2 / −2 / +0 / −0 / 2 / −4`），即模式确实来自 guest 控制字而不是任何逐行输入。
+  这条不改变其它成员：`fldcw`/`fnstcw`/`fldenv`/`fnstenv` 本来就已实现、**没有新拒绝**。
+- **拒绝账（只减不增）**：`WX87_TRANS_REG` 里放行 member `0`（`f2xm1`）、`3`（`fpatan`）与
+  **`12`（`d9 fc` = `frndint`）**；其余 `d9 f1..ff` 仍是硬错误——没有 `--allow-*`、没有警告、
+  没有可达性白名单。`module.c6` 的 `wm_scan_trans` 字节过滤加 `9d fc` 一对，仍由解码器确认
+  member ∈ {0,3,12}（纯字节扫描会让静态产物多字节，理由与实测见 §9.1）。
+- **三处实现级的坑（都实测踩到，记给 S4a′ 余下的成员）**：
+  1. **member 是 ModRM 的低 4 位，`d9 fc` 是 12 不是 4**。第一版按"第 5 个成员"写成 member `4`，
+     构建通过、扫描也通过，但 fixture 的 lift 仍然报 `0x0000000000401061 [d9 fc] x87 unsupported`——
+     放行判断根本没命中。`d9 f8..ff` 是 `/0` 的 8 个 rm 值，`f2xm1`=0、`fpatan`=3、
+     `frndint`=0xfc&0xf=**12**。
+  2. **`half = 2^(f−1)` 不能用 `(2^f − 1) >> 1`**：那是 `2^(f−1) − 1`，于是"恰好半个 ulp"
+     被判成"大于半个"，所有 nearest 平局一律向上取整——首轮 200 条里 4 条失配
+     （`2.5→3`、`−2.5→−3`、`2^62+0.5→2^62+1` 各两条），表象只是"平局方向反了"。
+  3. **unnormal 不能靠"置 quiet 位"变成 indefinite**。80-bit 的 quiet 位是**尾数 bit 62**
+     （bit 63 是显式整数位），给 `0x3fff0000000000000001` 置 quiet 位得到的是
+     `0x3fff4000000000000001`，不是 indefinite。§9c.1 那句"置 quiet 位正好产生 indefinite"
+     只对全 1 指数（NaN）成立；`frndint` 按 §8.4 的 `invalid_ia` 口径（`fsqrt`/`fprem` 那批
+     已提交行的约定）给**真 indefinite `0xffffc000000000000000` + IE + C0..C3 = 1**
+     （状态字 `0x4701`），并 retag 成 special。宿主 x87 在 204 条边角集上逐位相同，包括这条。
+
+#### 9d.2 验收
+
+| 验收 | 命令 / 事实 |
+|---|---|
+| **仓库里已提交的 200 条 `frndint` 行 0 失配** | `node tools/x64lang/x87-exact-golden.mjs check --vectors /tmp/frnd/fix/v200.json --got /tmp/frnd/fix/got200.txt` → **`N=200 mismatches=0`**（退出 0）。`v200.json` 就是从仓库 `tools/x64lang/x87-exact-golden.json` 摘出来的 200 条 `frndint` 行（50 条/模，`out`/`rc`/`note` 原样保留）。fixture `/tmp/frnd/fix/vec200.c`（`fldcw cw` / `fldt x` / `frndint` / `fstpt out` / `fldcw 0x037f`，200 条一组，控制字 = 0x037f 再置上 rc 左移 10 位，`-mstackrealign`）→ 直出 **51,466 B** wasm，`node tests/direct_host.mjs vec200.wasm --expect-exit 0 --save-out got200.txt` 退出 0，200 行与期望逐字节相同 |
+| **补丁前：同一条 fixture 根本 lift 不出来** | 基线链的 `x64lang vec200.elf -o vec200.wasm` → `vec200.elf: 0x0000000000401061 [d9 fc] x87 unsupported by the direct backend`，**没有产物**（所以"补丁前的失配数 = 200/200"的含义是：一行都没发出来） |
+| **自建边角向量 0 失配** | `/tmp/frnd/fix/edge.json`：**N = 204**，`node tools/x64lang/x87-exact-golden.mjs check --vectors /tmp/frnd/fix/edge.json --got /tmp/frnd/fix/gote.txt` → **`N=204 mismatches=0`**。覆盖四种模式下的 `±0.5`/`±1.5`/`±2.5`/`±3.5` 平局、`0.5±2^-64`、`1−2^-64`、`0.75`/`0.25`、`2^62+1.5`（奇数平局）、`2^63−0.5 → 2^63`、`2^63`/`±最大有限`/`2^63+1` 原样、最小/最大 denormal、最小 normal、`±0`、`±Inf`、QNaN/sNaN（`payload` 置 quiet 位 + IE）、unnormal（indefinite + `C0..C3=1`）。期望值**不用宿主 x87、也不用 JS 浮点**：`/tmp/frnd/proto/ref.mjs` 全程 BigInt（payload→精确 dyadic→整数商余→按 RC 判→重编码），该参考先在 200 条已提交行上自校为 `N=200 mismatches=0`，之后才生成这 204 条 |
+| **真机执行逐位相同** | 200 + 204 合成一个 fixture `/tmp/frnd/fix/vec405.c`（**NV = 404**）→ 直出 **53,923 B** wasm，`direct_host.mjs vec405.wasm --expect-exit 0 --save-out got405.txt` 退出 0，`x87-exact-golden.mjs check --vectors v405.json --got got405.txt` → **`N=404 mismatches=0`**。样本（`x, rc → 结果`）：`3ffe8000000000000000, up → 3fff8000000000000000`（`0.5 → 1`）、`3ffe8000000000000000, nearest → 00000000000000000000`（平局取偶）、`bffe8000000000000000, up → 80000000000000000000`（`−0.5` 向 +∞ 得 **−0**，符号保留）、`4000a000000000000000, nearest → 40008000000000000000`（`2.5 → 2`）、`3fffc000000000000000, nearest → 40008000000000000000`（`1.5 → 2`）、`403dffffffffffffffff, nearest → 403e8000000000000000`（`2^63−0.5 → 2^63`）、`00000000000000000001, up → 3fff8000000000000000`（最小 denormal 向上取到 1）、`403e8000000000000000, * → 403e8000000000000000`（`2^63` 四模式全不动） |
+| **同一 fixture 跑宿主 x87 也全同（口径证据）** | `/tmp/frnd/fix/vec200.elf` 与 `vecedge.elf` 是 `-nostdlib -static` 的裸 ELF，直接在本机执行：`./vec200.elf` 的 200 行与模型输出 `diff` **空**，`./vecedge.elf` 的 204 行同样 **空**。也就是说 404 条上"精确参考 = 硬件 = 模型"三者一致——`frndint` 是整数舍入，硬件本来就精确，与 §9.3 的超越函数口径不同 |
+| **`--survey` 的 x87 桶 11 → 9** | 基线（十四张链）：`refused=11`、`survey refusal x87=11`、`first_refusal=0x000000001105422b`、`refusal_first 0x11054a7a [d9 fa]`。加本切片：`refused=9`、**`x87=9`**、`first_refusal` 与 `refusal_first` 都不动。行数变化：`blocks 19986 → 19988`、`structured 1595 → 1597`、`instructions 80267 → 80313`；其余（`plan=1916 reached=1813 emitted=1916 functions=1921 dispatcher=310 cfgs_irreducible=258 cfgs_indirect=39 syscalls=503 blocks_model=19988 lifter_blocks=18113`）一字不动。**−2 而不是 −1 的原因**：统计单位是 **function**（`st.nfn_refused`，每个 function 只报它 lowering 里第一处被拒 block 的助记符）。`objdump` 全镜像只有 3 个 `frndint` 站点：`0x54280`（`exp2l`）、`0x543c5`（`floorl`）、`0x54a69`（`rintl`）；`exp2l` 与 `floorl` 的**首个**被拒 block 就是它，`rintl` 之前还有别的成员，所以清掉 2 个 function 的拒绝 |
+| **墙确实往前挪** | 同一镜像直出（不带 `--survey`）：补丁前 `busybox: 0x0000000011054280 [d9 fc] x87 unsupported by the direct backend`；补丁后**不再提 `[d9 fc]`**，新墙是 **`/tmp/dynroot/bin/busybox: 0x000000001105428a [d9 fd] x87 unsupported by the direct backend`**（`d9 fd` = `fscale`，就在 `frndint` 后一条，同属 S4a′ 那批"可精确计算"的成员）。仍然是 `--stats` 打完 `modules=2 relocs=1540 copies=7 plts=7` 之后才拒绝，即动态对的失败点从 `exp2l` 的 `frndint` 挪到了下一条指令。**订正**：§9c.2 把 `0x11054280` 记成"在 `expm1l` 体内"，实测符号边界是 `0x5422b <exp2l>`（`expm1l` 在 `0x541f3`） |
+| 静态单模块逐字节不变 | `x64lang /tmp/bb/busybox --argv busybox,--list --soft-mmu` → **42,202,113 B / sha256 `fb2f5fa33b1fd79e0e181c15371109a57f12c087dbc82aa82077ee7cdd1549b7`**，补丁前后 `cmp` 完全相同（该程序不含 `frndint`，helper 一条都不声明） |
+| 单元测试不动 | `c6c -I src -test src/x64/wasm/module.c6` → **`186 test(s), 0 failure(s)`**；另 `wasm/blocks` 13、`wasm/lower` 4、`wasm/encode` 4、`wasm/flags` 9，全 0 failure |
+| S4a/S4c 回归（同一个 `XF_ROUND` 尾巴与同一次扫描改动） | `f2xm1` 的 200 条：51,783 B wasm，`x87-golden.mjs check` → **`N=200 mismatches=0`**；`fpatan` 的 200 条：53,046 B wasm，→ **`N=200 mismatches=0`** |
+| 补丁本身 | 全新 `51efc9f` 副本 `patch -p1` 十四张全部干净，接本补丁也干净（10 个 hunk 全部 `succeeded` 且**无 offset**，**2 文件 +240/−19**）；`sh build.sh` 通过，`diff -r src` 与施工树**完全相同**（除 `patch` 自己留下的 `.orig`）。用这份新构建重跑：200 条 `mismatches=0`、204 条边角 `mismatches=0`，**两份 wasm 与施工树逐字节相同**（51,466 / 51,522 B），静态产物仍 42,202,113 B / 同 sha，`--survey` 仍 `refused=9 x87=9`，墙仍 `0x1105428a [d9 fd]` |
+
+#### 9d.3 剩下的（S4a′ 余下成员与 S4b/S4d 的起手点）
+
+- **新墙是 `d9 fd`（`fscale`，`0x1105428a`）**，就在刚清掉的 `0x11054280` 的下一条
+  （`exp2l` 的同一个 block），所以 `fscale` 一落地这段就整块通过。S4a′ 这批还剩 `fsqrt`（`d9 fa`，仍是
+  `refusal_first 0x11054a7a`，挡住 `acosl`/`asinl`）、`fscale`、`fprem`、`fprem1`、
+  `fxtract`、`fdecstp`、`fincstp` 七个成员。
+- **可复用的部分**：§9d.1 的三处坑（member 是低 4 位、`2^(f−1)` 不能由掩码右移得到、
+  unnormal 必须显式给 indefinite）对这批全部适用；`fsqrt` 的**平局不可能**与 `fprem` 的
+  **C2 部分余数**是它们各自的真难点，不是这套整数骨架能顺手带出来的。
+- **准确性口径**：本切片 200 条已提交行 + 204 条自建边角行合计 **404 条全部 0 失配**，且
+  宿主 x87 在这 404 条上逐位相同——`frndint` 是"正确舍入 = 硬件"的那一类，与超越函数的
+  ±1 ulp 口径要分开记。
+
 ## 10. D5 step 0 实测（`tools/x64lang/patches/d5-s0-data-carve.patch`，基线 `51efc9f` + S1 + S2 + S3 + S4 + S4a）
 
 编号照 §2.2 的优化清单：本节就是那份清单的**第 0 项**——"data 段不重发 `.text`"。
