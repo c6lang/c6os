@@ -41,6 +41,11 @@
 	}
 	#hud b { color: var(--fg); font-weight: 600; }
 	#hud .grow { flex: 1 1 auto; }
+	/* The page build id: the content hash the deploy gave the page modules
+	   (see tools/wasm-browser/build-x64-alpine.mjs).  Dim and short, because
+	   it answers exactly one question -- "did my reload pick up the new
+	   deploy?" -- and must not compete with the run state next to it. */
+	#build { color: #66707f; font-variant-numeric: tabular-nums; }
 	#hud .ok { color: #23d18b; }
 	#hud .bad { color: #f14c4c; }
 	#hud .warn { color: #e5e510; }
@@ -162,6 +167,10 @@
 	}
 	.boot-title { letter-spacing: .02em; }
 	.boot-elapsed { color: var(--dim); font-variant-numeric: tabular-nums; }
+	/* Same id as the HUD's #build, on the boot overlay: while the overlay
+	   covers the terminal the HUD is still readable, but the loader is where a
+	   user who just hard-reloaded is already looking. */
+	.boot-build { color: #66707f; font-size: 12px; font-variant-numeric: tabular-nums; }
 	.boot-phases { list-style: none; margin: 0 0 12px; padding: 0; color: var(--dim); }
 	.boot-phases li { display: flex; align-items: baseline; gap: 8px; }
 	.boot-phases .boot-ico { width: 1.1em; color: #45505f; }
@@ -261,6 +270,11 @@
 	<span>·</span>
 	<span id="state">BOOT</span>
 	<span id="stage"></span>
+	<!-- The build id the deploy assigned to the page modules (page.js reads it
+	     from its own ?v= URL and fills this in).  Shown next to the run state so
+	     "is this tab running the build I just deployed?" is one glance; the
+	     source tree served without a build step says "dev". -->
+	<span id="build" title="page build id: a content hash of the page modules, also the ?v= cache key. If this does not change after a deploy, the document itself came from the HTTP cache - reload again.">build dev</span>
 	<span class="grow"></span>
 	<span id="counters"></span>
 	<span id="upload-status"></span>
@@ -318,6 +332,7 @@
 	<div class="boot-box">
 		<div class="boot-head">
 			<span class="boot-title">c6os · 正在加载内核 / 客户机 / 镜像</span>
+			<span class="boot-build" id="boot-build">build dev</span>
 			<span class="boot-elapsed">0.0 s</span>
 		</div>
 		<ol class="boot-phases"></ol>
@@ -372,6 +387,31 @@ window.__C6OS_PAGE = {
 	],
 };
 </script>
-<script type="module" src="./web/page.js"></script>
+<!-- Cache keys for the page modules.  `?v=dev` is the placeholder: serve this
+     source tree directly (no build step) and every URL below still resolves,
+     because a query string is not part of a file name -- all that is lost is
+     cache-busting.  `tools/wasm-browser/build-x64-alpine.mjs` replaces the
+     placeholder with a content hash of the page modules for the staged
+     web/dist, so any change to page.js / worker.js / the layout / the adapter
+     changes the URL the browser has never seen before and a reload really does
+     pick up the new deploy (GitHub Pages caches same-named assets for ~10
+     minutes; the query string is the cache key).
+     Three places carry it, and they must agree:
+       - this module script (page.js itself),
+       - page.js's supervisor Worker URL, built at runtime from page.js's own
+         ?v= (see BUILD in web/page.js),
+       - the import map below, which is the only way to version the layout
+         module page.js imports *statically* (the staged page.js is copied
+         byte-for-byte, so the build cannot rewrite that specifier).
+     A browser without import-map support ignores the map and loads the same
+     module unversioned: degraded caching, never a 404. -->
+<script type="importmap">
+{
+	"imports": {
+		"./web/tty-layout.mjs": "./web/tty-layout.mjs?v=dev"
+	}
+}
+</script>
+<script type="module" src="./web/page.js?v=dev"></script>
 </body>
 </html>

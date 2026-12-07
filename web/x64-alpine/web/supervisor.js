@@ -52,6 +52,26 @@
  */
 import { TTY_INDEX as I, attachTtyViews } from './tty-layout.mjs';
 
+/* The page starts this Worker with its own build id in the module URL
+ * (`new Worker(new URL('./supervisor.js?v=<build>'))`, see BUILD in page.js).
+ * The guest Worker created below must be that same build: worker.js has a
+ * fixed name and GitHub Pages caches a same-named asset for ~10 minutes, so
+ * without the query string a deploy could pair a fresh page with cached guest
+ * code -- which is exactly the "deployed but nothing changed" symptom.  A
+ * query string is a cache key, not a file name.
+ *
+ * When this module is loaded without a version (a static serve of the source
+ * tree, a test that imports it) the suffix is empty and every URL is exactly
+ * what it was before. */
+const BUILD_SUFFIX = (() => {
+	try {
+		const v = new URL(import.meta.url).searchParams.get('v');
+		return v ? '?v=' + encodeURIComponent(v) : '';
+	} catch (_) {
+		return '';
+	}
+})();
+
 /* The episode list is bounded: this runs for the life of the page and only the
  * recent history is interesting to the HUD/tests. */
 const MAX_EVENTS = 32;
@@ -111,7 +131,7 @@ function ensureGuest() {
 	if (device) return device;
 	epoch += 1;
 	const mine = epoch;
-	device = new Worker(new URL('./worker.js', import.meta.url), {
+	device = new Worker(new URL('./worker.js' + BUILD_SUFFIX, import.meta.url), {
 		type: 'module',
 		name: 'c6os-guest',
 	});

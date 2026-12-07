@@ -35,6 +35,55 @@ const ALPINE_LICENSES = path.join(ALPINE, 'licenses');
 const DEFAULT_DIST = path.join(REPO_ROOT, 'web', 'dist');
 const PUBLIC_RELAY_URL = 'https://relay.ersunfu.cn/public';
 
+/* ---- page build id --------------------------------------------------------
+ * GitHub Pages caches a same-named asset for ~10 minutes and every page module
+ * has a fixed name, so a deploy that only changed web/page.js used to be
+ * invisible to a tab that reloaded inside that window: index.html asked for the
+ * same URL and the browser answered from the HTTP cache ("部署了但感觉都没有
+ * 更新").  The fix is the ordinary one: put a version in the query string,
+ * because the query string is a cache key.
+ *
+ * The version is a content hash of the page's own code (the list below), not a
+ * hand-bumped integer.  Touching any of those files changes the id, which
+ * changes index.html's module script URL and page.js's Worker URL, which is
+ * exactly the cache-busting a deploy needs -- nobody has to remember to bump
+ * anything before shipping.
+ *
+ * Only index.html is rewritten here.  web/page.js is staged byte-for-byte
+ * (check-cursor-blink.mjs asserts that) and reads the same id out of its own
+ * `?v=` URL at runtime instead; the layout module page.js imports statically is
+ * versioned by the import map in index.html.
+ *
+ * The source tree keeps the literal placeholder `?v=dev`, so serving
+ * web/x64-alpine/ directly (no build step) still works: a query string is not
+ * part of a file name, so every static server hands back the same file. */
+const VERSION_PLACEHOLDER = '?v=dev';
+const VERSION_SOURCES = [
+  'web/page.js',
+  'web/worker.js',
+  'web/supervisor.js',
+  'web/tty-layout.mjs',
+  'web/tty-host.mjs',
+  'web/load-progress.mjs',
+  'web/adapter.mjs',
+  'web/vfs.mjs',
+  'web/procfs.mjs',
+  'web/image-firmware.mjs',
+  'web/image-cache.mjs',
+  'web/hostdir-fs.mjs',
+  'web/hostdir-executor.mjs',
+  'web/hostdir-mount.mjs',
+  'web/net-host.mjs',
+  'web/net-bridge.mjs',
+  'web/agent-cache.mjs',
+];
+/* Files whose staged text gets the id substituted into the placeholder. */
+const VERSIONED_FILES = ['index.html'];
+
+/* The exact URLs the two sides must agree on, checked in source and in dist. */
+const PAGE_SCRIPT_URL = './web/page.js' + VERSION_PLACEHOLDER;
+const LAYOUT_IMPORT_URL = './web/tty-layout.mjs' + VERSION_PLACEHOLDER;
+
 /* Every deployed file, source-relative to destination-relative. */
 const FILES = [
   ['index.html', 'index.html'],
@@ -225,6 +274,36 @@ const log = (...args) => console.log('[x64-alpine-pages]', ...args);
 const sha256 = (buf) => createHash('sha256').update(buf).digest('hex');
 const isInside = (base, target) => target === base || target.startsWith(base + path.sep);
 
+/* The page's build id: a 12-hex-digit content hash of the page's own code.  The
+ * file name goes into the hash with its bytes so that a rename or a reorder can
+ * never collide with the previous id. */
+async function pageBuildId() {
+  const hash = createHash('sha256');
+  for (const rel of VERSION_SOURCES) {
+    hash.update(rel);
+    hash.update('\0');
+    hash.update(await fsp.readFile(path.join(SRC, rel)));
+    hash.update('\0');
+  }
+  return hash.digest('hex').slice(0, 12);
+}
+
+/* Substitute the placeholder in one staged text file.  Only the two URLs that
+ * must carry the id are touched -- prose in the same file may well discuss
+ * `?v=dev`, and rewriting that would make the deployed comment lie.  A URL
+ * that lost its placeholder is a build bug, not a file to skip silently. */
+const VERSIONED_URLS = [PAGE_SCRIPT_URL, LAYOUT_IMPORT_URL];
+function applyBuildId(rel, text, id) {
+  let out = text;
+  for (const placeholder of VERSIONED_URLS) {
+    if (!out.includes(placeholder)) {
+      throw new Error(rel + ' does not contain ' + placeholder + ' to version');
+    }
+    out = out.split(placeholder).join(placeholder.replace(VERSION_PLACEHOLDER, '?v=' + id));
+  }
+  return out;
+}
+
 function assertRelativeUrls(rel, text) {
   const bad = [
     [/(?:src|href)\s*=\s*["']\/(?!\/)/i, 'root-relative src/href'],
@@ -406,6 +485,25 @@ async function main(argv) {
   for (const rel of FULL_TEXT_FILES) {
     assertRelativeUrls('web/alpine/' + rel, await readText(ALPINE, rel));
   }
+
+  /* The build id is only useful if the source really carries the placeholders,
+   * so prove that here, before a single byte is staged: a deploy that lost one
+   * of them would silently go back to "same URL, cached bytes". */
+  const sourceHtml = await readText(SRC, 'index.html');
+  const pageScripts = sourceHtml.split(PAGE_SCRIPT_URL).length - 1;
+  if (pageScripts !== 1) {
+    throw new Error('web/x64-alpine/index.html must load ' + PAGE_SCRIPT_URL +
+      ' exactly once (found ' + pageScripts + '); that query string is the page cache key');
+  }
+  if (!sourceHtml.includes(LAYOUT_IMPORT_URL)) {
+    throw new Error('web/x64-alpine/index.html must map the static layout import to ' +
+      LAYOUT_IMPORT_URL + ' in its import map (page and Worker SAB layout must match)');
+  }
+  if (!(await readText(SRC, 'web/page.js')).includes("searchParams.get('v')")) {
+    throw new Error("web/x64-alpine/web/page.js must read its build id from its own " +
+      "?v= URL (searchParams.get('v')): that is what its Worker URL is versioned with");
+  }
+  const buildId = await pageBuildId();
   const fullImage = await loadFullImage();
   const fullConfig = makeFullConfig(process.env);
 
@@ -481,6 +579,19 @@ async function main(argv) {
     if (!quiet) log(dstRel + ' <- ' + st.size + ' B');
   }
 
+  /* Stamp the build id into the staged document.  index.html is the only page
+   * file whose text changes: page.js stays byte-identical to its source and
+   * reads the same id from its own ?v= URL at runtime. */
+  log('page build id: ' + buildId + ' (sha256 of ' + VERSION_SOURCES.length +
+    ' page modules; index.html versioned, page.js reads it from its own module URL)');
+  for (const rel of VERSIONED_FILES) {
+    const file = path.join(dist, rel);
+    const before = await fsp.readFile(file, 'utf8');
+    const after = applyBuildId(rel, before, buildId);
+    await fsp.writeFile(file, after);
+    total += Buffer.byteLength(after) - Buffer.byteLength(before);
+  }
+
   /* Full-feature alternate page (/c6os/full/). */
   for (const [srcRel, dstRel] of FULL_FILES) {
     const src = path.join(ALPINE, srcRel);
@@ -530,6 +641,37 @@ async function main(argv) {
     if (!st || !st.isFile() || st.size === 0) {
       throw new Error('built dist is missing required file: ' + rel);
     }
+  }
+
+  /* The deployed document must carry the id, the placeholder URLs must be gone,
+   * and every URL that has to stay in step must carry the same id. */
+  const stagedHtml = await fsp.readFile(path.join(dist, 'index.html'), 'utf8');
+  for (const placeholder of VERSIONED_URLS) {
+    if (stagedHtml.includes(placeholder)) {
+      throw new Error('staged index.html still contains the unversioned ' + placeholder);
+    }
+  }
+  const expectedPageUrl = './web/page.js?v=' + buildId;
+  if (stagedHtml.split(expectedPageUrl).length - 1 !== 1) {
+    throw new Error('staged index.html must load ' + expectedPageUrl + ' exactly once');
+  }
+  const expectedLayoutUrl = './web/tty-layout.mjs?v=' + buildId;
+  if (!stagedHtml.includes(expectedLayoutUrl)) {
+    throw new Error('staged index.html must map the layout import to ' + expectedLayoutUrl);
+  }
+  if (!/id="build"/.test(stagedHtml) || !/id="boot-build"/.test(stagedHtml)) {
+    throw new Error('staged index.html has no #build/#boot-build element to show the build id');
+  }
+  /* page.js is staged byte-for-byte and derives the id from its own URL; a
+   * difference here would mean two sources of truth for the build. */
+  const sourcePageBytes = await fsp.readFile(path.join(SRC, 'web', 'page.js'));
+  const stagedPageBytes = await fsp.readFile(path.join(dist, 'web', 'page.js'));
+  if (sha256(sourcePageBytes) !== sha256(stagedPageBytes)) {
+    throw new Error('staged web/page.js is not byte-identical to its source ' +
+      '(it must read the build id from its own ?v= URL, not carry one)');
+  }
+  if (!sourcePageBytes.toString('utf8').includes("searchParams.get('v')")) {
+    throw new Error('staged web/page.js does not read its build id from its own ?v= URL');
   }
   for (const rel of FULL_REQUIRED) {
     const st = await fsp.stat(path.join(dist, rel)).catch(() => null);

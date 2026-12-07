@@ -56,6 +56,42 @@ import { HostFsExecutor } from './hostdir-executor.mjs';
 	 * this module loads (see index.html). */
 	const PAGE = window.__C6OS_PAGE || {};
 
+	/* ---- page build identity ----------------------------------------------
+	 * The document loads this module as `./web/page.js?v=<id>`, where <id> is
+	 * the content hash tools/wasm-browser/build-x64-alpine.mjs computes over
+	 * the page modules.  A query string is a cache key, not a file name, so the
+	 * same source tree served without a build step says 'dev' and still runs.
+	 *
+	 * Why read it from the URL instead of hard-coding it: the staged page.js is
+	 * copied byte-for-byte from this file (check-cursor-blink.mjs asserts that),
+	 * so the build cannot patch a constant in here.  The module URL is the one
+	 * piece of the build the page already carries.
+	 *
+	 * The value is used for exactly three things, all of them about cache
+	 * coherence and none about behaviour:
+	 *   - the supervisor Worker URL below gets the same query, so the page and
+	 *     the Worker that owns the guest are always the same build (a page.js
+	 *     from one deploy next to a Worker from another was the observable
+	 *     "nothing changed after a deploy" failure: same name, cached bytes);
+	 *   - index.html maps the static tty-layout import to the same query (the
+	 *     SAB layout must match the Worker's, so it is versioned with the page);
+	 *   - it is displayed in the HUD and on the boot overlay, which is how a
+	 *     user answers "did my hard reload actually pick up the new deploy?".
+	 * Anything unrecognised is reduced to a display/query-safe token; the id is
+	 * never trusted for anything else. */
+	function pageBuildId() {
+		try {
+			const raw = new URL(import.meta.url).searchParams.get('v');
+			const clean = String(raw == null ? '' : raw)
+				.replace(/[^A-Za-z0-9._-]/g, '')
+				.slice(0, 40);
+			return clean || 'dev';
+		} catch (_) {
+			return 'dev';
+		}
+	}
+	const BUILD = pageBuildId();
+
 	/* Host logging is opt-in: `debug: true` in the page config, or the URL
 	 * query `?debug=1` / `?debug` / `?debug=true`.  With logging off the page
 	 * prints nothing to xterm or the host console; guest bytes are unaffected
@@ -85,6 +121,15 @@ import { HostFsExecutor } from './hostdir-executor.mjs';
 
 	const stateEl = document.getElementById('state');
 	const stageEl = document.getElementById('stage');
+	/* Build identity is static for the life of this document, so it is written
+	 * once, before anything can fail: even a page that never boots can still
+	 * answer "which build is this tab running?".  It is text, not a host log
+	 * line, so it is not gated by DEBUG. */
+	const buildEl = document.getElementById('build');
+	const bootBuildEl = document.getElementById('boot-build');
+	const buildText = 'build ' + BUILD;
+	if (buildEl) buildEl.textContent = buildText;
+	if (bootBuildEl) bootBuildEl.textContent = buildText;
 	const countersEl = document.getElementById('counters');
 	const uploadStatusEl = document.getElementById('upload-status');
 	const hostdirOpenBtn = document.getElementById('hostdir-open');
@@ -196,6 +241,10 @@ import { HostFsExecutor } from './hostdir-executor.mjs';
 		state: 'BOOT',
 		stage: 'initial',
 		worker: false,
+		/* The build the deploy gave these modules (see pageBuildId above).
+		 * Reported here so the acceptance surface can tell a stale tab from a
+		 * fresh one without scraping the HUD. */
+		build: BUILD,
 		crossOriginIsolated: window.crossOriginIsolated === true,
 		sabAvailable: typeof SharedArrayBuffer === 'function',
 		cols: PAGE.cols || 100,
@@ -1385,10 +1434,16 @@ import { HostFsExecutor } from './hostdir-executor.mjs';
 	function startSupervisor(sab) {
 		if (!supervisor) {
 			try {
-				supervisor = new Worker(new URL('./supervisor.js', import.meta.url), {
-					type: 'module',
-					name: 'c6os-supervisor',
-				});
+				/* The guest Worker is created by the supervisor, so versioning
+				 * this URL is what keeps page.js and the guest host on the same
+				 * build: `?v=` is the same content hash the document loaded this
+				 * page with, and a query string is a cache key. */
+				supervisor = new Worker(
+					new URL('./supervisor.js?v=' + encodeURIComponent(BUILD), import.meta.url),
+					{
+						type: 'module',
+						name: 'c6os-supervisor',
+					});
 			} catch (err) {
 				status.supervisor.error = 'cannot start: ' + String((err && err.message) || err);
 				note('supervisor: ' + status.supervisor.error);
