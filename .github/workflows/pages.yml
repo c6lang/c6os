@@ -37,10 +37,13 @@ jobs:
       - name: Check out main
         uses: actions/checkout@v4
         with:
-          # The 11.3 MB gzip uya-agent TUI module and the 8.3 MB image are part
-          # of the page source; a plain checkout is enough (no submodules/LFS).
-          # The uya-agent module is gz-only: its raw 115.7 MB form exceeds
-          # GitHub's 100 MB per-file limit and is never committed.
+          # The 11.3 MB gzip uya-agent TUI module and the 6.5 MB default image
+          # container are part of the page source; a plain checkout is enough
+          # (no submodules/LFS).  The uya-agent module is gz-only: its raw
+          # 115.7 MB form exceeds GitHub's 100 MB per-file limit and is never
+          # committed.  The image container (image/image.c6img.gz) is built from
+          # the alpine:3.22 docker image's own rootfs by
+          # tools/x64-docker-guest.mjs --firmware (see web/x64-alpine/README.md).
           fetch-depth: 1
 
       - name: Set up Node.js
@@ -55,8 +58,12 @@ jobs:
           set -euo pipefail
           node tools/wasm-browser/build-x64-alpine.mjs --root web/dist
 
-      # Explicit deploy gate: these are the exact files the page needs.  Do
-      # not require the old `wasm/c6os.wasm` or `wasm/uya-agent.wasm` layout.
+      # Explicit deploy gate: these are the exact files the page needs, and
+      # they must match tools/wasm-browser/build-x64-alpine.mjs's REQUIRED list
+      # exactly.  Do not require the old `wasm/c6os.wasm` / `wasm/uya-agent.wasm`
+      # layout, and do not require the /1 `image/manifest.json` +
+      # `image/image.bin` pair: the default image is the /2 container, which
+      # replaces both.
       - name: Verify deployable tree
         run: |
           set -euo pipefail
@@ -68,7 +75,7 @@ jobs:
             web/vendor/xterm/xterm.js \
             build/busybox-sh-uya.wasm \
             build/uya-agent-tui.wasm.gz \
-            image/image.bin
+            image/image.c6img.gz
           do
             if [ ! -s "web/dist/$required" ]; then
               echo "::error::web/dist is missing required file: $required"
@@ -122,7 +129,7 @@ jobs:
             web/vendor/xterm/xterm.js \
             build/busybox-sh-uya.wasm \
             build/uya-agent-tui.wasm.gz \
-            image/image.bin
+            image/image.c6img.gz
           do
             if [ ! -s "$required" ]; then
               echo "::error::deployed tree is missing required file: $required"

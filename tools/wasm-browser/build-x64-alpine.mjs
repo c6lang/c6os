@@ -3,11 +3,13 @@
  *
  * The source tree is already a complete static page: index.html + web/ page
  * modules + the xterm vendor copy + the prebuilt wasm binaries (plus the
- * gzip delivery copy of the uya-agent module) + the Alpine image blob.  This
+ * gzip delivery copy of the uya-agent module) + the DEFAULT IMAGE, one
+ * `image/image.c6img.gz` (/2 container built from the alpine:3.22 docker
+ * image's own rootfs, carrying the image's own lifted /bin/busybox).  This
  * script only copies that tree, adds the .nojekyll marker, and validates the
  * result before the workflow force-pushes it to gh-pages.  It NEVER rebuilds
- * the wasm binaries (they need the Uya compiler and x64lang) and never
- * fetches them from the network.
+ * the wasm binaries or the container (they need the Uya compiler, x64lang and
+ * docker) and never fetches them from the network.
  *
  * The same build also stages the full-feature wasm32 Alpine page from
  * web/alpine under full/.  That page is the 48-BusyBox-applet alternate route
@@ -23,7 +25,7 @@
 import { createHash } from 'node:crypto';
 import { promises as fsp } from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { gunzipSync } from 'node:zlib';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -131,8 +133,13 @@ const FILES = [
   ['web/vendor/xterm/VERSION', 'web/vendor/xterm/VERSION'],
   ['build/busybox-sh-uya.wasm', 'build/busybox-sh-uya.wasm'],
   ['build/uya-agent-tui.wasm.gz', 'build/uya-agent-tui.wasm.gz'],
-  ['image/manifest.json', 'image/manifest.json'],
-  ['image/image.bin', 'image/image.bin'],
+  /* THE DEFAULT IMAGE: a `c6os-x64-alpine-image/2` container (rootfs + the
+   * image's own lifted /bin/busybox module).  The /1 `image/manifest.json` +
+   * `image/image.bin` pair is deliberately NOT staged any more: the container
+   * replaces it, and the pair was ~8.4 MB of transfer the page never reads.
+   * They stay in the source tree because the node suites and the config's
+   * explicit /1 fallback (`PAGE.imageManifestUrl`/`imageBlobUrl`) use them. */
+  ['image/image.c6img.gz', 'image/image.c6img.gz'],
   ['c6os/build/wasm-load/c6os.wasm', 'c6os/build/wasm-load/c6os.wasm'],
 ];
 
@@ -206,7 +213,10 @@ const REQUIRED = [
   'web/vendor/xterm/xterm.js',
   'build/busybox-sh-uya.wasm',
   'build/uya-agent-tui.wasm.gz',
-  'image/image.bin',
+  /* The default image container.  pages.yml requires the same list; a missing
+   * or empty container must fail the deploy loudly, not ship a page that can
+   * only boot from an upload. */
+  'image/image.c6img.gz',
 ];
 
 /* Text files that must never contain a root-relative asset URL. */
@@ -256,6 +266,14 @@ const GZIP_ASSETS = {
     minBytes: 1000000,
     expandedBytes: 172940902,
     expandedSha256: '5857692cb7732d476d92128a896abdd66f66bacbe10a04bd0619442ce5bf0067',
+  },
+  /* The default image container.  Pinning the INFLATED size and sha256 (not
+   * just the gzip magic) means a regenerated container has to be re-baselined
+   * deliberately, and a truncated upload can never be deployed. */
+  'image/image.c6img.gz': {
+    minBytes: 1000000,
+    expandedBytes: 41730525,
+    expandedSha256: 'be92121a12e737f8893ac22f8274c6995173e6476d0f49afca2f02c61dcd1dbd',
   },
 };
 
@@ -507,17 +525,56 @@ async function main(argv) {
   const fullImage = await loadFullImage();
   const fullConfig = makeFullConfig(process.env);
 
-  const manifest = JSON.parse(await readText(SRC, 'image/manifest.json'));
-  const imageBlob = await fsp.readFile(path.join(SRC, 'image', 'image.bin'));
-  if (manifest.format !== 'c6os-x64-alpine-image/1') {
-    throw new Error('image/manifest.json format is ' + JSON.stringify(manifest.format));
+  /* The DEFAULT IMAGE, validated with the very parser the page ships, so a
+   * broken container fails THIS deploy instead of every browser that loads the
+   * page.  It must be a `/2` container (a `/1` one carries no module table, and
+   * the whole point of the default is that the image's own /bin/busybox boots
+   * without a separate guest wasm), it must name the docker image it was built
+   * from, and its one module row must be a real wasm module whose declared
+   * hashes are well formed. */
+  const { parseFirmwareContainerAny, firmwareGuestModule } = await import(
+    pathToFileURL(path.join(SRC, 'web', 'image-firmware.mjs')).href);
+  const imageContainerGz = await fsp.readFile(path.join(SRC, 'image', 'image.c6img.gz'));
+  let imageContainer;
+  try {
+    imageContainer = parseFirmwareContainerAny(gunzipSync(imageContainerGz));
+  } catch (err) {
+    throw new Error('image/image.c6img.gz does not parse as a firmware container: ' +
+      ((err && (err.code ? err.code + ': ' : '') + err.message) || err));
   }
-  if (Number(manifest.blobBytes) !== imageBlob.length) {
-    throw new Error('image.bin is ' + imageBlob.length + ' B but manifest.blobBytes is ' +
-      manifest.blobBytes);
+  const imageManifest = imageContainer.manifest;
+  if (imageManifest.format !== 'c6os-x64-alpine-image/2') {
+    throw new Error('image/image.c6img.gz format is ' + JSON.stringify(imageManifest.format) +
+      ' (expected c6os-x64-alpine-image/2: a /1 container has no module table, so the' +
+      ' default boot would need a separate guest wasm)');
   }
-  if (manifest.blob && manifest.blob !== 'image.bin') {
-    throw new Error('image/manifest.json blob is ' + JSON.stringify(manifest.blob));
+  if (typeof imageManifest.source !== 'string' || imageManifest.source.length === 0) {
+    throw new Error('image/image.c6img.gz manifest.source is empty: it must record the' +
+      ' docker image reference (e.g. "alpine:3.22"), not be blank');
+  }
+  if (imageManifest.source.startsWith('/') || imageManifest.source.startsWith('file:')) {
+    throw new Error('image/image.c6img.gz manifest.source is a local path (' +
+      JSON.stringify(imageManifest.source) + '): it must be the image reference, not the' +
+      ' build machine\'s directory');
+  }
+  const imageGuest = firmwareGuestModule(imageContainer);
+  if (!imageGuest) {
+    throw new Error('image/image.c6img.gz has no guest module row (modules[] / module bytes):' +
+      ' the default boot would fall back to the bundled busybox-sh-uya.wasm');
+  }
+  if (imageGuest.bytes.subarray(0, 4).toString('hex') !== '0061736d') {
+    throw new Error('image/image.c6img.gz module ' + imageGuest.path + ' is not a wasm binary' +
+      ' (magic 0x' + imageGuest.bytes.subarray(0, 4).toString('hex') + ')');
+  }
+  if (imageGuest.bytes.byteLength < 100000) {
+    throw new Error('image/image.c6img.gz module ' + imageGuest.path + ' is truncated (' +
+      imageGuest.bytes.byteLength + ' B)');
+  }
+  for (const [label, value] of [['sha256', imageGuest.sha256], ['elfSha256', imageGuest.elfSha256]]) {
+    if (!/^[0-9a-f]{64}$/.test(String(value))) {
+      throw new Error('image/image.c6img.gz module ' + imageGuest.path + ' has no valid ' +
+        label + ' (got ' + JSON.stringify(value) + ')');
+    }
   }
 
   for (const [rel, minBytes] of Object.entries(WASM_MIN_BYTES)) {
@@ -724,6 +781,12 @@ async function main(argv) {
   log('agent delivery: ' + agentGzRel + ' ' + gzAgent.size + ' B -> ' +
     GZIP_ASSETS[agentGzRel].expandedBytes + ' B expanded, gz-only (the raw module ' +
     'exceeds the GitHub 100 MB per-file limit and is not in the repo)');
+  log('default image: image/image.c6img.gz ' + imageContainerGz.length + ' B gz -> ' +
+    imageContainer.meta.totalBytes + ' B container, ' + imageManifest.format + ', ' +
+    imageContainer.meta.entries + ' entries, ' + imageContainer.meta.modules +
+    ' module row(s) ' + imageContainer.meta.moduleBytes + ' B of .c6wasm ' +
+    '(guest ' + imageGuest.path + ', ELF sha256 ' + imageGuest.elfSha256.slice(0, 16) + '…, ' +
+    'image ' + imageManifest.source + ')');
   log('x64 net bridge: web/net-worker.bundle.js ' + netWorker.size + ' B (JS bundle)');
   log('full page: ' + FULL_FILES.length + ' page files + ' + FULL_SHARED_FILES.length +
     ' shared + image/' + fullImage.files.length + ' files + ' + FULL_LICENSE_FILES.length +

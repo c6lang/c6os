@@ -47,6 +47,18 @@ const SUITES = [
 			'never inflate a cached .c6img.gz again (fake OPFS, no browser)',
 	},
 	{
+		id: 'default-image',
+		file: 'web/x64-alpine/tests/check-default-image-node.mjs',
+		args: [],
+		why: 'the published page\'s DEFAULT image is one /2 container built from the ' +
+			'alpine:3.22 docker image\'s own rootfs: it records that image reference, carries ' +
+			'the image\'s own /bin/busybox as its single module row, and ImageFs + ' +
+			'createRuntime({modules}) boots it with no upload (busybox --list is byte-identical ' +
+			'to the image\'s own output, echo hello exits 0); a bad container is refused with a ' +
+			'typed code, the priority is ?firmware= > upload > bundled container, and the ' +
+			'index.html/staging/pages.yml wiring matches (no browser, no docker)',
+	},
+	{
 		id: 'agent-cache',
 		file: 'web/x64-alpine/tests/check-agent-cache-node.mjs',
 		args: [],

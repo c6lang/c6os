@@ -18,6 +18,7 @@
  */
 import { createRuntime, lookupCachedGzip, storeCachedGzip } from './adapter.mjs';
 import {
+	firmwareGuestModule,
 	firmwareStartBytes,
 	parseFirmwareContainerAny,
 } from './image-firmware.mjs';
@@ -231,6 +232,10 @@ const ASSET_LABELS = {
 	'agent-inflate-cached': '附加资源 (从 OPFS 缓存恢复, 免解压)',
 	manifest: '镜像清单 (manifest.json)',
 	image: '镜像 (image.bin)',
+	/* The default image of the published page: one `c6os-x64-alpine-image/2`
+	 * container holding the whole rootfs AND the image's own lifted
+	 * `/bin/busybox` module (see firmwareGuestModule). */
+	firmware: '镜像 (image.c6img.gz)',
 };
 
 /* Stream one URL, reporting bytes, and keep retrying it (and only it) until
@@ -444,18 +449,21 @@ async function inflateGzip(bytes) {
 	if (typeof DecompressionStream !== 'function') {
 		throw new Error('gzip firmware needs DecompressionStream (not available in this Worker)');
 	}
-	post({ type: 'stage', stage: 'upload-inflate' });
+	post({ type: 'stage', stage: 'image-inflate' });
 	const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'));
 	return new Uint8Array(await new Response(stream).arrayBuffer());
 }
 
-async function loadUploadedFirmware(message) {
-	const name = String(message.imageFirmware || 'uploaded.c6img');
-	const start = firmwareStartBytes(message);
+/* Parse the bytes of one firmware file (a `.c6img.gz` or already-inflated
+ * container) into the manifest/blob/modules boot() needs.  Shared by the
+ * page-supplied path (HUD upload, cached upload, `?firmware=`) and the default
+ * container the Worker downloads itself, so both go through exactly one
+ * parser and one module table. */
+async function parseFirmwareStart(name, start) {
 	/* `raw` means the page sent the cached/downloaded container: no inflate,
-	 * no DecompressionStream, no upload-inflate stage. */
+	 * no DecompressionStream, no image-inflate stage. */
 	const container = start.encoding === 'gzip' ? await inflateGzip(start.bytes) : start.bytes;
-	post({ type: 'stage', stage: 'upload-parse' });
+	post({ type: 'stage', stage: 'image-parse' });
 	/* `parseFirmwareContainerAny()` accepts both `c6os-x64-alpine-image/1` and
 	 * `/2`.  A `/2` container carries the installed wasm modules after the /1
 	 * blob: the rootfs entries and blob are the same, so the page builds the
@@ -474,7 +482,45 @@ async function loadUploadedFirmware(message) {
 		meta: parsed.manifest.modules
 			? { ...parsed.meta, moduleCount: parsed.manifest.modules.length }
 			: parsed.meta,
+		/* Set by loadDefaultFirmware(): how many bytes the network actually
+		 * carried.  0 for a container the page handed over (it was counted
+		 * under the page's own asset row). */
+		transferBytes: 0,
+		url: '',
 	};
+}
+
+async function loadUploadedFirmware(message) {
+	const name = String(message.imageFirmware || 'uploaded.c6img');
+	return parseFirmwareStart(name, firmwareStartBytes(message));
+}
+
+/* The page's DEFAULT image: it names a URL and the Worker downloads it here,
+ * through the same measured, retryable asset path every other boot asset uses
+ * (`fetchAsset` -> one row per attempt, `?fail=firmware` injection, and the
+ * page's 重试 button replays exactly this URL).  The bytes are the
+ * `.c6img.gz` as served (GitHub Pages has no content-encoding negotiation),
+ * so the parse is the page-supplied one: sniff gzip, inflate, parse. */
+async function loadDefaultFirmware(message) {
+	const url = String(message.firmwareUrl || '');
+	if (!url) return null;
+	const fetched = await fetchAsset('firmware', url, 'firmware');
+	const firmware = await parseFirmwareStart(
+		String(message.firmwareName || 'image.c6img.gz'),
+		firmwareStartBytes({ imageFirmwareBytes: fetched.bytes }));
+	firmware.transferBytes = fetched.bytes.byteLength;
+	firmware.url = url;
+	return firmware;
+}
+
+/* Whichever image this boot uses: bytes from the page (HUD upload, a cached
+ * upload, `?firmware=`) or the default container downloaded here.  `null`
+ * means "no firmware": the /1 `image/manifest.json` + `image/image.bin` path,
+ * which a page only takes when it has no `firmwareUrl` configured. */
+async function loadFirmwareAsset(message) {
+	if (message.imageFirmwareBytes) return loadUploadedFirmware(message);
+	if (message.firmwareUrl) return loadDefaultFirmware(message);
+	return null;
 }
 
 async function startNetBridge(message) {
@@ -550,10 +596,22 @@ async function boot(message) {
 	const net = await startNetBridge(message);
 
 	post({ type: 'stage', stage: 'fetch' });
-	/* Uploaded firmware replaces the fetched image pair entirely; otherwise
-	 * the page boots the staged image/manifest.json + image/image.bin. */
-	const firmware = message.imageFirmwareBytes
-		? await loadUploadedFirmware(message)
+	/* The image: a page-supplied container (HUD upload / cached upload /
+	 * `?firmware=`) or the published page's default container, downloaded here
+	 * under its own measured phase.  Either way it replaces the fetched
+	 * image/manifest.json + image/image.bin pair entirely; only a page with no
+	 * `firmwareUrl` at all still takes that pair. */
+	const hasFirmware = !!(message.imageFirmwareBytes || message.firmwareUrl);
+	phaseBegin('firmware');
+	const firmwareStarted = now();
+	const firmware = await loadFirmwareAsset(message);
+	if (hasFirmware) phaseDone('firmware', now() - firmwareStarted);
+	/* The container's own guest module: a `/2` container carries the lifted
+	 * `/bin/busybox` itself, so the default boot needs no separate
+	 * `busybox-sh-uya.wasm` transfer.  `guestFromFirmware:false` (an explicit
+	 * `?guest=`/uploaded guest) keeps the old separate fetch. */
+	const fwGuest = firmware && message.guestFromFirmware !== false
+		? firmwareGuestModule(firmware)
 		: null;
 	/* Phase order is the user-visible order (see load-progress.mjs):
 	 * kernel download -> kernel compile -> guest download -> guest compile ->
@@ -571,12 +629,25 @@ async function boot(message) {
 
 	phaseBegin('guest');
 	const guestStarted = now();
+	if (fwGuest) {
+		/* No guest download: the bytes arrived with the container.  Report
+		 * that row with the module's real size and no invented percentage,
+		 * so the overlay says where the guest came from instead of showing
+		 * an idle "waiting" row. */
+		post({
+			type: 'asset', id: 'guest',
+			label: '客户机 (镜像内 ' + fwGuest.path + ')',
+			url: firmware.url || '', phase: 'guest',
+			loaded: fwGuest.bytes.byteLength, total: fwGuest.bytes.byteLength,
+			measured: false, carried: true, done: true, ms: 0, rate: 0, status: 0,
+		});
+	}
 	const [guestFetch, agentAsset] = await Promise.all([
-		fetchAsset('guest', message.guestUrl, 'guest'),
+		fwGuest ? Promise.resolve(null) : fetchAsset('guest', message.guestUrl, 'guest'),
 		loadAgentAsset(message),
 	]);
-	const guestBytes = guestFetch.bytes;
-	phaseDone('guest', now() - guestStarted);
+	const guestBytes = fwGuest ? fwGuest.bytes : guestFetch.bytes;
+	phaseDone('guest', fwGuest ? 0 : now() - guestStarted);
 
 	await measurePhase('guest-compile', async () => {
 		await WebAssembly.compile(guestBytes);
@@ -585,8 +656,8 @@ async function boot(message) {
 	let manifest;
 	let blob;
 	if (firmware) {
-		/* An uploaded firmware file already carries the image: no download to
-		 * measure, so the phase completes immediately. */
+		/* The container already carries the image: no download to measure, so
+		 * the phase completes immediately. */
 		phaseDone('image', 0);
 		manifest = firmware.manifest;
 		blob = firmware.blob;
@@ -601,7 +672,12 @@ async function boot(message) {
 		blob = blobFetch.bytes;
 		phaseDone('image', now() - imageStarted);
 	}
-	const imageSource = firmware ? 'upload' : manifest.source;
+	/* Where the image came from: the page's own label for the container
+	 * ('default' for the published one, 'upload'/'cache'/'query'), else the
+	 * manifest's own `source` (the image reference) on the /1 pair path. */
+	const imageSource = firmware
+		? String(message.imageSource || (message.imageFirmwareBytes ? 'upload' : 'default'))
+		: manifest.source;
 	const agentBytes = agentAsset ? agentAsset.bytes : null;
 	post({
 		type: 'meta',
@@ -611,6 +687,20 @@ async function boot(message) {
 			blobBytes: manifest.blobBytes,
 			writable: manifest.writable,
 			source: imageSource,
+			/* The image reference the container was built from (alpine:3.22),
+			 * independent of how it reached this boot. */
+			imageRef: typeof manifest.source === 'string' ? manifest.source : '',
+			/* null on the /1 pair path; otherwise what actually arrived. */
+			firmware: firmware
+				? {
+					name: firmware.name,
+					url: firmware.url || '',
+					encoding: firmware.encoding,
+					transferBytes: firmware.transferBytes,
+					containerBytes: firmware.container.byteLength,
+					modules: firmware.modules ? firmware.modules.size : 0,
+				}
+				: null,
 		},
 		wasm: {
 			c6osBytes: c6osBytes.length,
@@ -619,9 +709,27 @@ async function boot(message) {
 			agentEncoding: agentAsset ? agentAsset.encoding : null,
 			agentTransferBytes: agentAsset ? agentAsset.transferBytes : 0,
 		},
+		/* Which guest wasm this boot really ran, and for a container guest the
+		 * evidence that it is the image's own binary (path in the image, module
+		 * sha256, and the sha256 of the native ELF it was lifted from). */
+		guest: fwGuest
+			? {
+				source: 'firmware', path: fwGuest.path,
+				bytes: fwGuest.bytes.byteLength, sha256: fwGuest.sha256,
+				elfSha256: fwGuest.elfSha256, needed: fwGuest.needed,
+			}
+			: { source: 'url', path: null, bytes: guestBytes.length, sha256: '', elfSha256: '', needed: [] },
 	});
 	post({ type: 'log', line: `c6os kernel: ${c6osBytes.length} B (canonical linux_syscall ABI)` });
-	post({ type: 'log', line: `guest: x64lang x86_64 wasm, ${guestBytes.length} B, imports [linux.syscall]` });
+	post({
+		type: 'log',
+		line: fwGuest
+			? `guest: ${fwGuest.path} module ${guestBytes.length} B from the image container ` +
+				`(sha256 ${String(fwGuest.sha256).slice(0, 16)}…, lifted from ELF sha256 ` +
+				`${String(fwGuest.elfSha256).slice(0, 16)}…, needed ` +
+				`${JSON.stringify(fwGuest.needed || [])}); no separate guest download`
+			: `guest: x64lang x86_64 wasm, ${guestBytes.length} B, imports [linux.syscall]`,
+	});
 	if (agentBytes) {
 		post({
 			type: 'log',
@@ -637,14 +745,18 @@ async function boot(message) {
 	post({
 		type: 'log',
 		line: `VFS: ${manifest.format}, ${manifest.entries.length} entries, ` +
-			`${manifest.blobBytes} B image.bin, tmpfs ${manifest.writable.join(' ')}`,
+			`${manifest.blobBytes} B image blob, tmpfs ${manifest.writable.join(' ')}`,
 	});
 	if (firmware) {
 		post({
 			type: 'log',
-			line: `image: uploaded firmware ${firmware.name} (${firmware.encoding}, ` +
-				`${firmware.fileBytes.byteLength} B file -> ${firmware.container.byteLength} B container, ` +
-				`${firmware.meta.entries} entries, ${firmware.meta.blobBytes} B blob)`,
+			line: `image: ${firmware.url ? 'container ' + firmware.url : 'firmware ' + firmware.name} ` +
+				`(${firmware.encoding}, ${firmware.fileBytes.byteLength} B file` +
+				(firmware.transferBytes ? ` / ${firmware.transferBytes} B transferred` : '') +
+				` -> ${firmware.container.byteLength} B container, ` +
+				`${firmware.meta.entries} entries, ${firmware.meta.blobBytes} B blob, ` +
+				`${firmware.modules ? firmware.modules.size : 0} installed module(s)` +
+				(firmware.manifest.source ? `, image ${firmware.manifest.source}` : '') + ')',
 		});
 	}
 

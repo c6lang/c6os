@@ -22,13 +22,18 @@
  *   guest(input, name)  -> boot from a local guest .wasm module
  *   bootSource()        -> which guest/firmware this tab booted, and why
  *
- * The bundled guest and image are the default; `?guest=<url>` /
+ * The bundled DEFAULT is now one `c6os-x64-alpine-image/2` container
+ * (`image/image.c6img.gz`): the docker image's own rootfs plus its own lifted
+ * `/bin/busybox` module, so the default boot no longer downloads the
+ * `busybox-sh-uya.wasm` guest or the /1 manifest+blob pair.  `?guest=<url>` /
  * `?firmware=<url>` and the HUD upload boxes (also drag-drop) let a user boot
  * their own artifacts, e.g. the dynamic guest of
- * docs/x64lang-dynamic-linking.md §9.  The page fetches/validates them, then
- * hands the Worker the same `guestUrl` / `imageFirmwareBytes` fields it
- * already used: the Worker's single fetch->compile->createRuntime path and the
- * firmware's `/lib/c6os/*.c6wasm` module store are unchanged.
+ * docs/x64lang-dynamic-linking.md §9.  The page fetches/validates a page-side
+ * override and hands the Worker the same `guestUrl` / `imageFirmwareBytes`
+ * fields it already used; for the default container the Worker downloads and
+ * measures it itself under `firmwareUrl`.  Either way the Worker's single
+ * fetch->compile->createRuntime path and the container's
+ * `/lib/c6os/*.c6wasm` module store are unchanged.
  */
 import {
 	TTY_LAYOUT,
@@ -183,6 +188,15 @@ import { HostFsExecutor } from './hostdir-executor.mjs';
 		kernel: assetUrl(PAGE.c6osUrl, '../c6os/build/wasm-load/c6os.wasm'),
 		guest: assetUrl(PAGE.guestUrl, '../build/busybox-sh-uya.wasm'),
 		agent: LOAD_AGENT ? LOAD_AGENT.url : null,
+		/* The DEFAULT image of this page: ONE `c6os-x64-alpine-image/2`
+		 * container holding the whole rootfs AND the image's own lifted
+		 * `/bin/busybox` module (built by tools/x64-docker-guest.mjs --firmware
+		 * from the docker image's own rootfs, so no separate guest wasm is
+		 * downloaded).  It replaces the /1 `image/manifest.json` +
+		 * `image/image.bin` pair, which the deployed tree no longer ships. */
+		firmware: PAGE.firmwareUrl ? assetUrl(PAGE.firmwareUrl, '../image/image.c6img.gz') : null,
+		/* Kept as the explicit /1 fallback: used only by a page whose config
+		 * has no `firmwareUrl` (a self-hosted tree that still stages the pair). */
 		manifest: assetUrl(PAGE.imageManifestUrl, '../image/manifest.json'),
 		image: assetUrl(PAGE.imageBlobUrl, '../image/image.bin'),
 	};
@@ -217,6 +231,17 @@ import { HostFsExecutor } from './hostdir-executor.mjs';
 		url: LOAD_URLS.guest,
 		label: 'bundled busybox-sh-uya.wasm',
 	});
+	/* The bundled image, in its honest priority slot (last): an explicit
+	 * `?firmware=` wins, then a firmware uploaded/cached in this tab, then this
+	 * container.  The Worker downloads and measures it itself, so the overlay's
+	 * 重试 button and `?fail=firmware` reach it like any other asset. */
+	const DEFAULT_FIRMWARE = LOAD_URLS.firmware
+		? Object.freeze({
+			url: LOAD_URLS.firmware,
+			name: 'image.c6img.gz',
+			label: 'bundled image/image.c6img.gz (/2 container)',
+		})
+		: null;
 
 	/* The overlay is part of index.html (visible at first paint); this object
 	 * only fills it in.  It must never be able to stop the boot, so a failure
@@ -812,7 +837,9 @@ import { HostFsExecutor } from './hostdir-executor.mjs';
 		};
 		const parts = ['guest: ' + (g.kind === 'default'
 			? DEFAULT_GUEST.label
-			: (g.kind === 'query' ? '?guest=' + g.label : 'uploaded ' + g.label))];
+			: (g.kind === 'image'
+				? 'image ' + g.label + ' (.c6wasm, the container\'s own module)'
+				: (g.kind === 'query' ? '?guest=' + g.label : 'uploaded ' + g.label)))];
 		if (g.bytes) parts.push(g.bytes + ' B');
 		if (g.sha256) parts.push('sha256 ' + g.sha256.slice(0, 12) + '…');
 		const rejection = status.guestSourceError || g.error;
@@ -868,6 +895,7 @@ import { HostFsExecutor } from './hostdir-executor.mjs';
 			if (uploaded) {
 				if (uploaded.source === 'cache') cacheNote = ' · restored from image cache';
 				else if (uploaded.source === 'query') cacheNote = ' · ?firmware= override';
+				else if (uploaded.source === 'default') cacheNote = ' · default image';
 				else if (uploaded.cache === 'cached') cacheNote = ' · cached in OPFS';
 				else if (uploaded.cache === 'not cached') cacheNote = ' · not cached';
 			}
@@ -1459,7 +1487,45 @@ import { HostFsExecutor } from './hostdir-executor.mjs';
 				renderHud();
 				return;
 			case 'meta':
-				status.meta = { image: message.image, wasm: message.wasm };
+				status.meta = { image: message.image, wasm: message.wasm, guest: message.guest || null };
+				/* The default container is downloaded by the Worker, so this is
+				 * where the page learns what it actually got.  Recorded in the
+				 * same `status.upload` shape an upload uses, with source
+				 * 'default' (never written to the OPFS image cache: the bundled
+				 * container is fetched again on the next load). */
+				if (message.image && message.image.source === 'default' && message.image.firmware) {
+					const fw = message.image.firmware;
+					status.upload = {
+						name: fw.name,
+						bytes: fw.transferBytes || fw.containerBytes,
+						encoding: fw.encoding,
+						entries: message.image.entries,
+						blobBytes: message.image.blobBytes,
+						modules: fw.modules,
+						source: 'default',
+						cache: 'not cached',
+					};
+					status.uploadError = null;
+				}
+				/* A `/2` container carries the guest itself: say so, with the
+				 * evidence (module sha256 + the sha256 of the native ELF it was
+				 * lifted from), instead of "bundled busybox-sh-uya.wasm", which
+				 * this boot did not fetch.  A rejected ?guest=/upload stays
+				 * visible through guestSource.error. */
+				if (message.guest && message.guest.source === 'firmware') {
+					guestSource = {
+						kind: 'image',
+						url: null,
+						label: message.guest.path || '/bin/busybox',
+						source: (message.image && message.image.firmware && message.image.firmware.url)
+							|| (message.image && message.image.firmware && message.image.firmware.name)
+							|| 'image container',
+						bytes: message.guest.bytes,
+						sha256: message.guest.sha256 || '',
+						validated: true,
+						error: guestSource.error || null,
+					};
+				}
 				hostLine(`guest wasm ${message.wasm.guestBytes} B; kernel ${message.wasm.c6osBytes} B` +
 					(message.wasm.agentBytes
 						? `; agent module ${message.wasm.agentBytes} B via ${message.wasm.agentEncoding || 'raw'}` +
@@ -1468,8 +1534,13 @@ import { HostFsExecutor } from './hostdir-executor.mjs';
 									`${(100 * message.wasm.agentTransferBytes / message.wasm.agentBytes).toFixed(1)}%)`
 								: '')
 						: ''));
-				hostLine(`VFS ${message.image.entries} entries, image.bin ${message.image.blobBytes} B, ` +
-					`writable ${message.image.writable.join(' ')}`);
+				hostLine(`VFS ${message.image.entries} entries, image blob ${message.image.blobBytes} B, ` +
+					`writable ${message.image.writable.join(' ')}` +
+					(message.image.imageRef ? `, image ${message.image.imageRef}` : '') +
+					(message.image.firmware
+						? `, container ${message.image.firmware.name} ${message.image.firmware.containerBytes} B`
+						: ''));
+				renderHud();
 				return;
 			case 'log':
 				/* The agent's launch notice is a user-facing fact (no endpoint
@@ -1824,7 +1895,9 @@ import { HostFsExecutor } from './hostdir-executor.mjs';
 		Atomics.store(ctrl, I.ROWS, status.rows);
 
 		hostLine(`booting c6os wasm kernel + ${PAGE.guestLabel || 'x64lang Alpine BusyBox guest'}…` +
-			(pendingImage ? ` from uploaded firmware ${pendingImage.name}` : '') +
+			(pendingImage
+				? ` from firmware ${pendingImage.name}`
+				: (DEFAULT_FIRMWARE ? ` from the default container ${DEFAULT_FIRMWARE.name}` : '')) +
 			(guestSource.kind === 'default'
 				? ''
 				: `; guest ${guestSource.kind} ${guestSource.label}`));
@@ -1834,6 +1907,19 @@ import { HostFsExecutor } from './hostdir-executor.mjs';
 		worker = createGuestLink();
 		status.worker = true;
 		supState();
+		/* Which image this boot uses, and which guest bytes ride along with it:
+		 *   pendingImage   bytes the page already has (HUD upload, OPFS cache,
+		 *                  `?firmware=`): sent as `imageFirmwareBytes`;
+		 *   DEFAULT_FIRMWARE  the bundled /2 container, downloaded by the
+		 *                  Worker under its own measured phase;
+		 *   neither        the /1 `image/manifest.json` + `image/image.bin`
+		 *                  pair (a page configured without `firmwareUrl`).
+		 * A `/2` container carries the image's own lifted `/bin/busybox`, so
+		 * unless the user chose a guest wasm explicitly (`?guest=` / upload)
+		 * the Worker takes the guest from the container and no separate
+		 * `busybox-sh-uya.wasm` is fetched at all. */
+		const guestOverridden = guestSource.kind === 'query' || guestSource.kind === 'upload';
+		const defaultImage = !pendingImage && DEFAULT_FIRMWARE ? DEFAULT_FIRMWARE : null;
 		const startMessage = {
 			type: 'start',
 			sab,
@@ -1846,14 +1932,24 @@ import { HostFsExecutor } from './hostdir-executor.mjs';
 			c6osUrl: LOAD_URLS.kernel,
 			/* The guest this tab resolved: the bundled URL, or a blob: URL of
 			 * the validated `?guest=`/uploaded bytes (see prepareGuestSource).
-			 * Everything downstream is unchanged. */
+			 * For a `/2` container `guestFromFirmware` makes the Worker prefer
+			 * the container's own module; this URL stays as the honest fallback
+			 * for a `/1` container that carries no module table. */
 			guestUrl: guestSource.url,
+			guestFromFirmware: !guestOverridden,
 			/* The Worker prefers the gz delivery; LOAD_URLS.agent is whichever
 			 * one is configured, which is what the retry button replays. */
 			agentUrl: LOAD_AGENT && !LOAD_AGENT.gzip ? LOAD_AGENT.url : null,
 			agentGzUrl: LOAD_AGENT && LOAD_AGENT.gzip ? LOAD_AGENT.url : null,
 			imageManifestUrl: LOAD_URLS.manifest,
 			imageBlobUrl: LOAD_URLS.image,
+			/* Only when the page has no container bytes of its own: the Worker
+			 * then downloads exactly this URL (measured, retryable). */
+			firmwareUrl: defaultImage ? defaultImage.url : null,
+			firmwareName: defaultImage ? defaultImage.name : null,
+			imageSource: pendingImage
+				? (pendingImage.source || 'upload')
+				: (defaultImage ? 'default' : 'manifest'),
 			hostSab: channel.sab,
 			hostPayloadBytes: channel.payloadBytes,
 			hostTimeoutMs: HOSTFS.DEFAULT_TIMEOUT_MS,
@@ -1900,7 +1996,9 @@ import { HostFsExecutor } from './hostdir-executor.mjs';
 			void hostMountAttach();
 		}
 		note(`worker started; SAB ${TTY_LAYOUT.sabBytes} B; ${status.cols}x${status.rows}` +
-			(pendingImage ? '; firmware ' + pendingImage.name : '') +
+			(pendingImage
+				? '; firmware ' + pendingImage.name
+				: (DEFAULT_FIRMWARE ? '; default container ' + DEFAULT_FIRMWARE.name : '')) +
 			(guestSource.kind === 'default' ? '' : '; guest ' + guestSource.kind + ' ' + guestSource.label) +
 			(hostMount ? `; host ${hostMount.point} <- ${hostMount.name || '(unnamed)'}` : ''));
 	}
@@ -2365,6 +2463,11 @@ import { HostFsExecutor } from './hostdir-executor.mjs';
 			const parsed = parseFirmwareContainerAny(container);
 			const entries = parsed.meta.entries;
 			const blobBytes = parsed.meta.blobBytes;
+			/* A `/2` upload's installed modules are what the adapter's module
+			 * store resolves execve/dlopen through: report the count. */
+			const modules = Array.isArray(parsed.manifest.modules)
+				? parsed.manifest.modules.length
+				: 0;
 			/* Keep the upload's compressed bytes for the HUD, the decompressed
 			 * container for every boot from here on. */
 			pendingImage = { name: label, sourceBytes: bytes, container, encoding, entries, blobBytes, source: 'upload' };
@@ -2374,6 +2477,7 @@ import { HostFsExecutor } from './hostdir-executor.mjs';
 				encoding,
 				entries,
 				blobBytes,
+				modules,
 				source: 'upload',
 				cache: 'saving',
 			};
@@ -2430,6 +2534,12 @@ import { HostFsExecutor } from './hostdir-executor.mjs';
 		}
 		const entries = parsed.meta.entries;
 		const blobBytes = parsed.meta.blobBytes;
+		/* A cached `/2` container still carries its installed modules: report
+		 * the count so the HUD (and `bootSource()`) say what the module store
+		 * will hold, not 0. */
+		const modules = Array.isArray(parsed.manifest.modules)
+			? parsed.manifest.modules.length
+			: 0;
 		pendingImage = {
 			name: hit.name,
 			/* No compressed upload survives in the cache; the container is what
@@ -2448,6 +2558,7 @@ import { HostFsExecutor } from './hostdir-executor.mjs';
 			encoding: hit.meta.encoding || 'raw',
 			entries,
 			blobBytes,
+			modules,
 			source: 'cache',
 		};
 		note('restored uploaded firmware ' + hit.name + ' from OPFS (no inflate)');
@@ -2836,12 +2947,23 @@ import { HostFsExecutor } from './hostdir-executor.mjs';
 					modules: (status.upload && status.upload.modules) || 0,
 					error: status.uploadError || null,
 				}
-				: {
-					kind: 'default',
-					name: 'image/manifest.json + image/image.bin',
-					modules: 0,
-					error: status.uploadError || null,
-				};
+				: (DEFAULT_FIRMWARE
+					? {
+						/* The published default: one /2 container the Worker
+						 * downloads itself (the facts arrive in `meta`). */
+						kind: 'default',
+						name: 'image/image.c6img.gz (/2 container)',
+						url: DEFAULT_FIRMWARE.url,
+						modules: (status.upload && status.upload.source === 'default'
+							&& status.upload.modules) || 0,
+						error: status.uploadError || null,
+					}
+					: {
+						kind: 'manifest',
+						name: 'image/manifest.json + image/image.bin',
+						modules: 0,
+						error: status.uploadError || null,
+					});
 			return {
 				guest: JSON.parse(JSON.stringify(guestSource)),
 				firmware,

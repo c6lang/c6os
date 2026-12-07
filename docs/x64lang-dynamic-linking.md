@@ -616,9 +616,72 @@ s5-four-commands: 4 cases — native 4/4 PASS; wasm 0/4 PASS, 4 FAIL, 0 BLOCKED
   `ELIFTMODULE` 且不留产物）。
 - `node tools/x64-docker-guest-ref.test.mjs` → PASS 44 checks。
 - `node tools/ci/run-node-suites.mjs --only guest-args` → PASS 1/1；
-  `--only dynamic-resolver` → PASS 1/1。
+  `--only dynamic-resolver` → PASS 1/1；
+  `--only default-image` → PASS 1/1（§12.7 的 `check-default-image-node.mjs`，49 checks）。
 - `node tools/x64-docker-guest.test.mjs`（e2e，需要 docker + 静态未 strip 的 BusyBox）：
   1 passed（动态 2 模块计划）、1 skipped（缺静态未 strip fixture）、1 failed
   （stripped 镜像 + `--gzip`：`ELINK --gzip requested but build-guest-fast.sh wrote no
   guest.wasm.gz`）。**这条 failure 在改动前的 HEAD 工具上逐字相同**（同一镜像、同一
   `--gzip`），是既有的静态直出 + `--gzip` 组合缺口，不在本轮修改范围。
+
+### 12.7 页面默认镜像：`alpine:3.22` 整镜像的 `/2` 容器（本轮，已上线）
+
+§12.6 的探针 rootfs 只放 `/bin/busybox` + libc，且停在 G2（`bad guest address 0x0 width 8`）。
+本轮把同一条直出链路用在 **docker 镜像自己的完整 rootfs** 上（当前补丁链 `/tmp/ch27/build/x64lang`），
+产物成为发布页的**默认镜像**：默认启动不再下载 `image/manifest.json` + `image/image.bin`
+再加 `build/busybox-sh-uya.wasm`，而是只下载这一个 `/2` 容器，guest 就是镜像自带的
+`/bin/busybox`（libc 已并进同一张 wasm 模块）。
+
+```
+node tools/x64-docker-guest.mjs alpine:3.22 --backend=direct \
+     --x64lang /tmp/ch27/build/x64lang \
+     --out /tmp/def2/guest.wasm --firmware /tmp/def2/image.c6img.gz
+# 7.9 s，本地镜像 sha256:0d7a267c3bfefc3eb7d837aa9d4048cb740ab05f0424dc87d747c66fdd66f4f9（未 pull）
+```
+
+| 事实 | 值 |
+| --- | --- |
+| 容器 | `web/x64-alpine/image/image.c6img.gz`，6,456,775 B gz（sha256 `a38cea0d…5bd5`），41,730,525 B 展开（sha256 `be92121a…1dbd`） |
+| 格式 / 来源 | `c6os-x64-alpine-image/2`，`manifest.source = "alpine:3.22"`（记的是镜像引用，不是构建机的 `/tmp` 路径） |
+| rootfs | 525 entries（90 文件 + 335 符号链接），`blobBytes = 8,297,189` |
+| `modules[]` | **1 行**：`/bin/busybox`（kind `image`），33,377,152 B，sha256 `4ebd94b9…fb42`，`elfSha256` `6dcd5f01…1302`（就是镜像自带 ELF 的 sha256），`needed=["libc.musl-x86_64.so.1"]`，`carries=["/bin/busybox","/lib/c6os/libc.musl-x86_64.so.1.c6wasm"]`，`tableBase=4096` |
+
+**为什么这次能启动**：§12.6.3 的 0 地址墙是 ch17 那一代 lifter + 探针 rootfs 上的现象。
+用 `--firmware` 把**整镜像**交给当前链路后，同一行 `modules[]` 的入口模块在两个宿主上都能跑
+（lifter 产物直跑、以及页面路径 `ImageFs` + `createRuntime({ modules })`）：
+
+| 命令（页面路径，无上传） | 结果 |
+| --- | --- |
+| `/bin/busybox --list` | exit 0，2,031 B，sha256 `7a85e4b7…7073`，与 `docker run --rm --entrypoint /bin/busybox alpine:3.22 --list` **逐字节相同**（304 个 applet，不是 48） |
+| `/bin/busybox echo hello` | exit 0，stdout `hello\n`（sha256 `5891b5b2…be03`） |
+| `df -h` / `du -h` / `ls -h` / `id -u` | 全 rc 0，human-readable 输出 / `0`——§12.2 里「`-h` 被 `getopt32` 拒」的现象属于 48-applet 的 `/1` guest，镜像自带的 busybox 没有这个 `.config` 缺口 |
+
+**页面侧接线（一个 loader、一个 parser，没加第二条下载路径）**：
+
+- `index.html` 的 PAGE 配置新增 `firmwareUrl: './image/image.c6img.gz'`；`page.js` 把它算成
+  `DEFAULT_FIRMWARE` 并放进 `startMessage.firmwareUrl` / `firmwareName` / `imageSource`，
+  同时发 `guestFromFirmware: !guestOverridden`（有 `?guest=` 或本标签页选过 guest 时为 `false`）；
+- `worker.js` 用**已有的** `fetchAsset('firmware')` 下载它（带字节计数、重试、`?fail=firmware`
+  和加载覆盖层的 `firmware` 阶段），解析走同一个 `parseFirmwareStart()` /
+  `parseFirmwareContainerAny()`；`firmware.modules` 现在**两种来源都有**（默认 URL 和
+  `imageFirmwareBytes` 上传），不再只有上传路径带模块表；
+- `web/image-firmware.mjs` 新增 `firmwareGuestModule(parsed)`：从 `kind === 'image'` 的行取
+  `{path,bytes,sha256,elfSha256,needed,carries,tableBase}`，`/1` 返回 `null`。`worker.js` 在
+  `guestFromFirmware` 为真时**跳过 guest 的下载**，直接把这块模块当 `guestWasm`，同一容器的
+  `modules` 表照旧 `createRuntime({ modules })` → `__x64_host_load_module`；
+- 优先级不变（`chooseBootSource()`）：`?guest=`/`?firmware=` > 本标签页上传/OPFS 缓存 >
+  内置默认容器；`/1` 容器没有模块表，这类启动仍然去取 `build/busybox-sh-uya.wasm`（旧路径未被删）。
+
+**传输量**：默认启动的「镜像 + guest」从 19,715,934 B（guest 11,346,777 + blob 8,297,278 +
+manifest 71,879）降到 **6,456,775 B**，少 ~13.26 MB，请求数从 3 个降为 1 个；
+`build/uya-agent-tui.wasm.gz` 仍是 15,769,072 B / sha256 `413d1823…38762`，**没有重编、没有变**，
+仍然只由用户敲 `uya-agent` 时加载。
+
+**测试**：`web/x64-alpine/tests/check-default-image-node.mjs`（49 checks，注册为
+`tools/ci/run-node-suites.mjs --only default-image`）：容器事实（格式/来源/entries/模块行/
+`elfSha256`/模块 sha）、默认路径真启动（上面两行命令）、坏容器被 typed 码拒（`EBADMAGIC`/
+`EBADBLOBLEN`/`EBADTYPE`）、`/1` 容器 `firmwareGuestModule() === null`、优先级三条、
+以及 `index.html`/`worker.js`/`build-x64-alpine.mjs`/`pages.yml` 的接线。部署侧
+`tools/wasm-browser/build-x64-alpine.mjs` 会展开并解析这个容器（格式必须是 `/2`、`source`
+非空且不是本地路径、入口行存在、wasm magic、`GZIP_ASSETS` 的展开 sha 对得上），
+`GZIP_ASSETS` 钉住 41,730,525 B / `be92121a…`。§12.6.6 列出的那些测试仍然全绿。

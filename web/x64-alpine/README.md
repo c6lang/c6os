@@ -22,10 +22,14 @@ Pages root page and is served under the repository project prefix:
     web/tty-layout.mjs                  SAB layout shared by page and Worker
     web/supervisor.js                   liveness watchdog Worker (own thread; owns the guest Worker handle)
     web/vendor/xterm/                   vendored xterm.js 5.x (MIT)
-    build/busybox-sh-uya.wasm           x64lang Alpine BusyBox guest, 48 applets, soft MMU (pinned in docs/PROVENANCE.md)
+    build/busybox-sh-uya.wasm           /1 fallback guest wasm, 48 applets, soft MMU (pinned in docs/PROVENANCE.md)
+                                        -- NOT fetched by a default boot any more
     build/uya-agent-tui.wasm.gz         gzip-only uya-agent TUI, soft MMU (pinned in docs/PROVENANCE.md)
-    image/manifest.json                 c6os-x64-alpine-image/1 manifest (520 entries)
-    image/image.bin                     Alpine minirootfs image blob (pinned in docs/PROVENANCE.md)
+    image/image.c6img.gz                THE DEFAULT IMAGE: a c6os-x64-alpine-image/2 container built from the
+                                        alpine:3.22 docker image's own rootfs, carrying the image's own
+                                        /bin/busybox (+ libc.musl-x86_64.so.1) lifted to one wasm module
+    image/manifest.json                 c6os-x64-alpine-image/1 manifest (520 entries): /1 fallback + node
+    image/image.bin                     suites, NOT staged into web/dist any more
     c6os/build/wasm-load/c6os.wasm      shipped c6os wasm kernel (pinned in docs/PROVENANCE.md)
 
 The shell path is the **X4d real process model**: ash uses real
@@ -42,9 +46,9 @@ the out-of-band `uya-agent` module.
 Everything in `index.html` and `web/` uses relative URLs.  The page and Worker
 therefore work both at a server root and under `/c6os/` without a `<base>` tag
 or a build-time prefix rewrite.  `page.js` resolves the configurable asset
-paths (`guestUrl`, `agentUrl`, `agentGzUrl`, `c6osUrl`, `imageManifestUrl`,
-`imageBlobUrl`) against `document.baseURI` and creates the Worker with
-`new URL('./worker.js', import.meta.url)`.
+paths (`firmwareUrl`, `guestUrl`, `agentUrl`, `agentGzUrl`, `c6osUrl`,
+`imageManifestUrl`, `imageBlobUrl`) against `document.baseURI` and creates the
+Worker with `new URL('./worker.js', import.meta.url)`.
 
 GitHub Pages cannot send `content-encoding`, so the page never relies on
 server-side gzip: the Worker fetches `build/uya-agent-tui.wasm.gz` as an
@@ -63,6 +67,97 @@ gets `crossOriginIsolated === true` and `SharedArrayBuffer` on the reload.
 There is no page-side command API: every byte typed in xterm travels through
 the shared-memory IN ring to the c6os tty host and the guest's `read(2)`.
 
+## The default image: one `/2` container built from the docker image
+
+The published page boots **one** image file, `image/image.c6img.gz`, and gets
+the guest out of it.  This replaces the old `/1` pair (`image/manifest.json` +
+`image/image.bin`) *and* the separate `build/busybox-sh-uya.wasm` download: the
+container is a `c6os-x64-alpine-image/2` build of the `alpine:3.22` docker
+image's **own rootfs**, and its single module row is the image's **own**
+`/bin/busybox` with its `libc.musl-x86_64.so.1` linked into the *same* wasm
+module by the repo's own tool (`tools/x64-docker-guest.mjs`, direct backend,
+`--soft-mmu --lift-all`).  `worker.js` boots that module as the guest
+(`firmwareGuestModule()` in `web/image-firmware.mjs`), so the default path is
+"the image's own shell", not a lookalike build.
+
+Recorded facts — pinned by `web/x64-alpine/tests/check-default-image-node.mjs`
+and re-checked by the deploy gate:
+
+| fact | value |
+| --- | --- |
+| container format | `c6os-x64-alpine-image/2` |
+| `manifest.source` | `alpine:3.22` (the **image reference**, never a `/tmp` path) |
+| rootfs | 525 entries (90 files, 335 symlinks), 8,297,189 B blob |
+| module row | `/bin/busybox`, `kind: image`, `needed: ["libc.musl-x86_64.so.1"]` |
+| module bytes | 33,377,152 B, sha256 `4ebd94b97948c856…` |
+| lifted from | the image's own ELF, `elfSha256 6dcd5f0190e8f4b0…` |
+| container | 41,730,525 B uncompressed, 6,456,775 B gzip |
+
+### Regenerating it
+
+```sh
+# 1. the container (needs docker + the x64lang lifter; the chain is built per
+#    docs/x64lang-patch-chain.md §2/§1 -- this tree's reference lifter is
+#    /tmp/ch27/build/x64lang)
+node tools/x64-docker-guest.mjs alpine:3.22 --backend=direct \
+    --x64lang /tmp/ch27/build/x64lang \
+    --out /tmp/guest.wasm \
+    --firmware web/x64-alpine/image/image.c6img.gz
+
+# 2. validate + stage the page (the same gate CI runs; it inflates the
+#    container, parses it with web/image-firmware.mjs, and fails if the format,
+#    source, module row, wasm magic or expanded digest moved)
+node tools/wasm-browser/build-x64-alpine.mjs --root web/dist
+
+# 3. the node suite (no docker, no browser)
+node web/x64-alpine/tests/check-default-image-node.mjs
+node tools/ci/run-node-suites.mjs --only default-image
+```
+
+A regenerated container has to be re-baselined deliberately: `GZIP_ASSETS` in
+`tools/wasm-browser/build-x64-alpine.mjs` pins its expanded size + sha256, and
+`check-default-image-node.mjs` pins the entries, the module row and the
+`busybox --list` reference.  Nothing regenerates it in CI (docker and x64lang
+are not available there).
+
+### What it changed for a default boot
+
+| transfer | before (`/1` pair + guest wasm) | after (`/2` container) |
+| --- | ---: | ---: |
+| `build/busybox-sh-uya.wasm` | 11,346,777 B | 0 B (not fetched) |
+| `image/image.bin` | 8,297,278 B | 0 B (not deployed) |
+| `image/manifest.json` | 71,879 B | 0 B (not deployed) |
+| `image/image.c6img.gz` | 0 B | 6,456,775 B |
+| **image + guest total** | **19,715,934 B** | **6,456,775 B** |
+| `build/uya-agent-tui.wasm.gz` (unchanged) | 15,769,072 B | 15,769,072 B |
+
+So a default boot transfers ~13.26 MB less for the image + guest and makes one
+container request instead of three (guest wasm + manifest + blob).  The
+`uya-agent` module is staged exactly as before (fetched at boot, inflated only
+when the guest builtin runs `uya-agent`) — its transfer is unchanged.
+
+`build/busybox-sh-uya.wasm` is still **published**: it is the guest of a `/1`
+container (and the `?guest=` override path), so `/1` still boots — it is just
+no longer part of a default boot.  `uya-agent` is untouched at its pinned
+`413d1823…` sha256 and is still started by **typing `uya-agent`** at the shell
+prompt; nothing about it became automatic.
+
+### Which image a boot uses (priority)
+
+1. `?firmware=<url>` — fetched/inflated/validated by the page, then handed to
+   the Worker as `imageFirmwareBytes` (a rejected URL falls through, it never
+   stops the page);
+2. a firmware picked in this tab (`upload image`) or restored from the OPFS
+   image cache;
+3. the bundled `image/image.c6img.gz`, downloaded by the **Worker** under its
+   own measured `firmware` phase (`startMessage.firmwareUrl`), so the loading
+   overlay's byte counter, its 重试 button and `?fail=firmware` all cover it.
+
+The guest follows the same table: `?guest=` / a picked guest wasm wins, else
+the container's own `/bin/busybox` module boots (no separate download).  A `/1`
+container has no module table, so such a boot still fetches
+`build/busybox-sh-uya.wasm` as before.
+
 ## Uploaded firmware cache (OPFS)
 
 The HUD "upload image" box reads a local `.c6img.gz` in the page, inflates it
@@ -74,7 +169,7 @@ is written to the Origin Private File System (`web/image-cache.mjs`, directory
 - a guest restart (the HUD restart or the liveness recovery) sends the cached
   container and never inflates again;
 - reloading the page restores the last uploaded image before the first boot,
-  instead of re-fetching the default `image/manifest.json` + `image/image.bin`;
+  instead of re-fetching the default `image/image.c6img.gz` container;
 - the newest 3 uploads are kept (`img-<sha256>.c6img` plus `index.json`, which
   is written last), oldest first; the key is the SHA-256 of the picked file, so
   re-uploading the same file replaces its row;
@@ -97,9 +192,10 @@ OPFS, no browser, no guest wasm).
 
 ## Boot your own guest wasm / firmware
 
-The page boots one bundled pair (`build/busybox-sh-uya.wasm` +
-`image/manifest.json` + `image/image.bin`).  You can point it at artifacts you
-supply instead — in particular at the **dynamic** guest of
+The page boots one bundled artifact: the `/2` container
+`image/image.c6img.gz` (rootfs + the image's own lifted `/bin/busybox`).  You
+can point it at artifacts you supply instead — in particular at the **dynamic**
+guest of
 `docs/x64lang-dynamic-linking.md` §9, which resolves `/lib/c6os/*.c6wasm`
 modules out of the firmware image:
 
@@ -119,8 +215,9 @@ bytes do).
 `web/load-progress.mjs`):
 
 1. `?guest=` / `?firmware=`;
-2. a file picked in the HUD or dropped on the page;
-3. the bundled guest / image.
+2. a file picked in the HUD or dropped on the page (or the OPFS-cached upload);
+3. the bundled `/2` container (`PAGE.firmwareUrl`), whose own module is the
+   guest unless step 1 or 2 chose one.
 
 A URL parameter decides the *first* boot; picking or dropping a file in that
 same tab supersedes it for the rest of the tab (page.js clears `?guest=` then),
@@ -150,8 +247,9 @@ Its `FirmwareError` codes (`EBADMAGIC`, `ETRUNCATED`, `EBADBLOBLEN`, …) reject
 the file while the current guest keeps running; a name that is not
 `.c6img`/`.c6img.gz` only warns (`firmwareNameWarning`).
 
-A rejection never stops the page: the active source stays what it was (bundled
-guest/image), and the reason is shown in the HUD next to the build id
+A rejection never stops the page: the active source stays what it was (the
+bundled container and its guest), and the reason is shown in the HUD next to
+the build id
 (`guest: bundled … · rejected my.wasm: EBADMAGIC …`) and returned as data by
 `window.__C6OS.bootSource()` / `status().guestSource`.
 
@@ -167,12 +265,20 @@ guest/image), and the reason is shown in the HUD next to the build id
   becomes `createRuntime({ modules })` -> `createModuleStore` ->
   `__x64_host_load_module` — the *existing* installed-module store.  A guest
   that needs `/lib/c6os/*.c6wasm` finds them there, and a missing one stays a
-  typed `ModuleStoreError` rather than a silent ENOENT.
+  typed `ModuleStoreError` rather than a silent ENOENT;
+- **the default container**: `startMessage.firmwareUrl` (plus `firmwareName` /
+  `imageSource`) and no bytes.  The Worker downloads it with
+  `fetchAsset('firmware')`, parses it through the same
+  `parseFirmwareStart()`/`parseFirmwareContainerAny()` path, and — because
+  `startMessage.guestFromFirmware` is true — uses the container's own module
+  row as `guestWasm` and its `modules` map as the store.  There is still one
+  loader and one parser; the container is just a URL like the kernel.
 
 ### What the HUD says
 
 `#guest-source` sits next to the build id (the boot overlay repeats it):
-`guest: bundled busybox-sh-uya.wasm`, `guest: ?guest=/tmp/busybox-dyn.wasm ·
+`guest: image /bin/busybox (.c6wasm, the container's own module) · 33377152 B
+· sha256 4ebd94b9…` by default, `guest: ?guest=/tmp/busybox-dyn.wasm ·
 11346841 B · sha256 a1b2c3d4…` or `guest: uploaded my-guest.wasm …`, in the
 warning colour while the last override was rejected.  The full text (including
 the Worker's `guestUrl`) is in the element's tooltip, and
@@ -464,6 +570,13 @@ GUEST=/tmp/busybox-dyn.wasm node web/x64-alpine/tests/check-full-applets-node.mj
 # GUEST= works like check-agent-argv.mjs (resolved path, staged default when
 # unset); the kernel and the image still come from --dist.
 
+# Node check: the DEFAULT image is the /2 container (alpine:3.22 rootfs + the
+# image's own /bin/busybox as its module row); it boots through ImageFs +
+# createRuntime({ modules }) with no upload, --list is byte-identical to the
+# docker image's busybox, bad containers are refused with typed codes, and the
+# ?firmware= > upload > bundled priority holds.  No docker, no browser.
+node web/x64-alpine/tests/check-default-image-node.mjs
+
 # Node check: ?guest= / ?firmware= override (a byte-different guest really
 # boots, an invalid wasm falls back with a message, /2 firmware modules resolve
 # through the existing module store).
@@ -541,18 +654,29 @@ Not built in (the same probe checks each name is absent): `awk` `base64` `bzip2`
 
 ## Known limitations (2026-12-05)
 
-- **The guest is not the image's `/bin/busybox`** (applet surface differs).
-  The page execs the *lifted* static BusyBox 1.38.0 from
-  `build/busybox-sh-uya.wasm` (docs/PROVENANCE.md, `busybox-tty-lift.elf`,
-  48 applets), never the image's `/bin/busybox` -- that one is Alpine 3.22's
-  `v1.37.0`, `ELF 64-bit LSB pie ... dynamically linked, interpreter
-  /lib/ld-musl-x86_64.so.1`, and there is no ELF loader in the wasm runtime,
-  so it cannot be lifted as-is.  "A program lifted from the image behaves like
-  the same binary natively" therefore holds for the *same* binary (that is what
-  `tools/parity/applets.json` gates) but not between this guest build and
-  Alpine's; measured divergences of that config:
+- **The default guest IS the image's `/bin/busybox`** — lifted together with
+  its own libc.  The `/2` container carries the image's `/bin/busybox`
+  (Alpine 3.22, BusyBox `v1.37.0`, `ELF 64-bit LSB pie ... dynamically
+  linked, interpreter /lib/ld-musl-x86_64.so.1`, 304 applets) as a wasm module
+  in which `libc.musl-x86_64.so.1` has already been resolved and linked by
+  `tools/x64-docker-guest.mjs`; the wasm runtime therefore still has no
+  general ELF/`PT_INTERP` loader, it just never needs one for this guest.
+  Measured against `docker run --rm --entrypoint /bin/busybox alpine:3.22 …`:
+  `--list` is byte-identical (2,031 B, sha256 `7a85e4b7…`), and `df -h`,
+  `du -h`, `ls -h` and `id -u` all agree now (human-readable output / `0`),
+  because the applet surface is the image's own `.config` rather than a
+  48-applet subset.  `web/x64-alpine/tests/check-default-image-node.mjs` boots
+  the committed container and pins both the `--list` digest and `echo`'s
+  output.
+- **The 48-applet `build/busybox-sh-uya.wasm` is now only the `/1` fallback**
+  (and the `?guest=` alternative).  It is a *static* lift of BusyBox 1.38.0
+  with a different `.config`; the divergences below are real, but they
+  describe the fallback guest, not a default boot.  "A program lifted from the
+  image behaves like the same binary natively" holds for the *same* binary
+  (that is what `tools/parity/applets.json` gates); measured divergences of the
+  fallback config:
 
-  | invocation | Docker (`alpine:3.22`) | this page's guest |
+  | invocation | Docker (`alpine:3.22`) | the `/1` fallback guest |
   | --- | --- | --- |
   | `df -h` | human-readable table, rc 0 | `df: unrecognized option: h` + usage `df [-PkT]`, rc 1 |
   | `du -h` | human-readable size, rc 0 | `du: unrecognized option: h` + usage `du [-aHLdclsxk]`, rc 1 |
@@ -560,15 +684,17 @@ Not built in (the same probe checks each name is absent): `awk` `base64` `bzip2`
   | `df -k` / `df -P` / `free -m` | table | same table shape (statvfs(2)//proc work) |
   | `id -u` | `0` | `id: applet not found` (applet not in the 48) |
 
-  The cause is the guest's `.config`, not the kernel: `df --help` prints
-  `df [-PkT]` (no `h`/`m`/`a`/`i`/`B`), `getopt32` rejects the flag before any
-  syscall, and the same BusyBox 1.38.0 built natively with
+  The cause is that fallback guest's `.config`, not the kernel: `df --help`
+  prints `df [-PkT]` (no `h`/`m`/`a`/`i`/`B`), `getopt32` rejects the flag
+  before any syscall, and the same BusyBox 1.38.0 built natively with
   `CONFIG_FEATURE_HUMAN_READABLE` unset reproduces both the usage line and the
   rejection (`df [-PkmhT]` + a working `df -h` once the symbol is on).
-  Restoring it needs a guest rebuild (recipe: docs/PROVENANCE.md
+  Fixing it would mean rebuilding that artifact (recipe: docs/PROVENANCE.md
   `build_command`, plus `CONFIG_FEATURE_HUMAN_READABLE=y` in the x86_64-musl
-  `.config`); `web/x64-alpine/tests/check-full-applets-node.mjs` pins the
-  current surface (`FLAG_SURFACE`) so the rebuild cannot land silently.
+  `.config`), which is why it is left to the `/1` fallback: the default image
+  does not have the problem.
+  `web/x64-alpine/tests/check-full-applets-node.mjs` pins the fallback's
+  current surface (`FLAG_SURFACE`) so a rebuild cannot land silently.
 - **BusyBox `wget` HTTPS works through an adapter-owned socketpair**:
   `FEATURE_WGET_HTTPS` (internal TLS, `BB_MMU`) makes `wget` call
   `socketpair(AF_UNIX, SOCK_STREAM, 0, sp)`, fork, and run the TLS copier
