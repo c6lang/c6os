@@ -28,8 +28,12 @@
  *      the resolver's diagnosis BEFORE any x64lang spawn (stub log stays empty),
  *      and the JSON error payload carries the plan;
  *   6. a static entry is unchanged (no plan, direct-backend argv);
- *   7. `--backend=direct` on a dynamic image is refused (module rows are
- *      IR-only) and `--lib` adds an explicit module;
+ *   7. `--backend=direct` on a dynamic image emits the D3 program image: ONE
+ *      lift with `--lib` per DSO plus `--soft-mmu`/`--argv`, no clang, ONE
+ *      `/2` module row for that one artifact (its `carries` names the plan
+ *      modules it already holds; no fake DSO blob), and a refused lift
+ *      surfacing as a lift-side diagnosis; `--lib` adds an explicit module to
+ *      the plan (IR module rows) and the defaulted backend keeps that IR shape;
  *   8. the exported contract helpers (moduleTableBase/moduleFirmwarePath/
  *      x64langModuleArgs/clangModuleLinkArgs/isDynamicEntry/rootfsFs).
  *
@@ -620,14 +624,149 @@ check('static dry-run keeps the direct-backend argv', summary?.argv?.[0]?.x64lan
 check('static dry-run spawns nothing', spawnLog().length === 0, JSON.stringify(spawnLog()));
 
 /* ------------------------------------------------------------------ *
- * 6. overrides: --backend=direct is refused, --lib adds a module
+ * 6. overrides: --backend=direct emits the D3 program image, --lib adds a module
  * ------------------------------------------------------------------ */
 
+/* 6a. the printed command line: ONE direct lift, --lib per DSO in plan order,
+ *     --soft-mmu + --argv, and nothing spawned by --dry-run. */
 resetLog();
-result = runCli({ rootfs: dryImage, args: ['--backend=direct', '--out', path.join(outDir, 'never.wasm')] });
-check('--backend=direct on a dynamic image exits 1', result.status === 1, `exit ${result.status}`);
-check('--backend=direct says module rows are IR-only', /IR-only|--backend=ir/.test(String(result.stderr || '')), String(result.stderr || '').slice(-300));
-check('--backend=direct spawns no compiler', spawnLog().length === 0, JSON.stringify(spawnLog()));
+result = runCli({ rootfs: dryImage, args: ['--backend=direct', '--dry-run', '--json'] });
+summary = jsonOf(result);
+stderr = String(result.stderr || '');
+const directArgv = summary?.argv?.[0]?.x64lang ?? [];
+check('direct dry-run exits 0', result.status === 0, `exit ${result.status}: ${stderr.slice(-400)}`);
+check('direct dry-run spawns no compiler', spawnLog().length === 0, JSON.stringify(spawnLog()));
+check('direct dry-run prints ONE program lift, not one per module', summary?.argv?.length === 1, JSON.stringify(summary?.argv?.length));
+check('direct dry-run uses --backend=direct', directArgv.includes('--backend=direct'), JSON.stringify(directArgv));
+check('direct dry-run passes --soft-mmu (the multi-module window table)', directArgv.includes('--soft-mmu'), JSON.stringify(directArgv));
+check(
+	'direct dry-run passes --lib once per DSO, in plan order',
+	JSON.stringify(directArgv.filter((a, i) => directArgv[i - 1] === '--lib')) ===
+		JSON.stringify([stableLiftInputPath(summary?.plan?.modules?.[1]?.elfSha256)]),
+	JSON.stringify(directArgv)
+);
+check('direct dry-run bakes --argv', directArgv.includes('--argv') && directArgv[directArgv.indexOf('--argv') + 1] === 'app', JSON.stringify(directArgv.slice(-6)));
+check('direct dry-run names the DSOs the one image covers', summary?.argv?.[0]?.covers?.length === 2, JSON.stringify(summary?.argv?.[0]?.covers));
+
+/* 6b. the real build: one x64lang spawn, no clang, --out is the program image,
+ *     and the plan's DSO is carried inside it rather than rowed as a blob. */
+resetLog();
+const directOut = path.join(outDir, 'guest-direct.wasm');
+result = runCli({ rootfs: dryImage, args: ['--backend=direct', '--json', '--out', directOut] });
+summary = jsonOf(result);
+stderr = String(result.stderr || '');
+const directLog = spawnLog();
+const directLifts = directLog.filter((entry) => entry.tool === 'x64lang' && !entry.args.includes('--version'));
+check('direct build exits 0', result.status === 0, `exit ${result.status}: ${stderr.slice(-500)}`);
+check('direct build spawns exactly one x64lang lift', directLifts.length === 1, JSON.stringify(directLifts.map((l) => l.args)));
+check('direct build spawns no clang', directLog.filter((e) => e.tool === 'clang').length === 0, JSON.stringify(directLog.map((e) => e.tool)));
+check(
+	'the one lift covers the program: entry + --lib DSO',
+	directLifts[0]?.args[0] === stableLiftInputPath(summary?.plan?.modules?.[0]?.elfSha256) &&
+		directLifts[0]?.args.includes('--lib') &&
+		directLifts[0]?.args[directLifts[0]?.args.indexOf('--lib') + 1] === stableLiftInputPath(summary?.plan?.modules?.[1]?.elfSha256),
+	JSON.stringify(directLifts[0]?.args)
+);
+check('direct build writes the program image as --out', fs.existsSync(directOut) && fs.readFileSync(directOut, 'utf8').startsWith('; stub IR'), fs.existsSync(directOut) ? fs.readFileSync(directOut, 'utf8').slice(0, 40) : 'missing');
+check('direct build reports used backend direct-modules', summary?.build?.backend?.used === 'direct-modules', JSON.stringify(summary?.build?.backend?.used));
+check(
+	'direct build gives the entry the image bytes and marks the DSO as carried',
+	summary?.plan?.modules?.length === 2 &&
+		summary.plan.modules[0].moduleBytes === fs.statSync(directOut).size &&
+		/^[0-9a-f]{64}$/.test(summary.plan.modules[0].moduleSha256) &&
+		summary.plan.modules[0].carriedBy === null &&
+		summary.plan.modules[1].moduleBytes === null &&
+		summary.plan.modules[1].moduleSha256 === null &&
+		summary.plan.modules[1].carriedBy === '/bin/app',
+	JSON.stringify(summary?.plan?.modules?.map((m) => ({ b: m.moduleBytes, c: m.carriedBy })))
+);
+check(
+	'direct build logs ONE module row and what the image carries',
+	/ONE module row: \/bin\/app carries 1 plan module/.test(stderr) &&
+		/-> 1 module row \(the image carries 2 module\(s\)\)/.test(stderr),
+	stderr.split('\n').filter((l) => /module row/.test(l)).join(' | ')
+);
+
+/* 6c. `/2` firmware: ONE row for the one artifact, `carries` naming the plan
+ *     modules inside it; the adapter resolves the entry and does not pretend
+ *     the DSO has a blob of its own. */
+resetLog();
+const directFw = path.join(outDir, 'guest-direct.c6img.gz');
+result = runCli({ rootfs: dryImage, args: ['--backend=direct', '--json', '--out', path.join(outDir, 'guest-direct-fw.wasm'), '--firmware', directFw] });
+summary = jsonOf(result);
+stderr = String(result.stderr || '');
+check('direct firmware build exits 0', result.status === 0, `exit ${result.status}: ${stderr.slice(-500)}`);
+check(
+	'direct firmware summary has ONE row that carries both plan modules',
+	summary?.firmware?.modules === 1 &&
+		summary?.firmware?.moduleTable?.length === 1 &&
+		summary?.firmware?.moduleTable?.[0]?.path === '/bin/app' &&
+		JSON.stringify(summary?.firmware?.moduleTable?.[0]?.carries) ===
+			JSON.stringify(['/bin/app', '/lib/c6os/libc.musl-x86_64.so.1.c6wasm']) &&
+		summary?.firmware?.carried === 1,
+	JSON.stringify({ n: summary?.firmware?.modules, tbl: summary?.firmware?.moduleTable, carried: summary?.firmware?.carried })
+);
+let directParsed = null;
+try {
+	directParsed = parseFirmwareContainerV2(gunzipSync(fs.readFileSync(directFw)));
+} catch (err) {
+	check('direct firmware parses as a /2 container', false, err.message);
+}
+const directRows = directParsed?.manifest?.modules ?? [];
+check('direct firmware parses as a /2 container with one row', directParsed?.manifest?.format === FIRMWARE_FORMAT_V2 && directRows.length === 1, JSON.stringify(directParsed?.manifest?.format));
+check(
+	'the one row is the whole modules blob and records what it carries',
+	directRows[0]?.offset === 0 &&
+		directRows[0]?.bytes === directParsed?.modulesBlob?.length &&
+		JSON.stringify(directRows[0]?.carries) ===
+			JSON.stringify(['/bin/app', '/lib/c6os/libc.musl-x86_64.so.1.c6wasm']),
+	JSON.stringify({ o: directRows[0]?.offset, b: directRows[0]?.bytes, blob: directParsed?.modulesBlob?.length, c: directRows[0]?.carries })
+);
+let directAdapterOk = false;
+let directDsoMiss = null;
+try {
+	const modules = new Map();
+	for (const row of directRows) modules.set(row.module || row.path, directParsed.modulesBlob.subarray(row.offset, row.offset + row.bytes));
+	const store = createModuleStore({ manifest: directParsed.manifest, modules, modulesBlob: directParsed.modulesBlob });
+	const entry = resolveInstalledModule(store, '/bin/app');
+	try {
+		resolveInstalledModule(store, LIBC);
+	} catch (err) {
+		directDsoMiss = err;
+	}
+	directAdapterOk =
+		entry.entry.kind === 'image' &&
+		entry.bytes.length === directRows[0].bytes &&
+		!!directDsoMiss &&
+		directDsoMiss.code === 'ENOTFOUND';
+} catch (err) {
+	directAdapterOk = false;
+	check('direct adapter resolves the installed modules', false, err.message);
+}
+check(
+	'direct adapter loads the entry image and reports the DSO as absent (not a fake blob)',
+	directAdapterOk,
+	JSON.stringify({ miss: directDsoMiss && directDsoMiss.code })
+);
+
+/* 6d. a direct lift refusal is a LIFT diagnosis (the lifter's line), not a
+ *     tool-argument error, and leaves no artifact. */
+resetLog();
+const directFailOut = path.join(outDir, 'guest-direct-fail.wasm');
+const directFailFw = path.join(outDir, 'guest-direct-fail.c6img.gz');
+result = runCli({ rootfs: dryImage, args: ['--backend=direct', '--json', '--out', directFailOut, '--firmware', directFailFw], failLift: '--lib' });
+const directFail = jsonOf(result);
+stderr = String(result.stderr || '');
+check('a failed direct lift exits 1', result.status === 1, `exit ${result.status}`);
+check('a failed direct lift is a lift-side diagnosis (ELIFTMODULE)', directFail?.code === 'ELIFTMODULE', JSON.stringify(directFail?.code));
+check(
+	'a failed direct lift quotes the lifter line and names the program',
+	/failed to lift/.test(String(directFail?.error || '')) &&
+		/forced failure/.test(String(directFail?.error || '')) &&
+		(directFail?.hints ?? []).some((h) => /libc\.musl-x86_64\.so\.1/.test(h)),
+	JSON.stringify({ error: String(directFail?.error || '').slice(-200), hints: directFail?.hints })
+);
+check('a failed direct lift writes no artifact', !fs.existsSync(directFailOut) && !fs.existsSync(directFailFw));
 
 resetLog();
 const libImage = muslImage('lib-img', { '/opt/x/libextra.so.1': buildElf({ type: ET_DYN, soname: 'libextra.so.1' }) }, [LIBC]);

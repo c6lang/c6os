@@ -381,6 +381,11 @@ tmpfs                     4.0G      1.0G      3.0G  25% /dev
 
 ### 12.3 动态镜像：直出后端还差 D3（program model）
 
+> **D3 S1–S3 已关闭本节记录的缺口**：直出后端现在能发射多模块程序，`tools/x64-docker-guest.mjs`
+> 也在 `--backend=direct` 显式给出时走它（§12.6 是本轮实测）。下面保留的是 S1 当时的实测，
+> 作为"为什么曾经拒绝"的记录；其中的 `d3: multi-module emission not implemented` /
+> `--lib/--lib-path belong to the IR path` 两行现在都不会再出现。
+
 ```sh
 # S1 之后（tools/x64lang/patches/d3-s1-libs.patch）
 $ PATH=/usr/bin:/bin x64lang /tmp/dyn/busybox --lib /tmp/dyn/libc.musl-x86_64.so.1 \
@@ -452,3 +457,168 @@ x64lang: /tmp/dyn/busybox: busybox: relocation at 0x00000000000c5418
   sha256 `94dce234…`）跑 `busybox --list` 退出 0（404 个 applet），`df -h` 也走完，
   `ps`/`free`/`ifconfig` 停在 guest 内 `0x4d8547` 的 reason-4（未知控制流目标：
   `call *0x30(%rdi)` 这类数据表里的函数指针），属发射/发现缺口，不是宿主契约。
+
+## 12.6 宿主侧：`--backend=direct` 的动态镜像（2026-12 实测）
+
+§12.3 的拒绝是 S1 时代的事，S1–S3 之后直出后端已经能做多模块程序，本轮把
+`tools/x64-docker-guest.mjs` 的动态路径接上去：**显式** `--backend=direct` 时不再报
+`EBACKEND`，而是用直出后端发射整个程序。默认（未给 `--backend`）仍走 §5 的 IR 模块
+路线——默认后端的行为不静默改变，这是本工具一贯的"flag 才切"的约定。
+
+### 12.6.1 命令行（工具日志原样）
+
+```
+x64lang <entry.elf> --lib <dso1.elf> [--lib <dso2.elf> ...] \
+        --backend=direct --soft-mmu --lift-all --argv a,b,c --stats \
+        -o <work>/guest.direct.wasm
+```
+
+- `<entry.elf>` / `<dsoN.elf>` 都是工具按内容 sha 归档的 `fix-start-sym` 稳定输入
+  （`elf/<fixer>/<sha16>/guest.fixed.elf`），与 IR 路线同一套路径，所以同一镜像重建时
+  直出与 IR 共用 lift 输入。
+- `--lib` 的顺序就是计划的顺序（`[0] exe`，`[1..] interp+needed…`）；`--argv` 是
+  docker 镜像的 Entrypoint+Cmd（无 config 时是入口 basename）；`--soft-mmu` 是
+  多模块的硬要求（模块 1 在 `MODULE_BASE 0x10000000`，1:1 形状覆盖不到）。
+- 直出后端**不能**把 DSO 单独发射成产物（`the direct backend lowers ET_EXEC images
+  only`），`--module`/`--rtld`/`--table-base`/`--program-module` 也仍是 IR 的 loader
+  元数据（`src/main.c6::run_direct()` 按名拒绝）。所以一次 lift 就是一张自包含镜像，
+  镜像里已经按 `link_assign_bases` 的基址装好每个模块的代码/数据，并在入口前应用
+  relocs/copies/PLT（stats 第二行）。**动态路径需要的东西没有一项还留在 IR-only**：
+  缺的只是"一个模块一个产物"这种形状，而直出镜像本来就不需要它。
+
+### 12.6.2 失败面：计划拒绝 vs lift 拒绝
+
+- 计划拒绝（缺 NEEDED / >16 模块 / glibc）仍然在 spawn 之前：`EDYNAMICPLAN`，stub 日志为空
+  （`tools/x64-docker-guest-dynamic.test.mjs` 的三个拒绝用例继续断言这一点）。
+- lift 拒绝是**lift 侧诊断**：lifter 的 stderr 原样写出，错误码 `ELIFTMODULE`，消息尾部
+  带它的最后几行，hint 列出这一次 lift 覆盖的全部模块。对本轮真实镜像（alpine:3.22
+  `/bin/busybox` + 未中和的 libc，libc sha `6600020a…`）：
+
+  ```
+  x64-docker-guest: the direct program image for /bin/busybox failed to lift (exit 1):
+  x64lang: stats backend=direct modules=2 relocs=1540 copies=7 plts=7
+  /tmp/c6os-x64-docker-guest/elf/e435053a/6dcd5f0190e8f4b0/guest.fixed.elf:
+           0x0000000011054280 [d9 fc] x87 unsupported by the direct backend
+  ```
+
+  也就是 §0/S4c 记的 `frndint`（x87 `d9 fc`）——B3 之后的下一个缺口，与本工具无关，
+  旧的 `EBACKEND` / "module rows are IR-only" 彻底消失。
+
+### 12.6.3 产物：`/2` 容器 + 模块行
+
+把镜像自带 libc 的 24 个 `d9 f0..ff` 站点全部改成 `87 c0`（sha256
+`d30843e067851f82c2a60981764b05ebf2c227f02dead0409b4fe23ecd54662f`）后，直出能发完全程序。
+rootfs 只放 `/bin/busybox` + `/lib/libc.musl-x86_64.so.1` + `ld-musl` 符号链接：
+
+```
+node tools/x64-docker-guest.mjs --rootfs /tmp/dgroot --exe /bin/busybox \
+     --backend direct -o /tmp/dgx/main.wasm --firmware /tmp/dgx/dgroot.c6img.gz
+```
+
+| 事实 | 值 |
+| --- | --- |
+| 计划 | 2/16 模块：`[0] exe /bin/busybox`（789.8 KiB）、`[1] interp+needed /lib/libc.musl-x86_64.so.1`（646.6 KiB，`also=/lib/ld-musl-x86_64.so.1`） |
+| 直出 stats | `stats backend=direct funcs=... unsupported_insns=0`、`windows=8`、`stats backend=direct modules=2 relocs=1540 copies=7 plts=7` |
+| 主产物（`/tmp/ch17` 构建） | `/tmp/dg-out`，10,165,452 B，sha256 `6de92214…5d02fc`，lift 1.9 s |
+| 容器 | `/tmp/dg-fw.c6img.gz`，2,367,055 B（`c6os-x64-alpine-image/2`，6 entries，**1 module row**） |
+| `modules[]` | **1 行**：`/bin/busybox`（kind `image`，10,165,452 B，offset 0，`carries=["/bin/busybox","/lib/c6os/libc.musl-x86_64.so.1.c6wasm"]`） |
+
+**为什么是 1 行，而不是"每模块一行"**：直出后端的一次 lift 只写**一张自包含 wasm**——
+重定位、copies、PLT 都在 lift 期应用完了，镜像里已经装着两个模块（`--stats` 的
+`modules=2 relocs=1540 copies=7 plts=7`），没有第二个 blob。适配器的语义也不接受"把同一张
+镜像再发一行"：`_installedProgramFor()` 只把 `kind: image|program` 的行当作整张 guest 实例化，
+而 `__x64_host_load_module()` 把 `kind: dso` 的行当作共享对象、用**调用者的** memory/table
+实例化——这张程序镜像并不 import 调用者的 memory/table。给 DSO 再发一行，等于让适配器把整程序
+当 DSO 装入，那不是描述产物，是伪造。直出后端今天也发不出独立 DSO 产物
+（`the direct backend lowers ET_EXEC images only`；`--module`/`--rtld`/`--table-base` 仍是
+IR loader 元数据），所以**选 (a)**：`modules[]` 长度 1（入口行），行上 `carries` 记录镜像内部
+已经含有的计划行；工具的计划块仍列出全部计划行，但只有入口有 `moduleBytes`/`moduleSha256`，
+DSO 行是 `moduleBytes: null` + `carriedBy: "/bin/busybox"`。IR 路线不受影响：每模块一个
+`.c6wasm`、一行一个模块、offset/size 与改动前逐字节相同。适配器侧因此是诚实的：
+
+```
+store /bin/busybox                              -> image 10165452 B
+store /lib/c6os/libc.musl-x86_64.so.1.c6wasm    -> ENOTFOUND（没有那块 blob，不伪造）
+store libc.musl-x86_64.so.1 (SONAME)            -> ENOTFOUND
+```
+
+**启动（同一份字节，两个宿主）**：先跑 lifter 自己的产物，再让同一份字节走页面路径
+（`createRuntime` + `ImageFs` + `/2` 解析，kernel `web/x64-alpine/c6os/build/wasm-load/c6os.wasm`）：
+
+```
+$ node /tmp/s5a/base/tests/direct_host.mjs /tmp/dg-out --expect-exit 0
+x64lang: bad guest address 0x0000000000000000 width 8
+FAIL: /tmp/dg-out: exit code 134, want 0
+
+$ node /tmp/dgx/boot3.mjs /tmp/dg-out /tmp/dg-fw.c6img.gz --list
+[log] [x4d] direct process image: pid=1 argc=2 envc=2 block=232B
+[log] [x4d] direct module: 8 window row(s), brk=yes, mmap=yes
+[log] [x4d] x64lang: bad guest address 0x0 width 0x8 -> exit 134
+exitCode 134
+```
+
+两个宿主停在**同一道墙**：同一个 0 地址、宽度 8 的 guest 读；差别只在打印格式
+（`direct_host` 16 位十六进制、适配器 `0x0`/`0x8` 并加 `[x4d] … -> exit 134`），
+没有 fd/console/module-store 造成的差异。按 `docs/x64lang-s5-tcb-argv-plan.md`
+§4.2/§4.3，这道 `bad guest address 0x0 width 8` 是 S5a 之后的 **G2**（loader 域的
+pending-initialiser 表 `libc+0xa4f08`，S5c 的种子行），**不是** S5a 的 `%fs:0` TCB——
+S5a 之前就把 `%fs:0` 推过去了，本文上一版把它记成 `%fs:0` 是错的。
+
+**页面侧（两种容器都接受）**：`web/x64-alpine/web/worker.js` 的上传/缓存启动路径用
+`parseFirmwareContainerAny()` 同时接受 `c6os-x64-alpine-image/1` 和 `/2`。
+`/2` 在 `/1`（同样的 magic、manifest JSON 框架、entries/blob）之后多出一段
+modules blob 和一张 `modules[]` 表；`ImageFs`（`web/x64-alpine/web/vfs.mjs`）对两种
+manifest 建出**同一张** entries/blob 表（`entries`、`blobBytes` 逐字节相同），
+`/2` 多出来的 `modules[]` 只经 `createModuleStore({ manifest })` 交给适配器，成为
+`__x64_host_load_module` 按 path/soname 解析的 installed-module store；`/1` 的
+manifest、blob、meta 与之前完全一致（不传 `modules`）。本轮启动直接用**原始的 `/2`
+容器**走页面 fs 路径（上面 `boot3.mjs`），没有再借 `/1` 视图。
+`web/x64-alpine/tests/check-vfs-fd-node.mjs` 的 F 段钉住：`/1`/`/2` 建出同一张表、
+`modules[]` 行按 path 与 soname 可解析、缺 blob 是 typed `ENOBYTES`、坏 magic/
+长度/窗口在校验阶段被拒。
+
+### 12.6.4 §5 四命令门（`tools/x64lang/s5-four-commands.mjs`）
+
+对**原始 `/2` 容器**跑 `--guest /tmp/dg-out --firmware /tmp/dg-fw.c6img.gz`
+（该门已改成 `parseFirmwareContainerAny()`，并把 `modules[]` 交给 module store）：
+
+```
+  modules     1 row(s) -> adapter module store 1 entry(ies), 10165452 B of .c6wasm [/bin/busybox]
+native leg — alpine:3.22 sha256:0d7a267c3bfe
+  1 ls /            PASS   2 cat /etc/os-release PASS   3 uname -a PASS   4 busybox --list PASS
+§5 verdicts
+  1..4  FAIL  rootfs precondition unmet (§5.3.3)
+s5-four-commands: 4 cases — native 4/4 PASS; wasm 0/4 PASS, 4 FAIL, 0 BLOCKED
+```
+
+红的原因是 rootfs 前置条件（这是只放 busybox+libc 的探针 rootfs，不是完整 alpine 镜像；
+`/bin/busybox` 的 sha 与 native 一致），不是 guest 本身：§5.3.3 要求 guest rootfs 与
+提交的 `web/x64-alpine/image/` 是同一棵树。输出是一条诊断，没有崩溃；同时它证明
+一行 `modules[]` 能被这条门装进 module store。
+
+### 12.6.5 两条旧路逐字节不变
+
+| 路径 | 改前（HEAD `e49c70cd` 的 `tools/x64-docker-guest.mjs`，文件 sha256 `a2611804…`） | 改后（本轮，文件 sha256 `c3ed3432…`） |
+| --- | --- | --- |
+| 静态直出 `--elf /tmp/bb/busybox --backend direct --argv busybox,--list`（`/tmp/ch15` 与 `/tmp/ch17` 两种 lifter 各跑一遍） | 42,278,584 B，sha256 `fbfab3c2cb7cc0ae05ba5744ddf04dadb2d02a0436a57e7093776fa20b7fc6c2` | **同一文件**（`cmp` 逐字节相同；ch15、ch17 下都是这个 sha） |
+| 静态 IR `--elf /tmp/dgx/tiny --backend ir`（`/tmp/ch15`） | 13,758,107 B，sha256 `1b120aa3c2332831bd8ad512df17124a049fa373d7855b89b7f6169bbc69bf54` | **同一 sha256** |
+
+静态直出的 argv 仍然是 `[elf, --backend=direct, --soft-mmu, --lift-all, (-o,out,--stats)]`
+（`x64langDirectArgs()` 只在 `libs` 非空时插入 `--lib`），IR 分支的源码本轮没有改。
+
+### 12.6.6 测试
+
+- `node tools/x64-docker-guest.args.test.mjs` → **PASS 82 checks**（新增：direct argv 的
+  `--lib` 顺序、`directArgvFor()` 的三级回退）。
+- `node tools/x64-docker-guest-dynamic.test.mjs` → **PASS 130 checks**（6a–6d：一次直出
+  lift、无 clang、**一行** `modules[]` + `carries`、入口可被 `createModuleStore()`/
+  `resolveInstalledModule()` 解析且 DSO 请求是 `ENOTFOUND`（没有伪 blob）、lift 拒绝是
+  `ELIFTMODULE` 且不留产物）。
+- `node tools/x64-docker-guest-ref.test.mjs` → PASS 44 checks。
+- `node tools/ci/run-node-suites.mjs --only guest-args` → PASS 1/1；
+  `--only dynamic-resolver` → PASS 1/1。
+- `node tools/x64-docker-guest.test.mjs`（e2e，需要 docker + 静态未 strip 的 BusyBox）：
+  1 passed（动态 2 模块计划）、1 skipped（缺静态未 strip fixture）、1 failed
+  （stripped 镜像 + `--gzip`：`ELINK --gzip requested but build-guest-fast.sh wrote no
+  guest.wasm.gz`）。**这条 failure 在改动前的 HEAD 工具上逐字相同**（同一镜像、同一
+  `--gzip`），是既有的静态直出 + `--gzip` 组合缺口，不在本轮修改范围。

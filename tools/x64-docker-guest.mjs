@@ -40,7 +40,9 @@
  *      `x64lang --backend=ir --lift-all --soft-mmu`, then
  *      tools/x64lang/build-guest-fast.sh (wasm-ld + object cache), shell
  *      profile by default and agent profile only for `uya-agent*`.  A dynamic
- *      entry always takes the module path (5.), whose rows are IR-only.
+ *      entry takes the module path (5.): the direct backend emits ONE
+ *      self-contained program image (`--lib` per DSO), the IR backend emits
+ *      one `.c6wasm` per module.
  *      A failed x64lang run is classified (stripped-entry/IFUNC synthesis,
  *      unsupported instruction, dynamic ELF) and only gets the matching hint.
  *   5. writes `<out>` (default ./guest.wasm), `<out>.gz` with --gzip, and/or
@@ -63,21 +65,45 @@
  *   explicit overrides (an extra module, and a search dir the resolver checks
  *   first).
  *
- *   An accepted plan is lifted module by module with x64lang's IR backend:
+ *   An accepted plan is lifted by the backend asked for:
+ *
+ *   `--backend=direct` (D3 S1–S3: the direct program model) writes ONE
+ *   self-contained wasm32 image for the whole program — the entry plus one
+ *   `--lib <staged DSO>` per plan row, in plan order, with `--soft-mmu` (the
+ *   window table) and `--argv`:
+ *     x64lang <entry.elf> --lib <dso1.elf> … --backend=direct --soft-mmu
+ *             --lift-all --argv a,b --stats -o guest.direct.wasm
+ *   That image already holds every module at the assigned base and applies the
+ *   loader's load-time tables before the entry (stats line
+ *   `modules=… relocs=… copies=… plts=…`), so a lift refusal is the lifter's
+ *   own line (e.g. `0x… [d9 fc] x87 unsupported by the direct backend`).
+ *   The direct backend cannot emit a DSO as its own artifact ("the direct
+ *   backend lowers ET_EXEC images only"), and `--module`/`--rtld`/
+ *   `--table-base` stay IR loader metadata.
+ *
+ *   `--backend=ir` (the old module-by-module pipeline) lifts each module:
  *     main program  x64lang <elf> --backend=ir -o <i>.ll --program-module
  *                   --table-base <n>
  *     each DSO      x64lang <elf> --backend=ir -o <i>.ll --module --rtld
  *                   --table-base <n>
- *   and linked with clang+wasm-ld against the runtime loader
+ *   and links with clang+wasm-ld against the runtime loader
  *   (x64_runtime.c + x64_rtld.c), one 64 MiB imported Memory and one imported
  *   16384-slot funcref Table shared by the whole guest, one 4096-slot window
  *   per module (the first at 4096).  That is exactly the module contract
  *   tools/x64lang-install.mjs builds against, so the two tools' guests are
- *   interchangeable.  `<out>` is the main program's module — the entry the
- *   page loads — and `--firmware` writes a `c6os-x64-alpine-image/2` container
- *   whose `modules[]` table the adapter's createModuleStore() /
+ *   interchangeable.
+ *
+ *   Either way `<out>` is the main program's module — the entry the page
+ *   loads — and `--firmware` writes a `c6os-x64-alpine-image/2` container whose
+ *   `modules[]` table the adapter's createModuleStore() /
  *   resolveInstalledModule() resolves by SONAME or path
  *   (`/lib/c6os/<soname>.c6wasm` for a DSO, the guest path for the entry).
+ *   A row is backed by real bytes: IR rows are each module's own `.c6wasm`;
+ *   a direct program image is ONE artifact that already contains the whole
+ *   program after load-time relocation, so its container has ONE row (the
+ *   entry) and that row's `carries` lists the plan modules inside it.  There is
+ *   no separate direct DSO blob to row up, and inventing one would hand the
+ *   adapter the program image as a shard.
  *
  *   Still NOT proven by this tool: booting the result.  The lift and the
  *   firmware layout are gated here; the runtime stops inside musl at the
@@ -134,10 +160,13 @@
  *   - Backend: x64lang's default is the direct wasm encoder and this tool
  *     follows it (`--backend=direct`).  Both backends get `--soft-mmu`; the
  *     direct one translates guest addresses through the emitted window table
- *     (`__w_win_table`, D5) instead of mapping them 1:1.  `--backend=ir` runs
- *     the old lift + LLVM/wasm-ld pipeline.  A failed x64lang run is
+ *     (`__w_win_table`, D5) instead of mapping them 1:1.  On a dynamic image
+ *     an explicit `--backend=direct` emits the D3 program image (one wasm,
+ *     `--lib` per DSO, module rows aliased to it); without the flag the dynamic
+ *     path keeps the IR module rows, and `--backend=ir` always runs the old
+ *     lift + LLVM/wasm-ld pipeline.  A failed x64lang run is
  *     classified and only gets the matching hint (`stripped-entry.patch`,
- *     `--backend=ir`, dynamic loader, ...).
+ *     dynamic loader, ...).
  *   - The direct module bakes its process argv (and envp) at build time; pass
  *     `--argv a,b,c` for the process it should start.  The IR guest takes both
  *     from createRuntime().
@@ -279,16 +308,34 @@ dynamic images
   glibc) exits 1 with that table and spawns NO compiler: plans are
   refused-not-partial, so half a closure is never lifted.
 
-  per module, IR backend only (module rows are IR-only in x64lang):
-    main program  x64lang <fixed.elf> --backend=ir -o module-0.ll \
-                    --program-module --table-base 4096
-    each DSO      x64lang <fixed.elf> --backend=ir -o module-N.ll \
-                    --module --rtld --table-base <4096*(N+1)>
-    link          clang --target=wasm32 -Oz ... --import-memory --import-table
-                    --initial-memory=67108864 --max-memory=67108864
-                    --global-base=1048576 --table-base=<n> --allow-undefined
-                    -DX64_RTLD=1 -DX64_LINUX_ABI=1 module-N.ll \
-                    x64_runtime.c x64_rtld.c -o module-N.c6wasm
+  two ways to lift it, chosen by --backend:
+    direct (D3 S1-S3; explicit --backend=direct) writes ONE self-contained
+                wasm32 image for the whole program, the entry plus one --lib
+                per DSO in plan order, with --soft-mmu and --argv:
+      program x64lang <entry.elf> --lib <dso1.elf> [--lib <dso2.elf> ...] \
+                --backend=direct --soft-mmu --lift-all --argv <a,b,c> \
+                --stats -o guest.direct.wasm
+                That image already holds every module at the address the
+                linker assigned and applies the load-time relocations before
+                the entry (the second stats line: modules= relocs= copies=
+                plts=).  A refusal is the lifter's own line, e.g.
+                "0x... [d9 fc] x87 unsupported by the direct backend".
+                The direct backend still cannot emit a DSO as its own
+                artifact ("lowers ET_EXEC images only"), and --module/--rtld/
+                --table-base remain IR loader metadata; the firmware therefore
+                has ONE row for the direct program image (the entry), whose
+                "carries" field lists the plan modules the image already holds.
+    ir          (default when --backend is not given explicitly) lifts each
+                module and links it:
+      main program  x64lang <fixed.elf> --backend=ir -o module-0.ll \
+                      --program-module --table-base 4096
+      each DSO      x64lang <fixed.elf> --backend=ir -o module-N.ll \
+                      --module --rtld --table-base <4096*(N+1)>
+      link          clang --target=wasm32 -Oz ... --import-memory --import-table
+                      --initial-memory=67108864 --max-memory=67108864
+                      --global-base=1048576 --table-base=<n> --allow-undefined
+                      -DX64_RTLD=1 -DX64_LINUX_ABI=1 module-N.ll \
+                      x64_runtime.c x64_rtld.c -o module-N.c6wasm
   one imported 64 MiB Memory and one imported 16384-slot Table are shared by the
   guest; each module owns a 4096-slot window (the first at 4096).  This is the
   same contract tools/x64lang-install.mjs builds, so both tools' modules load
@@ -308,14 +355,21 @@ output
                         LLVM IR and no wasm-ld, and the module imports only
                         linux.syscall plus the runtime's two diagnostics (it
                         carries its own runtime and its own soft-MMU window
-                        table).  ir is the old pipeline:
+                        table).  On a dynamic image an explicit
+                        --backend=direct emits the program's D3 image: one
+                        self-contained wasm with --lib per DSO, so the firmware
+                        has ONE module row (the entry) whose "carries" lists
+                        the plan modules the image holds; without the flag a
+                        dynamic image keeps the IR
+                        module rows.  ir is the old pipeline:
                         \`--backend=ir --lift-all --soft-mmu\` + wasm-ld via
-                        build-guest-fast.sh.  There is no auto and no silent
-                        fallback: an instruction the direct backend cannot
-                        lower is a hard error with the address, the opcode
-                        bytes and the mnemonic.  Precedence: --backend flag >
-                        $X64LANG_BACKEND > default; the environment variable
-                        accepts only direct|ir (as x64lang does).
+                        build-guest-fast.sh, one .c6wasm per module.  There is
+                        no auto and no silent fallback: an instruction the
+                        direct backend cannot lower is a hard error with the
+                        address, the opcode bytes and the mnemonic.
+                        Precedence: --backend flag > $X64LANG_BACKEND > default;
+                        the environment variable accepts only direct|ir (as
+                        x64lang does).
   --out <file>          wasm guest (default ./guest.wasm)
   --gzip                also write <out>.gz (gzip -9 -n)
   --firmware <file>     also pack the image rootfs as <file> (.c6img.gz, the
@@ -365,12 +419,13 @@ local-first: a plain image ref is probed against the local docker daemon with
 typed.  A local miss falls back to normalizeImageRef() + \`docker pull\` unless
 --no-pull; --pull always pulls.
 
-note: a dynamic entry (PT_INTERP / DT_NEEDED) is supported: it is built as one
-.c6wasm per module from the image's own interpreter and libraries, including a
-firmware container the page's adapter can resolve them from.  What is NOT
-proven yet is the boot: the runtime stops inside musl at the
-__stack_chk_guard GOT slot (libc+0xa1f88) and a missing TCB (%fs:0), which is
-being fixed in the runtime, not in this pipeline
+note: a dynamic entry (PT_INTERP / DT_NEEDED) is supported: it is built from
+the image's own interpreter and libraries (one .c6wasm per module on the IR
+path, or one direct program image with --lib per DSO when --backend=direct is
+passed explicitly), including a firmware container the page's adapter can
+resolve the modules from.  What is NOT proven yet is the boot: the runtime
+stops inside musl at the __stack_chk_guard GOT slot (libc+0xa1f88) and a
+missing TCB (%fs:0), which is being fixed in the runtime, not in this pipeline
 (docs/x64lang-docker-guest.md §8).  A static ELF with NO symbol table
 at all (fully stripped: no .symtab and no .dynsym) is accepted — x64lang
 synthesises its entry/init/fini/IFUNC/direct-call seeds from the code, which
@@ -440,13 +495,36 @@ export function resolveBackend(flag, env = process.env) {
  * is what makes a real guest's stack, brk and mmap fit in one wasm32 memory.
  * `--argv` is the process argv the module bakes into its initial stack; the
  * direct artifact has no host to inherit one from.
+ *
+ * `libs` is the dynamic-program model D3 S1/S2 gave this backend: each entry is
+ * one `--lib <staged ELF>` in plan order (the interpreter/DSOs of the program),
+ * and the emitter writes ONE self-contained wasm32 image that already holds
+ * every module's code and data at the base `link_assign_bases` assigned.  A
+ * static lift passes none, so its argv stays byte-identical to the pre-D3 one.
  */
-export function x64langDirectArgs({ elf, out, argv = [], stats = true }) {
-	const args = [elf, '--backend=direct', '--soft-mmu', '--lift-all'];
+export function x64langDirectArgs({ elf, out, argv = [], libs = [], stats = true }) {
+	const args = [elf];
+	for (const lib of libs) args.push('--lib', lib);
+	args.push('--backend=direct', '--soft-mmu', '--lift-all');
 	if (argv.length) args.push('--argv', argv.join(','));
 	args.push('-o', out);
 	if (stats) args.push('--stats');
 	return args;
+}
+
+/**
+ * The process argv a direct artifact bakes into its initial stack: `--argv`
+ * when the caller gave one, else the image's own Entrypoint+Cmd (docker's
+ * process), else the entry's basename.  Shared by the real build and
+ * `--dry-run` so the printed command line is the one that runs.
+ */
+export function directArgvFor({ opts, imageConfig, guestPath }) {
+	if (opts && opts.argv !== null && opts.argv !== undefined) return opts.argv.map(String);
+	const configArgv = [...(imageConfig?.entrypoint ?? []), ...(imageConfig?.cmd ?? [])].filter(
+		(v) => typeof v === 'string'
+	);
+	if (configArgv.length) return configArgv;
+	return [path.posix.basename(guestPath)];
 }
 
 /**
@@ -562,9 +640,10 @@ const DYNAMIC_HINT_STATIC =
 	'the wasm runtime has no dynamic loader: a dynamic ELF is lifted as one module of a multi-module ' +
 	'plan (PT_INTERP + DT_NEEDED resolved inside the rootfs), never as a self-contained guest';
 const DYNAMIC_HINT_MULTI =
-	'dynamic images are built as one .c6wasm per module (--module/--rtld for DSOs, --program-module ' +
-	'for the main program); a lift failure here is a module-mode/instruction gap, not a ' +
-	'static-only restriction — see docs/x64lang-docker-guest.md and docs/x64lang-dynamic-linking.md';
+	'a dynamic image is lifted as one program image (direct, --lib per DSO) or one .c6wasm per ' +
+	'module (ir: --module/--rtld for DSOs, --program-module for the main program); a lift failure ' +
+	'here is an instruction/module-mode gap, not a static-only restriction — see ' +
+	'docs/x64lang-docker-guest.md and docs/x64lang-dynamic-linking.md';
 /* Not a suggestion to switch backends: both backends take --soft-mmu today, so
  * this line means the *toolchain* is older than the tool. */
 const STALE_HINT =
@@ -576,11 +655,13 @@ const STALE_HINT =
  * retired the emission ones.  Every one of them is the compiler saying "this
  * stage cannot emit this program yet", so the hint must stop suggesting the
  * ELF or the guest is broken -- the guest is fine, the direct program model is
- * what is unfinished (docs/x64lang-direct-d3-plan.md). */
+ * what is unfinished (docs/x64lang-direct-d3-plan.md).  S1/S2 closed the
+ * multi-module emission itself; what is left is a concrete shape (e.g. the
+ * 1:1 backend without --soft-mmu) or a later opcode family. */
 const D3_HINT =
-	'the direct backend cannot emit dynamic programs yet; this is D3, not a guest defect ' +
-	'(the ELF and its DSOs are fine -- the direct program model still refuses the multi-module ' +
-	'plan; use --backend=ir for a dynamic image until D3/S5 lands)';
+	'the direct backend refused this program model; this is D3, not a guest defect ' +
+	'(the ELF and its DSOs are fine -- check the named shape, e.g. --soft-mmu for a ' +
+	'multi-module program; --backend=ir remains the module-by-module fallback)';
 
 /**
  * Classify a failed `x64lang` run from its stderr.  The returned `diagnostic`
@@ -1615,6 +1696,10 @@ export function planSummary(plan, modules) {
 			firmwarePath: m.firmwarePath,
 			moduleBytes: m.moduleBytes ?? null,
 			moduleSha256: m.moduleSha256 ?? null,
+			/* A direct program image is ONE artifact that internally carries every
+			 * module, so only the entry row has bytes; a DSO row names the row
+			 * that carries it instead of pretending to have a blob of its own. */
+			carriedBy: m.moduleCarriedBy ?? null,
 			liftArgv: m.liftArgv ?? null,
 			linkArgv: m.linkArgv ?? null,
 		})),
@@ -1706,6 +1791,123 @@ export function buildDynamicModules({ modules, fsLike, workDir, x64lang, clang, 
 }
 
 /**
+ * Lift a dynamic program with the DIRECT backend: one `x64lang --backend=direct`
+ * run whose `--lib` list is the plan's DSOs in plan order.
+ *
+ * D3 S1/S2/S3 already do the loader's work inside that image: bases are
+ * assigned by `link_assign_bases`, every module has its own window row in
+ * `__w_win_table`, and the load-time tables (relocs/copies/PLTs) are applied
+ * before the entry runs — the stats line carries them as
+ * `modules=… relocs=… copies=… plts=…`.  The emitter therefore produces ONE
+ * self-contained wasm32 image per program, not one artifact per module: the
+ * direct backend refuses a DSO as module 0 ("lowers ET_EXEC images only"), and
+ * `--module`/`--rtld`/`--table-base` stay IR loader metadata.  So the plan's
+ * rows after the entry are *inside* the one artifact (reported as carried by
+ * it, never as separate rows — buildFirmwareV2 gets only the entry), and
+ * `<out>` stays the main program's module: it is the image the page
+ * instantiates.
+ *
+ * A refusal is a *lift* diagnosis, never a tool-argument error: the lifter's
+ * own stderr is written verbatim and its last lines ride in the error, with
+ * the module list the command covered.  No partial artifact is left behind.
+ */
+export function buildDynamicDirectModules({ modules, fsLike, workDir, x64lang, argv }) {
+	if (!Array.isArray(modules) || modules.length === 0) throw fail('ELIFT', 'the module plan is empty');
+	/* Stage every module's ELF at the same content-keyed path the IR path uses,
+	 * so a rebuild of the same image addresses the same lift inputs regardless
+	 * of backend (`--lib` embeds the path string in the artifact). */
+	const staged = [];
+	for (const module of modules) {
+		const elfBytes = fsLike.readFile(module.guestPath);
+		if (!elfBytes || elfBytes.length === 0) {
+			throw fail('ELIFT', `module ${module.guestPath} is not readable from the rootfs`);
+		}
+		module.elfSha256 = createHash('sha256').update(elfBytes).digest('hex');
+		let info = null;
+		try {
+			info = readElfBuffer(elfBytes);
+		} catch (err) {
+			throw fail('ELIFT', `module ${module.guestPath} is not a liftable ELF64 x86-64 image: ${err.message}`);
+		}
+		const hostPath = fsLike.hostPathOf(module.guestPath);
+		if (!hostPath) throw fail('ELIFT', `module ${module.guestPath} has no host file in the rootfs`);
+		staged.push(
+			stageStableLiftInput({
+				hostPath,
+				sha256: module.elfSha256,
+				stripped: info.isStripped ?? info.stripped ?? false,
+				guestPath: module.guestPath,
+			})
+		);
+	}
+	const entry = modules[0];
+	const out = path.join(workDir, 'guest.direct.wasm');
+	const args = x64langDirectArgs({ elf: staged[0], out, argv, libs: staged.slice(1) });
+	entry.liftArgv = [x64lang, ...args];
+	entry.linkArgv = null;
+	log(
+		`program ${modules.length} module(s) in ONE direct image:` +
+			modules.map((m) => ` [${m.index}] ${m.kind} ${m.guestPath}`).join('') 
+	);
+	log(`direct  ${x64lang} ${args.join(' ')}`);
+	const t = now();
+	const run = spawnSync(x64lang, args, { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, env: process.env });
+	if (run.error) throw fail('EX64LANG', `cannot run ${x64lang} (${run.error.message})`);
+	const runErr = String(run.stderr || '');
+	/* x64lang's diagnostics go out verbatim; the hint is chosen from them, never
+	 * guessed. */
+	if (runErr.trim()) process.stderr.write(runErr);
+	if (run.status !== 0 || !fs.existsSync(out) || fs.statSync(out).size === 0) {
+		const verdict = classifyX64langFailure(runErr, { backend: 'direct' });
+		try { fs.rmSync(out, { force: true }); } catch { /* ignore */ }
+		throw fail(
+			'ELIFTMODULE',
+			`the direct program image for ${entry.guestPath} failed to lift (exit ${run.status})` +
+				`${verdict.diagnostic ? `:\n${verdict.diagnostic}` : ''}`,
+			[
+				`this one lift covers every module of the program: ${modules.map((m) => m.guestPath).join(', ')}`,
+				...verdict.hints,
+			]
+		);
+	}
+	const liftMs = now() - t;
+	const built = fs.readFileSync(out);
+	const sha256 = createHash('sha256').update(built).digest('hex');
+	/* ONE artifact, and therefore ONE module row.  The emitter applies the
+	 * program's load-time tables itself, so this wasm already holds every
+	 * module's code/data at the base link_assign_bases gave it: there is no
+	 * second blob, and a second `modules[]` row would hand the adapter the whole
+	 * program as a DSO (`__x64_host_load_module` instantiates a `dso` row against
+	 * the *caller's* memory/table, which this image does not import).  So only
+	 * the entry gets bytes; every other plan row is reported as carried by it
+	 * and is named in the `/2` row's `carries` list. */
+	entry.moduleBytes = built.length;
+	entry.moduleSha256 = sha256;
+	entry.moduleCarriedBy = null;
+	const carriedModules = modules.map((m) => m.firmwarePath);
+	for (const module of modules) {
+		if (module.index === entry.index) continue;
+		module.moduleBytes = null;
+		module.moduleSha256 = null;
+		module.moduleCarriedBy = entry.firmwarePath;
+	}
+	log(
+		`direct  ONE module row: ${entry.firmwarePath} carries ` +
+			`${carriedModules.length - 1} plan module(s) internally (${carriedModules.slice(1).join(', ') || 'none'})`
+	);
+	return {
+		bytes: new Map([[entry.index, built]]),
+		carriedModules,
+		liftMs,
+		linkMs: 0,
+		directStats: directStatsLine(runErr),
+		argvUsed: argv,
+		out,
+		shared: true,
+	};
+}
+
+/**
  * Assemble a `c6os-x64-alpine-image/2` container: the same `/1` rootfs
  * manifest + blob plus a `modules[]` table and the concatenated `.c6wasm`
  * bytes.  The rows are the adapter's installed-module shape (adapter.mjs
@@ -1713,16 +1915,32 @@ export function buildDynamicModules({ modules, fsLike, workDir, x64lang, clang, 
  *   path (absolute, what __x64_host_load_module resolves), kind ('image' for
  *   the entry, 'dso' for a library), soname, needed, module, sha256,
  *   elfSha256, tableBase, offset, bytes.
- * Returns `{ container, rows, modulesBlob, manifest }`.
+ *
+ * Only modules that own bytes get a row.  The IR path has one `.c6wasm` per
+ * module, so it passes every module and the offsets are the previous ones.  A
+ * direct program image is one artifact that carries the whole program, so the
+ * caller passes only the entry row; `carries` records the plan paths the image
+ * already contains (an informational field the adapter ignores — the bytes are
+ * the truth).
+ * Returns `{ container, rows, modulesBlob, modulesBlobBytes, manifest }`.
  */
-export function buildFirmwareV2({ packed, modules, moduleBytes }) {
+export function buildFirmwareV2({ packed, modules, moduleBytes, carries = null }) {
 	const rows = [];
 	const chunks = [];
+	/** Buffer identity -> offset in the modules blob. */
+	const offsets = new Map();
 	let offset = 0;
 	for (const module of modules) {
 		const bytes = moduleBytes.get(module.index);
 		if (!bytes || bytes.length === 0) throw fail('EFIRMWARE', `module ${module.firmwarePath} has no bytes`);
-		rows.push({
+		let at = offsets.get(bytes);
+		if (at === undefined) {
+			at = offset;
+			offsets.set(bytes, at);
+			chunks.push(bytes);
+			offset += bytes.length;
+		}
+		const row = {
 			path: module.firmwarePath,
 			kind: module.kind === 'exe' ? 'image' : 'dso',
 			soname: module.soname ?? null,
@@ -1731,11 +1949,15 @@ export function buildFirmwareV2({ packed, modules, moduleBytes }) {
 			sha256: createHash('sha256').update(bytes).digest('hex'),
 			elfSha256: module.elfSha256,
 			tableBase: module.tableBase,
-			offset,
+			offset: at,
 			bytes: bytes.length,
-		});
-		chunks.push(bytes);
-		offset += bytes.length;
+		};
+		/* One direct image backs one row; name the plan modules it already holds
+		 * so a reader does not mistake the program for a single-object guest. */
+		if (carries && Array.isArray(carries) && carries.length > 1 && row.kind === 'image') {
+			row.carries = [...carries];
+		}
+		rows.push(row);
 	}
 	const modulesBlob = Buffer.concat(chunks);
 	const manifest = {
@@ -1745,7 +1967,7 @@ export function buildFirmwareV2({ packed, modules, moduleBytes }) {
 		modulesBytes: modulesBlob.length,
 	};
 	const container = serializeFirmwareContainerV2(manifest, packed.blob, modulesBlob);
-	return { container, rows, modulesBlob, manifest };
+	return { container, rows, modulesBlob, modulesBlobBytes: modulesBlob.length, manifest };
 }
 
 /* ------------------------------------------------------------------ output -- */
@@ -2149,14 +2371,44 @@ export async function buildGuest(inputOpts) {
 			const clangName = opts.clang || process.env.CLANG || 'clang';
 			let argv = [];
 			if (dynamic && dynamicPlan?.ok) {
-				argv = moduleArgv({
-					modules: dynamicModules,
-					fixedElfPath: (module) => stableLiftInputPath(module.elfSha256),
-					workDir,
-					x64langName,
-					clangName,
-					runtimeDir: runtimeDirName,
-				});
+				const dryBackend = resolveBackend(opts.backend ?? null);
+				if (dryBackend.backend === 'direct' && dryBackend.source === 'flag') {
+					/* One direct program image: the entry ELF plus one `--lib` per DSO
+					 * in plan order.  It is the same command line the real build runs,
+					 * so --dry-run is the authority on it. */
+					const stagedElf = (module) => stableLiftInputPath(module.elfSha256);
+					const directOut = path.join(workDir, 'guest.direct.wasm');
+					argv = [
+						{
+							module: dynamicModules[0].firmwarePath,
+							guestPath: dynamicModules[0].guestPath,
+							kind: 'exe',
+							tableBase: null,
+							elf: stagedElf(dynamicModules[0]),
+							x64lang: x64langDirectArgs({
+								elf: stagedElf(dynamicModules[0]),
+								out: directOut,
+								argv: directArgvFor({ opts, imageConfig, guestPath: dynamicModules[0].guestPath }),
+								libs: dynamicModules.slice(1).map(stagedElf),
+							}),
+							x64langBin: x64langName,
+							clang: null,
+							clangBin: null,
+							artifact: directOut,
+							/* every plan row this one image covers, in plan order */
+							covers: dynamicModules.map((m) => m.firmwarePath),
+						},
+					];
+				} else {
+					argv = moduleArgv({
+						modules: dynamicModules,
+						fixedElfPath: (module) => stableLiftInputPath(module.elfSha256),
+						workDir,
+						x64langName,
+						clangName,
+						runtimeDir: runtimeDirName,
+					});
+				}
 			} else if (choice) {
 				const argvLine = [path.posix.basename(choice.guestPath)];
 				argv = [
@@ -2175,7 +2427,10 @@ export async function buildGuest(inputOpts) {
 				];
 			}
 			for (const entry of argv) {
-				log(`would lift ${entry.guestPath}${entry.kind === 'dso' ? ' (module)' : ''} with ${entry.x64langBin} ${entry.x64lang.join(' ')}`);
+				log(
+					`would lift ${entry.guestPath}${entry.kind === 'dso' ? ' (module)' : ''} with ${entry.x64langBin} ${entry.x64lang.join(' ')}` +
+						(entry.covers ? `  (one direct program image covering ${entry.covers.length} module(s))` : '')
+				);
 				if (entry.clang) log(`would link  ${shortArgv(entry.clangBin, entry.clang)}  -> ${entry.artifact}`);
 			}
 			return {
@@ -2241,9 +2496,10 @@ export async function buildGuest(inputOpts) {
 
 		const x64lang = resolveX64lang(opts.x64lang);
 		const runtimeDir = resolveRuntimeDir(opts.runtimeDir, x64lang);
-		/* clang+wasm-ld is the linker for every module; a static build never
-		 * needs it, so it is resolved only on the dynamic path. */
-		const clang = dynamic ? resolveClang(opts.clang) : null;
+		/* clang+wasm-ld links the IR modules; nothing on the direct path (static,
+		 * or a dynamic program image) uses it, so it is resolved only when the
+		 * IR module path actually runs — a direct build must not require clang
+		 * to be installed. */
 		const { libs, libPaths } = resolveLibs(rootfs, opts);
 
 		/* ---- 5b. backend: direct (default) | ir -------------------------- */
@@ -2257,6 +2513,10 @@ export async function buildGuest(inputOpts) {
 		 * no `auto`: an instruction the direct backend cannot lower is a hard
 		 * error, exactly as x64lang documents. */
 		const { backend: requestedBackend, source: backendSource } = resolveBackend(opts.backend ?? null);
+		/* A dynamic image takes the IR module path unless --backend=direct is
+		 * explicit; that is the only case that needs the wasm linker. */
+		const dynamicDirect = dynamic && requestedBackend === 'direct' && backendSource === 'flag';
+		const clang = dynamic && !dynamicDirect ? resolveClang(opts.clang) : null;
 		const agent = isAgentElf(choice.guestPath) && !opts.fork;
 		if (opts.fork && isAgentElf(choice.guestPath)) {
 			warnings.push('--fork forced the shell profile for a uya-agent ELF; the shipped TUI expects the agent profile');
@@ -2264,15 +2524,7 @@ export async function buildGuest(inputOpts) {
 		/* The direct module bakes its process argv: --argv when given, else the
 		 * image's Entrypoint+Cmd (docker's own process), else argv[0]'s
 		 * basename.  The IR guest takes argv from createRuntime() instead. */
-		const configArgv = [...(imageConfig?.entrypoint ?? []), ...(imageConfig?.cmd ?? [])].filter(
-			(v) => typeof v === 'string'
-		);
-		const directArgv =
-			opts.argv !== null && opts.argv !== undefined
-				? opts.argv.map(String)
-				: configArgv.length
-					? configArgv
-					: [path.posix.basename(choice.guestPath)];
+		const directArgv = directArgvFor({ opts, imageConfig, guestPath: choice.guestPath });
 		if (requestedBackend === 'ir' && opts.argv !== null && opts.argv !== undefined) {
 			warnings.push('--argv is baked by the direct backend only; the ir guest takes argv from createRuntime() (ignored)');
 		}
@@ -2289,40 +2541,57 @@ export async function buildGuest(inputOpts) {
 		let moduleSummary = dynamicPlan ? planSummary(dynamicPlan, dynamicModules) : null;
 
 		if (dynamic) {
-			/* ---- 5b. dynamic: one .c6wasm per resolved module -------------- */
-			/* Module emission is IR-only (x64lang: "--module/--rtld/--table-base
-			 * describe IR loader metadata (D3)"), so an explicit
-			 * `--backend=direct` is a contradiction and is refused instead of
-			 * silently building something else.  A defaulted/env `direct` is
-			 * just the old default and is overridden with a note. */
-			if (requestedBackend === 'direct' && backendSource === 'flag') {
-				throw fail(
-					'EBACKEND',
-					'--backend=direct cannot emit the modules a dynamic image needs',
-					[
-						'module rows (--module/--rtld/--table-base) are IR-only in x64lang; drop --backend or pass --backend=ir',
-						'static entries still accept --backend=direct',
-					]
+			/* ---- 5b. dynamic: one direct image, or one .c6wasm per module --- */
+			/* D3 S1–S3 gave the direct backend its program model: `--lib` per
+			 * DSO plus `--soft-mmu` emits ONE self-contained wasm32 image that
+			 * already holds every module at the base the linker assigned, with
+			 * the load-time tables (relocs/copies/PLTs) applied.  It cannot emit
+			 * one artifact per module yet (a DSO as module 0 is refused: "the
+			 * direct backend lowers ET_EXEC images only"), so the plan's rows
+			 * are backed by that one image (aliased in the firmware, §buildFirmwareV2).
+			 * An *explicit* `--backend=direct` takes that path.  A defaulted/env
+			 * `direct` keeps the IR module rows, because that is the shape that
+			 * predates D3 and the tool's default must not change silently; the
+			 * warning says how to ask for the direct one. */
+			const directProgram = dynamicDirect;
+			if (requestedBackend === 'direct' && !directProgram) {
+				warnings.push(
+					`--backend=direct came from ${backendSource === 'env' ? '$X64LANG_BACKEND' : 'the default'}, so a dynamic image keeps the IR module rows; ` +
+						'pass --backend=direct explicitly to emit the one direct program image (D3)'
 				);
 			}
-			if (requestedBackend === 'direct') {
-				warnings.push(`--backend=direct was requested (${backendSource}) but a dynamic image needs IR module rows; using --backend=ir for every module`);
-			}
-			usedBackend = 'modules';
 			ensureFreeSpace(
 				WORK_ROOT,
 				dynamicModules.reduce((sum, m) => sum + estimateWorkBytes(m.sizeBytes), 0),
 				'work dir'
 			);
-			log(`modules ${dynamicModules.length} (interp ${dynamicPlan.interpGuestPath ?? 'none'}): lifting each with --backend=ir`);
-			moduleBuild = buildDynamicModules({
-				modules: dynamicModules,
-				fsLike: dynamicFs,
-				workDir,
-				x64lang,
-				clang,
-				runtimeDir,
-			});
+			if (directProgram) {
+				usedBackend = 'direct-modules';
+				log(
+					`modules ${dynamicModules.length} (interp ${dynamicPlan.interpGuestPath ?? 'none'}): ` +
+						'lifting as ONE direct program image (--lib per DSO, --soft-mmu, --argv)'
+				);
+				moduleBuild = buildDynamicDirectModules({
+					modules: dynamicModules,
+					fsLike: dynamicFs,
+					workDir,
+					x64lang,
+					argv: directArgv,
+				});
+				directArgvUsed = moduleBuild.argvUsed;
+				directStats = moduleBuild.directStats;
+			} else {
+				usedBackend = 'modules';
+				log(`modules ${dynamicModules.length} (interp ${dynamicPlan.interpGuestPath ?? 'none'}): lifting each with --backend=ir`);
+				moduleBuild = buildDynamicModules({
+					modules: dynamicModules,
+					fsLike: dynamicFs,
+					workDir,
+					x64lang,
+					clang,
+					runtimeDir,
+				});
+			}
 			timings.liftMs = moduleBuild.liftMs;
 			timings.linkMs = moduleBuild.linkMs;
 			const entryBytes = moduleBuild.bytes.get(0);
@@ -2330,8 +2599,12 @@ export async function buildGuest(inputOpts) {
 			fs.writeFileSync(wasmTmp, entryBytes);
 			moduleSummary = planSummary(dynamicPlan, dynamicModules);
 			log(
-				`modules lifted ${toSecs(moduleBuild.liftMs)} / linked ${toSecs(moduleBuild.linkMs)} ` +
-					`-> ${dynamicModules.length} .c6wasm, entry ${humanBytes(entryBytes.length)}`
+				directProgram
+					? `modules lifted ${toSecs(moduleBuild.liftMs)} (one direct image) ` +
+						`-> 1 module row (the image carries ${dynamicModules.length} module(s)), ` +
+						`image ${humanBytes(entryBytes.length)}`
+					: `modules lifted ${toSecs(moduleBuild.liftMs)} / linked ${toSecs(moduleBuild.linkMs)} ` +
+						`-> ${dynamicModules.length} .c6wasm, entry ${humanBytes(entryBytes.length)}`
 			);
 		} else if (requestedBackend === 'direct') {
 			const directOut = path.join(workDir, 'guest.direct.wasm');
@@ -2486,10 +2759,17 @@ export async function buildGuest(inputOpts) {
 			let written;
 			if (moduleBuild) {
 				/* `/2`: the `/1` rootfs container plus a modules[] table and the
-				 * concatenated .c6wasm bytes, so the adapter's
-				 * createModuleStore()/resolveInstalledModule() can load a DSO by
-				 * SONAME or path without a second file. */
-				const built = buildFirmwareV2({ packed, modules: dynamicModules, moduleBytes: moduleBuild.bytes });
+				 * concatenated .c6wasm bytes.  Only modules that own bytes get a
+				 * row: the IR path has one .c6wasm per module; a direct program
+				 * image is one artifact that carries the whole program (its row
+				 * records the plan paths in `carries`). */
+				const containerModules = dynamicModules.filter((module) => moduleBuild.bytes.has(module.index));
+				const built = buildFirmwareV2({
+					packed,
+					modules: containerModules,
+					moduleBytes: moduleBuild.bytes,
+					carries: moduleBuild.carriedModules ?? null,
+				});
 				const container = gzipSync(built.container, { level: FIRMWARE_GZIP_LEVEL });
 				fs.writeFileSync(fwTmp, container);
 				written = {
@@ -2497,6 +2777,7 @@ export async function buildGuest(inputOpts) {
 					sha256: createHash('sha256').update(container).digest('hex'),
 					containerBytes: built.container.length,
 					manifestBytes: built.container.length - FIRMWARE_HEADER_BYTES - packed.blob.length - built.modulesBlob.length,
+					modulesBlobBytes: built.modulesBlobBytes,
 				};
 				firmwareModules = built.rows;
 			} else {
@@ -2520,7 +2801,12 @@ export async function buildGuest(inputOpts) {
 			};
 			if (moduleBuild) {
 				firmware.modules = firmwareModules.length;
-				firmware.modulesBytes = firmwareModules.reduce((sum, row) => sum + row.bytes, 0);
+				/* The blob length equals the bytes actually stored; a direct
+				 * program image is one row and one blob. */
+				firmware.modulesBytes = written.modulesBlobBytes;
+				/* Plan modules the entry image already contains (direct path only):
+				 * these are rows of the plan, not rows of the container. */
+				firmware.carried = dynamicModules.length - firmwareModules.length;
 				firmware.moduleTable = firmwareModules.map((row) => ({
 					path: row.path,
 					kind: row.kind,
@@ -2529,6 +2815,7 @@ export async function buildGuest(inputOpts) {
 					offset: row.offset,
 					bytes: row.bytes,
 					sha256: row.sha256,
+					carries: Array.isArray(row.carries) ? [...row.carries] : null,
 				}));
 			}
 			log(
@@ -2708,10 +2995,12 @@ export function formatSummary(summary) {
 	if (summary.plan) {
 		for (const line of summary.plan.description ?? []) lines.push(`  ${line}`);
 		for (const module of summary.plan.modules) {
-			if (!module.moduleBytes) continue;
 			lines.push(
-				`  module ${module.index}: ${module.kind} ${module.firmwarePath}  ${module.moduleBytes} B` +
-					`${module.soname ? `  (SONAME ${module.soname})` : ''}  tableBase ${module.tableBase}`
+				`  module ${module.index}: ${module.kind} ${module.firmwarePath}  ` +
+					`${module.moduleBytes ? `${module.moduleBytes} B` : 'no separate blob'}` +
+					`${module.soname ? `  (SONAME ${module.soname})` : ''}` +
+					`${module.moduleBytes ? `  tableBase ${module.tableBase}` : ''}` +
+					`${module.carriedBy ? `  (carried by ${module.carriedBy})` : ''}`
 			);
 		}
 	}
@@ -2730,7 +3019,8 @@ export function formatSummary(summary) {
 		for (const row of summary.firmware.moduleTable ?? []) {
 			lines.push(
 				`  module   ${row.path}  ${row.kind}${row.soname ? `  soname ${row.soname}` : ''}  ` +
-					`${row.bytes} B  tableBase ${row.tableBase}`
+					`${row.bytes} B  tableBase ${row.tableBase}` +
+					`${row.carries ? `  (carries ${row.carries.length} plan module(s))` : ''}`
 			);
 		}
 		lines.push(`  upload:  upload ${path.basename(summary.firmware.out)} in the page's firmware box`);

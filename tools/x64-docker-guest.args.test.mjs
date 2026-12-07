@@ -51,6 +51,7 @@ const {
 	BACKEND_MODES,
 	HINT_CLASSES,
 	classifyX64langFailure,
+	directArgvFor,
 	directStatsLine,
 	formatSummary,
 	parseArgs,
@@ -119,6 +120,45 @@ check(
 		JSON.stringify([ELF, '--backend=direct', '--soft-mmu', '--lift-all', '--argv', 'busybox,echo,hello', '-o', OUT, '--stats']),
 	JSON.stringify(directArgv)
 );
+
+/* D3: the direct backend's program model is `--lib` per DSO, in plan order,
+ * ahead of the backend selector; a static lift passes none (see above). */
+const directLibs = x64langDirectArgs({ elf: ELF, out: OUT, argv: ['busybox'], libs: ['/w/libc.so.1', '/w/libz.so.1'] });
+check(
+	'direct argv carries --lib per DSO in plan order before --backend=direct',
+	JSON.stringify(directLibs) ===
+		JSON.stringify([
+			ELF,
+			'--lib', '/w/libc.so.1',
+			'--lib', '/w/libz.so.1',
+			'--backend=direct', '--soft-mmu', '--lift-all',
+			'--argv', 'busybox',
+			'-o', OUT, '--stats',
+		]),
+	JSON.stringify(directLibs)
+);
+check(
+	'direct argv keeps --argv when --lib is present (one program image bakes one argv)',
+	directLibs.includes('--argv') && directLibs[directLibs.indexOf('--argv') + 1] === 'busybox',
+	JSON.stringify(directLibs)
+);
+
+/* The argv default is shared by the build and --dry-run, so it is pinned here. */
+check(
+	'directArgvFor prefers --argv over the image config',
+	JSON.stringify(directArgvFor({ opts: { argv: ['x', 'y'] }, imageConfig: { entrypoint: ['/bin/sh'], cmd: [] }, guestPath: '/bin/app' })) ===
+		JSON.stringify(['x', 'y'])
+);
+check(
+	'directArgvFor falls back to Entrypoint+Cmd',
+	JSON.stringify(directArgvFor({ opts: { argv: null }, imageConfig: { entrypoint: ['/bin/sh'], cmd: ['-c', 'true'] }, guestPath: '/bin/app' })) ===
+		JSON.stringify(['/bin/sh', '-c', 'true'])
+);
+check(
+	'directArgvFor then falls back to the entry basename',
+	JSON.stringify(directArgvFor({ opts: { argv: null }, imageConfig: null, guestPath: '/bin/app' })) === JSON.stringify(['app'])
+);
+
 check(
 	'ir argv contains --backend=ir',
 	ir.includes('--backend=ir'),
