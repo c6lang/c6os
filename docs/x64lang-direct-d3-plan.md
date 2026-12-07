@@ -66,22 +66,29 @@ LLVM IR / clang / wasm-ld / wasm-opt）能处理**带 `PT_INTERP` + `DT_NEEDED` 
 - **实测缺什么**（对镜像自带的动态对 `busybox` + `libc.musl-x86_64.so.1` 跑
   `--survey`，全部 refusal 只有两类）：`xadd` 5 处；x87 13 处，反汇编确认是
   `f2xm1` 4、`fyl2x` 4、`fpatan` 4、`fyl2xp1` 1（`fsqrt`/`fscale` 已支持）。
-- **改动**：`xadd` 在 `src/x64/wasm/alu.c6` 里真实现（load-add-store + flags）。
-  四个 x87 超越指令**不实现数值**，照 IR 链路现行策略：精确解码 + **执行即 trap**
-  （命名指令与 `%rip`）。依据就是 IR 侧自己的注释
-  （`src/x64/lower/x87.c6:1006`）："Computing any member exactly needs a real 80-bit
-  transcendental/rounding model, which this lifter does not have, so the form decodes
-  exactly and traps if it is ever executed"。**绝不发近似值、绝不跳过、不降级成警告。**
-- **为什么近似不安全**：x87 的这四个指令硬件本身不保证正确舍入（SDM 只承诺约 1 ULP，
-  非正确舍入），Intel/AMD 与不同型号之间末位就可能不同——"和硬件 bit-exact"不是良
-  定义目标，只能先选参考标准（MPFR / glibc long double）再谈"精确"。真正的 80-bit
-  超越函数模型（大整数/定点库 + 四个内核 + 黄金向量对拍）是**另一个项目**，不在 S4。
+- **改动（用户决定：按 a 实现真模型，2026-12-07）**：`xadd` 在
+  `src/x64/wasm/alu.c6` 里真实现（load-add-store + flags）。四个 x87 超越指令
+  （`f2xm1`/`fyl2x`/`fyl2xp1`/`fpatan`）**实现真正的 80-bit 模型**，不发近似值、
+  不 trap、不降级成警告。
+- **参考标准（必须先钉死，否则"精确"没有定义）**：以 **80-bit 扩展精度、64-bit
+  尾数、round-to-nearest-even 的合成结果**为准，黄金向量由 60 位十进制精度的
+  `bc -l`（`e()`/`l()`/`a()`）生成后用 64-bit 尾数正确舍入。注意：真硬件对这四个
+  指令**不是正确舍入**（SDM 只承诺约 1 ULP），所以模型与硬件的末位可能不同——
+  这一点写进文档，不再声称"bit-exact with hardware"，而是"correctly rounded to
+  64-bit precision"。
+- **实现路径**：直出后端已经有 x87 状态模型（`src/x64/wasm/lower.c6` 的 `WX87Op`
+  与 80-bit 寄存器组）和既有 helper 先例（`__w_flags`、`__w_xlate`）。按同样的方式
+  发射一组数学 helper：80-bit 加/乘/除/开方（double-double，2×f64 ≈ 106 位有效位）
+  → 参数规约 → `f2xm1`（exp2）、`fyl2x`/`fyl2xp1`（log2/log1p）、`fpatan`（atan2）
+  内核 → 按 64-bit 尾数舍入。全部用 c6 直接发射 wasm 指令，不引入 clang。
+- **分步**：S4a = 80-bit 存取/加乘除法核 + `f2xm1` + 黄金向量对拍；S4b = `fyl2x`/
+  `fyl2xp1`；S4c = `fpatan`。每一步单独出 patch，验收各自的对拍报告。
+- **不做**：近似值、`--allow-unsupported`、警告式降级、按可达性剪枝。
 - **验收**：动态对 `--survey` 的 refusal 归零；`x64lang dyn --lib libc --soft-mmu -o
   dyn.wasm` 真的发射出文件；Node 宿主能启动到第一个运行期事件（把该事件精确定位，
-  留给 S5）；一个"执行 `f2xm1`"的 fixture 必须**崩掉并报出指令名与 `%rip`**（证明
-  它响亮失败，而不是算错）；静态 busybox 产物 sha 不变、D2 subset 32 ok。
-- **不做**：`--allow-unsupported`/警告式降级/按可达性剪枝/近似值——这些都会把缺陷
-  变成静默结果，用户明确否决。
+  留给 S5）；每个内核都要有**逐位一致的对拍报告**——`f2xm1`/`fyl2x`/`fyl2xp1`/
+  `fpatan` 各 N≥200 组输入，guest 里的 80-bit 结果与黄金向量逐位相同，报告里给出
+  N、失配数（必须 0）和向量文件路径；静态 busybox 产物 sha 不变、D2 subset 32 ok。
 
 ### S5 — TCB 与 argv
 
