@@ -10,6 +10,11 @@
  * "top: no process info in /proc".  This check pins the recycled pool:
  *
  *   U*  pure-Node unit tests against ImageFs (no guest, no browser)
+ *   F*  firmware container formats: a `c6os-x64-alpine-image/1` image and a
+ *       `/2` image (the same rootfs plus the installed-module table) build the
+ *       identical VFS, the `/2` modules[] rows resolve through the adapter's
+ *       module store by path and soname, a missing module is a typed error,
+ *       and a malformed `/2` is refused before any VFS exists.
  *   E*  end-to-end runs of the real Alpine BusyBox guest through the real
  *       adapter: an fd-churn shell loop (fails on the old monotonic allocator
  *       with "dup2(256,0): Bad file descriptor"), dup/dup2 offset sharing,
@@ -278,6 +283,180 @@ class Probe {
 }
 
 /* ======================================================================= */
+/* F: firmware container formats (/1 and /2) through the page VFS         */
+/* ======================================================================= */
+/* A `/2` container is the `/1` rootfs plus a `modules[]` table (the
+ * installed-module store).  The page's boot path parses either version and
+ * builds the SAME ImageFs; the module rows reach the adapter through
+ * createModuleStore(), not through the filesystem.  These checks pin that:
+ *   F1  a `/1` manifest still builds the VFS it always did
+ *   F2  a `/2` container is accepted and its entries are byte-identical
+ *   F3  a modules[] row resolves by path AND by soname, with its bytes
+ *   F4  a missing module is a typed ModuleStoreError, never a crash/undefined
+ *   F5  a malformed `/2` (bad magic/length/payload/window/format) is refused
+ *   F6  modules are not files in the rootfs table
+ * No guest and no browser are involved.
+ */
+const {
+	FIRMWARE_FORMAT: FW1,
+	FIRMWARE_FORMAT_V2: FW2,
+	parseFirmwareContainer: parseV1,
+	parseFirmwareContainerV2: parseV2,
+	parseFirmwareContainerAny: parseAny,
+	serializeFirmwareContainer: serializeV1,
+	serializeFirmwareContainerV2: serializeV2,
+} = await import(pathToFileURL(path.join(WEB, 'image-firmware.mjs')).href);
+const { createModuleStore, resolveInstalledModule, ModuleStoreError } =
+	await import(pathToFileURL(path.join(WEB, 'adapter.mjs')).href);
+
+const MODULE_SONAME = 'libc.musl-x86_64.so.1';
+const MODULE_PATH = '/lib/c6os/' + MODULE_SONAME + '.c6wasm';
+const MODULE_BYTES = new Uint8Array(Array.from({ length: 64 }, (_, i) => (i * 5 + 1) & 0xff));
+const MODULE_SHA = '0123456789abcdef'.repeat(4);
+const moduleRows = [
+	{
+		path: '/bin/busybox', kind: 'image', soname: null, needed: [],
+		module: '/bin/busybox', sha256: MODULE_SHA, elfSha256: MODULE_SHA,
+		offset: 0, bytes: MODULE_BYTES.length,
+	},
+	{
+		path: MODULE_PATH, kind: 'dso', soname: MODULE_SONAME,
+		needed: ['libc.musl-x86_64.so.1'], module: MODULE_PATH,
+		sha256: MODULE_SHA, elfSha256: MODULE_SHA,
+		offset: 0, bytes: MODULE_BYTES.length,
+	},
+];
+/* The packer's top-level fields (blob/source) are required by the serializer,
+ * not by ImageFs; add them to the copy that goes through a container. */
+const v1Manifest = { ...manifest, blob: 'image.bin', source: 'vfs-fd-unit' };
+const v2Manifest = { ...v1Manifest, format: FW2, modules: moduleRows };
+const v2Container = serializeV2(v2Manifest, blob, MODULE_BYTES);
+/** Run `fn` and return the thrown error (or null) — for typed-refusal checks. */
+function thrown(fn) {
+	try { fn(); return null; } catch (err) { return err; }
+}
+const errShape = (err) => JSON.stringify(err && {
+	name: err.name, code: err.code, message: String(err.message || err).slice(0, 160),
+});
+
+/* ---- F1: /1 is unchanged ------------------------------------------------ */
+const v1Fs = new ImageFs(manifest, blob);
+eq('F1 a /1 manifest is accepted', v1Fs.imageFormat, FW1);
+eq('F1 /1 read of /etc/passwd', new TextDecoder().decode(v1Fs.nodes.get('/etc/passwd').data), PASSWD);
+
+/* ---- F2: /2 is accepted and its entries are the same view --------------- */
+const v2Parsed = parseV2(v2Container);
+eq('F2 the /2 container parses', v2Parsed.manifest.format, FW2);
+eq('F2 parseFirmwareContainerAny dispatches /2',
+	parseAny(v2Container).manifest.format, FW2);
+eq('F2 parseFirmwareContainerAny still dispatches /1',
+	parseAny(serializeV1(v1Manifest, blob)).manifest.format, FW1);
+eq('F2 the strict /1 reader still refuses /2',
+	thrown(() => parseV1(v2Container))?.code, 'EBADMANIFEST');
+const v2Fs = new ImageFs(v2Parsed.manifest, v2Parsed.blob);
+eq('F2 a /2 manifest is accepted', v2Fs.imageFormat, FW2);
+eq('F2 the node tables have the same size', v2Fs.nodes.size, v1Fs.nodes.size);
+eq('F2 the node tables have the same paths',
+	[...v2Fs.nodes.keys()].join('\n'), [...v1Fs.nodes.keys()].join('\n'));
+eq('F2 the writable mounts are identical',
+	v2Fs.writable.join(','), v1Fs.writable.join(','));
+{
+	let diff = null;
+	for (const [p, a] of v1Fs.nodes) {
+		const b = v2Fs.nodes.get(p);
+		if (!b) { diff = p + ': missing in /2'; break; }
+		if (a.kind !== b.kind) { diff = p + ': kind ' + a.kind + ' -> ' + b.kind; break; }
+		if (a.mode !== b.mode) { diff = p + ': mode ' + a.mode + ' -> ' + b.mode; break; }
+		if ((a.target || '') !== (b.target || '')) { diff = p + ': target differs'; break; }
+		if (!!a.hardlink !== !!b.hardlink) { diff = p + ': hardlink differs'; break; }
+		if (a.data && b.data) {
+			if (a.data.length !== b.data.length ||
+				Buffer.compare(Buffer.from(a.data), Buffer.from(b.data)) !== 0) {
+				diff = p + ': bytes differ';
+				break;
+			}
+		} else if (a.data !== b.data) { diff = p + ': data presence differs'; break; }
+	}
+	check('F2 every node is byte-identical between /1 and /2', diff === null, diff);
+}
+
+/* ---- F3: the modules[] rows reach the adapter's store ------------------- */
+const store = createModuleStore({ manifest: v2Parsed.manifest, modules: v2Parsed.modules });
+eq('F3 the store holds both module rows', store.entries.length, 2);
+{
+	const byPath = resolveInstalledModule(store, MODULE_PATH);
+	eq('F3 a module resolves by path', byPath.entry.path, MODULE_PATH);
+	eq('F3 the resolved module kind is dso', byPath.entry.kind, 'dso');
+	eq('F3 the resolved module has its bytes', byPath.bytes.length, MODULE_BYTES.length);
+	check('F3 the resolved bytes are the firmware window',
+		Buffer.compare(Buffer.from(byPath.bytes), Buffer.from(MODULE_BYTES)) === 0);
+	const bySoname = resolveInstalledModule(store, MODULE_SONAME);
+	eq('F3 the same module resolves by soname', bySoname.entry.path, MODULE_PATH);
+	eq('F3 the soname lookup returns the same bytes',
+		bySoname.bytes.length, byPath.bytes.length);
+}
+
+/* ---- F4: a missing module is a typed error, not a crash ----------------- */
+{
+	const emptyStore = createModuleStore({ manifest: v2Parsed.manifest, modules: new Map() });
+	const noBytes = thrown(() => resolveInstalledModule(emptyStore, MODULE_PATH));
+	check('F4 a module row without bytes is a ModuleStoreError(ENOBYTES)',
+		noBytes instanceof ModuleStoreError && noBytes.code === 'ENOBYTES', errShape(noBytes));
+	const missing = thrown(() => resolveInstalledModule(store, '/lib/absent.so.9'));
+	check('F4 an unknown module is a ModuleStoreError(ENOTFOUND)',
+		missing instanceof ModuleStoreError && missing.code === 'ENOTFOUND', errShape(missing));
+	check('F4 the typed error explains what was searched',
+		/^installed module: no installed module for "\/lib\/absent\.so\.9"/.test(
+			String(missing && missing.message)), errShape(missing));
+}
+
+/* ---- F5: malformed /2 containers are refused cleanly -------------------- */
+{
+	const badMagic = new Uint8Array(v2Container);
+	badMagic[0] = 0x58; // 'X'
+	const eMagic = thrown(() => parseV2(badMagic));
+	check('F5 a bad /2 magic is FirmwareError(EBADMAGIC)',
+		eMagic && eMagic.name === 'FirmwareError' && eMagic.code === 'EBADMAGIC', errShape(eMagic));
+
+	const badLen = new Uint8Array(v2Container);
+	new DataView(badLen.buffer).setUint32(8, 4096, true);
+	const eLen = thrown(() => parseAny(badLen));
+	check('F5 a lying /2 manifest length is FirmwareError(ETRUNCATED)',
+		eLen && eLen.name === 'FirmwareError' && eLen.code === 'ETRUNCATED', errShape(eLen));
+
+	const cut = v2Container.subarray(0, v2Container.length - 8);
+	const eCut = thrown(() => parseV2(cut));
+	check('F5 a truncated /2 payload is a FirmwareError',
+		eCut && eCut.name === 'FirmwareError' &&
+			['EBADBLOBLEN', 'ELENGTH'].includes(eCut.code), errShape(eCut));
+
+	const trailing = new Uint8Array(v2Container.length + 1);
+	trailing.set(v2Container);
+	const eTrail = thrown(() => parseV2(trailing));
+	check('F5 trailing bytes after a /2 payload are FirmwareError(ELENGTH)',
+		eTrail && eTrail.name === 'FirmwareError' && eTrail.code === 'ELENGTH',
+		errShape(eTrail));
+
+	const pastBlob = moduleRows.map((row) => ({ ...row, offset: 4096 }));
+	const eWindow = thrown(() =>
+		serializeV2({ ...v2Manifest, modules: pastBlob }, blob, MODULE_BYTES));
+	check('F5 a module window past the modules blob is FirmwareError(EBADOFFSET)',
+		eWindow && eWindow.name === 'FirmwareError' && eWindow.code === 'EBADOFFSET',
+		errShape(eWindow));
+
+	/* ImageFs is the last gate: it must say one clear thing, never TypeError. */
+	const eFormat = thrown(() => new ImageFs({ ...manifest, format: 'c6os-x64-alpine-image/3' }, blob));
+	check('F5 an unknown manifest format is refused by ImageFs',
+		eFormat && eFormat.message === 'vfs: unsupported image manifest', errShape(eFormat));
+	const eNull = thrown(() => new ImageFs(null, blob));
+	check('F5 a missing manifest is refused by ImageFs',
+		eNull && eNull.message === 'vfs: unsupported image manifest', errShape(eNull));
+}
+
+/* ---- F6: modules are not rootfs files ----------------------------------- */
+check('F6 a module row is not a filesystem entry', !v2Fs.nodes.has(MODULE_PATH));
+
+/* ======================================================================= */
 /* End-to-end: the real guest through the real adapter                     */
 /* ======================================================================= */
 function arg(name) {
@@ -464,5 +643,6 @@ if (failures.length) {
 	console.error('FAIL: ' + failures.join('; '));
 	process.exitCode = 1;
 } else {
-	console.log('PASS: recycled host fd pool (limit 256, lowest-free reuse)');
+	console.log('PASS: recycled host fd pool (limit 256, lowest-free reuse) and ' +
+		'/1 and /2 firmware both build the same VFS');
 }

@@ -21,7 +21,7 @@ const load = (name) => import(pathToFileURL(path.join(workerData.modulesDir, nam
 const { createRuntime } = await load('adapter.mjs');
 const { ImageFs } = await load('vfs.mjs');
 const { SabTty } = await load('tty-host.mjs');
-const { parseFirmwareContainer } = await load('image-firmware.mjs');
+const { parseFirmwareContainerAny } = await load('image-firmware.mjs');
 
 const tty = new SabTty(workerData.sab, { log: () => {} });
 
@@ -33,7 +33,11 @@ if (encoding === 'gzip') {
 	const stream = new Blob([fileBytes]).stream().pipeThrough(new DecompressionStream('gzip'));
 	container = new Uint8Array(await new Response(stream).arrayBuffer());
 }
-const { manifest, blob, meta } = parseFirmwareContainer(container);
+/* The Worker path accepts both container versions (see web/worker.js
+ * `loadUploadedFirmware`): `/1` is the rootfs alone, `/2` is the same rootfs
+ * plus a `modules[]` table whose bytes the adapter's module store resolves. */
+const parsed = parseFirmwareContainerAny(container);
+const { manifest, blob, meta } = parsed;
 const image = { manifest, blob, fs: new ImageFs(manifest, blob) };
 
 const rt = await createRuntime({
@@ -41,9 +45,45 @@ const rt = await createRuntime({
 	guestWasm: fs.readFileSync(workerData.guestPath),
 	image,
 	fs: image.fs,
+	/* Exactly the option web/worker.js passes for a `/2` firmware: without it
+	 * the adapter has no installed-module store at all. */
+	modules: parsed.modules ? { manifest, modules: parsed.modules } : null,
 	tty,
 	log: () => {},
 });
+
+/* Report what the adapter's store made of the firmware's modules[] table, so
+ * the parent can assert path/soname resolution without a second parser. */
+const moduleChecks = [];
+if (parsed.modules) {
+	for (const row of manifest.modules) {
+		for (const key of [row.path, row.soname]) {
+			if (!key) continue;
+			try {
+				const { entry, bytes } = rt.moduleStore.lookup(key);
+				moduleChecks.push({
+					key, path: entry.path, kind: entry.kind, bytes: bytes.length,
+				});
+			} catch (err) {
+				moduleChecks.push({
+					key, error: String(err.code || err.name || 'Error'),
+					message: String(err.message || err),
+				});
+			}
+		}
+	}
+	try {
+		rt.moduleStore.lookup('/lib/not-installed.so.9');
+		moduleChecks.push({ key: '/lib/not-installed.so.9', error: 'no error thrown' });
+	} catch (err) {
+		moduleChecks.push({
+			key: '/lib/not-installed.so.9',
+			error: String(err.code || err.name || 'Error'),
+			name: String(err.name || ''),
+			message: String(err.message || err),
+		});
+	}
+}
 parentPort.postMessage({
 	type: 'ready',
 	image: {
@@ -53,6 +93,8 @@ parentPort.postMessage({
 		blobBytes: meta.blobBytes,
 		writable: manifest.writable,
 	},
+	modules: parsed.modules ? moduleChecks : null,
+	moduleStoreEntries: rt.moduleStore ? rt.moduleStore.entries.length : 0,
 	encoding,
 	fileBytes: fileBytes.length,
 	containerBytes: container.length,

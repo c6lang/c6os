@@ -19,9 +19,7 @@
 import { createRuntime, lookupCachedGzip, storeCachedGzip } from './adapter.mjs';
 import {
 	firmwareStartBytes,
-	parseFirmwareContainer,
-	parseFirmwareContainerV2,
-	FIRMWARE_FORMAT_V2,
+	parseFirmwareContainerAny,
 } from './image-firmware.mjs';
 import { createNetBridge } from './net-bridge.mjs';
 import { ImageFs } from './vfs.mjs';
@@ -458,21 +456,25 @@ async function loadUploadedFirmware(message) {
 	 * no DecompressionStream, no upload-inflate stage. */
 	const container = start.encoding === 'gzip' ? await inflateGzip(start.bytes) : start.bytes;
 	post({ type: 'stage', stage: 'upload-parse' });
-	/* `/2` carries installed wasm modules after the /1 blob.  It is the same
-	 * container framing and the same rootfs; only the payload grows, so a page
-	 * that does not care about modules still boots the identical VFS. */
-	const probe = JSON.parse(new TextDecoder('utf-8').decode(
-		container.subarray(12, 12 + (container[8] | (container[9] << 8) | (container[10] << 16) | (container[11] << 24)))));
-	if (probe && probe.format === FIRMWARE_FORMAT_V2) {
-		const v2 = parseFirmwareContainerV2(container);
-		return {
-			name, encoding: start.encoding, fileBytes: start.bytes, container,
-			manifest: v2.manifest, blob: v2.blob, modules: v2.modules,
-			meta: { ...v2.meta, moduleCount: v2.manifest.modules.length },
-		};
-	}
-	const { manifest, blob, meta } = parseFirmwareContainer(container);
-	return { name, encoding: start.encoding, fileBytes: start.bytes, container, manifest, blob, meta };
+	/* `parseFirmwareContainerAny()` accepts both `c6os-x64-alpine-image/1` and
+	 * `/2`.  A `/2` container carries the installed wasm modules after the /1
+	 * blob: the rootfs entries and blob are the same, so the page builds the
+	 * identical VFS, and `modules` is the parsed `path -> bytes` map the
+	 * adapter's module store resolves execve/dlopen through.  A `/1` container
+	 * goes through the strict `/1` parser exactly as before (same manifest,
+	 * blob and meta, no `modules` key).  A bad magic, a lying length or a
+	 * corrupt payload fails here as a typed FirmwareError before any VFS
+	 * exists, instead of as a decode/JSON error halfway through. */
+	const parsed = parseFirmwareContainerAny(container);
+	return {
+		name, encoding: start.encoding, fileBytes: start.bytes, container,
+		manifest: parsed.manifest,
+		blob: parsed.blob,
+		modules: parsed.modules || null,
+		meta: parsed.manifest.modules
+			? { ...parsed.meta, moduleCount: parsed.manifest.modules.length }
+			: parsed.meta,
+	};
 }
 
 async function startNetBridge(message) {
