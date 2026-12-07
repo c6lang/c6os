@@ -1,0 +1,249 @@
+# d3-s5b-lea-reach.patch -- S5b: reachability follows a RIP-relative LEA that is
+# a control-flow edge (docs/x64lang-s5-tcb-argv-plan.md §4.2, measured in §4.2b).
+#
+# Baseline: lifter `main` `51efc9f` + d3-s1-libs.patch + d3-s2-modules.patch +
+# d3-s3-relocs.patch + d3-s4-xadd.patch + d3-s4a-f2xm1.patch +
+# d3-s4a-fix-tests.patch + d5-s0-data-carve.patch + d5-s1-memory.patch +
+# d5-s2-code-chunks.patch + d5-s2-block-pool.patch + d5-s3-plan.patch +
+# d3-s5a-tcb.patch + d3-s4c-fpatan.patch + d5-s5-heap-ownership.patch.
+# Applies with `patch -p1` from the repo root. Touches
+# src/x64/wasm/module.c6 only (+122/-11); no file under src/x64/lift/, and not
+# lower.c6, blocks.c6, encode.c6, any tool or any other document.
+#
+# WHAT WAS WRONG
+#   `wm_operand_fn` claimed "a RIP-relative memory operand whose decoder-resolved
+#   displacement is the absolute address", and matched `wm_fn_slot(o->disp)`.
+#   The decoder does not resolve it: decode.c6::read_rm leaves `disp =
+#   sext(imm32, 32)`, i.e. the signed displacement from the *end* of the
+#   instruction. A backward LEA therefore produced a 0xffffffff... u64 that can
+#   never equal a plan entry, so musl's `_start`-shape edge was invisible:
+#
+#     __libc_start_main:  lea __cstart(%rip),%rax   # libc+0x4142b
+#                         pop %rbx; pop %rbp; pop %r12
+#                         jmp *%rax
+#
+#   `__cstart` IS in the plan (it is seeded as a synthesised entry), but nothing
+#   emitted its body, so the first guest jump to it trapped
+#   `guest trap at 0x000000001104142b reason 4 (unknown control-flow target)`.
+#
+# WHAT IT DOES
+#   1. wm_rip_addr(): the architectural address of a RIP-relative operand with
+#      no base and no index is `in->addr + in->len + disp` -- the same sum
+#      lower.c6::wl_addr emits and discover.c6::lf_startup_addr uses.
+#   2. wm_lea_addr(): the `lea f(%rip),%r64` shape (8d, mod=00 rm=101, 64-bit
+#      destination, no 0x67) that takes a function's address in a PIE.
+#   3. Per reachable function, wm_mark_reachable now remembers the address each
+#      GPR was given by such a LEA (a write to that register clears it) and
+#      turns it into an edge only when an indirect `jmp`/`call` transfers
+#      through the same register (M_JMP_IND/M_CALL_IND).
+#   4. The bogus `wm_fn_slot(o->disp)` branch is gone; the immediate branch is
+#      unchanged.
+#
+# WHAT IT DELIBERATELY DOES NOT DO
+#   It does not follow a LEA whose value is a *function pointer* (an argument to
+#   a helper, a sigaction handler, a table slot). That is a real discovery --
+#   discovery already records such entries as optional candidates -- but it is
+#   not a control-flow edge of the function that names them, and it moves the D5
+#   carved static artifact: measured, following every RIP-relative LEA adds 14
+#   function bodies to the static busybox (reachable 3916 -> 3930, artifact
+#   42,202,113 -> 42,278,584 B, sha fb2f5fa3... -> fbfab3c2...). See §4.2b.
+#
+# ACCEPTANCE (measured on this chain; §4.2b has the full table)
+#   - dynamic pair (`--lib /tmp/s5probe/libc.musl-x86_64.so.1 --soft-mmu`, the
+#     24 x87 sites neutralised): `reachable=1813 plan=1916 direct_functions=1813`
+#     -> `reachable=1815 plan=1916 direct_functions=1815`, artifact
+#     9,609,601 -> 9,615,015 B; the two new entries are exactly `__cstart`
+#     (0x1104142b) and its direct callee (0x1106acac).
+#   - run: `guest trap at 0x000000001104142b reason 4` (132) ->
+#     `bad guest address 0x0000000000000000 width 8` (134) == §4.2's G2 wall,
+#     S5c's.
+#   - static single-module guard `/tmp/bb/busybox --argv busybox,--list
+#     --soft-mmu`: 42,202,113 B, sha256
+#     `fb2f5fa33b1fd79e0e181c15371109a57f12c087dbc82aa82077ee7cdd1549b7`
+#     before and after, `reachable=3916 plan=3932` unchanged, and its
+#     `data_bytes=294227 dropped_code_bytes=840248 data_segments=264` carve line
+#     is unchanged too.
+#   - `--survey` dynamic pair: reached=1813 -> 1815 (libc 1779 -> 1781),
+#     plan=1916, emitted=1916, refused=0.
+#   - unit tests: lift 512/0, wasm/module 186/0, link 52/0, decode 129/0,
+#     elf 20/0, wasm/blocks 13/0.
+#   - 405-applet parity: applets 405, cases 405, byte-identical 405,
+#     mismatched 0, excluded 184.
+diff -Naur cbase/src/x64/wasm/module.c6 cfixed/src/x64/wasm/module.c6
+--- base/src/x64/wasm/module.c6
++++ fixed/src/x64/wasm/module.c6
+@@ -2308,22 +2308,72 @@
+ /* ---- the program ------------------------------------------------------- */
+ 
+ /* Mark every function reachable from the entry through a direct call or a tail
+- * jump. A call whose target is not a function the plan knows stays unmarked: the
+- * lowering reports it by name when it reaches it. */
+-/* The function entry an operand *names*, or WBN_NONE. A function whose address
+- * is only taken -- `lea f(%rip), %rax`, `mov $f, %rax`, a pointer stored in a
+- * table -- is never the destination of a direct branch, so the direct-call walk
+- * below cannot see it, and an indirect call through that pointer would find no
+- * lifted body and trap. Both spellings are matched here (an immediate operand,
+- * and a RIP-relative memory operand whose decoder-resolved displacement is the
+- * absolute address) so the walk can mark the function as reachable. */
++ * jump, and through an address the code materialises and then transfers to. A
++ * call whose target is not a function the plan knows stays unmarked: the
++ * lowering reports it by name when it reaches it.
++ *
++ * The address-materialisation half (D3 S5b) exists because one shape has no
++ * direct edge at all: a PIE's `_start` cannot encode its callee as a rel32, so a
++ * CRT names the body it enters by taking its address and jumping through the
++ * register --
++ *
++ *     lea  __cstart(%rip),%rax
++ *     ...
++ *     jmp  *%rax                    (musl __libc_start_main -> __cstart)
++ *
++ * Discovery already plans such an entry (libc's `__cstart` sits in the plan at
++ * 0x1104142b with a 50-byte body); without this walk the body is never emitted
++ * and the guest traps reason 4 the moment it lands. The rule is deliberately
++ * *not* "any instruction that mentions a code address": it is a control-flow
++ * edge only when the materialised register is the one an indirect `jmp`/`call`
++ * in the same function transfers through. A LEA whose value is a *function
++ * pointer* -- passed to a helper, stored in a sigaction or a table -- is not an
++ * edge from here: discovery records that shape as an optional candidate
++ * (discover.c6::lf_seed_code_ref sets `cand`) and the plan's `skip` rule, not
++ * this walk, decides it. Following values here would add bodies the plan left
++ * optional: it is a real discovery, but it is not this slice, and it moves the
++ * D5 carved artifact (measured: +14 function bodies, +76,471 B, and a different
++ * sha for the static busybox). See docs/x64lang-s5-tcb-argv-plan.md 4.2b.
++ */
++/* The address a RIP-relative operand names, or false when `o` is not one.
++ *
++ * The decoder leaves a RIP-relative operand's `disp` as the signed 32-bit
++ * displacement the encoding carries (decode.c6::read_rm: `disp = sext(imm32,
++ * 32)`), i.e. an *increment* from the end of the instruction, never an absolute
++ * address. The architectural value is `in->addr + in->len + disp`, the same sum
++ * lower.c6::wl_addr forms when it emits the access and the one the lifter's own
++ * address-taking pass uses (discover.c6::lf_startup_addr). Reading `disp` as an
++ * address is why a `lea f(%rip),%rax` never named `f`: a negative displacement
++ * sign-extends to a 0xffffffff... u64 and can never equal a plan entry.
++ *
++ * The operand must have no base and no index register: with either, the
++ * effective address is a run-time value and the displacement is only one field
++ * of it. */
++static bool wm_rip_addr(Insn *in, Operand *o, u64 *out)
++{
++    if (o->kind != (int)K_MEM || !o->rip || o->reg != (u8)REG_NONE
++            || o->index != (u8)REG_NONE)
++        return 0;
++    *out = in->addr + (u64)in->len + (u64)o->disp;
++    return 1;
++}
++
++/* The function entry an immediate operand *names*, or WBN_NONE. A function
++ * whose address is only materialised -- `mov $f, %rax`, `movq $f, cell(%rip)`,
++ * `push $f` -- is never the destination of a direct branch, so the direct-call
++ * walk below cannot see it, and an indirect call through that value would find
++ * no lifted body and trap. The decoder already resolves an immediate to its
++ * architectural value (`ins->src.imm` is sign-extended to the operand width by
++ * decode.c6), so the operand needs no address arithmetic here.
++ *
++ * The match is a *candidate* only: wm_fn_slot requires the exact start of a
++ * planned function and the `skip` rule rejects one the plan already excluded,
++ * so an immediate that merely coincides with something never becomes a body. */
+ static u32 wm_operand_fn(WFnState *fns, u32 n, Operand *o)
+ {
+     u32 slot = (u32)WBN_NONE;
+     if (o->kind == (int)K_IMM)
+         slot = wm_fn_slot(fns, n, o->imm);
+-    else if (o->kind == (int)K_MEM && o->rip && o->reg == (u8)REG_NONE)
+-        slot = wm_fn_slot(fns, n, (u64)o->disp);
+     /* A slot the plan marked `skip` is not a function start: it has no body to
+      * lift, so it must never become reachable. */
+     if (slot != (u32)WBN_NONE && fns[slot].skip)
+@@ -2331,6 +2381,44 @@
+     return slot;
+ }
+ 
++/* The address a RIP-relative LEA materialises into a 64-bit GPR, or false.
++ * `lea f(%rip),%rax` is how a PIE spells "take the address of f": the target
++ * has no immediate anywhere in the encoding, so no operand scan can name it.
++ * Shapes: `8d /r` with mod=00, rm=101 (plus any REX), a 64-bit destination and
++ * no address-size override. A 32-bit destination truncates the address and is
++ * not a 64-bit pointer, so it is not followed. */
++static bool wm_lea_addr(Insn *in, u64 *out)
++{
++    if (in->mnem != (int)M_LEA || in->addr32)
++        return 0;
++    if (in->dst.kind != (int)K_REG || in->dst.file != 0
++            || in->dst.size != 8)
++        return 0;
++    return wm_rip_addr(in, &in->src, out);
++}
++
++/* The GPR an indirect `jmp *r` / `call *r` transfers through, or false. This is
++ * the one use of a materialised address that is a control-flow edge of *this*
++ * function: the value *is* the next pc, so the walk has to know where it goes
++ * (`__libc_start_main`'s `lea __cstart(%rip),%rax; ...; jmp *%rax` is the shape
++ * a CRT uses to enter a body it never names with a direct branch). A value
++ * handed to somebody else in a register or a stack slot -- a callback passed to
++ * a helper, a sigaction handler -- is not an edge from here: see the note on
++ * wm_mark_reachable below. */
++static bool wm_indirect_reg(Insn *in, u8 *reg)
++{
++    /* The decoder keeps the indirect forms apart from the relative ones: `ff
++     * /4` and `ff /2` are M_JMP_IND/M_CALL_IND (decode.c6's operand
++     * conventions), while M_JMP/M_CALL are the rel32 forms handled above. */
++    if (in->mnem != (int)M_JMP_IND && in->mnem != (int)M_CALL_IND)
++        return 0;
++    if (in->dst.kind != (int)K_REG || in->dst.file != 0
++            || in->dst.size != 8)
++        return 0;
++    *reg = in->dst.reg;
++    return 1;
++}
++
+ /* Mark every function whose address occurs as a pointer-sized word in a
+  * loadable segment: a static binary's function-pointer tables (`{f, g}`,
+  * op-structs, ifunc resolvers) live in .data/.rodata as absolute addresses and
+@@ -2400,11 +2488,17 @@
+         int drc = wm_try_decode(img, f, msg, sizeof(msg));
+         if (drc != 0)
+             return err((u32)drc, msg[0] == 0 ? "decode failed" : msg);
++        /* What each GPR holds, when this function materialised its value with
++         * a RIP-relative LEA. A register the function overwrites any other way
++         * is cleared, so a stale address can never become an edge. */
++        u64 mat[16] = {0};
+         u32 i = 0;
+         while (i < f->ninsn) {
+             Insn *in = &f->insn[i];
+             i++;
+             u32 target = (u32)WBN_NONE;
++            u8 reg = 0;
++            u64 addr = 0;
+             if ((in->mnem == (int)M_CALL || in->mnem == (int)M_JMP
+                     || in->mnem == (int)M_JCC) && in->dst.kind == (int)K_REL) {
+                 /* A relative conditional branch that leaves its function is a
+@@ -2412,7 +2506,27 @@
+                  * entry of its own, so this edge has to pull it into the module
+                  * exactly like a `jmp`/`call` target. */
+                 target = wm_fn_slot(fns, n, (u64)in->dst.disp);
++            } else if (wm_lea_addr(in, &addr)) {
++                /* A materialised address, not yet an edge: remember it until an
++                 * indirect transfer through the same register (or the end of
++                 * the function) decides whether it is one. */
++                mat[in->dst.reg] = addr;
++            } else if (wm_indirect_reg(in, &reg)) {
++                /* `jmp *%rax` after `lea f(%rip),%rax`: the materialised value
++                 * is this function's next pc, so `f` is as reachable as a
++                 * direct branch target. An indirect call is the same edge (the
++                 * callee runs); the walk marks the callee and lets the body
++                 * lower normally. */
++                if (mat[reg] != 0)
++                    target = wm_fn_slot(fns, n, mat[reg]);
++                mat[reg] = 0;
+             } else {
++                /* An immediate materialisation is already an absolute address
++                 * (wm_operand_fn). A write to a GPR invalidates what that
++                 * register held. */
++                if (in->dst.kind == (int)K_REG && in->dst.file == 0
++                        && in->dst.reg < 16)
++                    mat[in->dst.reg] = 0;
+                 target = wm_operand_fn(fns, n, &in->dst);
+                 if (target == (u32)WBN_NONE)
+                     target = wm_operand_fn(fns, n, &in->src);

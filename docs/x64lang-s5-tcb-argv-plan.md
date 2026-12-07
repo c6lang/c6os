@@ -423,6 +423,127 @@ S5a 的语义差异。
   `--lift-all` 因此变成同义词（§3.4）。`skip` 过滤保留在 `wm_operand_fn` 里，
   不会把"不是函数起点"的地址拉进来。
 
+### 4.2b S5b 实测（可达性跟"有控制流用途"的 RIP-relative LEA）
+
+**落地形态**：`tools/x64lang/patches/d3-s5b-lea-reach.patch`（`patch -p1`，接在
+§4.1b 的十四张补丁之后），只动 `src/x64/wasm/module.c6`，**+122/−11**；
+`src/x64/lift/` 一个字节没动，`lower.c6` / `blocks.c6` / `encode.c6` 也没动。
+三处与 §4.2 的字面写法不同，理由一并记下：
+
+| §4.2 写的 | 实测怎么写 | 为什么 |
+|---|---|---|
+| `wm_operand_fn` 加 `Insn *in`，`K_MEM && rip` 分支一律换成 `in->addr+len+disp` | 新增 `wm_rip_addr`（算地址）、`wm_lea_addr`（认 lea 形状）、`wm_indirect_reg`（认间接转移）；`wm_mark_reachable` 按**函数**维护 `u64 mat[16]`：`lea` 只**记录**地址，`jmp *reg` / `call *reg` 才把它**变成边** | "LEA 一律成边"会动静态产物（下面"没做的那一半"有实测），而 `__cstart` 这条边的形状本来就是"地址交给了控制流" |
+| `wm_operand_fn` 的 `K_MEM` 分支保留、只改换算 | 整个分支删掉，只留 `K_IMM` | 那行的注释写 "decoder-resolved displacement is the absolute address"，实测是错的（`decode.c6::read_rm` 只做 `disp = sext(imm32,32)`，是**从指令末尾起的增量**）；留着它等于留一条永不命中的死路，还会把"disp 数值恰好等于某函数地址"这种巧合当边 |
+| 两个调用点传 `in` | `wm_operand_fn` 不再需要地址算术（只认 `K_IMM`），循环里直接读整条 `Insn` | 地址来源变了：`K_MEM` 的地址现在由 `mat[]` 决定 |
+
+**实测纠正 §4.2 的前提**：这条链上 `__cstart`（`0x1104142b`）**早就在计划里**——
+S5a 之后 `--survey` 的 `plan=1916` 就已经是 1916，`wm_fn_slot` 能查到 **slot 472、
+`size=50`、`skip=0`**。缺的不是"发现/计划"，是**发射端的可达性走查**
+（`wm_mark_reachable`）没把地址命名当成边，于是没有 body，`jmp *%rax` 落上去就是
+reason 4。所以本片 `plan=`、函数编号与顺序一字不变，只动 `reached=` 与产物体量。
+
+**跟哪些形式**
+
+| 形式 | 跟不跟 | 依据 |
+|---|---|---|
+| `lea f(%rip),%r64` → `jmp *%r64` / `call *%r64`（同函数、同寄存器） | **跟** | 值就是本函数的 next pc，是 CFG 边；`__libc_start_main` 的 `lea -0x5e(%rip),%rax # 4142b; pop…; jmp *%rax` 正是这条（实测 `0x11041482 → 0x1104142b`） |
+| 立即数 `mov $f,%r64` / `movq $f,cell(%rip)` | 跟（原有规则不动） | 解码器已把立即数解析成架构值 |
+| `lea` 的值当**函数指针**用：传给 helper 的实参、写进 sigaction/表槽、放进栈 | **不跟** | 不是本函数的控制流边；发现侧本来就把这种入口记成可选候选（`lf_seed_code_ref` 的 `cand`），由 `skip` 规则决定，不由这条走查决定 |
+| `lea f(%rip),%eax`（32 位目标）、带 base/index、带 `0x67` | 不跟 | 不是 64 位指针 / 有效地址是运行期值（与 `lf_startup_addr` 同一条形状规则） |
+| `mov %rax,%rdx; jmp *%rdx`（先搬寄存器） | 不跟 | 需要跨寄存器的值跟踪；本轮墙用不到，留作未做项 |
+
+**假阳性护栏**（D5 的 carve 依赖"可达指令位图"，所以每条都要在）
+
+1. `wm_fn_slot` 只认**计划里函数的精确起点**，`skip` 的照旧拒绝——地址不是函数起点
+   就什么都不发生；
+2. `mat[]` 里任何**其它写**（`dst` 是 GPR 且不是这条 LEA）都会清掉该寄存器，陈旧
+   地址不可能成边；`jmp/call *reg` 消费后也清；
+3. `lea` 必须 64 位目标、无 base、无 index、无 `0x67`；
+4. 只认 `M_JMP_IND`/`M_CALL_IND`（解码器把 `ff /4`、`ff /2` 与 `rel32` 的
+   `M_JMP`/`M_CALL` 分开，实测第一版只写 `M_JMP` 时**一条边都没命中**——这里踩过一次）；
+5. 静态单模块的 `data_bytes` / `dropped_code_bytes` / `data_segments`
+   （`294227 / 840248 / 264`）**逐字不变**，即 carve 结果没动。
+
+**实测增量（同一条 C4 命令，累计状态 = S5a vs +S5b）**
+
+| 项 | S5a（十四张） | **+S5b（十五张）** |
+|---|---|---|
+| `reachable=` / `plan=` / `direct_functions=` | `1813 / 1916 / 1813` | **`1815 / 1916 / 1815`** |
+| `funcs=` / `blocks=` / `instructions=` | `1818 / 18965 / 76151` | **`1820 / 18970 / 76180`** |
+| 产物 | `9,609,601 B` | **`9,615,015 B（+5,414）`** |
+| `data_bytes` / `dropped_code_bytes` / `data_segments` | `1138495 / 318996 / 661` | **`1138378 / 319113 / 660`** |
+| 窗口 | `windows=8 mem_pages=489 mem_bytes=32047104` | **一字不变** |
+| 运行（`node tests/direct_host.mjs <产物> --expect-exit 0`） | `x64lang: guest trap at 0x000000001104142b reason 4 (unknown control-flow target)`，**132** | **`x64lang: bad guest address 0x0000000000000000 width 8`，134** |
+
+`+2` 是**谁**：把两棵树的可达集合各打一遍再 `comm`，新增恰好两条——
+`0x1104142b`（`__cstart`）和 `0x1106acac`（`__cstart` 第一条
+`call 6acac` 的被调者，级联，不是新机制）。删除集合为空。
+
+**`--survey`（镜像对，前后）**
+
+```
+前: survey backend=direct plan=1916 reached=1813 emitted=1916 functions=1921 blocks=20029
+    structured=1606 dispatcher=310 cfgs_irreducible=258 cfgs_indirect=39 refused=0
+    instructions=80416 syscalls=503 blocks_model=20029 lifter_blocks=18113
+    module=0 busybox plan=78 reached=34 /
+    module=1 libc plan=1838 reached=1779
+后: survey backend=direct plan=1916 reached=1815 emitted=1916 functions=1921 blocks=20029
+    structured=1606 dispatcher=310 cfgs_irreducible=258 cfgs_indirect=39 refused=0
+    instructions=80416 syscalls=503 blocks_model=20029 lifter_blocks=18113
+    module=0 busybox plan=78 reached=34 /
+    module=1 libc plan=1838 reached=1781
+```
+
+`functions=`、`blocks=`、`instructions=`、`refused=`、`busybox` 那一行全不变：只多
+两条 libc 的可达函数，没有多解一条指令、没有多认一个块。
+
+**没做的那一半（本片最贵的实测数字）**："LEA 一律成边"我也实现了并测了——它把
+动态对推到 `reachable=1916 plan=1916`、`10,165,461 B`（§3.4 记的那个 10.49 MB 级），
+但**静态单模块产物跟着动**：
+
+| 静态 `/tmp/bb/busybox --argv busybox,--list --soft-mmu` | 一律成边 | 只跟控制流用途 |
+|---|---|---|
+| `reachable=` / `plan=` | `3930 / 3932`（+14） | `3916 / 3932`（不变） |
+| 产物 | `42,278,584 B`，sha `fbfab3c2cb7cc0ae05ba5744ddf04dadb2d02a0436a57e7093776fa20b7fc6c2` | **`42,202,113 B`，sha `fb2f5fa3…`（= 登记值）** |
+| `data_bytes` / `dropped_code_bytes` / `data_segments` | `293092 / 841383 / 254` | `294227 / 840248 / 264`（不变） |
+
+那 14 个是**真发现**（不是数据字节被当代码：全部落在 `.text`，逐条对过 `objdump -d` 的
+反汇编），来源是 **13 个不同的 LEA 目标 + 1 个级联**（被它们直接调用）。其中 12 个
+是 `lea f(%rip),%rsi; call helper` 形状——把比较/处理函数当**实参**交给 helper 的
+回调；第 13 个是 `lea rt_sigreturn(%rip),%rax; … mov %rax,0x10(%rsp)`，往
+`rt_sigaction` 的 `sigaction` 结构里填 `SA_RESTORER`（`0x8(%rsp)` 的 `0x4000000`）
+和 `rt_sigreturn` 蹦床（`0x4b603b`：`mov $0xf,%rax; syscall`）。它们今天没有 body，
+所以凡是运行到这些回调的路径都会 reason 4；405 applet 的用例没走到，所以今天的
+parity 是绿的。**要不要发射它们是一个"门禁/基线"决定，不是一个可达性 bug**：本片
+按 §4.2 的负验收把它留在门外，把数字记在这里，供决定是否重定
+`fb2f5fa3…` 的人使用。这也是 §4.2 那句"若静态 sha 变了……要单独解释"的兑现。
+
+**与 §3.4 那张表的差额**：§3.4 的 `+S5b` 行是 `10,493,779 B / reachable=1916
+plan=1916`，那是"一律成边"的树（且无 D5）；本链落地的是控制流半边，所以是
+`9,615,015 B / 1815`。两个差额要分开读：树差（D5 的产物缩小）见 §4.1b 末段，
+规则差就是上面那 101 个"值"命名函数。
+
+**负验收**
+
+1. 静态单模块 `42,202,113 B / sha fb2f5fa3…` 前后同一个 sha，`reachable=3916
+   plan=3932`、`data_bytes=294227 dropped_code_bytes=840248 data_segments=264`
+   逐字不变（`cmp` 也相同）；`--survey` 的
+   `plan=3932 reached=3916 emitted=3930 functions=3935` 同样一字不变，即四项增量
+   全为 **0**；
+2. 405 applet parity：`applets 405, cases 405, byte-identical 405, mismatched 0,
+   excluded 184`（同一个 `X64LANG_BIN`）；
+3. 单元测试：`lift 512/0`、`wasm/module 186/0`、`link 52/0`、`decode 129/0`、
+   `elf 20/0`、`wasm/blocks 13/0`；
+4. 全新 `51efc9f` 副本 → 十四张 + 本片共十五张 `-p1` 全干净（零 offset/零 fuzz）→
+   `diff -r src` 与施工树完全相同 → `sh build.sh` 通过（22,470,603 B / 64,409 符号，
+   与施工树同一个二进制大小）→ 新二进制重出的动态产物 `cmp` 相同、静态 sha 相同。
+
+**下一堵墙**：`bad guest address 0x0000000000000000 width 8`（134），就是 §4.2 记的
+**G2**、§4.3 的 loader 域数据种子（`libc+0xa4f08` 那张 pending-initialiser 表）——S5c
+正好接上。**另一个风险面**：动态对里仍有 **101** 个计划内函数（`1916−1815`）只被
+"值"形式命名，没有 body；它们是下一批 reason-4 的候选（§3.4 的 34 MB 级要到 S5d
+才出现），但要不要现在就把它们拉进来，取决于上面那个静态基线决定。
+
 ### 4.3 S5c — loader 域数据种子（`libc+0xa4f08 ← libc+0xa4800`）
 
 - **改哪些文件**：把 `tools/x64lang/patches/loader-seed-musl-dso-list.patch` 的
