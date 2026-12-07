@@ -226,6 +226,11 @@ const ASSET_LABELS = {
 	guest: '客户机 (busybox wasm)',
 	agent: '附加资源 (uya-agent gz)',
 	'agent-inflate': '解压 uya-agent (inflate)',
+	/* Shown only on an OPFS cache hit: the same two rows, renamed to what
+	 * actually happened on that load (restored from disk, no network, no
+	 * inflate).  See loadAgentAsset. */
+	'agent-cached': '附加资源 (uya-agent, OPFS 缓存)',
+	'agent-inflate-cached': '附加资源 (从 OPFS 缓存恢复, 免解压)',
 	manifest: '镜像清单 (manifest.json)',
 	image: '镜像 (image.bin)',
 };
@@ -286,7 +291,25 @@ async function fetchAsset(id, url, phase) {
  * length) is a miss — so a cold load pays nothing and a stale module can never
  * be loaded after a deploy.  With OPFS unavailable this is exactly the old
  * path. */
-async function loadAgentAsset(message) {
+
+/* The pending OPFS write, if any.  `loadAgentAsset` deliberately does not
+ * await it (a boot must not wait on ~173 MB of disk), but the write IS tracked
+ * so `tests/check-agent-cache-node.mjs` can run "load, reload" without racing
+ * it, and so a bug here cannot hide behind "it probably finished by then".
+ * Always a promise that resolves (storeCachedGzip never rejects). */
+let agentCacheWrite = Promise.resolve(null);
+
+/** Await the last agent-cache write (test seam; never rejects). */
+export function agentCacheWriteSettled() {
+	return agentCacheWrite;
+}
+
+/* Exported for `tests/check-agent-cache-node.mjs`: this is the precise code
+ * path the browser TUI takes for the agent module, and the cache bug it had
+ * (storing bytes without the validators the lookup then demands) is invisible
+ * to any test that drives `adapter.mjs` directly.  A module Worker ignores
+ * extra exports; nothing in the page imports this file. */
+export async function loadAgentAsset(message) {
 	const gzUrl = message.agentGzUrl || null;
 	const rawUrl = message.agentUrl || null;
 	const url = gzUrl || rawUrl;
@@ -297,15 +320,22 @@ async function loadAgentAsset(message) {
 			const bytes = hit.bytes;
 			/* Nothing crossed the network: report 0 B for the transfer row and
 			 * the restore time (with `savedMs` = the inflate that was avoided)
-			 * for the decompression row, so the loader can say "cached". */
+			 * for the decompression row, so the loader can say "cached".
+			 *
+			 * The LABEL changes too, not just the numbers: this row used to be
+			 * titled `解压 uya-agent (inflate)` on every load, so a user watching
+			 * a fully cached reload still read "inflating" on a row that did no
+			 * such thing.  On a hit the row must say it was restored from disk
+			 * and how much decompression that saved -- otherwise the page is
+			 * lying about the one thing the cache exists to fix. */
 			post({
-				type: 'asset', id: 'agent', label: ASSET_LABELS.agent, url, phase: 'guest',
+				type: 'asset', id: 'agent', label: ASSET_LABELS['agent-cached'], url, phase: 'guest',
 				loaded: 0, total: hit.meta.gzBytes, measured: false, done: true,
-				ms: hit.restoreMs, rate: 0, cached: true, status: 200,
+				ms: hit.restoreMs, rate: 0, cached: true, savedMs: hit.meta.inflateMs, status: 200,
 			});
 			post({
 				type: 'asset', id: 'agent-inflate',
-				label: ASSET_LABELS['agent-inflate'], url, phase: 'guest',
+				label: ASSET_LABELS['agent-inflate-cached'], url, phase: 'guest',
 				loaded: bytes.byteLength, total: bytes.byteLength, measured: true, done: true,
 				ms: hit.restoreMs, rate: 0, cached: true, savedMs: hit.meta.inflateMs, status: 200,
 			});
@@ -355,12 +385,34 @@ async function loadAgentAsset(message) {
 	 * boot must not wait on ~173 MB of disk writes before the guest starts.
 	 * `storeCachedGzip()` never rejects (it records into
 	 * `wasmAssetLoad.gzipCacheErrors`), and an interrupted write leaves an
-	 * orphan file with no index row, which a later load simply ignores. */
-	void storeCachedGzip({ url }, {
+	 * orphan file with no index row, which a later load simply ignores.
+	 *
+	 * `validators` is NOT optional in practice.  `lookupCachedGzip()` above
+	 * re-validates a row with one HEAD and requires EVERY validator it has to
+	 * equal the recorded one ("unknown is never unchanged", agent-cache.mjs
+	 * `matches()`); the GitHub Pages deploy answers a HEAD with
+	 * `etag: "6b160dbd-f09df0"` + `last-modified: ...`.  Storing the bytes
+	 * without them recorded `etag: ""`, so the very next load compared a real
+	 * ETag against '' and missed -- permanently, since the miss re-stored the
+	 * slot without validators again.  That was the whole bug: the cache was
+	 * written on every load and never once read. */
+	const stored = storeCachedGzip({ url }, {
 		label: 'uya-agent-tui',
 		bytes: inflated.bytes,
 		gzBytes: fetched.bytes,
 		inflateMs,
+		validators: { etag: fetched.etag || '', lastModified: fetched.lastModified || '' },
+	});
+	/* Say out loud whether the write landed: a silently failed cache write is
+	 * indistinguishable from a cache that is never consulted, which is how the
+	 * missing validators went unnoticed. */
+	agentCacheWrite = stored;
+	void stored.then((row) => {
+		log(row
+			? 'uya-agent cached in OPFS: ' + inflated.bytes.byteLength + ' B (' +
+				(row.etag || 'no etag') + ')'
+			: 'uya-agent OPFS cache write did not land (quota/OPFS unavailable); ' +
+				'this load still boots, the next one re-inflates');
 	});
 	return {
 		bytes: inflated.bytes,

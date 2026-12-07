@@ -87,6 +87,46 @@ export function formatMs(ms) {
 	return (n / 1000).toFixed(2) + ' s';
 }
 
+/* The one line of text a loader row shows, from the entry it holds.  Pure (no
+ * DOM) so the wording -- especially the "this load did no work" wording of an
+ * OPFS cache hit -- is testable without a browser.
+ *
+ * A cache hit must NOT read like a download: the row used to say
+ * `164.97 MB 已接收 · 完成` for bytes that never crossed the network, and the
+ * row above it was titled `解压 uya-agent (inflate)` on a load that inflated
+ * nothing.  Both said the wrong thing about the one saving the cache exists
+ * for, which is why "still inflating" was the user's report. */
+export function formatAssetRow(entry) {
+	if (!entry) return '';
+	const determinate = entry.measured === true && entry.total > 0;
+	const pct = determinate ? Math.min(100, (entry.loaded / entry.total) * 100) : 0;
+	let text;
+	if (!entry.loaded && !entry.done) {
+		text = '等待';
+	} else if (entry.cached === true) {
+		/* An OPFS hit: nothing was downloaded and nothing was inflated.  Say
+		 * what did happen, and what it saved. */
+		text = entry.loaded
+			? '来自 OPFS 缓存 · 恢复 ' + formatBytes(entry.loaded)
+			: '来自 OPFS 缓存 · 无需下载';
+		if (entry.done && entry.ms) text += ' · 还原 ' + formatMs(entry.ms);
+		if (entry.savedMs > 0) text += ' · 省去解压 ' + formatMs(entry.savedMs);
+		return text;
+	} else if (determinate) {
+		text = formatBytes(entry.loaded) + ' / ' + formatBytes(entry.total) +
+			' · ' + Math.floor(pct) + '%';
+		const rate = formatRate(entry.rate);
+		if (rate && !entry.done) text += ' · ' + rate;
+	} else {
+		text = formatBytes(entry.loaded) + ' 已接收';
+		const rate = formatRate(entry.rate);
+		if (rate && !entry.done) text += ' · ' + rate;
+		if (entry.done) text += ' · 完成';
+	}
+	if (entry.done && entry.ms) text += ' · ' + formatMs(entry.ms);
+	return text;
+}
+
 /* Coalesce high-frequency samples into at most one call per `minMs`: the
  * first sample goes through immediately, later ones are folded into a trailing
  * call so the last (largest) counter is never lost.  Used on both sides: the
@@ -165,9 +205,17 @@ export class AssetError extends Error {
 }
 
 /* Stream one URL and report byte progress.  Returns
- *   { bytes, total, measured, ms, status, samples }
+ *   { bytes, total, measured, ms, status, samples, etag, lastModified }
  * where `total` is the size actually transferred (the declared Content-Length
- * when it matched, the received byte count otherwise). */
+ * when it matched, the received byte count otherwise).
+ *
+ * `etag` / `lastModified` are the HTTP validators of THIS response, verbatim
+ * ('' when the host sent none).  They are returned because they are the only
+ * proof a later load has that the asset is unchanged: the OPFS wasm-asset cache
+ * records them with the stored bytes and re-validates with a HEAD, so a caller
+ * that stores an asset without its validators can never be proved fresh again
+ * (see worker.js `loadAgentAsset`, which is exactly where that bug lived --
+ * every reload compared the host's ETag against a row that recorded ''). */
 export async function streamFetchBytes(url, options = {}) {
 	const {
 		onProgress = null,
@@ -196,6 +244,10 @@ export async function streamFetchBytes(url, options = {}) {
 	const declared = header && /^\d+$/.test(String(header).trim())
 		? Number(String(header).trim())
 		: 0;
+	/* Captured before the body is read: these are the response's identity,
+	 * and the caller needs them to re-validate a cached copy later. */
+	const etag = response.headers.get('etag') || '';
+	const lastModified = response.headers.get('last-modified') || '';
 	let loaded = 0;
 	let samples = 0;
 	const chunks = [];
@@ -271,6 +323,9 @@ export async function streamFetchBytes(url, options = {}) {
 		ms: elapsedMs,
 		rate: loaded / (elapsedMs / 1000),
 		status: response.status,
+		/* Response identity, for re-validating a cached copy (see above). */
+		etag,
+		lastModified,
 		samples,
 	};
 }
@@ -423,6 +478,12 @@ export class LoadProgressUi {
 				id, label: label || id, url: url || '',
 				loaded: 0, total: 0, measured: false, done: false, ms: 0,
 				rate: 0, status: 0,
+				/* An OPFS-cache hit: the bytes came from disk, so there is no
+				 * transfer to show and `savedMs` is the decompression that did
+				 * not happen (worker.js reports both).  Both default to "no
+				 * cache involved" so a row that was never cached renders
+				 * exactly as before. */
+				cached: false, savedMs: 0,
 			};
 			this.assets.set(id, entry);
 			this.order.push(id);
@@ -447,6 +508,11 @@ export class LoadProgressUi {
 		if (Number.isFinite(sample.ms)) entry.ms = sample.ms;
 		if (Number.isFinite(sample.rate)) entry.rate = sample.rate;
 		if (Number.isFinite(sample.status)) entry.status = sample.status;
+		/* Cache provenance is sticky for one boot: once a sample says "this
+		 * came from disk", a later sample about the same row may not turn it
+		 * back into a network transfer. */
+		if (sample.cached === true) entry.cached = true;
+		if (Number.isFinite(sample.savedMs) && sample.savedMs > 0) entry.savedMs = sample.savedMs;
 		if (sample.done === true) {
 			entry.done = true;
 			if (!entry.measured) entry.total = entry.loaded;
@@ -727,22 +793,7 @@ export class LoadProgressUi {
 				row.fill.style.width = (entry.done || determinate)
 					? (entry.done ? '100%' : pct.toFixed(1) + '%')
 					: '';
-				let text;
-				if (!entry.loaded && !entry.done) {
-					text = '等待';
-				} else if (determinate) {
-					text = formatBytes(entry.loaded) + ' / ' + formatBytes(entry.total) +
-						' · ' + Math.floor(pct) + '%';
-					const rate = formatRate(entry.rate);
-					if (rate && !entry.done) text += ' · ' + rate;
-				} else {
-					text = formatBytes(entry.loaded) + ' 已接收';
-					const rate = formatRate(entry.rate);
-					if (rate && !entry.done) text += ' · ' + rate;
-					if (entry.done) text += ' · 完成';
-				}
-				if (entry.done && entry.ms) text += ' · ' + formatMs(entry.ms);
-				row.num.textContent = text;
+				row.num.textContent = formatAssetRow(entry);
 			}
 			this.root.dataset.phase = this.phaseId;
 		}
@@ -775,6 +826,12 @@ export class LoadProgressUi {
 					ms: Math.round(entry.ms || 0),
 					rate: Math.round(entry.rate || 0),
 					status: entry.status || 0,
+					/* "was this row served from the OPFS cache, and how much
+					 * decompression did that save" -- machine-readable so a
+					 * test can prove a reload did no work, not just read the
+					 * sentence. */
+					cached: entry.cached === true,
+					savedMs: Math.round(entry.savedMs || 0),
 				};
 			}),
 			error: this.error ? { ...this.error } : null,

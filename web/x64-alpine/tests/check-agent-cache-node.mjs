@@ -42,6 +42,31 @@ import {
 	storeCachedGzip,
 	wasmAssetLoad,
 } from '../web/adapter.mjs';
+import { LoadProgressUi, formatAssetRow } from '../web/load-progress.mjs';
+
+/* `worker.js` is the module Worker the page actually runs, and it touches
+ * `self` at import time.  Stub the two properties it uses BEFORE importing it,
+ * so the tests below drive the real `loadAgentAsset()` -- the function the TUI
+ * boots through -- instead of a re-implementation of it.  Driving only
+ * adapter.mjs is exactly how this cache shipped broken: adapter.mjs stores the
+ * HTTP validators, worker.js did not. */
+const workerPosts = [];
+globalThis.self = globalThis.self || {};
+globalThis.self.postMessage = (message) => { workerPosts.push(message); };
+globalThis.self.addEventListener = () => {};
+const { loadAgentAsset, agentCacheWriteSettled } = await import('../web/worker.js');
+
+/* Minimal `document` for `LoadProgressUi` in a DOM-less run: it is only used
+ * for the phase attribute and (with a root) for building rows.  The overlay
+ * text itself is `formatAssetRow()`, which is pure. */
+function installFakeDocument() {
+	const previous = globalThis.document;
+	globalThis.document = { documentElement: { dataset: {} } };
+	return () => {
+		if (previous === undefined) delete globalThis.document;
+		else globalThis.document = previous;
+	};
+}
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder('utf-8');
@@ -562,6 +587,309 @@ test('a failing cache write never fails the load', async () => {
 		uninstall();
 		setWasmAgentCache(null);
 	}
+});
+
+/* ------------------------------------------------------------------------- */
+/* worker.js: the code path the BROWSER actually boots through.              */
+/*                                                                          */
+/* These tests exist because the cache shipped broken while every test above */
+/* was green: they drive `adapter.mjs`, whose gzUrl path records the GET's   */
+/* ETag/Last-Modified, while the TUI boots through `worker.js`'s             */
+/* `loadAgentAsset()`, which stored the bytes WITHOUT them.  The lookup then */
+/* revalidated against a row that recorded `etag: ""`, and                */
+/* "unknown is never unchanged" made every reload a miss -- forever, since   */
+/* the miss re-stored the slot without validators again.                     */
+/* ------------------------------------------------------------------------- */
+
+const AGENT_LABEL = 'uya-agent-tui';
+
+/* Fresh module-level state per test: the cache handle and the post log. */
+function resetWorkerState(storage) {
+	setWasmAgentCache(createAgentCache({ storage }));
+	workerPosts.length = 0;
+}
+
+function countGets(server) {
+	return server.requests.filter((r) => r.method === 'GET').length;
+}
+
+function countHeads(server) {
+	return server.requests.filter((r) => r.method === 'HEAD').length;
+}
+
+test('worker.js agent path: reload does 0 body fetches, 0 inflates, identical bytes', async () => {
+	const storage = new FakeStorage();
+	resetWorkerState(storage);
+	const server = makeServer(gzipOf(MODULE_BYTES));
+	const uninstall = installFetch(server);
+	const inflate = countInflates();
+	try {
+		const first = await loadAgentAsset({ agentGzUrl: ASSET_URL });
+		await agentCacheWriteSettled();
+		assert.equal(first.cached, false, 'the first (cold) load claimed a cache hit');
+		assert.equal(inflate.state.count, 1, 'the first load did not inflate exactly once');
+		assert.deepEqual(Array.from(first.bytes), Array.from(MODULE_BYTES));
+
+		/* THE PIN: the stored row must carry the host's validators.  With them
+		 * missing, the reload below cannot be proved fresh and misses. */
+		const index = await readIndexJson(storage);
+		assert.equal(index.entries.length, 1, 'nothing was cached at all');
+		assert.equal(index.entries[0].etag, server.etag,
+			'the cached row did not record the response ETag -> every reload is a permanent miss');
+		assert.equal(index.entries[0].lastModified, server.lastModified,
+			'the cached row did not record Last-Modified');
+		assert.equal(index.entries[0].size, MODULE_BYTES.byteLength);
+		assert.equal(index.entries[0].inflateMs >= 0, true);
+
+		const second = await loadAgentAsset({ agentGzUrl: ASSET_URL });
+		assert.equal(second.cached, true, 'the reload did not come from the OPFS cache');
+		assert.equal(inflate.state.count, 1, 'the reload inflated the module again');
+		assert.equal(countGets(server), 1, 'the reload re-downloaded the gzip body');
+		assert.equal(countHeads(server), 1, 'the reload must send exactly one revalidation HEAD');
+		assert.deepEqual(Array.from(second.bytes), Array.from(MODULE_BYTES),
+			'the restored bytes differ from the inflated bytes');
+		assert.equal(second.transferBytes, server.gz.byteLength);
+		assert.equal(Number.isFinite(second.inflateMs), true, 'the avoided inflate time was lost');
+
+		evidence('worker reload', `GET=${countGets(server)} HEAD=${countHeads(server)} ` +
+			`inflates=${inflate.state.count} cached=${second.cached} identical=true`);
+	} finally {
+		inflate.restore();
+		uninstall();
+		setWasmAgentCache(null);
+	}
+});
+
+test('worker.js agent path: a row stored WITHOUT validators (the shipped bug) is a miss that heals itself', async () => {
+	const storage = new FakeStorage();
+	resetWorkerState(storage);
+	const server = makeServer(gzipOf(MODULE_BYTES));
+	const uninstall = installFetch(server);
+	const inflate = countInflates();
+	try {
+		/* Exactly what the deployed worker.js wrote: bytes + gz, no ETag. */
+		const cache = createAgentCache({ storage });
+		const gzBytes = gzipOf(MODULE_BYTES);
+		const planted = await cache.put({
+			url: ASSET_URL, label: AGENT_LABEL, bytes: MODULE_BYTES, gzBytes,
+			gzSha256: sha256(gzBytes), inflateMs: 1500,
+		});
+		assert.ok(planted, 'could not plant the legacy row');
+		assert.equal(planted.etag, '', 'the legacy row is supposed to have no ETag');
+		assert.equal(await cache.get(planted.key, { url: ASSET_URL, etag: '"v1"' }), null,
+			'an unvalidatable row was served as fresh');
+
+		/* Load 1: cannot be proved fresh -> miss, fetch, inflate, re-store. */
+		const afterFix1 = await loadAgentAsset({ agentGzUrl: ASSET_URL });
+		await agentCacheWriteSettled();
+		assert.equal(afterFix1.cached, false, 'a poisoned row was loaded as if it were fresh');
+		assert.equal(inflate.state.count, 1);
+		const healed = await readIndexJson(storage);
+		assert.equal(healed.entries[0].etag, server.etag,
+			'the miss did not repair the row -- the cache would miss forever');
+
+		/* Load 2: now provable, so it hits. */
+		const afterFix2 = await loadAgentAsset({ agentGzUrl: ASSET_URL });
+		assert.equal(afterFix2.cached, true, 'the repaired row did not hit');
+		assert.equal(inflate.state.count, 1, 'the repaired row still inflated');
+		assert.equal(countGets(server), 1);
+		evidence('legacy row heal', `load1 cached=false load2 cached=true ` +
+			`inflates=${inflate.state.count} rowEtags=${healed.entries[0].etag}`);
+	} finally {
+		inflate.restore();
+		uninstall();
+		setWasmAgentCache(null);
+	}
+});
+
+test('worker.js agent path: a store that refuses writes (quota) still boots, one inflate per load', async () => {
+	const server = makeServer(gzipOf(MODULE_BYTES));
+	const uninstall = installFetch(server);
+	const inflate = countInflates();
+	/* The browser's answer to a 172.9 MB OPFS write when the origin is out of
+	 * quota: put() throws QuotaExceededError.  Same shape adapter.mjs gets. */
+	const refusing = {
+		async has() { return false; },
+		async get() { return null; },
+		async put() { throw new DOMException('quota exceeded', 'QuotaExceededError'); },
+		async clear() { return false; },
+	};
+	setWasmAgentCache(refusing);
+	const errorsBefore = wasmAssetLoad.gzipCacheErrors.length;
+	try {
+		const first = await loadAgentAsset({ agentGzUrl: ASSET_URL });
+		await agentCacheWriteSettled();          /* must resolve, never reject */
+		const second = await loadAgentAsset({ agentGzUrl: ASSET_URL });
+		await agentCacheWriteSettled();
+		assert.deepEqual(Array.from(first.bytes), Array.from(MODULE_BYTES), 'the refused write lost the first boot');
+		assert.deepEqual(Array.from(second.bytes), Array.from(MODULE_BYTES), 'the second boot lost its bytes');
+		assert.equal(first.cached, false);
+		assert.equal(second.cached, false, 'a refused write must never report a hit');
+		assert.equal(inflate.state.count, 2, 'without a cache each load inflates exactly once');
+		assert.equal(countGets(server), 2);
+		/* The failure is recorded, not swallowed into silence: "the cache is
+		 * broken" must be answerable from the page state. */
+		assert.ok(wasmAssetLoad.gzipCacheErrors.length > errorsBefore,
+			'a refused cache write left no trace');
+		evidence('store refuses (quota)', `GET=${countGets(server)} inflates=${inflate.state.count} ` +
+			`booted=true cacheErrors=${wasmAssetLoad.gzipCacheErrors.length - errorsBefore}`);
+	} finally {
+		inflate.restore();
+		uninstall();
+		setWasmAgentCache(null);
+	}
+});
+
+test('worker.js agent path: a changed gz at the same URL is a miss and replaces the slot', async () => {
+	const storage = new FakeStorage();
+	resetWorkerState(storage);
+	const NEW_BYTES = encoder.encode('a-different-agent-build:' + 'z'.repeat(3072));
+	const server = makeServer(gzipOf(MODULE_BYTES));
+	const uninstall = installFetch(server);
+	const inflate = countInflates();
+	try {
+		await loadAgentAsset({ agentGzUrl: ASSET_URL });
+		await agentCacheWriteSettled();
+		assert.equal((await loadAgentAsset({ agentGzUrl: ASSET_URL })).cached, true);
+
+		/* Deploy: same URL, new bytes, new ETag + Last-Modified. */
+		server.gz = gzipOf(NEW_BYTES);
+		server.etag = '"v2"';
+		server.lastModified = 'Tue, 08 Dec 2026 10:00:00 GMT';
+		const afterDeploy = await loadAgentAsset({ agentGzUrl: ASSET_URL });
+		await agentCacheWriteSettled();
+		assert.equal(afterDeploy.cached, false, 'a stale module was served after a deploy');
+		assert.deepEqual(Array.from(afterDeploy.bytes), Array.from(NEW_BYTES), 'the stale bytes came back');
+		assert.equal(inflate.state.count, 2, 'the new asset was not inflated exactly once');
+		const row = (await readIndexJson(storage)).entries[0];
+		assert.equal(row.etag, '"v2"', 'the slot was not updated by the post-deploy store');
+
+		const again = await loadAgentAsset({ agentGzUrl: ASSET_URL });
+		assert.equal(again.cached, true, 'the new asset was not cached');
+		assert.deepEqual(Array.from(again.bytes), Array.from(NEW_BYTES), 'the old asset was restored');
+		assert.equal(inflate.state.count, 2);
+		evidence('worker deploy', `GET=${countGets(server)} inflates=${inflate.state.count} staleServable=false`);
+	} finally {
+		inflate.restore();
+		uninstall();
+		setWasmAgentCache(null);
+	}
+});
+
+test('the loader says which one happened: OPFS restore text on a hit, transfer text on a miss', async () => {
+	const storage = new FakeStorage();
+	resetWorkerState(storage);
+	const server = makeServer(gzipOf(MODULE_BYTES));
+	const uninstall = installFetch(server);
+	const inflate = countInflates();
+	const uninstallDocument = installFakeDocument();
+	try {
+		await loadAgentAsset({ agentGzUrl: ASSET_URL });
+		await agentCacheWriteSettled();
+		await loadAgentAsset({ agentGzUrl: ASSET_URL });
+
+		/* Feed both boots' messages to the real page overlay, in order (the
+		 * page applies the last post per id, exactly like this). */
+		const ui = new LoadProgressUi();
+		try {
+			for (const message of workerPosts) {
+				if (message.type === 'asset') ui.asset(message);
+			}
+			const state = ui.probe();
+			const row = (id) => state.assets.find((asset) => asset.id === id);
+			assert.equal(row('agent').cached, true, 'the overlay did not learn the row was cached');
+			assert.equal(row('agent-inflate').cached, true, 'the overlay did not learn the module was cached');
+			assert.equal(Number.isFinite(row('agent-inflate').savedMs), true,
+				'the avoided inflate time is not in the published state');
+
+			/* The reload's own rows must not read like a load. */
+			const hitTransfer = formatAssetRow(ui.assets.get('agent'));
+			const hitInflate = formatAssetRow(ui.assets.get('agent-inflate'));
+			assert.match(hitTransfer, /来自 OPFS 缓存/, 'a cache hit does not say so: ' + hitTransfer);
+			assert.doesNotMatch(hitTransfer, /已接收/, 'a cached row still reads like a download: ' + hitTransfer);
+			assert.match(hitInflate, /来自 OPFS 缓存/, 'a cache hit does not say so: ' + hitInflate);
+			/* Renamed too: reading `解压 …` on a load that inflated nothing is
+			 * the complaint this fix answers. */
+			assert.doesNotMatch(ui.assets.get('agent').label, /^附加资源 \(uya-agent gz\)$/,
+				'a cache hit keeps the download label: ' + ui.assets.get('agent').label);
+			assert.doesNotMatch(ui.assets.get('agent-inflate').label, /^解压/,
+				'a cache hit is still titled "inflate": ' + ui.assets.get('agent-inflate').label);
+
+			/* The exact sentence, with the real numbers of the shipped asset. */
+			const bigHit = formatAssetRow({
+				loaded: 172940902, total: 172940902, measured: true, done: true,
+				ms: 12.4, rate: 0, cached: true, savedMs: 1405,
+			});
+			assert.equal(bigHit, '来自 OPFS 缓存 · 恢复 164.9 MB · 还原 12 ms · 省去解压 1.41 s');
+
+			/* A miss row still reads like a real load. */
+			const missText = formatAssetRow({
+				loaded: MODULE_BYTES.byteLength, total: MODULE_BYTES.byteLength,
+				measured: true, done: true, ms: 1200, rate: 0, cached: false, savedMs: 0,
+			});
+			assert.match(missText, /已接收|%|MB/, 'a miss row lost its byte text: ' + missText);
+			assert.doesNotMatch(missText, /OPFS/, 'a miss row claims to be cached: ' + missText);
+			evidence('loader text', `hit="${hitInflate}" transfer="${hitTransfer}" miss="${missText}"`);
+		} finally {
+			ui.finish();
+		}
+	} finally {
+		uninstallDocument();
+		inflate.restore();
+		uninstall();
+		setWasmAgentCache(null);
+	}
+});
+
+test('a 172.9 MB-class module is written to OPFS in bounded chunks', async () => {
+	/* Not the quota cause (a 172.9 MB module fits the OPFS quota here), but a
+	 * single 172.9 MB write() has to cross the File System Access stream whole
+	 * and, if it fails, costs the entire module.  Chunking bounds both. */
+	const NINE_MIB = 9 * 1024 * 1024;
+	const bytes = new Uint8Array(NINE_MIB);
+	for (let i = 0; i < NINE_MIB; i += 4096) bytes[i] = i & 0xff;
+	const writes = new Map();
+	const dir = {
+		async getFileHandle(name, options = {}) {
+			if (!fileExists(name) && !options.create) {
+				throw new DOMException('no file ' + name, 'NotFoundError');
+			}
+			return {
+				async getFile() { return new FakeFile(files.get(name) || new Uint8Array(0)); },
+				async createWritable() {
+					const chunks = [];
+					return {
+						async write(chunk) {
+							writes.set(name, (writes.get(name) || 0) + 1);
+							chunks.push(bytesOf(chunk));
+						},
+						async close() {
+							const total = chunks.reduce((sum, c) => sum + c.byteLength, 0);
+							if (total > NINE_MIB + 65536) throw new DOMException('quota', 'QuotaExceededError');
+							const out = new Uint8Array(total);
+							let offset = 0;
+							for (const c of chunks) { out.set(c, offset); offset += c.byteLength; }
+							files.set(name, out);
+						},
+					};
+				},
+			};
+		},
+		async removeEntry(name) { files.delete(name); },
+		async *keys() { yield* files.keys(); },
+	};
+	const files = new Map();
+	const fileExists = (name) => files.has(name);
+	const storage = { async getDirectory() { return { getDirectoryHandle: async () => dir }; } };
+	const cache = createAgentCache({ storage });
+	const row = await cache.put({ url: ASSET_URL, bytes });
+	assert.ok(row, 'the chunked write did not land');
+	const fileWrites = writes.get('agent-' + row.key + '.wasm');
+	assert.equal(fileWrites, 2, 'a 9 MiB module must be written as 2 chunks, got ' + fileWrites);
+	const back = await cache.get(row.key);
+	assert.equal(back.bytes.byteLength, NINE_MIB);
+	assert.deepEqual(Array.from(back.bytes.subarray(0, 8)), Array.from(bytes.subarray(0, 8)));
+	evidence('chunked write', `module=mib:9 writeCalls=${fileWrites} restored=${back.bytes.byteLength}B`);
 });
 
 test('evidence summary', () => {
