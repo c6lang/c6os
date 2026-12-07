@@ -88,6 +88,17 @@ const SUITES = [
 		why: 'adapter net imports: sockaddr encode/decode and the fd allocator contract',
 	},
 	{
+		id: 'wasm-size-report',
+		file: 'tools/x64lang/check-wasm-size-report.mjs',
+		args: [],
+		why: 'the D5 size KPI is measured, not estimated: a synthesized module\'s wasm ' +
+			'section table is hand-walked and must account for every byte (header + ids + ' +
+			'size fields + payloads == file size) while raw/gz agree with independent zlib ' +
+			'calls, and the shipped guest must report code at > 80% of the file, a data ' +
+			'section, 0 < gz < raw, known section ids, and the same numbers through ' +
+			'--json / --compare / --insns (offline, no lift, no wasm toolchain)',
+	},
+	{
 		id: 'cpuinfo',
 		file: 'web/x64-alpine/tests/check-cpuinfo-node.mjs',
 		args: ['--dist', 'web/x64-alpine'],
