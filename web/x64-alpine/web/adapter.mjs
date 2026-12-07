@@ -7740,11 +7740,26 @@ export class Runtime {
 	 * the whole endpoint group (--base-url/--api-key/--model), so
 	 * `uya-agent --base-url …` and `UYA_AGENT_BASE_URL=… uya-agent` reach
 	 * the TUI instead of being shadowed by the baked defaults; user argv is
-	 * appended last, which is also how the CLI resolves duplicates. */
+	 * appended last, which is also how the CLI resolves duplicates.
+	 *
+	 * TLS is pinned to `tofu` *explicitly*, not left to the build's default:
+	 * `chain` can never verify the endpoints this page is used with (a
+	 * private CA such as `CN=Freeshare Internal CA` is not in the Alpine
+	 * bundle, the server sends only the leaf and the leaf carries no
+	 * caIssuers/AIA, so no CA file can be supplied at all), and a future
+	 * default change must not silently downgrade verification to `none`.
+	 * TOFU is a real trust decision here: the leaf is pinned into
+	 * /root/.uya-agent/tls_pins by the agent-home below, the same leaf is
+	 * trusted on later requests, and a rotated leaf fails closed with that
+	 * path printed.  A user can still override with `--tls-verify=chain
+	 * --ca-bundle <pem>` (tested: web/x64-alpine/tests/
+	 * check-agent-tls-policy-node.mjs) or make an explicit, deliberate
+	 * `--tls-verify=none` choice. */
 	_agentModuleArgv(userArgv, envp) {
 		const base = [
 			'uya-agent', '--tui', '--no-save', '--no-dsh-config', '--no-mcp',
 			'--no-sandbox', '--no-worktree', '--agent-home', '/root/.uya-agent',
+			'--tls-verify=tofu',
 			'--base-url', 'http://127.0.0.1:9/v1', '--api-key',
 			'sk-c6os-x4b-offline', '--model', 'deepseek-chat',
 			'--api-retry-max', '0', '--turn-retry-max', '0', '--color=256',

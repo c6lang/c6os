@@ -92,13 +92,53 @@ requiring the `/full/` detour:
 
 ## uya-agent status
 
-The committed `build/uya-agent-tui.wasm` is a TUI build, not the separate
-`--probe` artifact. It has a default base URL of `http://127.0.0.1:9/v1` and
-needs a real `UYA_AGENT_BASE_URL` / model / API key configuration to make a
-live request. The browser socket bridge is now wired and unit/kernel tested,
-but `--probe --tls-verify=none` only changes TLS verification; it cannot turn
-the TUI into a network probe or supply a missing base URL. A live request will
-therefore report a network/config error until those values are provided.
+The committed `build/uya-agent-tui.wasm.gz` is the full agent, TUI included,
+and it also implements `--probe` (HTTP status + observed leaf SHA-256 + body
+head). The shell builtin launches it with `--tui --no-save --no-dsh-config
+--no-mcp --no-sandbox --no-worktree --agent-home /root/.uya-agent
+--tls-verify=tofu` plus an offline `http://127.0.0.1:9/v1` endpoint; a user
+`--base-url` / `UYA_AGENT_BASE_URL` replaces that endpoint group, and user argv
+is appended last (so it can also override the TLS policy).
+
+### TLS trust model (measured through the guest, 2026-12-07)
+
+`web/x64-alpine/tests/check-agent-tls-policy-node.mjs` drives the shipped
+build from inside the guest and pins the model:
+
+| `--tls-verify` | trust input | notes |
+| --- | --- | --- |
+| `tofu` (default) | `<agent-home>/tls_pins`, or `$UYA_AGENT_TLS_PINS` | first handshake pins the leaf; same leaf trusted later; a rotated leaf fails closed and the report names the pin file. `--agent-home /root/.uya-agent` is what makes the store explicit and writable on the guest tmpfs. |
+| `pin` | `--tls-pin <sha256 hex>` | no CA needed; mismatches fail closed. |
+| `chain` | `/etc/ssl/certs/ca-certificates.crt`, then `/etc/pki/tls/certs/ca-bundle.crt`, then `/etc/ssl/cert.pem` | the three paths are hard-coded in the shipped build: `--ca-bundle` and `SSL_CERT_FILE` do **not** affect chain mode (the test proves it). To trust a private CA in chain mode, install it at one of those image paths. |
+| `none` | none | still prints the observed leaf, so it is a deliberate downgrade for fingerprinting, never a fix. |
+
+`--ca-bundle` / `SSL_CERT_FILE` are the TOFU **learn** input: with `tofu` (and
+learn on, the default) a rotated leaf is first chain-checked against that CA
+and only then appended to the pin store.
+
+Two consequences for the reported `160.202.238.28:7866` case:
+
+- Its certificate is issued by `CN=Freeshare Internal CA, O=Freeshare`. The
+  server sends only the leaf and the leaf has no caIssuers/AIA extension, so
+  the CA certificate cannot be obtained, no bundle can contain it, and `chain`
+  can never verify that endpoint. `tofu` (the default) can and does: the
+  observed leaf `1e7c7edf…63f48c67` is pinned on first use.
+- `error: 请求失败（网络或 TLS 校验）。…可先用 --probe --tls-verify=none 看指纹。`
+  is the agent's generic *transport* report, emitted only when no leaf was
+  observed at all. A real certificate failure has its own text and prints the
+  observed leaf, the pin file, and (for TOFU) the CA reason. Measured triggers
+  are a `--base-url` the agent cannot parse (e.g. no scheme:
+  `160.202.238.28:7866/v1` → `HcBadUrl`) and transport I/O failures
+  (`HcIoFailed`/`HcTimeout`/`HcBadResponse`); neither is a certificate
+  problem, and `--tls-verify=none` cannot change either. `--probe` names the
+  exact error (`probe: request failed, error name = …`), which is what the
+  hint should be read as telling you to run.
+
+Working argv (verified end-to-end through the guest; a real completion came
+back from the real endpoint):
+
+    uya-agent --no-tui --no-dsh-config --no-save --chat --api=openai-completions \
+      --base-url https://160.202.238.28:7866/v1 "reply with exactly: pong"
 
 ## Risks / boundaries
 
