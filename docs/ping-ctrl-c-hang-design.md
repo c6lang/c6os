@@ -77,3 +77,70 @@ syscall boundary where SIGINT can be delivered.
   guest sha; the page ships the guest, so it must be re-staged and re-tested.
 - The adapter's virtual-time poll is shared with curl/wget; touching it can
   regress the resolver path that took a long time to stabilise.
+
+## Landed: a blocking host-side wait is not a stalled guest
+
+**Invariant.** The page may only restart a guest it can prove is not running
+host code.  `WORKER_BEAT` freezing is that proof *only* while the guest thread
+is outside every host call: a host-side wait that blocks in one JS/Atomics call
+for longer than `INTERRUPT_GRACE_MS` (1 s) is indistinguishable, from the SAB,
+from a guest spinning in wasm -- and the page then does exactly what it
+promises and restarts the guest, losing the typed state.
+
+So: **any adapter wait that can park the Worker for longer than the page's 1 s
+interrupt grace must spend its budget in slices that take the normal host poll
+points** -- `_checkInterrupt()` (queued VINTR -> SIGINT, due timers,
+SIGWINCH) and `_idleOnce()` (which also bumps `WORKER_BEAT`).  A wait that does
+this is not a stalled guest, and the page must not be taught otherwise.
+
+**What broke (`ping` + `^C`).**  The net worker answers `RECVFROM` on an empty
+raw-ICMP queue after `ICMP_RAW_RECV_WAIT_MS` (5 s) inside a single host import
+(`net-worker.bundle.js`).  `ping` spends most of every probe interval in
+exactly that call, so a `^C` pressed while ping ran sat in the IN ring with the
+beat frozen for > 1 s: `decideInterrupt()` answered `RESTART`
+(`interrupt-undeliverable`) and the page rebooted the guest instead of letting
+BusyBox's SIGINT handler print the statistics.  Observed before the fix, same
+`decideInterrupt()` on the same SAB:
+
+```
+^C 送不进客机…已按 ^C 重启客机，屏幕上的命令会丢失。
+recovery {"kind":"interrupt-undeliverable","at":3640,"unread":1,"beatAgeMs":3114}
+```
+
+**Fix (adapter).**  `sysRecvfrom()` classifies the descriptor with the
+*kernel* (`getsockopt(55, SOL_SOCKET, SO_ERROR)`, `-EBADF` for non-sockets),
+not with `SocketHost.has(fd)`: the kernel owns the guest-fd -> host-fd mapping,
+and a fork child's raw socket carries a kernel number (0 for `ping`) while the
+bridge knows it as host fd 3.  A blocking socket read then waits in
+`_waitSocketReadable()`: one `poll(2)` per `RAW_ICMP_POLL_SLICE_MS` (100 ms),
+each a *real* blocking host poll (`_pollCtx` hands the slice timeout to
+`SocketHost.poll()` -> the net worker's `waitFor()`), with `_checkInterrupt()`
+and `_idleOnce()` between slices.  A signal reports `-EINTR` exactly like the
+post-`EAGAIN` path; the budget expiring keeps the worker's documented
+`-EAGAIN` bound.  There is no new spin: a 2.1 s wait measured 26 blocking polls
+and 26 idle ticks, i.e. one wakeup per ~81 ms -- the same order as the page's
+200 ms pump backstop, not a busy loop.
+
+**`$?` is the guest's, not the adapter's.**  BusyBox `ping` exits normally from
+its SIGINT handler (`print_stats_and_exit()`: `exit(nrecv == 0 || ...)`), so
+`$?` is `0` after `^C` when replies arrived and `1` when none did -- it is not
+`130`, and nothing in this fix fabricates either number.  The shell prints it
+in the same session, and the gate asserts both values plus `130` for
+`sleep 100` + `^C`; a restart would have reset `$?` to 0, which is why "no
+`interrupt-undeliverable` record" is an assertion, not a comment.
+
+**Escalation kept.**  A guest thread that runs no host code at all still
+freezes the beat and still escalates (`recovery.kind =
+interrupt-undeliverable`).  Note the measured shape of the shipped guest:
+`IFS=; while :; do :; done` takes the runtime's signal probe
+(`__x64_host_signal_pending`) at loop back-edges, so `^C` lands there in ~25 ms
+without a restart -- the frozen beat alone must never restart a guest that is
+still reading.  The gate pins both halves.
+
+**Gate.**  `web/x64-alpine/tests/check-ping-interrupt-node.mjs` -- guest in a
+Worker, the real `decideInterrupt()` on the main thread, the page's own
+`queuedInterrupt()`/beat accounting, a relay with the deployed 5 s empty-queue
+wait: `ping qq.com` + `^C`, `ping -c 50 qq.com` + `^C`, a no-reply relay
+(`$?=1`), `sleep 100` + `^C` (`$?=130`), the real spin, and a frozen guest
+thread.  Measured: statistics printed and the prompt back in ~100 ms, no
+restart.

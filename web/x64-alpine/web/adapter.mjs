@@ -117,6 +117,28 @@ const MAX_TIMER_MS = 24 * 60 * 60 * 1000;
  * timer that authorised the wait is armed hours away: the page's worker
  * thread is inside this call and must never be parked indefinitely. */
 const MAX_TIMED_RECV_MS = 15000;
+/* net-worker.mjs bounds an empty raw-ICMP read at ICMP_RAW_RECV_WAIT_MS
+ * (5000 ms) because a browser socket has no blocking read.  That is longer
+ * than ping's one-second probe interval *and* longer than the page's
+ * INTERRUPT_GRACE_MS, so a single long host call was enough to make a `^C`
+ * pressed while ping waited for the next reply look undeliverable: no host
+ * code ran, WORKER_BEAT froze, and page.js escalated to a guest restart
+ * (~1 s in) before the worker's wait ever returned.  The adapter now spends
+ * the same budget in short poll slices -- see _waitSocketReadable() -- so a
+ * queued VINTR is taken at the same host poll points as everywhere else. */
+const RAW_ICMP_RECV_WAIT_MS = 5000;
+/* One poll slice of that budget.  100 ms is the latency the page already
+ * promises for a `^C` inside read(2) (~100 ms), and it keeps the wake-up rate
+ * at 10/s while a probe is outstanding -- the guest's own 1 s probe timer ends
+ * the wait sooner than that in practice.  A blocking bridge poll does the
+ * sleeping; this is not a busy loop (the gate measures the CPU cost). */
+const RAW_ICMP_POLL_SLICE_MS = 100;
+const POLLIN = 0x1;
+const POLLERR = 0x8;
+const POLLHUP = 0x10;
+const POLLNVAL = 0x20;
+const MSG_DONTWAIT = 0x40;
+const O_NONBLOCK = 0x800;
 /* A process that dies *inside the host* (wasm/host stack exhaustion on
  * unbounded recursion, a failed guest memory marshal) did fault; SIGSEGV is
  * what a real CPU would have raised, and 128+SIGSEGV is the exit status a
@@ -2327,6 +2349,24 @@ export class Runtime {
 		}
 	}
 
+	/* Say "the Worker thread is alive" while host code is blocked in a wait.
+	 *
+	 * The page's stall/escalation rule is "input is queued and WORKER_BEAT has
+	 * not moved": a frozen beat is the page's only way to tell a guest that
+	 * will never read (a syscall-free spin) from one that is merely waiting.
+	 * A blocking host-side wait is the second case: the adapter is running,
+	 * polling the tty ring and the timer table, so the guest is not stalled and
+	 * the page must not restart it.  Bumping the beat here is what states that
+	 * honestly -- and only waits that really yield (this method) do it, so a
+	 * guest spinning *inside wasm* still freezes the beat and still escalates. */
+	_beat() {
+		const tty = this.tty;
+		if (!tty || typeof tty.beat !== 'function') return;
+		try {
+			tty.beat();
+		} catch { /* a broken tty must never break a wait */ }
+	}
+
 	/* Give the host its frame slot while a blocking wait has nothing to run.
 	 * The page supplies an idle hook; standalone (Node tests) it waits on a
 	 * shared word or, without SharedArrayBuffer, briefly yields the loop. */
@@ -2336,6 +2376,8 @@ export class Runtime {
 		 * meant to interrupt the waiting process, and the guest is not inside
 		 * wasm here (see _checkInterrupt). */
 		this._checkInterrupt('idle');
+		/* ... and one more honest "the Worker is alive" tick: see _beat(). */
+		this._beat();
 		if (typeof this.idleHook === 'function') {
 			try {
 				this.idleHook();
@@ -2475,6 +2517,77 @@ export class Runtime {
 			}
 		} finally {
 			if (proc) proc.schedWait = 0;
+		}
+	}
+
+	/* Wait for a blocking socket read in poll slices.
+	 *
+	 * The net worker's RECVFROM/RECV on an empty queue sleeps up to
+	 * ICMP_RAW_RECV_WAIT_MS (5 s) inside one host import.  During that call the
+	 * Worker thread runs no host code: the tty ring is not polled, a queued
+	 * `^C` cannot become SIGINT, and WORKER_BEAT freezes -- which is exactly
+	 * the page's "the guest refuses to read, restart it" predicate.  Ping
+	 * spends most of every probe interval in that call, so `^C` while ping ran
+	 * restarted the guest instead of printing the statistics.
+	 *
+	 * This helper spends the same budget in slices.  The readiness question is
+	 * asked of the *kernel* (poll(2) on the guest's own descriptor), not of
+	 * SocketHost: the kernel owns the guest-fd -> host-fd mapping
+	 * (g_obj_hostfd[]), and only it can answer "is this descriptor the relay
+	 * socket".  Asking SocketHost with the guest's number is what the first
+	 * attempt did, and it was wrong for exactly the process this fixes --
+	 * `ping` runs in a fork child whose raw socket is a kernel-allocated
+	 * descriptor (0 here), while the bridge knows it as host fd 3.
+	 *
+	 * Each slice is a real blocking host poll: sysPoll's `_pollCtx` makes
+	 * c6_wasm_poll_get() hand the slice timeout to SocketHost.poll(), which
+	 * forwards it to the net worker (the worker waits on the queue).  That is
+	 * one RPC per RAW_ICMP_POLL_SLICE_MS, not a busy loop; between slices the
+	 * adapter takes the same host poll points every other blocking wait uses
+	 * (_checkInterrupt, which fires due timers and turns a queued VINTR into
+	 * SIGINT for the running process, and _idleOnce, which also bumps the
+	 * beat).  A signal reports 'intr' so the caller answers -EINTR exactly like
+	 * the post-EAGAIN path; the budget expiring reports 'timeout' so the caller
+	 * keeps the worker's documented -EAGAIN bound.
+	 *
+	 * `-> 'ready' | 'intr' | 'timeout'`; a kernel whose poll answers an error
+	 * falls back to 'ready', i.e. the old blocking call. */
+	_waitSocketReadable(fd, budgetMs) {
+		const deadline = Date.now() + Math.max(0, budgetMs | 0);
+		const kv = new DataView(this.kernelMemory.buffer);
+		const fdNum = Number(BigInt.asIntN(32, BigInt(fd)));
+		for (;;) {
+			/* One struct pollfd in the kernel's own scratch, because that is
+			 * both what the kernel reads (S_DATA) and a window address the
+			 * guest-pointer check accepts. */
+			kv.setInt32(S_DATA, fdNum, true);
+			kv.setInt16(S_DATA + 4, POLLIN, true);
+			kv.setInt16(S_DATA + 6, 0, true);
+			const previous = this._pollCtx;
+			this._pollCtx = { nfds: 1, timeout: RAW_ICMP_POLL_SLICE_MS };
+			let ready = 0;
+			try {
+				ready = this._kernSyscall(7, S_DATA, 1, RAW_ICMP_POLL_SLICE_MS);
+			} catch (err) {
+				this.log(`[recvfrom] poll failed: ${err && err.message}`);
+				ready = -1;
+			} finally {
+				this._pollCtx = previous;
+			}
+			const revents = kv.getInt16(S_DATA + 6, true);
+			if (ready < 0) return 'ready';      /* let the old call speak */
+			if (ready > 0 && (revents & (POLLIN | POLLERR | POLLHUP | POLLNVAL))) {
+				/* Readable, or broken: the kernel's own recvfrom reports the
+				 * error and this wait must not turn an errorfd into slices. */
+				return 'ready';
+			}
+			this._checkInterrupt('socket-recvfrom');
+			if (this._signalWantsEintr()) return 'intr';
+			if (Date.now() >= deadline) return 'timeout';
+			/* Nothing to read and nothing due: one host slot.  This is also
+			 * what keeps WORKER_BEAT moving, so the page can tell this wait
+			 * from a guest that never reads. */
+			this._idleOnce();
 		}
 	}
 
@@ -4411,8 +4524,57 @@ export class Runtime {
 					guestBytes().subarray(addr, addr + Math.min(guestAddrLen, 128)), S_SOCKADDR);
 				new DataView(kernelMem().buffer).setUint32(S_SOCKLEN, guestAddrLen, true);
 			}
-			let ret = kernelCall(45, fd, S_DATA, Math.min(len, S_DATA_CAP), flagsRaw,
-				lenp ? S_SOCKADDR : 0, lenp ? S_SOCKLEN : 0);
+			/* ---- a blocking socket read must poll, not park the Worker ------
+			 * The net worker answers an empty RECVFROM only after
+			 * ICMP_RAW_RECV_WAIT_MS (5 s).  Ping waits there between every two
+			 * probes, so one long host call meant no host poll point (no ^C
+			 * consumption, no timer, no beat) for longer than the page's
+			 * one-second interrupt grace -- the page then restarted the guest
+			 * instead of letting SIGINT print the statistics.  Spend that
+			 * budget in slices that take the standard poll points; see
+			 * _waitSocketReadable().  Non-blocking descriptors and every
+			 * non-socket descriptor keep the kernel's existing call.
+			 *
+			 * The descriptor is classified by the *kernel*, not by
+			 * SocketHost: the kernel owns the guest-fd -> host-fd mapping and
+			 * a fork child's socket carries a kernel number (0 for `ping`'s
+			 * raw ICMP descriptor) that SocketHost never saw.  getsockopt(55,
+			 * SOL_SOCKET, SO_ERROR) is -EBADF for every non-socket object and
+			 * an errno/0 for a socket, and it makes no blocking wait of its
+			 * own. */
+			let ret;
+			{
+				const fdv = Number(BigInt.asIntN(32, BigInt(fd)));
+				let isSocket = false;
+				if (self.socketHost && self.socketHost.enabled) {
+					isSocket = (typeof self.socketHost.has === 'function' &&
+						self.socketHost.has(fdv)) ||
+						self._kernSyscall(55, fdv, 1, 4, S_AUX, S_AUX + 4) !== -E.EBADF;
+				}
+				let wait = null;
+				if (isSocket) {
+					const flagsN = Number(BigInt.asIntN(32, BigInt(flagsRaw))) | 0;
+					/* F_GETFL is the same question the EAGAIN path below asks:
+					 * O_NONBLOCK lives on the kernel's open-file description. */
+					const oflags = self._kernSyscall(72, fdv, 3, 0) | 0;
+					const nonblock = (flagsN & MSG_DONTWAIT) !== 0 ||
+						(oflags > 0 && (oflags & O_NONBLOCK) !== 0);
+					if (!nonblock) wait = self._waitSocketReadable(fd, RAW_ICMP_RECV_WAIT_MS);
+				}
+				if (wait === 'intr') {
+					/* A signal (^C, or the probe timer) interrupted the wait,
+					 * exactly like the post-EAGAIN path below. */
+					ret = E.EINTR;
+					self.timerStats.interrupted += 1;
+				} else if (wait === 'timeout') {
+					/* The worker's own bound expired: the same honest -EAGAIN
+					 * the long call used to report. */
+					ret = E.EAGAIN;
+				} else {
+					ret = kernelCall(45, fd, S_DATA, Math.min(len, S_DATA_CAP), flagsRaw,
+						lenp ? S_SOCKADDR : 0, lenp ? S_SOCKLEN : 0);
+				}
+			}
 			/* ---- a blocking recvfrom never reports EAGAIN -------------------
 			 * A browser socket has no blocking read: the net worker waits its
 			 * own bounded time (ICMP_RAW_RECV_WAIT_MS, 5 s) and then reports
