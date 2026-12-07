@@ -153,10 +153,152 @@ prompt; nothing about it became automatic.
    own measured `firmware` phase (`startMessage.firmwareUrl`), so the loading
    overlay's byte counter, its 重试 button and `?fail=firmware` all cover it.
 
+A second container is bundled next to it — `image/image-agent.c6img.gz`, the
+same alpine:3.22 rootfs with `uya-agent` installed as a program — and is only
+ever used through option 1 (`?firmware=./image/image-agent.c6img.gz`); see
+[the agent image](#the-agent-image-an-opt-in-second-container-with-uya-agent-installed).
+
 The guest follows the same table: `?guest=` / a picked guest wasm wins, else
 the container's own `/bin/busybox` module boots (no separate download).  A `/1`
 container has no module table, so such a boot still fetches
 `build/busybox-sh-uya.wasm` as before.
+
+## The agent image: an OPT-IN second container with `uya-agent` installed
+
+`image/image-agent.c6img.gz` is a second `/2` container, built from
+`image/Dockerfile.agent` (`FROM alpine:3.22`, `apk add --no-cache nodejs`, the
+host's `uya-agent` at `/usr/local/bin/uya-agent`).  It boots the *same* guest
+shell as the default image and additionally has the agent **installed as a
+program**: typing `uya-agent --version` at the guest prompt execs the lifted
+agent, exactly as it would in the container.
+
+It is **not** the default and the page never fetches it unless asked:
+
+```
+http://localhost:8080/?firmware=./image/image-agent.c6img.gz
+```
+
+(The path is relative to the page; `index.html` still points
+`startMessage.firmwareUrl` at the 6.4 MB default container, and the test below
+asserts that.)  Serving `web/x64-alpine` directly is enough for this URL.  The
+Pages build stages only its own `REQUIRED` list, which does not include this
+file yet — `tools/wasm-browser/build-x64-alpine.mjs` (copy list + `REQUIRED`)
+and the `pages.yml` deploy gate each need `image/image-agent.c6img.gz` added
+before the opt-in URL resolves on the deployed site.
+
+### Rebuilding it
+
+The agent binary is **not** in this repository (8 MB, rebuilt per host), so the
+builder takes its path — and the lifter's path — as arguments:
+
+```
+# 1. the agent ELF for this host (whatever your install produced)
+ls -l ~/.local/bin/uya-agent
+
+# 2. build the container: docker build/create/export of Dockerfile.agent, then
+#    one x64lang direct lift of /usr/local/bin/uya-agent, then the /2 pack
+node web/x64-alpine/image/build-agent-image.mjs \
+  --agent ~/.local/bin/uya-agent \
+  --x64lang /tmp/v6k/build/x64lang \
+  --try-node                       # optional: attempt the node lift, record its refusal
+
+# 3. prove it the page's way (no browser, no docker)
+node web/x64-alpine/tests/check-agent-image-node.mjs
+```
+
+`--help` lists the rest (`--tag`, `--rootfs` to reuse an exported rootfs,
+`--out`, `--busybox-from` the default container, `--agent-argv`, `--keep`,
+`--json`).  The build is reproducible in the sense that matters: the entry row
+is copied from `image/image.c6img.gz` (and the rootfs ELF is checked against
+that row's `elfSha256`), and the script prints every size/sha256 it recorded in
+the manifest.  The agent row itself is only byte-reproducible against the same
+agent ELF and the same x64lang build.
+
+### What the container says about itself
+
+| field | value |
+| --- | --- |
+| format | `c6os-x64-alpine-image/2` |
+| source image | `alpine:3.22` (`apk add --no-cache nodejs` → nodejs 22.23.5-r0) |
+| rootfs | 534 entries (91 files, 336 symlinks), 16,323,130 B blob |
+| row 0 | `kind:"image"` `/bin/busybox` 33,377,152 B, sha256 `4ebd94b9…`, elf `6dcd5f01…` |
+| row 1 | `kind:"program"` `/usr/local/bin/uya-agent` 96,571,789 B, sha256 `e368c860…`, elf `7ad1a05e…`, `argv:["uya-agent","--version"]` |
+| gz file | 14,914,732 B (raw 146,349,702 B), sha256 `37d38e5e…` |
+| `notLifted` | node, with the lifter's own refusal line (below) |
+| `withheld` | 141 file(s) + 251 symlink(s), 71,567,169 B — recorded in `manifest.withheld.paths` |
+
+### What it changed for a boot (and the one runtime fix it needed)
+
+`tests/check-agent-image-node.mjs` boots this container through the page's own
+path (`ImageFs` + `createRuntime({modules})`), and asserts:
+
+* the entry row is the default image's `/bin/busybox` — `busybox --list` is
+  2,031 B with the same sha256 `7a85e4b7…`, so the shell is untouched;
+* from that shell, `/usr/local/bin/uya-agent --version` **and** the bare
+  `uya-agent --version` (through the `/usr/bin` symlink) both print exactly
+  `uya-agent 1.1.0` and exit 0 — an installed program, not the built-in host
+  agent;
+* the adapter's log records `exec pid=2 -> installed image
+  /usr/local/bin/uya-agent (96571789 B module, …)`, i.e. the exec really
+  swapped in the row's module.
+
+That last point needed a runtime fix: an exec'd program is a *different* wasm
+module, so it has its own `__w_win_table` (soft-MMU window rows).  The adapter
+used to keep the initial guest's table for every process, so the exec'd agent
+was handed brk/mmap windows that did not exist in its own table and trapped
+(`guest trap at 0x401270 reason 5 -> exit 132`) on its first allocation.  Each
+process now reads its own instance's table at creation
+(`_createGuestProcess` → `windows`, published by `_activateProcess`), and the
+agent runs.
+
+### Size: what it costs, honestly
+
+| container | raw | gzip |
+| --- | --- | --- |
+| default page image (`image.c6img.gz`, unchanged) | 41,730,525 B | **6,456,775 B** |
+| agent image, WITH the agent row (shipped) | 146,349,702 B | **14,914,732 B** |
+| the same rootfs WITHOUT the agent row | 49,777,557 B | 8,943,269 B |
+| → the agent row alone | 96,572,145 B | 5,971,463 B |
+
+So the default page download does not change at all (still ~6.4 MB), and opting
+in costs **~14.9 MB over the wire and ~146 MB inflated**.  The inflation matters
+as much as the download: a `/2` module is one flat wasm, and exec is
+synchronous, so the whole 96 MB module is fetched and compiled even if the user
+never types `uya-agent`.  There is no per-module lazy fetch in the page today;
+that is why this is a separate asset behind `?firmware=` instead of a second
+row in the default container.  A smaller row needs a smaller agent build (or the
+lifter emitting lazily-compilable sections), not a page change.
+
+### node is in the image, but cannot be a row yet
+
+`Dockerfile.agent` really installs node (`/usr/bin/node`, 55,702,976 B, sha256
+`ab1c95f4…`; nodejs 22.23.5-r0 — `node --version` works *inside the docker
+image*).  Lifting it through `tools/x64-docker-guest.mjs` (which resolves the
+DT_NEEDED closure and passes one `--lib` per DSO) gets as far as:
+
+```
+plan    modules: 20/64
+plan    total: 71.4 MiB in 20 module(s)
+x64lang: …/guest.fixed.elf: a function needs more bytes than MAX_INSNS at 0x000000000002216a
+```
+
+That is the direct backend's per-function instruction cap, not a missing file:
+`libz.so.1` and the other 19 modules resolve, the plan fits the hard limits (64
+modules × 256 MiB, 2048 MiB total), and one function still exceeds
+`MAX_INSNS`.  So the shipped container has **no** node row; it records the
+refusal in `manifest.notLifted[0]` (`refusal`, `plan`, `command`) and it
+*withholds* the files `apk add nodejs` added — 141 files + 251 symlinks,
+71,567,169 B, listed in `manifest.withheld.paths` — because shipping ~71 MB of
+a dynamic tree that only node could use would inflate the opt-in asset for
+nothing.  To ship the faithful image anyway (node present in the rootfs, still
+no row), build with `--with-node-payload`:
+
+```
+/2 with agent row    217,961,148 B uncompressed, 41,293,096 B gzip
+```
+
+Do not make node a row until it lifts: a row that traps on exec is worse than
+an honest `notLifted` record.
 
 ## Uploaded firmware cache (OPFS)
 
