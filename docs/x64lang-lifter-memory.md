@@ -209,3 +209,149 @@ body 翻倍增长，之后的 body 全部复用。**没有任何东西在一个 
 反过来说：**不要**为了省内存去改"发射顺序/函数编号/表顺序"——本轮的验收前置条件
 就是产物 sha 一个比特都不能动，任何会影响函数表或 elem 表顺序的改动都不在这个
 方向里。
+
+## 10. 切片二：code 段改 chunk 链
+
+**一句话**：静态 busybox 全量直出的峰值 `VmHWM` 从 **152,280 KB** 降到
+**130,504 KB**（**−21.3 MiB**，−14.0%），`VmSize` 从 **213,668 KB** 降到
+**172,684 KB**（**−40.0 MiB**，−19.2%），产物**逐字节不变**（sha256
+`fb2f5fa3…`、42,202,113 B）。省下来的不是"输出变小"——输出一个字节没少——而是
+上一轮 §7 第一行点名的那两笔：code 段成长留下的**死块**（21.3 MiB，既占 RSS 也
+占地址空间）和最后一块 cap 的**未用尾巴**（24.0 MiB，只占地址空间）。
+
+补丁：`tools/x64lang/patches/d5-s2-code-chunks.patch`（`-p1`，接在 S1 → S2 → S3 →
+S4 → S4a → d5-s0 → d5-s1 之后，**+154/−8** 行，只动 `src/x64/wasm/encode.c6`）。
+本节数字都是同一台机器、同一采样器、只差这一个补丁的两棵树。
+
+### 10.1 为什么非改不可
+
+`d5-s1` 之后 code 段仍然是一个 `WVec`：`vec_grow` 按 4 倍翻，`w_vec_realloc`
+只拷 `len` 字节，所以**每个被取代的块都留在堆里、而且整块驻留**。静态 busybox 的
+code 段活字节约 41.89 MB，容量序列是 256 B → 1 KiB → … → 16 MiB → **64 MiB**
+（保证容量 ≥ 41.89 MB 的最小 4 次幂）：
+
+| 项 | 字节 | 记账 |
+|---|---:|---|
+| 活的 payload（count uleb + 每个 body 的 size + body） | 41,893,217 | 必需 |
+| 被取代的块（256 B … 16 MiB，每块当时都写满） | 22,369,536 = **21.3 MiB** | 死，**占 RSS** |
+| 最后一块 64 MiB 的未写尾巴 | 25,215,647 = **24.0 MiB** | 只占 `VmSize` |
+| 合计地址空间 | 89,478,400 = **85.3 MiB** | 约为 payload 的 2 倍 |
+
+也就是说：**code 段这点字要两份地址空间、其中 21.3 MiB 是真驻留**。这不是
+"输出 42 MB 太大"，是"一次连续缓冲 + 4 倍成长 + 没有 free"的合成后果。
+
+上一轮（§5.2 与 §7）把死块估成 **~14 MB**（按 `L/(r-1)` 的连续近似），实测是
+**21.3 MiB**：容量序列从 256 B 起步，被取代的 9 块之和（22,369,536 B）比 `L/3` 大，所以那条
+公式会低估约 7 MB；从这一节起以实测为准。
+
+**监控方独立复核**（另建 `/tmp/ch8`：`51efc9f` + S1 + S2 + S3 + S4 + S4a + d5-s0 +
+d5-s1 + **d5-s2-code-chunks**，八张补丁全 `-p1` 干净、`sh build.sh` 通过）：用另一个
+2 ms `VmHWM` 采样器测得静态全量 **152,280 → 130,512 KB**（−21.3 MiB，与本节一致）、
+静态 `--survey` **110,880 → 89,116 KB**（−21.3 MiB）、动态对（镜像自带的
+`/tmp/dynroot/bin/busybox` + `libc`）**39,576 → 33,020 KB**（−6.4 MiB）；产物仍是
+42,202,113 B / sha256 `fb2f5fa3…`，两棵树的 5 行 `x64lang: stats …` `diff` 为空。
+
+### 10.2 链的形状（`encode.c6`）
+
+```c
+enum WChunkLimit { W_CODE_CHUNK = 1u << 22 };   /* 4 MiB */
+struct WChunk { struct WChunk *next; u8 *p; u64 len; u64 cap; };
+struct WChain { struct WChunk *head, *tail; u64 len; u32 count; };
+struct WModule { …; WChain code; … };            /* 原来的 WVec code */
+```
+
+- **写入**：`w_end_body` 不再 `vec_insert_uleb(&m->code, m->code.len, n)` +
+  `vec_bytes`，而是 `chain_uleb(&m->code, n)` + `chain_bytes(&m->code, body, n)`。
+  `chain_bytes` 只往最后一个 chunk 的未写尾巴里写；尾巴满了就 `chain_more`
+  再 malloc 一块（单条 body 超过一块时，这一块就地按 body 大小分配，所以一条
+  body 永远是一次 memcpy）。**成长 = 一次 malloc + 零拷贝**，旧块不再产生。
+- **拼接**：`prepend_count` 的语义对链换成 `chain_count`：**不物理前插**
+  （那会把 41.89 MB 整体 memmove 一次，正是要消灭的动作），只把 count 记进
+  `c->count`；`put_code_section` 按 `id | uleb(payload) | uleb(count) | chunk…`
+  直接写进 `out`，`chain_section_bytes` 把同一个数字喂给 `w_finish_module`
+  的一次性精确预留，所以拼接期间 `out` 不可能再 grow。产出的字节与旧的
+  `put_section(&out, WS_CODE, &code, 0)` **完全一致**（门禁就是这条）。
+- **空段规则不变**：链长 0 时 `chain_count` 什么都不记、`put_code_section`
+  什么都不写，和旧的 `prepend_count` 对空 `WVec` 的行为一致。
+- **释放**：`chain_release` 走完链后逐块 `free`（本运行时是空操作，但语义正确，
+  换成真 libc 也不会漏）。
+
+### 10.3 为什么 chunk 是 4 MiB（这是本轮唯一"调"出来的参数）
+
+`lib/rt.c6` 的 `malloc` 在 brk 尾巴不够时**一次性多要 `need + 1 MiB`**，所以每
+一次 chunk malloc 都可能在地址空间里多留最多 1 MiB。chunk 越小，chunk 越多，
+这笔"每次 malloc 的 1 MiB 余量"就越像死重量；chunk 越大，最后一块未写的尾巴越
+大。静态全量发射实测（同一条命令，只改 `W_CODE_CHUNK`，同一采样器）：
+
+| chunk | chunk 数 | VmHWM | VmSize |
+|---|---:|---:|---:|
+| 1 MiB | 41 | 130,612 KB | 192,140 KB |
+| **4 MiB** | **11** | **130,504 KB** | **172,684 KB** |
+| 16 MiB | 3 | 130,480 KB | 174,740 KB |
+
+RSS 三者相同（只有写过的字节驻留），差别全在地址空间：1 MiB 那档把
+**41 次 × ≤1 MiB 的 brk 余量**又赔回去了，16 MiB 那档则把 6.1 MiB 的未写尾巴
+赔回来。4 MiB 是这两笔的交叉点，所以固定在 `1u << 22`。
+
+### 10.4 前后数字（三个尺度，同一命令、同一采样器）
+
+采样器：`spawn` 后立刻开始读 `/proc/<pid>/status`，每 ~1.0–1.2 ms 一轮（
+`Atomics.wait` 睡 1 ms），同时记 `VmHWM`/`VmSize` 的最大值；**先校准**：让它采
+`node` 分配并逐页触碰 200 MiB → `VmHWM=257,016 KB = 251.0 MiB`（含 node 自身
+约 50 MiB 基线，与 §1 的 250.2 MiB 一致），说明既没漏采也没把父进程算进去。
+短命进程仍低于采样下限，本轮不涉及。
+
+| 场景 | 指令数 | 改前 VmHWM | 改后 VmHWM | 改前 VmSize | 改后 VmSize | 墙钟（前 → 后） |
+|---|---:|---:|---:|---:|---:|---|
+| 静态 busybox 全量发射（`--soft-mmu -o`） | 273,379 | 152,284 / 152,280 KB | **130,504 / 130,508 KB** | 213,668 / 213,672 KB | **172,684 / 172,688 KB** | 18.52 / 19.57 s → 18.97 / 19.11 s |
+| 静态 busybox `--survey --soft-mmu` | 273,986 | 110,876 KB | **89,116 KB** | 169,384 KB | **133,536 KB** | 18.50 s → 19.11 s |
+| 镜像动态对 `--survey --soft-mmu`（2 模块） | 80,265 | 38,524 KB | **34,128 KB** | 73,352 KB | **70,540 KB** | 3.43 s → 3.63 s |
+
+两档全量发射各跑两遍（"前/后"两列里是两个独立 sample），`VmHWM` 的重复性是
+±4 KB、`VmSize` ±4 KB；墙钟两档互有胜负（改前 18.52/19.57 s、改后 18.97/19.11 s，
+均值 19.05 s vs 19.04 s），在这台 load 4.7 的机器上分辨不出差异——本补丁的收益
+是内存，不是速度。动态对用的是 `/tmp/dynroot/{bin/busybox,lib/libc.musl-x86_64.so.1}`
+（`instructions=80,265`，比 §6 记的 80,257 多 8 条，fixture 的 libc 与当时不是
+同一份；改前/改后是同一份，所以前后可比）。
+
+**赢的是哪一半**（静态全量）：
+
+- **RSS 21.3 MiB 死块** → 这就是 chunk 链的直接效果，实测 `VmHWM −21.3 MiB`
+  （22,369,536 B 的死块与 21,780 KB 的实测差值对得上）；
+- **地址空间**：预算 `死块 21.3 + 未用尾巴 24.0 − 新链未写尾巴 ~4.0 − 11 次
+  chunk malloc 的 brk 余量 ~1.3 ≈ 41.3 MiB`，实测 `VmSize −40.0 MiB`。也就是
+  说：**一半（21.3 MiB）是"成长不再留死块"，另一半（约 18.7 MiB）是"容量不再
+  过冲"**——即 §7 点的那笔账（按 4 倍翻，85.3 MiB 容量装 41.9 MB 活字节，2.04×）
+  真的落地了。
+
+### 10.5 验收
+
+| 验收 | 命令 / 事实 |
+|---|---|
+| ① **产物逐字节不变（门禁）** | `x64lang /tmp/bb/busybox --argv busybox,--list --soft-mmu -o out.wasm` → **42,202,113 B**，sha256 `fb2f5fa33b1fd79e0e181c15371109a57f12c087dbc82aa82077ee7cdd1549b7`；改前/改后 `cmp` 相同 |
+| ② `--stats` 冻结契约 | 两版构建的 6 行 stderr `diff` **为空**：`stats backend=direct funcs=3921 blocks=75178 instructions=273379 … unsupported_insns=0`、`coverage=83 opcodes`、`soft_mmu=1 windows=7 mem_pages=484 mem_bytes=31719424`、`data_bytes=294227 dropped_code_bytes=840248 data_segments=264`、`modules=1 relocs=0 copies=0 plts=0` 全部逐字节相同（本补丁没有加任何 stats 行） |
+| ③ 单元测试 | `c6c -I src -test src/x64/wasm/{encode,blocks,lower}.c6` = **4 / 13 / 4**，0 failure；`module.c6` **186 个 test、1 个 failure**（`整程序发射：子集外指令是按地址、字节和名字报的编译错误: an unlowered instruction was accepted`）——**这条在只打 7 个补丁的基线树上完全相同**：`d3-s4a-f2xm1` 把 `d9 f0` 变成可降级后，那个 test 的 fixture 就过期了。它不是本补丁引起的，本轮也没动它（BOUNDARIES 只允许在"改动需要"时碰 `module.c6`） |
+| ④ 体积五联表 | `node tools/x64lang/wasm-size-report.mjs out.wasm`：raw **42,202,113**、code **41,893,222**、data **296,903**、elem **7,717**、11 个 section 之和 = 文件长度 `ok`；gz 仍是 2,966,888（§8 已说明这是本机 zlib 的差异） |
+| ⑤ 端到端能跑（全量） | `X64LANG_BIN=<本补丁构建> node tools/x64lang-parity.mjs suite --all-applets --backend direct --jobs 8` → **applets 405, cases 405, byte-identical 405, mismatched 0, excluded 184**，26.3 s；harness 用本补丁构建重出的 guest **42,278,564 B / sha256 `b5caf69d…`**，与上一轮 `ch7` 树出的 guest **逐字节相同**（`build/parity/guest.wasm.stamp.json` 记录的 sha 未变，只换了 x64lang 的身份字段）。子集 `--filter '^(ls|cat|sh|grep|df)$'` 5/5 逐字节相同 |
+| ⑥ 补丁本身 | 全新 `51efc9f` 副本依次 `patch -p1` S1/S2/S3/S4/S4a/d5-s0/d5-s1/**d5-s2-code-chunks** 全部干净（`d5-s2` 无 offset/fuzz），`diff -r src` 与施工树**完全相同**，`sh build.sh` 通过，重出产物 sha/size 与①一致，且**新构建的二进制与施工树的二进制 `cmp` 相同**（22,233,113 B / 64,051 符号） |
+
+### 10.6 仍然是 O(…) 的东西（更新后的诚实清单）
+
+改后静态全量 130,504 KB，按 §4 的阶段数据 + 本轮实测对账：
+
+| 项 | 量级 | 复杂度 | 能不能再降 |
+|---|---:|---|---|
+| 成品缓冲 `out`（精确预留，§5.3） | 41.2 MB | **O(输出)** | 不能：产物本身这么大 |
+| code 段 chunk 链（活 payload + 最后一块未写尾巴 ~4 MB 地址空间、0 RSS） | 41.9 MB | **O(输出)** | 能，但只剩"拼接时两份"这一条：`put_code_section` 把 41.9 MB 从链里**再拷一份**进 `out`，所以拼接那一刻 code 段活两份。要省这 42 MB 只能让产物不再是连续 slice（按 section 写盘 / `w_take_out` 换成 iovec 形状），会动 CLI 的写盘接口和门禁的"一次 sha 整件产物"，本轮不做 |
+| code 段死块 + 容量过冲 | **0**（本轮消掉） | — | 已消掉：死块 21.3 MiB、过冲 24.0 MiB 都不再有 |
+| `lift_plan` | 26.2 MB | **O(函数 + 块)** | 能（按需保留/按模块释放），下一项 |
+| `x64.wasm.blocks` 每 body 数组 | 13.1 MB | **O(body 数 × 块数)** | 能：池化 `wb_emit` 的 `lab/scratch` 与 `wb_free` 掉的那几块（#2 的活） |
+| decode/view scratch | 1.44 MB | **O(最大 body)** | 不能（设计如此） |
+| `xid`/`ent` 等每 body 小数组 | <1 MB | O(body 数) | 可顺手池化 |
+| ELF 映像 + 窗口表 + D5 位图 | ~3.5 MB | O(模块) | 不能 |
+
+容量过冲这项消掉之后，静态全量的 `VmHWM` 已由"产物大小 × 1 + 一次性表"
+主导：130,504 KB ≈ `out` 41.2 MB + code 41.9 MB + `lift_plan` 26.2 MB +
+`blocks` 13.1 MB + 其它 ~8 MB。也就是说 code 段这条线上的账已经结清：**下一块
+的收益上限是另外两项（plan 26 + blocks 13 ≈ 39 MB，§9 的第 2、4 条），而且都不
+再是"输出 × 常数"**；再往后真正的根修仍然在运行时（§9 第 3 条）。

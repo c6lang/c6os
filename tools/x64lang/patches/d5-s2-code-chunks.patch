@@ -1,0 +1,301 @@
+# d5-s2-code-chunks.patch -- D5 step 2: emit the wasm code section through a
+# chunk chain instead of one regrown buffer (same artifact, byte for byte).
+#
+# Baseline: lifter `main` `51efc9f` + d3-s1-libs.patch + d3-s2-modules.patch +
+# d3-s3-relocs.patch + d3-s4-xadd.patch + d3-s4a-f2xm1.patch +
+# d5-s0-data-carve.patch + d5-s1-memory.patch. Applies with `patch -p1` from the
+# repo root. Touches src/x64/wasm/encode.c6 only (+154/-8).
+#
+# WHAT WAS WRONG
+#   The code section of static busybox is 41,893,222 B, and d5-s1 left it in one
+#   WVec grown by w_vec_realloc. This runtime's free() is a no-op, so every
+#   superseded block is permanent: the geometric (x4) growth of a 41.9 MB buffer
+#   leaves 21.3 MiB of dead blocks resident, and the last block's capacity
+#   overshoots the live bytes by another 24.0 MiB of address space (capacity sum
+#   85.3 MiB for a 41.9 MB section). The peak therefore carried ~21 MiB of RSS
+#   and ~45 MiB of VmSize that no byte of the artifact needs.
+#
+# WHAT IT DOES NOW
+#   1. WModule's `code` is a chain of fixed 4 MiB chunks
+#      (enum WChunkLimit / struct WChunk / struct WChain). w_end_body appends the
+#      body size and the body bytes with chain_uleb + chain_bytes; a full chunk
+#      costs one malloc and *no* copy of what came before.
+#   2. The leading body count is not physically prepended (that would memmove
+#      41.9 MB): chain_count records it, and put_code_section writes
+#      id, payload length, the count, then the chunks into the exactly-reserved
+#      `out`. chain_section_bytes feeds the same number into w_finish_module's
+#      one-shot reserve, so the splice cannot grow `out`. The bytes are identical
+#      to put_section(&m->out, WS_CODE, &m->code, 0) on the old WVec.
+#   3. Chunk size is 4 MiB, not smaller: malloc() here extends brk by
+#      need + 1 MiB when the tail is too small, so every chunk costs up to 1 MiB
+#      of address space on top of its capacity. Measured on the static full emit:
+#      1 MiB chunks -> VmSize 192,140 KB, 4 MiB -> 172,684 KB, 16 MiB ->
+#      174,740 KB (the 16 MiB tail comes back as unwritten address space). RSS is
+#      the same for all three.
+#
+# MEASURED (VmHWM/VmSize sampler, ~1 ms samples, /proc/<pid>/status; calibrated
+# on a 200 MiB allocation first -> 251.0 MiB including node's own ~50 MiB)
+#   static full emit   VmHWM 152,284 -> 130,504 KB (-21.3 MiB)
+#                      VmSize 213,668 -> 172,684 KB (-40.0 MiB)
+#                      wall 18.52 s -> 18.9 s (noise; sampler host under load)
+#   static --survey    VmHWM 110,876 ->  89,116 KB (-21.3 MiB)
+#                      VmSize 169,384 -> 133,536 KB (-35.0 MiB)
+#   dynamic pair --survey  VmHWM 38,524 -> 34,128 KB (-4.3 MiB)
+#                      VmSize  73,352 ->  70,540 KB (-2.7 MiB)
+#
+# CORRECTNESS GATE (artifact must not move at all)
+#   static busybox: 42,202,113 B, sha256 fb2f5fa33b1fd79e0e181c15371109a57f12
+#   c087dbc82aa82077ee7cdd1549b7 -- identical before and after; the `stats
+#   backend=direct ...` line, coverage=, soft_mmu=, data_bytes=,
+#   dropped_code_bytes=, data_segments= and modules=/relocs= lines are
+#   byte-identical (diff of the whole 6-line --stats stderr is empty). Unit tests
+#   wasm/encode 4, wasm/blocks 13, wasm/lower 4 all pass; wasm/module's 186 run
+#   185/1 in *both* builds (the pre-existing stale `d9 f0` f2xm1 fixture the
+#   d3-s4a patch invalidated -- not this change). wasm-size-report: raw
+#   42,202,113, code 41,893,222, data 296,903, elem 7,717. Details in
+#   docs/x64lang-lifter-memory.md §10.
+--- d5s2base/src/x64/wasm/encode.c6	2026-12-07 17:47:11.770183412 +0800
++++ d5s2/src/x64/wasm/encode.c6	2026-12-07 17:47:11.772183407 +0800
+@@ -467,6 +467,43 @@
+     u64 cap;
+ };
+ 
++/* One link of the code section's chunk chain (D5 step 2). The code section is
++ * the one buffer whose final length is the artifact's -- 41.9 MB for static
++ * busybox -- and a single WVec cannot absorb that in this runtime: free() is a
++ * no-op, so every superseded block of a geometrically growing buffer stays
++ * charged to the process, and the last block's capacity overshoots the live
++ * bytes in address space. The chain appends into fixed 4 MiB chunks instead:
++ * growth costs one malloc and no copy, the only slack is the unwritten tail of
++ * the last chunk, and the bytes are spliced exactly once into `out` when the
++ * total length is known.
++ *
++ * Why 4 MiB and not 1 MiB: this runtime's malloc() extends brk by need + 1 MiB
++ * whenever the free tail is too small (lib/rt.c6), so every chunk costs up to
++ * 1 MiB of address space beyond its own capacity. At 1 MiB chunks that overhead
++ * is as large as the whole gain (41 chunks x 1 MiB); at 4 MiB it is ~11 MiB for
++ * 41.9 MB of payload, and going to 16 MiB trades it back as an unwritten tail.
++ * 4 MiB measured best of the three (see docs/x64lang-lifter-memory.md §10). */
++enum WChunkLimit {
++    W_CODE_CHUNK = 1u << 22,        /* bytes per chain chunk */
++};
++
++struct WChunk {
++    struct WChunk *next;
++    u8 *p;
++    u64 len;
++    u64 cap;
++};
++
++/* A chunk chain. `len` counts the payload bytes (the leading vector count is
++ * *not* part of it: put_code_section writes it during the splice), and `count`
++ * is the number that splice puts in front of the payload. */
++struct WChain {
++    struct WChunk *head;
++    struct WChunk *tail;
++    u64 len;
++    u32 count;
++};
++
+ /* One run of identically typed locals in a body's locals declaration. */
+ struct WLocal {
+     u32 count;
+@@ -500,7 +537,7 @@
+     WVec global;
+     WVec export;
+     WVec elem;
+-    WVec code;
++    WChain code;
+     WVec data;
+     WVec start;
+     WVec out;
+@@ -772,6 +809,79 @@
+     v->cap = 0;
+ }
+ 
++/* ---- code chunk chain --------------------------------------------------- */
++
++/* Append one chunk of at least `need` bytes (and at least W_CODE_CHUNK) to the
++ * chain. The capacity is decided here, once, from the bytes this append is going
++ * to write: a body bigger than a chunk gets a chunk big enough for it, so one
++ * body is always one memcpy. */
++static void!error chain_more(WChain *c, u64 need)
++{
++    u64 cap = need > (u64)W_CODE_CHUNK ? need : (u64)W_CODE_CHUNK;
++    struct WChunk *ch = malloc((usize)sizeof(*ch));
++    if (ch == 0)
++        return err(OOM, "out of memory growing the code chunk chain");
++    ch->p = malloc((usize)cap);
++    if (ch->p == 0)
++        return err(OOM, "out of memory growing the code chunk chain");
++    ch->next = 0;
++    ch->len = 0;
++    ch->cap = cap;
++    if (c->tail == 0)
++        c->head = ch;
++    else
++        c->tail->next = ch;
++    c->tail = ch;
++    return 0;
++}
++
++/* Append `n` bytes to the chain. The destination is the unwritten tail of the
++ * last chunk while it fits, so the only cost is the copy the caller already
++ * intended; a full chunk costs one malloc and no copy of what came before. */
++static void!error chain_bytes(WChain *c, const u8 *p, u64 n)
++{
++    while (n != 0) {
++        if (c->tail == 0 || c->tail->len == c->tail->cap) {
++            try chain_more(c, n);
++        }
++        u64 room = c->tail->cap - c->tail->len;
++        u64 k = n < room ? n : room;
++        memcpy(c->tail->p + c->tail->len, p, (usize)k);
++        c->tail->len += k;
++        c->len += k;
++        p += k;
++        n -= k;
++    }
++    return 0;
++}
++
++/* Append one uleb128. This is the chain's version of vec_u32, needed because a
++ * body's size has to land at the current end of the section. */
++static void!error chain_uleb(WChain *c, u64 value)
++{
++    u8 tmp[10] = {0};
++    u32 n = uleb_write(tmp, value);
++    return chain_bytes(c, tmp, n);
++}
++
++/* Release every chunk. free() is a no-op in the c6c runtime, but this keeps the
++ * owner's contract the same as vec_release's and would be correct under a real
++ * libc. */
++static void chain_release(WChain *c)
++{
++    struct WChunk *ch = c->head;
++    while (ch != 0) {
++        struct WChunk *nx = ch->next;
++        free(ch->p);
++        free(ch);
++        ch = nx;
++    }
++    c->head = 0;
++    c->tail = 0;
++    c->len = 0;
++    c->count = 0;
++}
++
+ /* ---- module skeleton ---------------------------------------------------- */
+ 
+ void w_module_new(WModule *m)
+@@ -791,7 +901,7 @@
+     vec_release(&m->global);
+     vec_release(&m->export);
+     vec_release(&m->elem);
+-    vec_release(&m->code);
++    chain_release(&m->code);
+     vec_release(&m->data);
+     vec_release(&m->start);
+     vec_release(&m->out);
+@@ -1070,8 +1180,8 @@
+     u64 n = m->body.len;
+     if (n > 0xffffffffull)
+         return err(SIZE, "function body too large");
+-    try vec_insert_uleb(&m->code, m->code.len, n);
+-    try vec_bytes(&m->code, m->body.p, n);
++    try chain_uleb(&m->code, n);
++    try chain_bytes(&m->code, m->body.p, n);
+     if (m->nbodies == 0 || n < m->min_body)
+         m->min_body = n;
+     if (n > m->max_body)
+@@ -1357,6 +1467,52 @@
+     return 1ull + (u64)uleb_len(v->len) + v->len;
+ }
+ 
++/* The chain's version of prepend_count: record the code section's body count so
++ * the splice can write it in front of the payload. It is deliberately not
++ * inserted into the chain -- that would memmove every chunk, and the bytes that
++ * come out are the same either way, because put_code_section writes the count
++ * and then the payload with nothing in between. The empty-section rule is
++ * unchanged: a chain with no payload has no section, so there is nothing to
++ * count. */
++static void chain_count(WChain *c, u32 count)
++{
++    if (c->len == 0)
++        return;
++    c->count = count;
++}
++
++/* The bytes put_code_section writes: id, its uleb128 length, the count, the
++ * chunks. Zero for an empty chain, because put_code_section skips it. */
++static u64 chain_section_bytes(const WChain *c)
++{
++    if (c->len == 0)
++        return 0;
++    u64 payload = (u64)uleb_len(c->count) + c->len;
++    return 1ull + (u64)uleb_len(payload) + payload;
++}
++
++/* Frame the code section out of the chain: exactly what put_section would write
++ * for one WVec payload, except that the payload's first bytes (the body count)
++ * live in `c->count` and the rest is spliced chunk by chunk. `out` was reserved
++ * to the exact final length beforehand, so no splice can grow it. */
++static void!error put_code_section(WVec *out, u8 id, WChain *c, u64 *size_out)
++{
++    if (c->len == 0)
++        return 0;
++    u64 payload = (u64)uleb_len(c->count) + c->len;
++    try vec_byte(out, id);
++    try vec_u32(out, (u32)payload);
++    try vec_u32(out, c->count);
++    struct WChunk *ch = c->head;
++    while (ch != 0) {
++        try vec_bytes(out, ch->p, ch->len);
++        ch = ch->next;
++    }
++    if (size_out != 0)
++        *size_out = payload + (u64)uleb_len(payload) + 1;
++    return 0;
++}
++
+ /* The optional "name" custom section (subsection 1 = function names). */
+ static void!error put_name_section(WModule *m)
+ {
+@@ -1425,7 +1581,8 @@
+     }
+     /* Leading vector counts, inserted after the payloads were accumulated. A
+      * section with no payload stays empty, so an unused table/memory/global
+-     * does not become a zero-count section. */
++     * does not become a zero-count section. The code section's count is only
++     * recorded: put_code_section writes it during the one splice. */
+     try prepend_count(&m->type, m->ntype);
+     try prepend_count(&m->import, m->nimport);
+     try prepend_count(&m->function, m->nfunc);
+@@ -1434,7 +1591,7 @@
+     try prepend_count(&m->memory, 1);
+     try prepend_count(&m->global, m->ngstart);
+     try prepend_count(&m->elem, m->nelem);
+-    try prepend_count(&m->code, m->nbodies);
++    chain_count(&m->code, m->nbodies);
+     try prepend_count(&m->data, m->ndata);
+ 
+     /* One allocation for the artifact (D5 step 1): the exact length is the sum
+@@ -1452,7 +1609,7 @@
+     total += section_bytes(&m->export);
+     total += section_bytes(&m->start);
+     total += section_bytes(&m->elem);
+-    total += section_bytes(&m->code);
++    total += chain_section_bytes(&m->code);
+     total += section_bytes(&m->data);
+     total += name_section_bytes(m);
+     m->out.len = 0;
+@@ -1471,7 +1628,7 @@
+     try put_section(&m->out, WS_EXPORT, &m->export, 0);
+     try put_section(&m->out, WS_START, &m->start, 0);
+     try put_section(&m->out, WS_ELEM, &m->elem, 0);
+-    try put_section(&m->out, WS_CODE, &m->code, 0);
++    try put_code_section(&m->out, WS_CODE, &m->code, 0);
+     try put_section(&m->out, WS_DATA, &m->data, 0);
+     try put_name_section(m);
+     m->finished = 1;
