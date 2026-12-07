@@ -170,8 +170,13 @@ const SUITES = [
 			'FAIL is stage FAIL, a channel BLOCKED is stage BLOCKED with its cause, a BLOCKED row ' +
 			'makes the stage BLOCKED with the trap address / -ENOSYS named, a FAIL row makes it FAIL ' +
 			'with the byte mismatch named, and a green verdict on the plan §5 four is refused by ' +
-			'row; the "from the image, not from source" guard must accept the image-shaped ' +
-			'musl pair and refuse — by name — a glibc interpreter, a glibc NEEDED, a static ELF, ' +
+			'row; stage 2 must lift with --lift-all (the product path tools/x64-docker-guest.mjs ' +
+			'uses for the page) and its row detail must name that product artifact, while the ' +
+			'default walk must still be measured and printed as an informational line (its size, ' +
+			'reachable= and the applet-dispatch sh -c trap) that never decides the stage — and a ' +
+			'stage-3 PASS must be impossible from a guest lifted without --lift-all (the guard ' +
+			'names the flag and the tool); the "from the image, not from source" guard must accept the ' +
+			'image-shaped musl pair and refuse — by name — a glibc interpreter, a glibc NEEDED, a static ELF, ' +
 			'aarch64, ELF32, a non-ELF, a truncated file, DWARF, .symtab, a wrong libc SONAME, a ' +
 			'non-DYN libc and a byte mismatch; the /1 container plan, its reader and the ' +
 			'--stats/--survey parsers (refused=, unsupported_insns= read from the lifter\'s own ' +

@@ -32,9 +32,23 @@
  *                             lifted.  See REFUSALS below.
  *   [2]  lift                 `x64lang <rootfs>/bin/busybox --lib
  *                             <rootfs>/lib/libc.musl-x86_64.so.1
- *                             --backend=direct --soft-mmu --stats` plus the
- *                             same command with `--survey`: `refused=`,
- *                             `unsupported_insns=`, artifact size and sha.
+ *                             --backend=direct --soft-mmu --lift-all --stats`
+ *                             plus the same command with `--survey`:
+ *                             `refused=`, `unsupported_insns=`, artifact size
+ *                             and sha.  `--lift-all` is not an extra: it is
+ *                             THE PRODUCT PATH — tools/x64-docker-guest.mjs,
+ *                             which turns the image into the page's guest,
+ *                             passes `--backend=direct --soft-mmu --lift-all`
+ *                             at every lift site, so the artifact a user boots
+ *                             from the page is this one.  The row's detail says
+ *                             so, so a PASS is never read as a claim about the
+ *                             default walk.  That walk (no `--lift-all`) is
+ *                             still measured and printed as an informational
+ *                             line — its size and `reachable=` — and it is
+ *                             never the acceptance artifact: it is a size
+ *                             optimization that still cannot name two
+ *                             value-only forms in applet dispatch, so
+ *                             `sh -c 'echo hi'` traps there.
  *                             A refusal is a FAIL carrying the lifter's own
  *                             line; the input is never patched and no flag is
  *                             added to get past it.
@@ -179,6 +193,83 @@ const S5_CASE_TIMEOUT_MS = 60000;
 /* The adapter's DEFAULT_ENVP length, the same two entries s5 uses; stage 4
  * passes s5's own ENVP so the two legs cannot drift. */
 const ENVP_LENGTH = 2;
+
+/* ------------------------------------------------------------------------ *
+ * The product path: why stage 2 lifts with `--lift-all`.
+ *
+ * tools/x64-docker-guest.mjs is the tool that turns the image into the page's
+ * guest, and it passes `--backend=direct --soft-mmu --lift-all` at every lift
+ * site (grep -n "lift-all" tools/x64-docker-guest.mjs).  That artifact is what
+ * a user actually boots from the page, so it — not the smaller reachability
+ * walk — is what this acceptance harness must grade.  The default walk stays
+ * visible as an informational line under stage 2: it is a size optimization
+ * that still cannot name two value-only forms (non-argument registers) in
+ * applet dispatch, so `sh -c 'echo hi'` traps there.  See
+ * docs/x64lang-direct-d3-plan.md and docs/x64lang-s5-tcb-argv-plan.md for the
+ * lifter-side work; this file only records the fact.
+ * ------------------------------------------------------------------------ */
+export const LIFT_ALL_FLAG = '--lift-all';
+export const PRODUCT_LIFT_TOOL = 'tools/x64-docker-guest.mjs';
+
+/** The lifter argv stage 2 uses — one builder for both walks, so the product
+ * flag cannot drift between the lift, the survey and --dry-run. */
+export function liftArgsFor({ busyboxPath, libcPath, mode = 'lift', outPath = null, liftAll = true }) {
+	const args = [busyboxPath, '--lib', libcPath, '--backend=direct', '--soft-mmu'];
+	if (liftAll) args.push(LIFT_ALL_FLAG);
+	if (mode === 'survey') args.push('--survey', '--stats');
+	else {
+		args.push('--stats');
+		if (outPath) args.push('-o', outPath);
+	}
+	return args;
+}
+
+/** Stage 2's row detail: says out loud that this is the product artifact. */
+export function liftRowReason({ refused, unsupported, bytes, sha256 }) {
+	return `refused=${refused} unsupported_insns=${unsupported}; artifact ${bytes} B sha256 ` +
+		`${String(sha256).slice(0, 16)}… — product path (${LIFT_ALL_FLAG}, the artifact ` +
+		`${PRODUCT_LIFT_TOOL} emits for the page)`;
+}
+
+/**
+ * The default walk's informational line: size, `reachable=`, and the two facts
+ * that keep it from being mistaken for the acceptance artifact — it is not it,
+ * and it still traps on `sh -c` because its reachability walk cannot name two
+ * value-only forms.  Never a verdict, never silent.
+ */
+export function defaultWalkNote({ bytes = null, reachable = null, error = null } = {}) {
+	const size = typeof bytes === 'number' ? `${bytes} B` : 'size unknown';
+	const reach = typeof reachable === 'number' ? `reachable=${reachable}` : 'reachable=?';
+	const head = `default walk (no ${LIFT_ALL_FLAG}): ${size} ${reach}`;
+	const tail = "still cannot name two value-only forms in applet dispatch, so `sh -c 'echo hi'` " +
+		'traps there (lifter-side work: docs/x64lang-direct-d3-plan.md, ' +
+		'docs/x64lang-s5-tcb-argv-plan.md)';
+	if (error) {
+		return `${head} — informational only, NOT the acceptance artifact: the walk did not finish ` +
+			`here (${error}); ${tail}`;
+	}
+	return `${head} — informational only, NOT the acceptance artifact: it is a size optimization that ` +
+		tail;
+}
+
+/**
+ * Stage 3 accepts only the product artifact.  A guest lifted without
+ * `--lift-all` is the default reachability walk, and a verdict on it would not
+ * be about what the page boots — so the stage refuses before comparing, naming
+ * the flag and the tool.  Pure: the self-test drives it with synthetic guests.
+ */
+export function productArtifactProblem(guest) {
+	if (!guest || typeof guest !== 'object') {
+		return 'stage 2 produced no lift artifact, so there is nothing to compare';
+	}
+	if (guest.liftAll !== true) {
+		return `the artifact at ${guest.path || 'an unknown path'} was lifted without ${LIFT_ALL_FLAG}: ` +
+			'that is the default reachability walk, not the product artifact ' +
+			`${PRODUCT_LIFT_TOOL} emits for the page — a stage-3 PASS on it would not be about what a ` +
+			'user boots';
+	}
+	return null;
+}
 
 /* THE GOAL'S FOUR, in the goal's order.  Each entry is one --argv/--label pair
  * for tools/x64lang/s5-four-commands.mjs (§5.1 of CHAIN_DOC), which runs the
@@ -477,7 +568,7 @@ const EXIT_USAGE = 2;
 export const ROWS = [
 	{ id: '1', name: 'rootfs identity', proves: 'the container\'s /bin/busybox and libc are the image\'s own bytes' },
 	{ id: '1b', name: 'source-built guard', proves: 'the pair is the image\'s stripped dynamic ELF, not a source build' },
-	{ id: '2', name: 'lift', proves: 'x64lang lifts the real pair with refused=0 / unsupported_insns=0' },
+	{ id: '2', name: 'lift', proves: 'x64lang lifts the real pair with --lift-all (the product path tools/x64-docker-guest.mjs uses) and refused=0 / unsupported_insns=0' },
 	{ id: '3', name: 'four commands', proves: 'the goal\'s four commands (echo hello / --list / sh -c \'echo hi\' / df -h) match Docker byte for byte' },
 	{ id: '4', name: 'page boot', proves: 'the /2 container boots through ImageFs + createRuntime and runs' },
 ];
@@ -1222,12 +1313,14 @@ export function materialiseRootfs(parsed, dest) {
  * ------------------------------------------------------------------------ */
 const STATS_RE = /^x64lang: stats .*?unsupported_insns=(\d+)/;
 const STATS_BYTES_RE = /^x64lang: stats .*?\bbytes=(\d+)/;
+const STATS_REACHABLE_RE = /^x64lang: stats .*?\breachable=(\d+)/;
 const SURVEY_RE = /^x64lang: survey .*?\brefused=(\d+)/;
 const SURVEY_REFUSAL_RE = /first_refusal=(0x[0-9a-fA-F]+)/;
 
-/** `unsupported_insns=` and `bytes=` out of the stats line (null when absent). */
+/** `unsupported_insns=`, `bytes=` and `reachable=` out of the stats line
+ * (null when absent). */
 export function parseStatsLine(text) {
-	const out = { unsupported_insns: null, bytes: null, line: null };
+	const out = { unsupported_insns: null, bytes: null, reachable: null, line: null };
 	for (const line of String(text || '').split('\n')) {
 		const m = STATS_RE.exec(line);
 		if (!m) continue;
@@ -1235,6 +1328,8 @@ export function parseStatsLine(text) {
 		out.line = line.trim();
 		const bm = STATS_BYTES_RE.exec(line);
 		if (bm) out.bytes = Number(bm[1]);
+		const rm = STATS_REACHABLE_RE.exec(line);
+		if (rm) out.reachable = Number(rm[1]);
 	}
 	return out;
 }
@@ -1472,8 +1567,10 @@ async function stageLift(ctx) {
 	say(`  lifter     ${ctx.x64langInfo.version || 'version unknown'}  ${ctx.x64langInfo.size} B  ` +
 		`sha256 ${ctx.x64langInfo.sha256.slice(0, 16)}…`);
 	const guestPath = path.join(ctx.work, 'guest.wasm');
-	const baseArgs = [ctx.busyboxPath, '--lib', ctx.libcPath, '--backend=direct', '--soft-mmu'];
-	const liftArgs = [...baseArgs, '--stats', '-o', guestPath];
+	const pair = { busyboxPath: ctx.busyboxPath, libcPath: ctx.libcPath };
+	/* The product path: `--lift-all`, exactly the flags tools/x64-docker-guest.mjs
+	 * uses to write the page's guest.  The row reason says so. */
+	const liftArgs = liftArgsFor({ ...pair, mode: 'lift', outPath: guestPath });
 	printCommand(bin, liftArgs);
 	const lift = await spawnCapture(bin, liftArgs, { cwd: ctx.work, timeoutMs: opts.timeoutMs });
 	const stats = parseStatsLine(lift.err.toString('utf8'));
@@ -1486,10 +1583,11 @@ async function stageLift(ctx) {
 	if (!fs.existsSync(guestPath)) throw new StageFailure('x64lang exited 0 but wrote no artifact');
 	const bytes = fs.statSync(guestPath).size;
 	const digest = sha256File(guestPath);
+	say(`  product    ${LIFT_ALL_FLAG}  (product path — ${PRODUCT_LIFT_TOOL}'s flags, the artifact the page boots)`);
 	say(`  ${stats.line || 'x64lang: stats <no stats line>'}`);
 	say(`  artifact   ${guestPath}  ${bytes} B  sha256 ${digest}`);
 
-	const surveyArgs = [...baseArgs, '--survey', '--stats'];
+	const surveyArgs = liftArgsFor({ ...pair, mode: 'survey' });
 	printCommand(bin, surveyArgs);
 	const survey = await spawnCapture(bin, surveyArgs, { cwd: ctx.work, timeoutMs: opts.timeoutMs });
 	const surveyOut = parseSurveyLine(survey.err.toString('utf8') + survey.out.toString('utf8'));
@@ -1507,6 +1605,8 @@ async function stageLift(ctx) {
 		path: guestPath,
 		bytes,
 		sha256: digest,
+		liftAll: true,
+		liftArgs,
 		refused: surveyOut.refused,
 		firstRefusal: surveyOut.first_refusal,
 		unsupported: stats.unsupported_insns,
@@ -1514,7 +1614,33 @@ async function stageLift(ctx) {
 		surveyLine: surveyOut.line,
 	};
 	say(`  refused=${surveyOut.refused}  unsupported_insns=${stats.unsupported_insns === null ? '?' : stats.unsupported_insns}` +
-		`  artifact ${bytes} B sha256 ${digest.slice(0, 16)}…`);
+		`  artifact ${bytes} B sha256 ${digest.slice(0, 16)}…  (${LIFT_ALL_FLAG}, the product artifact)`);
+
+	/* The default reachability walk: measured and printed, never counted.  It
+	 * cannot decide this row (stage 3 refuses a non-product artifact), but it
+	 * must not silently disappear either — its size and `reachable=` are the
+	 * honest record of what the smaller walk still cannot do. */
+	const walkPath = path.join(ctx.work, 'guest.default.wasm');
+	const walkArgs = liftArgsFor({ ...pair, mode: 'lift', outPath: walkPath, liftAll: false });
+	printCommand(bin, walkArgs);
+	const walk = await spawnCapture(bin, walkArgs, { cwd: ctx.work, timeoutMs: opts.timeoutMs });
+	const walkStats = parseStatsLine(walk.err.toString('utf8') + walk.out.toString('utf8'));
+	const walkExists = fs.existsSync(walkPath);
+	let walkError = null;
+	if (walk.spawnError) walkError = `cannot spawn ${path.basename(bin)}: ${walk.spawnError}`;
+	else if (walk.timedOut) walkError = `timed out after ${opts.timeoutMs} ms`;
+	else if (walk.rc !== 0) walkError = `exit ${walk.rc}: ${lifterRefusal(walk)}`;
+	const walkBytes = walkExists ? fs.statSync(walkPath).size
+		: (typeof walkStats.bytes === 'number' ? walkStats.bytes : null);
+	ctx.defaultWalk = {
+		path: walkPath,
+		bytes: walkBytes,
+		reachable: walkStats.reachable,
+		ok: walkError === null && walkExists,
+		note: defaultWalkNote({ bytes: walkBytes, reachable: walkStats.reachable, error: walkError }),
+	};
+	say(`  ${ctx.defaultWalk.note}`);
+
 	if (surveyOut.refused !== 0) {
 		throw new StageFailure(`the survey refused ${surveyOut.refused} function(s)` +
 			`${surveyOut.first_refusal ? ` (first at ${surveyOut.first_refusal})` : ''}: ` +
@@ -1529,7 +1655,10 @@ async function stageLift(ctx) {
 		throw new StageFailure(`the survey reported unsupported_insns=${surveyUnsupported}`);
 	}
 	return {
-		reason: `refused=0 unsupported_insns=0; artifact ${bytes} B sha256 ${digest.slice(0, 16)}…`,
+		reason: liftRowReason({
+			refused: surveyOut.refused, unsupported: stats.unsupported_insns,
+			bytes, sha256: digest,
+		}),
 	};
 }
 
@@ -1622,6 +1751,11 @@ async function stageFourCommands(ctx) {
 	say(`\n${TOOL}: [3] the four commands against Docker — tools/x64lang/s5-four-commands.mjs`);
 	if (!ctx.containerPath) throw new Blocked('stage 1 produced no image container, so there is no reference rootfs');
 	if (!ctx.guest) throw new Blocked('stage 2 produced no guest artifact, so there is nothing to compare');
+	/* Stage 3 grades the product artifact or nothing: the default reachability
+	 * walk is a size optimization that still traps on applet dispatch, so a
+	 * PASS on it would be a claim about an artifact no user boots. */
+	const notProduct = productArtifactProblem(ctx.guest);
+	if (notProduct) throw new Blocked(notProduct);
 	const jsonPath = path.join(ctx.work, 's5-four-commands.json');
 	/* The goal's four as four --argv/--label pairs, in the goal's order.  The
 	 * gate's default is the plan §5.2 four; passing these makes the acceptance
@@ -1811,10 +1945,11 @@ async function stagePageBoot(ctx) {
 	 * Absent (stage 3 never reached its native leg) the boot still proves the
 	 * page can run the guest; the reason says which it was.
 	 *
-	 * NOTE the artifact: x64-docker-guest lifts with `--lift-all`, so this row
-	 * boots THE TOOL'S program image, not stage 2's reachable-only one.  That
-	 * is why this row can be green while stage 3 is BLOCKED on the same
-	 * program — a fact the docs section records for the stage-3 owner. */
+	 * NOTE the artifact: x64-docker-guest lifts with `--lift-all`, the same
+	 * product path stage 2 uses, so this row boots the tool's own program
+	 * image and not a smaller reachable-only one.  The bytes still come from
+	 * the tool's lift, not from stage 2's artifact file, so the two sha256
+	 * values may differ even though both are `--lift-all`. */
 	const base = `/2 container + ImageFs + createRuntime (${row.path} ${guestBytes.length} B, ` +
 		'x64-docker-guest\'s --lift-all program image)';
 	const reference = listReferenceCase(ctx.s5Cases);
@@ -1908,7 +2043,10 @@ export function dryRunPlan(opts) {
 	const x64lang = resolveX64lang(opts);
 	const container = opts.firmware || path.join(work, 'image.c6img.gz');
 	const guest = path.join(work, 'guest.wasm');
+	const defaultWalk = path.join(work, 'guest.default.wasm');
 	const pageFw = path.join(work, 'page.c6img.gz');
+	const pair = { busyboxPath: path.join(work, 'rootfs', 'bin', 'busybox'),
+		libcPath: path.join(work, 'rootfs', 'lib', 'libc.musl-x86_64.so.1') };
 	return {
 		image: opts.image,
 		work,
@@ -1916,9 +2054,10 @@ export function dryRunPlan(opts) {
 		x64langPresent: lifterProblem(x64lang) === null,
 		container,
 		rootfs: path.join(work, 'rootfs'),
-		busybox: path.join(work, 'rootfs', 'bin', 'busybox'),
-		libc: path.join(work, 'rootfs', 'lib', 'libc.musl-x86_64.so.1'),
+		busybox: pair.busyboxPath,
+		libc: pair.libcPath,
 		guest,
+		defaultWalk,
 		pageFw,
 		commands: [
 			['1 rootfs identity', [
@@ -1927,14 +2066,11 @@ export function dryRunPlan(opts) {
 					'/bin/busybox', '/lib/libc.musl-x86_64.so.1']],
 			]],
 			['1b source-built guard', []],
-			['2 lift', [
+			['2 lift (product path: --lift-all)', [
 				[x64lang, ['--version']],
-				[x64lang, [path.join(work, 'rootfs', 'bin', 'busybox'), '--lib',
-					path.join(work, 'rootfs', 'lib', 'libc.musl-x86_64.so.1'), '--backend=direct',
-					'--soft-mmu', '--stats', '-o', guest]],
-				[x64lang, [path.join(work, 'rootfs', 'bin', 'busybox'), '--lib',
-					path.join(work, 'rootfs', 'lib', 'libc.musl-x86_64.so.1'), '--backend=direct',
-					'--soft-mmu', '--survey', '--stats']],
+				[x64lang, liftArgsFor({ ...pair, mode: 'lift', outPath: guest })],
+				[x64lang, liftArgsFor({ ...pair, mode: 'survey' })],
+				[x64lang, liftArgsFor({ ...pair, mode: 'lift', outPath: defaultWalk, liftAll: false })],
 			]],
 			['3 four commands', [
 				[process.execPath, [S5_TOOL, '--firmware', container, '--guest', guest, '--image', opts.image,
@@ -1958,6 +2094,9 @@ export function printDryRun(opts, plan) {
 	say(`  work       ${plan.work}${opts.firmware ? '  (container reused)' : ''}`);
 	say(`  chain      ${CHAIN_DOC} §1 (22 patches), §5 (dynamic image), §6 (this gate)`);
 	say(`  rows       ${ROWS.map((r) => `${r.id} ${r.name}`).join(' | ')}`);
+	say(`  lift       product path: ${LIFT_ALL_FLAG} (${PRODUCT_LIFT_TOOL}'s flags — the artifact the page boots);`);
+	say(`             the default walk (${plan.defaultWalk}) is measured and printed as an informational ` +
+		'line, never the acceptance artifact');
 	say('');
 	for (const [title, cmds] of plan.commands) {
 		say(`[${title}]`);
@@ -2470,6 +2609,71 @@ export function selfTest() {
 		goalStageVerdict([]).status === BLOCKED && goalStageVerdict([]).reason.length > 0,
 		goalStageVerdict([]).reason);
 
+	/* ---- the product artifact: stage 2 lifts with --lift-all, and the
+	 * default walk stays printed without ever deciding anything ---------- *
+	 * The harness used to lift the reachable-only artifact while the product
+	 * path (tools/x64-docker-guest.mjs) lifts with `--lift-all`.  These checks
+	 * pin the correction offline: no docker, no guest, no artifact on disk. */
+	const productArgs = liftArgsFor({
+		busyboxPath: '/r/bin/busybox', libcPath: '/r/lib/libc.musl-x86_64.so.1',
+		mode: 'lift', outPath: '/w/guest.wasm',
+	});
+	const walkArgs = liftArgsFor({
+		busyboxPath: '/r/bin/busybox', libcPath: '/r/lib/libc.musl-x86_64.so.1',
+		mode: 'lift', outPath: '/w/guest.default.wasm', liftAll: false,
+	});
+	const surveyArgs = liftArgsFor({
+		busyboxPath: '/r/bin/busybox', libcPath: '/r/lib/libc.musl-x86_64.so.1', mode: 'survey',
+	});
+	say('stage 2 lifts with --lift-all (the product path) for both the lift and the survey',
+		productArgs.includes(LIFT_ALL_FLAG) && surveyArgs.includes(LIFT_ALL_FLAG) &&
+		productArgs.join(' ').indexOf('--backend=direct --soft-mmu --lift-all') >= 0,
+		productArgs.join(' '));
+	say('the default walk is exactly the same command with --lift-all removed (one flag apart)',
+		JSON.stringify(walkArgs) === JSON.stringify(productArgs.filter((a) => a !== LIFT_ALL_FLAG)
+			.map((a) => (a === '/w/guest.wasm' ? '/w/guest.default.wasm' : a))),
+		walkArgs.join(' '));
+	const liftReason = liftRowReason({ refused: 0, unsupported: 0, bytes: 33021601, sha256: 'a'.repeat(64) });
+	say('the stage-2 row detail names the product path and the tool that emits it',
+		liftReason.includes(LIFT_ALL_FLAG) && liftReason.includes(PRODUCT_LIFT_TOOL) &&
+		/product/i.test(liftReason) && /refused=0/.test(liftReason) && /33021601 B/.test(liftReason),
+		liftReason);
+	const walkNote = defaultWalkNote({ bytes: 32739607, reachable: 3860 });
+	say('the default-walk informational line keeps its size and reachable= and says it is not the artifact',
+		walkNote.includes('32739607 B') && walkNote.includes('reachable=3860') &&
+		/NOT the acceptance artifact/.test(walkNote) && walkNote.includes(LIFT_ALL_FLAG),
+		walkNote);
+	say('the default-walk line names the two value-only forms and the sh -c trap, pointing at the plan docs',
+		/two value-only forms/.test(walkNote) && /sh -c 'echo hi'/.test(walkNote) &&
+		/docs\/x64lang-direct-d3-plan\.md/.test(walkNote) &&
+		/docs\/x64lang-s5-tcb-argv-plan\.md/.test(walkNote), walkNote);
+	const walkErrorNote = defaultWalkNote({ bytes: null, reachable: null, error: 'exit 1: refused' });
+	say('the default-walk line is still produced when the walk itself errors (it never disappears)',
+		/did not finish/.test(walkErrorNote) && /NOT the acceptance artifact/.test(walkErrorNote) &&
+		/size unknown/.test(walkErrorNote) && walkErrorNote.includes(LIFT_ALL_FLAG), walkErrorNote);
+	say('stage 3 cannot PASS a guest lifted without --lift-all: the guard names the flag and the tool',
+		!!productArtifactProblem({ path: '/w/guest.default.wasm', liftAll: false }) &&
+		productArtifactProblem({ path: '/w/guest.default.wasm', liftAll: false }).includes(LIFT_ALL_FLAG) &&
+		productArtifactProblem({ path: '/w/guest.default.wasm', liftAll: false }).includes(PRODUCT_LIFT_TOOL) &&
+		productArtifactProblem({ path: '/w/guest.wasm', liftAll: true }) === null &&
+		productArtifactProblem(null) !== null,
+		productArtifactProblem({ path: '/w/guest.default.wasm', liftAll: false }));
+	say('the parser reads reachable= for the default-walk line, and null when the line has none',
+		parseStatsLine(statsLine).reachable === 3860 &&
+		parseStatsLine('x64lang: stats bytes=1').reachable === null,
+		String(parseStatsLine(statsLine).reachable));
+	/* The wiring, not just the builders: stage 2 must construct the product
+	 * lift, construct the walk with liftAll:false, and print the note.  Read
+	 * from this file's own source — no run, no artifact. */
+	const ownSource = fs.readFileSync(fileURLToPath(import.meta.url), 'utf8');
+	const stageLiftText = ownSource.slice(ownSource.indexOf('async function stageLift'),
+		ownSource.indexOf("The lifter's own line"));
+	say('stage 2 wires it: liftArgsFor for the product lift, liftAll:false for the walk, and prints the note',
+		(stageLiftText.match(/liftArgsFor\(/g) || []).length >= 3 &&
+		/liftAll: false/.test(stageLiftText) && /defaultWalkNote\(/.test(stageLiftText) &&
+		/ctx\.defaultWalk\.note/.test(stageLiftText) && /ctx\.defaultWalk\s*=/.test(stageLiftText),
+		'stageLift source');
+
 	/* ---- the df row's §5.3.2 channel ------------------------------------ *
 	 * The gate's explicit --argv rows are byte-only by design, so `df -h` is
 	 * FAIL there forever (67 B header vs 6023 B container table).  The row is
@@ -2639,6 +2843,9 @@ async function main() {
 		if (ctx.libc) doc.libc = ctx.libc;
 		if (ctx.guard) doc.guard = { ok: ctx.guard.ok, problems: ctx.guard.problems, notes: ctx.guard.notes };
 		if (ctx.guest) doc.lift = ctx.guest;
+		/* The default walk keeps its own informational record: its size and
+		 * `reachable=` sit beside the product artifact, never as a verdict. */
+		if (ctx.defaultWalk) doc.defaultWalk = ctx.defaultWalk;
 		if (ctx.s5Cases) {
 			doc.cases = ctx.s5Cases.map((c) => ({
 				id: c.id, command: c.command, verdict: c.verdict,

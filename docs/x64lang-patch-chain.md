@@ -210,9 +210,14 @@ lifter 默认是**仓库根目录下的 `build/x64lang`**（按工具自身文�
 |---|---|---|---|
 | 1 | rootfs identity | rootfs 来自镜像，不是源码 | `tools/x64-docker-image.mjs` 打出 `/1` 容器；容器里的 `/bin/busybox`、`/lib/libc.musl-x86_64.so.1` 与**镜像自己**在容器里 `sha256sum` 出来的值逐字节相等（哈希每次运行现测，工具里没有常量） |
 | 1b | source-built guard | 这对 ELF 就是镜像那对已 strip 的动态 ELF | 本工具自己解析 ELF：ELF64/x86-64、`PT_INTERP = /lib/ld-musl-x86_64.so.1`、`DT_NEEDED = libc.musl-*`、无 DWARF、无 `.symtab`；源码树（Makefile/CMakeLists.txt/src/.git…）直接拒 |
-| 2 | lift | 真对能 lift，且不 refusal | `x64lang <rootfs>/bin/busybox --lib <rootfs>/lib/libc.musl-x86_64.so.1 --backend=direct --soft-mmu --stats`，加同一行的 `--survey --stats`；打印 `refused=`、`unsupported_insns=`、产物大小与 sha256 |
+| 2 | lift | 真对能 lift，走**产品路径**（`--lift-all`），且不 refusal | `x64lang <rootfs>/bin/busybox --lib <rootfs>/lib/libc.musl-x86_64.so.1 --backend=direct --soft-mmu --lift-all --stats`，加同一行的 `--survey --stats`；打印 `refused=`、`unsupported_insns=`、产物大小与 sha256。`--lift-all` 不是额外开关，它就是**产品路径**：给页面打 guest 的 `tools/x64-docker-guest.mjs` 每个 lift 点都传 `--backend=direct --soft-mmu --lift-all`，所以用户从页面上启的就是这个产物；该行的原文点名这一点（`product path (--lift-all, the artifact tools/x64-docker-guest.mjs emits for the page)`），PASS 不会被读成对默认 walk 的断言。默认 walk（不带 `--lift-all`）仍会跑一遍并在同一段打印一行信息行（大小、`reachable=`、`sh -c 'echo hi'` 会在那里 trap），**不是**验收产物 |
 | 3 | four commands | **目标的四条**命令与 Docker 比较（`echo hello`、`--list`、`sh -c 'echo hi'`、`df -h`），不是计划 §5.2 那四条；其中 `df -h` 由 **§5.3.2 通道**判定 | 驱动 `tools/x64lang/s5-four-commands.mjs`（镜像全量 `/1` 容器 + 上面那个产物），把目标四条作为四个 `--argv`/`--label` 按目标的顺序传进去（§5.1）；它的判定表原样打印，随后逐条打出子行（命令 / 判定 / 字节 / 退出码 / 原因）。**`df -h` 这一行不取闸的原始字节行**：闸的显式 `--argv` 行按设计只有 `compare=bytes`，而 native 是容器挂载命名空间的 65 行 / 6023 B、guest 是固件 ImageFs 的 67 B 表头，逐字节永远 FAIL。所以该行的判定来自 `tools/x64lang/s5-df-columns.mjs`（§5.3.2：67 B 表头逐字节 + 数值列/行集合按名字排除并打印理由），**两件事实都打字出来**——原始字节比较（`byte-only FAIL`，wasm 67 B vs native 6023 B）与通道判定（`PASS via §5.3.2`）——并点名通道是该行的决定者，原始 FAIL 绝不静默吞掉。判定：`echo hello`/`--list`/`sh -c 'echo hi'` 逐字节 PASS **且** df 通道 PASS 才是 PASS；任一 BLOCKED（含通道 BLOCKED）即 BLOCKED 并点名原因；通道 FAIL 即 FAIL。计划 §5.2 那四条（`ls /`、`cat /etc/os-release`、`uname -a`、`busybox --list`）仍是该闸自己的默认，直接调用它即可跑到 |
 | 4 | page boot | 页面能上传并运行这个 guest | `tools/x64-docker-guest.mjs --firmware` 打出 `/2` 容器，再用页面自己的路径在 Node 里启动：`vfs.mjs` 的 `ImageFs` + `adapter.mjs` 的 `createRuntime({modules})`（与 `worker.js` 同一个调用），比较 stdout/exit |
+
+默认 walk（不带 `--lift-all`）只为省体积：它仍缺两个"按值命名"的形式（非参数寄存器），所以 applet
+dispatch 的 `sh -c 'echo hi'` 会在其中 trap；它由第 2 行作为信息行打印（大小 + `reachable=`），
+**永远不是验收产物**，第 3 行前会拒绝没有 `--lift-all` 的产物。lifter 侧的工作在
+`docs/x64lang-direct-d3-plan.md` 与 `docs/x64lang-s5-tcb-argv-plan.md`，本文不重述。
 
 ### 6.2 怎么读 BLOCKED 和 FAIL
 
@@ -225,25 +230,24 @@ lifter 默认是**仓库根目录下的 `build/x64lang`**（按工具自身文�
 
 最后一行是唯一退出码：**五行全 PASS 才是 0**，否则 1。
 
-### 6.3 现状（2026-12-07，`x64lang 0.4.0-m3` sha256 `d26db7f4…`，路径 `/tmp/ch26/build/x64lang`）
+### 6.3 现状（2026-12-07，`x64lang 0.4.0-m3` sha256 `206f0cc9…`，路径 `/tmp/ch27/build/x64lang`）
 
-`4/5 PASS，0 FAIL，1 BLOCKED，exit 1`，唯一红的仍是**第 3 行**，而它现在只剩**一道墙**——lifter
-的 `sh -c 'echo hi'`（lift-side trap）。`df -h` 不再挡路：该行的判定按 §5.3.2 由
-`tools/x64lang/s5-df-columns.mjs` 给出 `PASS via §5.3.2`；闸的原始字节行（`byte-only FAIL`，
-wasm 67 B vs native 6023 B）仍原样打印在同一段里，只是**不再是这一行的判定**：
+`5/5 PASS，0 FAIL，0 BLOCKED，exit 0`——五行全绿，第 2 行 lift 的是**产品路径**的产物：
 
 ```
-1   rootfs identity     PASS     alpine:3.22 sha256:0d7a267c3bfe: /bin/busybox 6dcd5f0190e8f4b0… (808712 B)
-                                and libc 6600020aec4ea506… are the image's own bytes
-1b  source-built guard  PASS     busybox ELF64 x86-64, ET_DYN, interp /lib/ld-musl-x86_64.so.1,
-                                NEEDED [libc.musl-x86_64.so.1], build-id 34b42ef6…, stripped, 23 sections, no .debug_*; not a source tree
-2   lift                PASS     refused=0 unsupported_insns=0; artifact 32739607 B sha256 8514ac13e70c8541…
-3   four commands       BLOCKED  3/4 PASS, 1 BLOCKED: sh -c 'echo hi' (lift-side trap: guest trap at
-                                0x10046d9d reason 4); df -h: PASS via §5.3.2 (decided by s5-df-columns;
-                                the raw byte row is printed, not counted) — a BLOCKED row means the
-                                comparison never happened, which is a wall, not a byte mismatch
-4   page boot           PASS     /2 container + ImageFs + createRuntime (/bin/busybox 33021601 B,
-                                x64-docker-guest's --lift-all program image): `busybox --list` 2031 B exit 0, byte-identical to Docker
+goal-acceptance: verdict — five rows, exit 0 only if all PASS
+  1   rootfs identity     PASS     alpine:3.22 sha256:0d7a267c3bfe: /bin/busybox 6dcd5f0190e8f4b0… (808712 B) and libc 6600020aec4ea506… are the image's own bytes
+  1b  source-built guard  PASS     busybox ELF64 x86-64, ET_DYN, interp /lib/ld-musl-x86_64.so.1, NEEDED [libc.musl-x86_64.so.1], build-id 34b42ef6…, stripped, 23 sections, no .debug_*; not a source tree
+  2   lift                PASS     refused=0 unsupported_insns=0; artifact 33377176 B sha256 7830ce563dc1fff0… — product path (--lift-all, the artifact tools/x64-docker-guest.mjs emits for the page)
+  3   four commands       PASS     3/4 PASS byte-for-byte vs alpine:3.22 (echo hello, --list, sh -c 'echo hi'); df -h PASS via §5.3.2 — decided by s5-df-columns (header identical; byte-only FAIL: wasm 67 B vs native 6023 B; value columns + row set excluded by §5.3.2)
+  4   page boot           PASS     /2 container + ImageFs + createRuntime (/bin/busybox 33377152 B, x64-docker-guest's --lift-all program image): `busybox --list` 2031 B exit 0, byte-identical to Docker
+goal-acceptance: exit 0 — 5/5 PASS: the goal is proven
+```
+
+第 2 行同一段里还打印了默认 walk 的信息行，它**不参与判定**、也不会消失：
+
+```
+  default walk (no --lift-all): 33067257 B reachable=4159 — informational only, NOT the acceptance artifact: it is a size optimization that still cannot name two value-only forms in applet dispatch, so `sh -c 'echo hi'` traps there (lifter-side work: docs/x64lang-direct-d3-plan.md, docs/x64lang-s5-tcb-argv-plan.md)
 ```
 
 第 3 行跑的是**目标的四条**，按目标顺序作为四个 `--argv`/`--label` 传给闸（§5.1），子行原样：
@@ -252,7 +256,7 @@ wasm 67 B vs native 6023 B）仍原样打印在同一段里，只是**不再是�
 #  command              verdict  bytes   exit  cause
 1  echo hello           PASS         6     0
 2  --list               PASS      2031     0
-3  sh -c 'echo hi'      BLOCKED      -     -  lift-side trap: guest trap at 0x10046d9d reason 4
+3  sh -c 'echo hi'      PASS         3     0
 4  df -h                FAIL        67     0  byte mismatch: wasm 67 B vs native 6023 B  [raw byte row only — the §5.3.2 channel below decides this row]
 ```
 
@@ -272,23 +276,18 @@ columns`）：`ok header 67 B identical`、`ok header-labels`、`ok native-shape
 表头逐字节比。
 
 native 腿 `4/4 PASS`（`echo hello` 6 B、`--list` 2031 B、`sh -c 'echo hi'` 3 B、`df -h` 6023 B），
-wasm 腿 `2/4`：`echo hello` 与 `--list` 逐字节相同；`sh -c 'echo hi'` 是 **lift-side trap**
-（`0x10046d9d`，reason 4），guest 根本没跑到比较，owner 是 direct backend 的"按值命名函数发射"
-那片——当前的 25 补丁链里，只被"值"命名、没有立即数/控制流边的计划内函数（`plan=4192` 里
-332 个）只有加了 `--lift-all` 才进产物。
+wasm 腿 `3/4` 逐字节 PASS，第四条 `df -h` 的原始字节行是 `byte-only FAIL`（67 B vs 6023 B），
+它的判定按 §5.3.2 由 `tools/x64lang/s5-df-columns.mjs` 给出 `PASS via §5.3.2`。所以第 3 行的
+`3/4 PASS` 是 **`echo hello` / `--list` / `sh -c 'echo hi'`** 三条逐字节行，df 由通道判定、
+不混进这个计数，摘要本身也点名这件事，`3/4` 不会被读成"df 也逐字节通过了"。
 
-第 3 行摘要里的 `3/4 PASS` 是 **`echo hello` / `--list` / df 通道**三行：df 的原始字节行不计数
-——它的判定在 §5.3.2 通道里，且原始 FAIL 逐次打印；摘要本身也点名这件事（`df -h: PASS via
-§5.3.2 (decided by s5-df-columns; the raw byte row is printed, not counted)`），所以 `3/4` 不会被
-读成"df 也逐字节通过了"。`df -h` 已有它的证书（并写明"表头与形状过了、数值列不做假"），唯一挡在
-第 3 行前面的就是 `sh -c 'echo hi'`，摘要必须点名它，不能只报 `3/4`。
-
-第 4 行能绿而第 3 行不能，原因要写清楚：`x64-docker-guest.mjs` 打 `/2` 时给 x64lang 的参数是
-`--backend=direct --soft-mmu --lift-all --argv busybox`，产物是 33,021,601 B（第 2 行是
-32,739,607 B，没有 `--lift-all`）。同一对 ELF，多了 `--lift-all` 就能跑
-`busybox --list`（2031 B，与 Docker 逐字节相同），所以第 4 行只证"页面能把 guest 上传并跑起来"
-（它拿第 3 行 `--list` 那一行的 native 字节做参照），不证四命令目标；这也把第 3 行唯一剩下的墙
-钉在**可达性/覆盖**（`sh -c`）上，而不是容器、页面路径或 `df`（后者已由 §5.3.2 通道判过）。
+第 4 行同样走 `--lift-all`（`x64-docker-guest.mjs` 打 `/2` 时传的就是
+`--backend=direct --soft-mmu --lift-all --argv busybox`），所以第 3、4 两行现在说的是同一件事：
+**产品产物**能跑目标的四条。两个数（第 2 行 33,377,176 B、第 4 行的 `/2` 模块 33,377,152 B）
+都是 `--lift-all` 的产物，但来自各自的 lift（第 4 行的是工具自己 lift 出来再打进 `/2` 的那个），
+字节数差 24 B，不能互相替代；第 4 行只证"页面能把 guest 上传并真的跑起来"，并拿第 3 行
+`--list` 那一行的 native 字节做参照。默认 walk 的差距（33,067,257 B、`reachable=4159`、
+`sh -c 'echo hi'` 在那里 trap）因此是唯一还留在产物规模优化上的账，而不是验收产物的一部分。
 
 ### 6.4 反面用例（同一条命令，当场说清楚）
 
