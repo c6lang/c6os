@@ -46,6 +46,23 @@
 	   it answers exactly one question -- "did my reload pick up the new
 	   deploy?" -- and must not compete with the run state next to it. */
 	#build { color: #66707f; font-variant-numeric: tabular-nums; }
+	/* Which guest wasm this tab booted (bundled / ?guest= / uploaded), next to
+	   the build id.  Same dim colour while it is the bundled guest; the
+	   warning colour once an override was rejected, because then the line is
+	   the only place that says why the default is what is running. */
+	#guest-source, .boot-guest-source { color: #66707f; }
+	/* The guest line can be long (?guest=<url> + sha256 prefix); it may shrink
+	   with an ellipsis but must not push the state/counters off screen.  The
+	   full text is in the element's title (page.js renderGuestSource). */
+	#guest-source {
+		flex: 0 1 auto;
+		min-width: 12ch;
+		max-width: 48ch;
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+	}
+	#guest-source[data-bad="1"], .boot-guest-source[data-bad="1"] { color: #e5e510; }
 	#hud .ok { color: #23d18b; }
 	#hud .bad { color: #f14c4c; }
 	#hud .warn { color: #e5e510; }
@@ -53,13 +70,13 @@
 	#hud a:hover { color: #fff; }
 	/* Firmware upload box: a compact label button; the <input type=file> is
 	 * visually hidden but still a real, keyboard-reachable file picker. */
-	#upload-label {
+	#upload-label, #guest-upload-label {
 		color: var(--accent);
 		cursor: pointer;
 		border-bottom: 1px dotted currentColor;
 	}
-	#upload-label:hover { color: #fff; }
-	#upload-label input[type=file] {
+	#upload-label:hover, #guest-upload-label:hover { color: #fff; }
+	#upload-label input[type=file], #guest-upload-label input[type=file] {
 		position: absolute;
 		width: 1px;
 		height: 1px;
@@ -70,8 +87,16 @@
 		clip: rect(0 0 0 0);
 		white-space: nowrap;
 	}
-	#upload-label:focus-within { outline: 1px dotted currentColor; }
+	#upload-label:focus-within, #guest-upload-label:focus-within { outline: 1px dotted currentColor; }
 	#upload-status { color: var(--dim); }
+	#upload-status[data-bad="1"] { color: #ff9c6b; }
+	/* Drag-drop target: the whole document accepts a dropped guest .wasm or a
+	   .c6img(.gz); the terminal area is outlined while a file is over it so the
+	   drop is visibly armed (page.js wireDropTarget/routeDroppedFile). */
+	#term.drop-target {
+		outline: 2px dashed var(--accent);
+		outline-offset: -6px;
+	}
 	/* Host-directory mount control: a plain button (unlike the upload label it
 	 * is not a file input) because showDirectoryPicker() needs a click. */
 	#hostdir { display: inline-flex; align-items: center; gap: 6px; }
@@ -275,6 +300,12 @@
 	     "is this tab running the build I just deployed?" is one glance; the
 	     source tree served without a build step says "dev". -->
 	<span id="build" title="page build id: a content hash of the page modules, also the ?v= cache key. If this does not change after a deploy, the document itself came from the HTTP cache - reload again.">build dev</span>
+	<!-- Which guest wasm this tab booted, filled in by page.js (renderGuestSource):
+	     "guest: bundled busybox-sh-uya.wasm" by default, or "guest: ?guest=<url>"
+	     / "guest: uploaded <file>" plus the byte count and sha256 prefix.  A
+	     rejected override is appended in the warning colour, so the answer to
+	     "did my own guest boot?" is on screen, not only in the console. -->
+	<span id="guest-source" title="guest wasm this tab booted">guest: bundled</span>
 	<span class="grow"></span>
 	<span id="counters"></span>
 	<span id="upload-status"></span>
@@ -290,6 +321,17 @@
 			type="file" id="image-upload"
 			accept=".c6img,.c6img.gz,.gz,application/gzip"
 			aria-label="upload c6os firmware image"></label>
+	<!-- Guest wasm override: pick (or drop anywhere on the page) a wasm module
+	     to boot it instead of the bundled build/busybox-sh-uya.wasm.  page.js
+	     fetches/reads it, checks the wasm magic + WebAssembly.validate(), shows
+	     the source next to the build id, and only then restarts the Worker.  A
+	     rejected file leaves the running guest untouched and says why.  Same
+	     thing from a URL: ?guest=<relative-or-absolute-http(s)-URL>. -->
+	<label id="guest-upload-label"
+		title="Boot your own guest wasm (e.g. the dynamic x64lang guest) instead of build/busybox-sh-uya.wasm. Read locally in this page; nothing is uploaded to a server. The page validates the wasm magic + WebAssembly.validate() first; a rejected file leaves the running guest alone. Also: ?guest=<url> in the address bar, or drop the .wasm anywhere on the page.">guest wasm<input
+			type="file" id="guest-upload"
+			accept=".wasm,application/wasm"
+			aria-label="upload a guest wasm module"></label>
 	<a id="full-tools" href="./full/index.html" title="Full-feature 48-applet wasm32 Alpine BusyBox shell (alternate route)">full tools</a>
 	<!-- Host directory mount (File System Access API, Chromium/Edge desktop).
 	     The button asks the user for ONE local directory with read-write
@@ -332,6 +374,7 @@
 	<div class="boot-box">
 		<div class="boot-head">
 			<span class="boot-title">c6os · 正在加载内核 / 客户机 / 镜像</span>
+			<span class="boot-guest-source" id="boot-guest-source">guest: bundled</span>
 			<span class="boot-build" id="boot-build">build dev</span>
 			<span class="boot-elapsed">0.0 s</span>
 		</div>
@@ -408,10 +451,10 @@ window.__C6OS_PAGE = {
 <script type="importmap">
 {
 	"imports": {
-		"./web/tty-layout.mjs": "./web/tty-layout.mjs?v=918a34aa43f8"
+		"./web/tty-layout.mjs": "./web/tty-layout.mjs?v=954e1ac460d9"
 	}
 }
 </script>
-<script type="module" src="./web/page.js?v=918a34aa43f8"></script>
+<script type="module" src="./web/page.js?v=954e1ac460d9"></script>
 </body>
 </html>

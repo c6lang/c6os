@@ -73,6 +73,7 @@
  * the `onPtySignal` hook the adapter installs.
  */
 
+import { FIRMWARE_FORMAT, FIRMWARE_FORMAT_V2 } from './image-firmware.mjs';
 import { installImageExtras } from './image-extra.mjs';
 import {
 	LineDiscipline, ISIG, ICANON, ECHO, ECHOE, ECHOK, ECHOCTL, ECHOKE, IEXTEN,
@@ -342,12 +343,24 @@ function procToNode(pn, path) {
 	return { path, kind: 'file', mode: pn.mode ?? 0o444, ino: pn.ino || 1, mtimeMs: Date.now(), data, proc: true };
 }
 
+/* The manifest formats this VFS accepts.  `c6os-x64-alpine-image/2` is the
+ * `/1` document plus a validated `modules[]` table (see image-firmware.mjs):
+ * its `entries`/`blobBytes` are the same rootfs view, so the filesystem built
+ * here is byte-for-byte the one a `/1` container with the same entries and
+ * blob yields.  The modules themselves are not files in this table -- the
+ * caller hands the parsed map to the adapter's module store -- so accepting
+ * the format needs nothing else. */
+const IMAGE_MANIFEST_FORMATS = new Set([FIRMWARE_FORMAT, FIRMWARE_FORMAT_V2]);
+
 export class ImageFs {
 	constructor(manifest, blob) {
-		if (!manifest || manifest.format !== 'c6os-x64-alpine-image/1') {
+		if (!manifest || !IMAGE_MANIFEST_FORMATS.has(manifest.format)) {
 			throw new Error('vfs: unsupported image manifest');
 		}
 		this.manifest = manifest;
+		/* The accepted format string, so a caller (and the tests) can tell a
+		 * `/2` image from a `/1` one without re-reading `manifest.format`. */
+		this.imageFormat = manifest.format;
 		this.blob = blob instanceof Uint8Array ? blob : new Uint8Array(blob);
 		this.nodes = new Map();
 		this.writable = manifest.writable.map(norm);

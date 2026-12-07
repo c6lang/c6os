@@ -117,6 +117,28 @@ const MAX_TIMER_MS = 24 * 60 * 60 * 1000;
  * timer that authorised the wait is armed hours away: the page's worker
  * thread is inside this call and must never be parked indefinitely. */
 const MAX_TIMED_RECV_MS = 15000;
+/* net-worker.mjs bounds an empty raw-ICMP read at ICMP_RAW_RECV_WAIT_MS
+ * (5000 ms) because a browser socket has no blocking read.  That is longer
+ * than ping's one-second probe interval *and* longer than the page's
+ * INTERRUPT_GRACE_MS, so a single long host call was enough to make a `^C`
+ * pressed while ping waited for the next reply look undeliverable: no host
+ * code ran, WORKER_BEAT froze, and page.js escalated to a guest restart
+ * (~1 s in) before the worker's wait ever returned.  The adapter now spends
+ * the same budget in short poll slices -- see _waitSocketReadable() -- so a
+ * queued VINTR is taken at the same host poll points as everywhere else. */
+const RAW_ICMP_RECV_WAIT_MS = 5000;
+/* One poll slice of that budget.  100 ms is the latency the page already
+ * promises for a `^C` inside read(2) (~100 ms), and it keeps the wake-up rate
+ * at 10/s while a probe is outstanding -- the guest's own 1 s probe timer ends
+ * the wait sooner than that in practice.  A blocking bridge poll does the
+ * sleeping; this is not a busy loop (the gate measures the CPU cost). */
+const RAW_ICMP_POLL_SLICE_MS = 100;
+const POLLIN = 0x1;
+const POLLERR = 0x8;
+const POLLHUP = 0x10;
+const POLLNVAL = 0x20;
+const MSG_DONTWAIT = 0x40;
+const O_NONBLOCK = 0x800;
 /* A process that dies *inside the host* (wasm/host stack exhaustion on
  * unbounded recursion, a failed guest memory marshal) did fault; SIGSEGV is
  * what a real CPU would have raised, and 128+SIGSEGV is the exit status a
@@ -1390,10 +1412,13 @@ export class Runtime {
 		this.guestImports = null;
 		this.currentProc = null;
 		this._initialProcess = null;
-		/* /proc is synthesized from the live process table. */
+		/* /proc is synthesized from the live process table.  Memory totals are
+		 * NOT a second constant here: the live process table is the only
+		 * source (procfs.mjs sums the soft-MMU frame counters, see
+		 * docs/x64-proc-memory-accounting.md), so /proc and sysinfo(2) cannot
+		 * drift apart and no guest sees a hard-coded 2 GiB. */
 		this.procfs = null;
 		this.bootMs = Date.now();
-		this.memTotalBytes = 2 * 1024 * 1024 * 1024;
 		/* Guest software-MMU capability (see detectSoftMmu above).  `present`
 		 * is a capability claim from the guest exports; `stats` is a
 		 * best-effort snapshot of x64_mmu_stat.  A module without the API is
@@ -2032,6 +2057,14 @@ export class Runtime {
 	/* Register the row's pid/pgrp/foreground pgrp (no-op without the export). */
 	_registerProcessIds(proc) {
 		if (!proc) return false;
+		/* Never publish a dead row.  An exited or exec-replaced record's
+		 * kernel row has been freed (or handed to its replacement), and
+		 * set_ids would re-enter the pid in the kernel map and re-arm the
+		 * freed signal row -- kill would then answer 0 for a pid that is
+		 * gone, and leave a pending signal for whoever reuses the slot.
+		 * Unregistration does not come through here: _releaseProcessKernelFds
+		 * calls the export with pid=0 directly. */
+		if (proc.state === 'done' || proc.state === 'replaced') return false;
 		const fn = this._sigExport('wasm_proc_set_ids');
 		if (!fn) return false;
 		try {
@@ -2324,6 +2357,24 @@ export class Runtime {
 		}
 	}
 
+	/* Say "the Worker thread is alive" while host code is blocked in a wait.
+	 *
+	 * The page's stall/escalation rule is "input is queued and WORKER_BEAT has
+	 * not moved": a frozen beat is the page's only way to tell a guest that
+	 * will never read (a syscall-free spin) from one that is merely waiting.
+	 * A blocking host-side wait is the second case: the adapter is running,
+	 * polling the tty ring and the timer table, so the guest is not stalled and
+	 * the page must not restart it.  Bumping the beat here is what states that
+	 * honestly -- and only waits that really yield (this method) do it, so a
+	 * guest spinning *inside wasm* still freezes the beat and still escalates. */
+	_beat() {
+		const tty = this.tty;
+		if (!tty || typeof tty.beat !== 'function') return;
+		try {
+			tty.beat();
+		} catch { /* a broken tty must never break a wait */ }
+	}
+
 	/* Give the host its frame slot while a blocking wait has nothing to run.
 	 * The page supplies an idle hook; standalone (Node tests) it waits on a
 	 * shared word or, without SharedArrayBuffer, briefly yields the loop. */
@@ -2333,6 +2384,8 @@ export class Runtime {
 		 * meant to interrupt the waiting process, and the guest is not inside
 		 * wasm here (see _checkInterrupt). */
 		this._checkInterrupt('idle');
+		/* ... and one more honest "the Worker is alive" tick: see _beat(). */
+		this._beat();
 		if (typeof this.idleHook === 'function') {
 			try {
 				this.idleHook();
@@ -2472,6 +2525,77 @@ export class Runtime {
 			}
 		} finally {
 			if (proc) proc.schedWait = 0;
+		}
+	}
+
+	/* Wait for a blocking socket read in poll slices.
+	 *
+	 * The net worker's RECVFROM/RECV on an empty queue sleeps up to
+	 * ICMP_RAW_RECV_WAIT_MS (5 s) inside one host import.  During that call the
+	 * Worker thread runs no host code: the tty ring is not polled, a queued
+	 * `^C` cannot become SIGINT, and WORKER_BEAT freezes -- which is exactly
+	 * the page's "the guest refuses to read, restart it" predicate.  Ping
+	 * spends most of every probe interval in that call, so `^C` while ping ran
+	 * restarted the guest instead of printing the statistics.
+	 *
+	 * This helper spends the same budget in slices.  The readiness question is
+	 * asked of the *kernel* (poll(2) on the guest's own descriptor), not of
+	 * SocketHost: the kernel owns the guest-fd -> host-fd mapping
+	 * (g_obj_hostfd[]), and only it can answer "is this descriptor the relay
+	 * socket".  Asking SocketHost with the guest's number is what the first
+	 * attempt did, and it was wrong for exactly the process this fixes --
+	 * `ping` runs in a fork child whose raw socket is a kernel-allocated
+	 * descriptor (0 here), while the bridge knows it as host fd 3.
+	 *
+	 * Each slice is a real blocking host poll: sysPoll's `_pollCtx` makes
+	 * c6_wasm_poll_get() hand the slice timeout to SocketHost.poll(), which
+	 * forwards it to the net worker (the worker waits on the queue).  That is
+	 * one RPC per RAW_ICMP_POLL_SLICE_MS, not a busy loop; between slices the
+	 * adapter takes the same host poll points every other blocking wait uses
+	 * (_checkInterrupt, which fires due timers and turns a queued VINTR into
+	 * SIGINT for the running process, and _idleOnce, which also bumps the
+	 * beat).  A signal reports 'intr' so the caller answers -EINTR exactly like
+	 * the post-EAGAIN path; the budget expiring reports 'timeout' so the caller
+	 * keeps the worker's documented -EAGAIN bound.
+	 *
+	 * `-> 'ready' | 'intr' | 'timeout'`; a kernel whose poll answers an error
+	 * falls back to 'ready', i.e. the old blocking call. */
+	_waitSocketReadable(fd, budgetMs) {
+		const deadline = Date.now() + Math.max(0, budgetMs | 0);
+		const kv = new DataView(this.kernelMemory.buffer);
+		const fdNum = Number(BigInt.asIntN(32, BigInt(fd)));
+		for (;;) {
+			/* One struct pollfd in the kernel's own scratch, because that is
+			 * both what the kernel reads (S_DATA) and a window address the
+			 * guest-pointer check accepts. */
+			kv.setInt32(S_DATA, fdNum, true);
+			kv.setInt16(S_DATA + 4, POLLIN, true);
+			kv.setInt16(S_DATA + 6, 0, true);
+			const previous = this._pollCtx;
+			this._pollCtx = { nfds: 1, timeout: RAW_ICMP_POLL_SLICE_MS };
+			let ready = 0;
+			try {
+				ready = this._kernSyscall(7, S_DATA, 1, RAW_ICMP_POLL_SLICE_MS);
+			} catch (err) {
+				this.log(`[recvfrom] poll failed: ${err && err.message}`);
+				ready = -1;
+			} finally {
+				this._pollCtx = previous;
+			}
+			const revents = kv.getInt16(S_DATA + 6, true);
+			if (ready < 0) return 'ready';      /* let the old call speak */
+			if (ready > 0 && (revents & (POLLIN | POLLERR | POLLHUP | POLLNVAL))) {
+				/* Readable, or broken: the kernel's own recvfrom reports the
+				 * error and this wait must not turn an errorfd into slices. */
+				return 'ready';
+			}
+			this._checkInterrupt('socket-recvfrom');
+			if (this._signalWantsEintr()) return 'intr';
+			if (Date.now() >= deadline) return 'timeout';
+			/* Nothing to read and nothing due: one host slot.  This is also
+			 * what keeps WORKER_BEAT moving, so the page can tell this wait
+			 * from a guest that never reads. */
+			this._idleOnce();
 		}
 	}
 
@@ -3144,6 +3268,19 @@ export class Runtime {
 			}
 		};
 
+		/* kernelCall() without the guest-profile counters.  An adapter-side
+		 * probe (fdIsOpenForWrite asks fstat(2) "is this descriptor live?") is
+		 * a question the adapter asks on its own account, so it must not show
+		 * up in stats().syscalls -- that map is the profile of what the *guest*
+		 * asked for, and a guest that called writev(2) did not ask for an
+		 * fstat.  Same marshalling as kernelCall: six i64s, one i64 back. */
+		const kernelProbe = (nr, ...args) => {
+			const a = [];
+			for (let i = 0; i < 6; i += 1) a.push(i < args.length ? BigInt(args[i]) : 0n);
+			const ret = self.kernel.exports.linux_syscall(BigInt.asIntN(64, BigInt(nr)), ...a);
+			return Number(BigInt.asIntN(64, ret));
+		};
+
 		const guestCstr = (ptr, max) => {
 			const gb = guestBytes();
 			const end = Math.min(gb.length, ptr + max);
@@ -3487,6 +3624,112 @@ export class Runtime {
 				if (ret < chunk) break;
 			}
 			return BigInt(done);
+		}
+
+		/* ---- writev(2) (nr 20): the scatter-gather write -------------------
+		 * THE BUG THIS FIXES.  Neither the c6os kernel's wasm ABI nor this
+		 * adapter had a row for 20, so the call fell through to
+		 * `wasm_syscall_impl`'s -ENOSYS.  musl's __stdio_write() treats
+		 * `cnt < 0` as "throw the buffer away" -- it clears wbase/wpos/wend,
+		 * sets F_ERR and returns 0 -- and every applet ignores printf's
+		 * return.  The result was a silent hole: `ls /`, `uname -a` and
+		 * `df -h` exited 0 having written *no* bytes, while the applets that
+		 * print through write(2) (`cat`, `echo`, `busybox --list`) were fine
+		 * (docs/x64lang-s5-tcb-argv-plan.md §5.6.4 has the syscall profile
+		 * that separates the two groups: writev is the dividing line).
+		 *
+		 * SEMANTICS (Linux fs/read_write.c: do_writev() -> vfs_writev() ->
+		 * import_iovec()/do_iter_writev()):
+		 *   - the descriptor is validated first (fdget), so a bad fd is
+		 *     -EBADF even when the vector itself is malformed, and not one
+		 *     byte moves;
+		 *   - `vlen < 0 || vlen > IOV_MAX (1024)` is -EINVAL, `vlen == 0` is
+		 *     success with 0 (after the fd check, as in Linux);
+		 *   - the vector is `struct iovec { void *iov_base; size_t iov_len; }`,
+		 *     16 bytes per entry on x86-64, and a fault on the array itself is
+		 *     -EFAULT;
+		 *   - segments are written in order and the loop stops at the first
+		 *     error, answering the bytes already written when there are any
+		 *     (do_iter_writev accumulates tot_len and vfs_writev returns it);
+		 *   - a zero-length segment is skipped (iov_iter does not advance it)
+		 *     and a short write ends the call the way a short vfs_write does.
+		 *
+		 * Each segment goes through sysWrite(), NOT through a second write
+		 * implementation: that is what makes the console-byte tagging
+		 * (consoleSplit's _splitFd, see kernelCall), the EAGAIN/blocking path,
+		 * the SIGPIPE-then-EPIPE order and the socketpair end path identical
+		 * to a sequence of equivalent write(2) calls.  Nothing about a console
+		 * fd is decided here.
+		 *
+		 * POINTERS.  20 is not in x64lang's WM_SYS_PTR table
+		 * (src/x64/wasm/module.c6), so the emitter hands over guest addresses
+		 * -- both the array's own pointer and every iov_base -- and ptrOf()
+		 * translates them through the module's window rows exactly as it does
+		 * for write(2).  Handing the raw iov_base to sysWrite() keeps that one
+		 * translation path, so a writev and its equivalent writes cannot
+		 * disagree about which bytes the guest meant.
+		 *
+		 * ABI: syscall 20, args (unsigned int fd, const struct iovec *iov,
+		 * int iovcnt), returns the number of bytes written or -errno. */
+		const IOV_MAX = 1024;      /* UIO_MAXIOV */
+		const IOVEC_BYTES = 16;    /* sizeof(struct iovec) on x86-64 */
+
+		/* Is `fd` a descriptor this process may write to?  Linux asks this in
+		 * fdget() and answers -EBADF before writev looks at the vector, so
+		 * writev has to ask it too, before the first byte moves.  The
+		 * descriptors this adapter owns itself have no kernel row to ask
+		 * about (socketpair ends, no-relay control sockets, relay sockets),
+		 * so they answer first; everything else -- files, pipes, ptys, the
+		 * console -- is the fstat(2) probe fdIsFree() already documents as
+		 * the way to tell a live descriptor from a free number. */
+		function fdIsOpenForWrite(fd) {
+			if (!Number.isInteger(fd) || fd < 0) return false;
+			if (pairEndAt(fd)) return true;
+			if (self._isControlSocket(fd)) return true;
+			if (self.socketHost && typeof self.socketHost.has === 'function' &&
+				self.socketHost.has(fd)) return true;
+			/* Uncounted: the guest did not ask for an fstat (see kernelProbe). */
+			return kernelProbe(5, BigInt(fd), S_DATA) !== E.EBADF;
+		}
+
+		function sysWritev(fdRaw, iovRaw, iovcntRaw) {
+			/* The guest asked for 20 and the adapter answered it; the segments
+			 * below are also counted as the write(2)s they really are when they
+			 * reach the kernel, so stats().syscalls shows both halves of the
+			 * truth: one writev ask, N kernel writes (see bump()). */
+			bump(20);
+			const fd = Number(BigInt.asIntN(32, BigInt(fdRaw)));
+			if (!fdIsOpenForWrite(fd)) return BigInt(E.EBADF);
+			/* 64-bit compare: `int iovcnt` arrives sign-extended, and a value
+			 * such as 2^32 must be -EINVAL rather than wrap to 0. */
+			const iovcntBig = BigInt.asIntN(64, BigInt(iovcntRaw));
+			if (iovcntBig < 0n || iovcntBig > BigInt(IOV_MAX)) return BigInt(E.EINVAL);
+			if (iovcntBig === 0n) return 0n;
+			const iovcnt = Number(iovcntBig);
+			const vec = ptrOf(iovRaw);
+			if (vec === null) return BigInt(E.EFAULT);
+			if (!guestRangeOk(vec, iovcnt * IOVEC_BYTES)) return BigInt(E.EFAULT);
+			const dv = new DataView(guestMemoryRef.mem.buffer);
+			let total = 0;
+			for (let i = 0; i < iovcnt; i += 1) {
+				const base = dv.getBigUint64(vec + i * IOVEC_BYTES, true);
+				const want = dv.getBigUint64(vec + i * IOVEC_BYTES + 8, true);
+				if (want === 0n) continue;
+				/* Validate this segment against guest memory before the host
+				 * reads it.  A faulting entry answers -EFAULT and leaves the
+				 * host untouched; bytes already written by earlier segments
+				 * are still reported, which is Linux's partial answer. */
+				const at = ptrOf(base);
+				const len = at === null ? null : lenOf(want);
+				if (len === null || !guestRangeOk(at, len)) {
+					return BigInt(total > 0 ? total : E.EFAULT);
+				}
+				const ret = Number(BigInt.asIntN(64, sysWrite(BigInt(fd), base, want)));
+				if (ret < 0) return BigInt(total > 0 ? total : ret);
+				total += ret;
+				if (ret < len) break;
+			}
+			return BigInt(total);
 		}
 
 		function sysRead(fd, ptrRaw, countRaw) {
@@ -4069,9 +4312,11 @@ export class Runtime {
 		};
 
 		/* kernelCall() bumps the syscall counter for everything the kernel
-		 * answers; the adapter-only socket calls below never reach it, so they
-		 * record themselves here.  stats().syscalls then stays one complete
-		 * profile of what the guest asked for and who answered it. */
+		 * answers; calls the adapter answers itself never reach it, so they
+		 * record themselves here -- the adapter-only socket calls below, and
+		 * writev(2) (nr 20, see sysWritev), which is answered here and executes
+		 * its segments as real write(2)s.  stats().syscalls then stays one
+		 * complete profile of what the guest asked for and who answered it. */
 		const bump = (nr) => {
 			counters.syscalls.set(nr, (counters.syscalls.get(nr) || 0) + 1);
 		};
@@ -4408,8 +4653,57 @@ export class Runtime {
 					guestBytes().subarray(addr, addr + Math.min(guestAddrLen, 128)), S_SOCKADDR);
 				new DataView(kernelMem().buffer).setUint32(S_SOCKLEN, guestAddrLen, true);
 			}
-			let ret = kernelCall(45, fd, S_DATA, Math.min(len, S_DATA_CAP), flagsRaw,
-				lenp ? S_SOCKADDR : 0, lenp ? S_SOCKLEN : 0);
+			/* ---- a blocking socket read must poll, not park the Worker ------
+			 * The net worker answers an empty RECVFROM only after
+			 * ICMP_RAW_RECV_WAIT_MS (5 s).  Ping waits there between every two
+			 * probes, so one long host call meant no host poll point (no ^C
+			 * consumption, no timer, no beat) for longer than the page's
+			 * one-second interrupt grace -- the page then restarted the guest
+			 * instead of letting SIGINT print the statistics.  Spend that
+			 * budget in slices that take the standard poll points; see
+			 * _waitSocketReadable().  Non-blocking descriptors and every
+			 * non-socket descriptor keep the kernel's existing call.
+			 *
+			 * The descriptor is classified by the *kernel*, not by
+			 * SocketHost: the kernel owns the guest-fd -> host-fd mapping and
+			 * a fork child's socket carries a kernel number (0 for `ping`'s
+			 * raw ICMP descriptor) that SocketHost never saw.  getsockopt(55,
+			 * SOL_SOCKET, SO_ERROR) is -EBADF for every non-socket object and
+			 * an errno/0 for a socket, and it makes no blocking wait of its
+			 * own. */
+			let ret;
+			{
+				const fdv = Number(BigInt.asIntN(32, BigInt(fd)));
+				let isSocket = false;
+				if (self.socketHost && self.socketHost.enabled) {
+					isSocket = (typeof self.socketHost.has === 'function' &&
+						self.socketHost.has(fdv)) ||
+						self._kernSyscall(55, fdv, 1, 4, S_AUX, S_AUX + 4) !== -E.EBADF;
+				}
+				let wait = null;
+				if (isSocket) {
+					const flagsN = Number(BigInt.asIntN(32, BigInt(flagsRaw))) | 0;
+					/* F_GETFL is the same question the EAGAIN path below asks:
+					 * O_NONBLOCK lives on the kernel's open-file description. */
+					const oflags = self._kernSyscall(72, fdv, 3, 0) | 0;
+					const nonblock = (flagsN & MSG_DONTWAIT) !== 0 ||
+						(oflags > 0 && (oflags & O_NONBLOCK) !== 0);
+					if (!nonblock) wait = self._waitSocketReadable(fd, RAW_ICMP_RECV_WAIT_MS);
+				}
+				if (wait === 'intr') {
+					/* A signal (^C, or the probe timer) interrupted the wait,
+					 * exactly like the post-EAGAIN path below. */
+					ret = E.EINTR;
+					self.timerStats.interrupted += 1;
+				} else if (wait === 'timeout') {
+					/* The worker's own bound expired: the same honest -EAGAIN
+					 * the long call used to report. */
+					ret = E.EAGAIN;
+				} else {
+					ret = kernelCall(45, fd, S_DATA, Math.min(len, S_DATA_CAP), flagsRaw,
+						lenp ? S_SOCKADDR : 0, lenp ? S_SOCKLEN : 0);
+				}
+			}
 			/* ---- a blocking recvfrom never reports EAGAIN -------------------
 			 * A browser socket has no blocking read: the net worker waits its
 			 * own bounded time (ICMP_RAW_RECV_WAIT_MS, 5 s) and then reports
@@ -4936,8 +5230,14 @@ export class Runtime {
 			const i = self.procfs ? self.procfs.info() : {
 				uptimeSec: (Date.now() - self.bootMs) / 1000,
 				loads: [0, 0, 0],
-				totalBytes: self.memTotalBytes,
-				freeBytes: self.memTotalBytes,
+				/* No procfs => no process table to price the frame pools
+				 * from.  Report 0 bytes rather than inventing a 2 GiB
+				 * machine: sysinfo(2) must never be a second source of
+				 * truth for memory (see docs/x64-proc-memory-accounting.md).
+				 * This branch is unreachable with a filesystem, because
+				 * createRuntime() builds the procfs then. */
+				totalBytes: 0,
+				freeBytes: 0,
 				procs: self.processes.size,
 			};
 			const dv = new DataView(guestMemoryRef.mem.buffer, buf, SYSINFO_SIZE);
@@ -5790,6 +6090,41 @@ export class Runtime {
 			return self._hostWait4(BigInt.asIntN(64, BigInt(pidRaw)), statusOff, optionsRaw, 0n);
 		}
 
+		/* kill(62): for pid > 0 the host process table is authoritative for
+		 * existence.  The kernel's pid->slot map only mirrors the rows this
+		 * adapter published, and a row is unregistered when the process
+		 * exits, while Linux keeps a zombie resolvable until wait(2) reaps it
+		 * -- so the kernel alone would answer -ESRCH for a zombie that ps
+		 * still lists.  Answering here keeps both directions honest:
+		 *   gone (never existed, or already reaped) -> -ESRCH;
+		 *   zombie (exited, not yet reaped)         -> 0 (the pid resolves,
+		 *     the signal is discarded -- and the kernel row is gone, so this
+		 *     answer must never reach the kernel);
+		 *   alive                                    -> the kernel, which owns
+		 *     validation (sig range) and delivery/pending state.
+		 * pid <= 0 (caller's pgrp / pgrp / -1) never consults the host table:
+		 * the kernel walks its own rows for those. */
+		function sysKill(pidRaw, sigRaw) {
+			const pid = BigInt.asIntN(64, BigInt(pidRaw));
+			const sig = BigInt.asIntN(64, BigInt(sigRaw));
+			/* The same range gates as lx_kill(), in the same order. */
+			if (pid < -2147483648n || pid > 2147483647n) return E.EINVAL;
+			if (sig < 0n || sig > 64n) return E.EINVAL;
+			if (pid <= 0n) return kernelCall(62, pidRaw, sigRaw);
+			const target = self.processes.get(Number(pid));
+			if (!target || target.reaped) return E.ESRCH;
+			if (target.state === 'done' || target.state === 'replaced') return 0;
+			const ret = kernelCall(62, pidRaw, sigRaw);
+			if (ret === E.ESRCH) {
+				/* The host says the pid is alive but the kernel map has no
+				 * row for it: publish once and retry, so a missing
+				 * registration cannot masquerade as "no such process". */
+				self._registerProcessIds(target);
+				return kernelCall(62, pidRaw, sigRaw);
+			}
+			return ret;
+		}
+
 		/* clone(56)/fork(57)/vfork(58): the same refusal rules x64_runtime.c
 		 * applies -- CLONE_VM or a child stack asks for threads, which this
 		 * one-address-space model does not provide, and is answered -ENOSYS
@@ -5989,6 +6324,10 @@ export class Runtime {
 				case 81: return sysFchdir(a[0]);
 				case 95: return sysUmask(a[0]);
 				case 17: return sysPread64(a[0], a[1], a[2], a[3]);
+				/* writev(2): musl stdio's only write path.  Read out of guest
+				 * memory and executed through sysWrite() -- see the block
+				 * above sysRead() for the ABI and the Linux semantics. */
+				case 20: return sysWritev(a[0], a[1], a[2]);
 				case 137: return sysStatfs(a[0], a[1]);
 				case 138: return sysFstatfs(a[0], a[1]);
 				case 332: return sysStatx(a[0], a[1], a[2], a[3], a[4]);
@@ -6121,6 +6460,9 @@ export class Runtime {
 				case 109: return BigInt(self._sysSetpgid(a[0], a[1]));
 				case 121: return BigInt(self._sysGetpgid(a[0]));
 				case 124: return BigInt(self._sysGetsid(a[0]));
+				/* kill(62): existence answered from the host process table
+				 * (see sysKill); delivery stays in the kernel. */
+				case 62: return BigInt(sysKill(a[0], a[1]));
 				case 157: return BigInt(kernelCall(157, a[0], a[1]));
 				/* The fork family for a direct module (see sysForkDirect /
 				 * sysExecveDirect / sysWait4Direct above).  An IR guest never
@@ -6628,7 +6970,17 @@ export class Runtime {
 		 * own table; every other process shares the module's one. */
 		if (proc.windows) this.directWindows = proc.windows;
 		else if (this._sharedWindows) this.directWindows = this._sharedWindows;
-		if (this.kernel && this.kernel.exports) {
+		/* An exited or exec-replaced record owns no kernel row any more, yet
+		 * _runProcess's finally re-activates its saved predecessor after the
+		 * replacement has run and released that row (see _runProcess).  The
+		 * host-side fields above are restored either way -- that is just the
+		 * pre-run bookkeeping coming back -- but publishing the row below
+		 * would re-register a dead pid in the kernel's pid->slot map: kill of
+		 * that pid would then answer 0 and queue the signal onto a freed row,
+		 * which the next process to reuse the slot inherits and dies from
+		 * (exit 137) before running a single instruction. */
+		const rowLive = proc.state !== 'done' && proc.state !== 'replaced';
+		if (rowLive && this.kernel && this.kernel.exports) {
 			try {
 				if (typeof this.kernel.exports.wasm_proc_select === 'function') {
 					this.kernel.exports.wasm_proc_select(proc.kernelSlot);
@@ -7744,16 +8096,36 @@ export class Runtime {
 	/* The page's prebuilt agent module is linked with X64_HOST_ARGV: its
 	 * x64_init_stack() asks env.__x64_host_argc/envc/arg/env for the process
 	 * image instead of using a compile-time vector.  These are the launch
-	 * defaults the offline page needs (no fork/exec/network in the guest):
-	 * the TUI, no session log, no DSH/MCP/sandbox/worktree probes, the
-	 * agent-home on the guest tmpfs, an unreachable loopback endpoint with a
-	 * bogus key, no retries, and a fixed 256-colour title-free terminal.
+	 * defaults the page needs (no fork/exec/network in the guest): the TUI,
+	 * no session log, no DSH/MCP/sandbox/worktree probes, the agent-home on
+	 * the guest tmpfs, no retries, and a fixed 256-colour title-free
+	 * terminal.
+	 *
+	 * THE ENDPOINT IS NOT INJECTED.  A bare `uya-agent` keeps the agent's own
+	 * default endpoint (`https://api.deepseek.com/v1`, no key).  The
+	 * historical "offline" triple (`http://127.0.0.1:9/v1` plus the bogus
+	 * key `sk-c6os-x4b-offline` and `--model deepseek-chat`) is now an
+	 * explicit opt-in through `UYA_AGENT_OFFLINE=1`; it used to be baked in
+	 * unconditionally, and a bare launch then ended at
+	 * connect(127.0.0.1, 9) = -ECONNREFUSED (relay 502 / WS 1006 in the
+	 * browser) with the agent's generic "network or TLS" report -- a dead
+	 * endpoint that read as a broken network stack.  A launch without a
+	 * user-configured endpoint is now *reported* once (one `[agent] …` line
+	 * plus stats().agent) instead of pretending the network failed.
 	 *
 	 * A user command line and/or a user env var for the endpoint replaces
 	 * the whole endpoint group (--base-url/--api-key/--model), so
 	 * `uya-agent --base-url …` and `UYA_AGENT_BASE_URL=… uya-agent` reach
-	 * the TUI instead of being shadowed by the baked defaults; user argv is
-	 * appended last, which is also how the CLI resolves duplicates.
+	 * the TUI instead of being shadowed; user argv is appended last, which
+	 * is also how the CLI resolves duplicates.
+	 *
+	 * Schemeless endpoint values are what users actually type
+	 * (`160.202.238.28:7866/v1`, `host/v1`, `127.0.0.1:8080/v1`), and the
+	 * agent's URL parser rejects them as `HcBadUrl` *before opening any
+	 * socket*.  Both the `--base-url VALUE` / `--base-url=VALUE` argv forms
+	 * and `UYA_AGENT_BASE_URL` are therefore normalized to `https://…`; an
+	 * explicit `http://…` (or any other scheme) is left byte-identical.
+	 * `planAgentModuleArgv()` at the end of this file owns that rule.
 	 *
 	 * TLS is pinned to `tofu` *explicitly*, not left to the build's default:
 	 * `chain` can never verify the endpoints this page is used with (a
@@ -7762,44 +8134,22 @@ export class Runtime {
 	 * caIssuers/AIA, so no CA file can be supplied at all), and a future
 	 * default change must not silently downgrade verification to `none`.
 	 * TOFU is a real trust decision here: the leaf is pinned into
-	 * /root/.uya-agent/tls_pins by the agent-home below, the same leaf is
-	 * trusted on later requests, and a rotated leaf fails closed with that
+	 * /root/.uya-agent/tls_pins by the launch's `--agent-home`, the same leaf
+	 * is trusted on later requests, and a rotated leaf fails closed with that
 	 * path printed.  A user can still override with `--tls-verify=chain
 	 * --ca-bundle <pem>` (tested: web/x64-alpine/tests/
 	 * check-agent-tls-policy-node.mjs) or make an explicit, deliberate
 	 * `--tls-verify=none` choice. */
 	_agentModuleArgv(userArgv, envp) {
-		const base = [
-			'uya-agent', '--tui', '--no-save', '--no-dsh-config', '--no-mcp',
-			'--no-sandbox', '--no-worktree', '--agent-home', '/root/.uya-agent',
-			'--tls-verify=tofu',
-			'--base-url', 'http://127.0.0.1:9/v1', '--api-key',
-			'sk-c6os-x4b-offline', '--model', 'deepseek-chat',
-			'--api-retry-max', '0', '--turn-retry-max', '0', '--color=256',
-			'--no-title',
-		];
-		const endpointArgs = ['--base-url', '--api-key', '--model'];
-		const endpointEnv = [
-			'UYA_AGENT_BASE_URL', 'UYA_AGENT_API_KEY', 'DEEPSEEK_API_KEY',
-			'OPENAI_API_KEY', 'UYA_AGENT_MODEL', 'UYA_AGENT_API', 'UYA_AGENT_PROVIDER',
-		];
-		const user = userArgv.slice(1);
-		const envNames = new Set(envp.map((entry) => {
-			const s = String(entry);
-			const i = s.indexOf('=');
-			return i < 0 ? s : s.slice(0, i);
-		}));
-		const endpointGiven = endpointEnv.some((k) => envNames.has(k)) ||
-			user.some((a) => endpointArgs.some((f) => a === f || a.startsWith(f + '=')));
-		const argv = [];
-		for (let i = 0; i < base.length; i += 1) {
-			if (endpointGiven && endpointArgs.includes(base[i])) {
-				i += 1; /* drop the flag and its value */
-				continue;
-			}
-			argv.push(base[i]);
-		}
-		return argv.concat(user);
+		const plan = planAgentModuleArgv(userArgv, envp);
+		this._agentLaunch = {
+			endpoint: plan.endpoint,
+			endpointSource: plan.endpointSource,
+			offline: plan.offline,
+			notice: plan.notice,
+		};
+		if (plan.notice) this.log(plan.notice);
+		return plan.argv;
 	}
 
 	/* One host string into the agent instance's linear memory (cap == 0 is the
@@ -8246,6 +8596,20 @@ export class Runtime {
 			moduleRuns: this.moduleRuns.slice(),
 			agentWasmEncoding: this.agentWasmEncoding,
 			agentWasmTransferBytes: this.agentWasmTransferBytes,
+			/* The last uya-agent launch's endpoint decision (see
+			 * _agentModuleArgv/planAgentModuleArgv).  `endpoint: null` means
+			 * no endpoint came from argv/env, so the agent runs on its own
+			 * default; `notice` is the one line the page shows in the
+			 * terminal/HUD.  Kept here so a gate can assert the decision
+			 * without scraping the guest's output. */
+			agent: this._agentLaunch
+				? {
+					endpoint: this._agentLaunch.endpoint,
+					endpointSource: this._agentLaunch.endpointSource,
+					offline: this._agentLaunch.offline,
+					notice: this._agentLaunch.notice,
+				}
+				: null,
 			forkCount: this.forkCount,
 			execCount: this.execCount,
 			processMemoryBytes: this.processMemoryBytes,
@@ -8384,4 +8748,166 @@ export async function createRuntime(options) {
 	rt._detectGuestMmu(rt._initialProcess);
 	rt._assertSoftMmu();
 	return rt;
+}
+
+/* --------------------------------------------------------------------- */
+/* uya-agent launch policy: endpoint normalization + the honest default  */
+/* --------------------------------------------------------------------- */
+/* Why this is not inside Runtime._agentModuleArgv(): the rule is pure and
+ * the argv/config gate (web/x64-alpine/tests/check-agent-argv.mjs) asserts
+ * it directly, without booting the ~173 MB agent module.  The method is a
+ * one-line delegate; function declarations hoist, so its position at the end
+ * of this file is irrelevant to the class body above. */
+
+/* The page's historical "offline" endpoint.  It is a *dead* loopback on
+ * purpose (nothing listens on port 9), so it is no longer the default: a
+ * bare launch used to end at connect(127.0.0.1, 9) = -ECONNREFUSED (relay
+ * 502 / WS 1006 in the browser) and the agent's generic "network or TLS"
+ * report.  It remains reachable as the documented opt-in
+ * `UYA_AGENT_OFFLINE=1` so an truly offline page still has a deterministic
+ * endpoint. */
+export const AGENT_OFFLINE_ENDPOINT = 'http://127.0.0.1:9/v1';
+const AGENT_OFFLINE_ARGS = Object.freeze([
+	'--base-url', AGENT_OFFLINE_ENDPOINT, '--api-key', 'sk-c6os-x4b-offline',
+	'--model', 'deepseek-chat',
+]);
+const AGENT_OFFLINE_ENV = 'UYA_AGENT_OFFLINE';
+
+/* Everything the page always passes, before the user's own argv.  No
+ * endpoint flags here: the agent's own default
+ * (https://api.deepseek.com/v1) is the honest default, and an endpoint is
+ * only injected for the explicit offline opt-in. */
+const AGENT_LAUNCH_ARGS = Object.freeze([
+	'--tui', '--no-save', '--no-dsh-config', '--no-mcp', '--no-sandbox',
+	'--no-worktree', '--agent-home', '/root/.uya-agent', '--tls-verify=tofu',
+	'--api-retry-max', '0', '--turn-retry-max', '0', '--color=256',
+	'--no-title',
+]);
+
+/* The endpoint group: a user value in either list means "configured
+ * endpoint", which suppresses the offline group so it can never shadow the
+ * user's choice (user argv is appended last, and the CLI resolves
+ * duplicates the same way). */
+const AGENT_ENDPOINT_ARGS = Object.freeze(['--base-url', '--api-key', '--model']);
+const AGENT_ENDPOINT_ENV = Object.freeze([
+	'UYA_AGENT_BASE_URL', 'UYA_AGENT_API_KEY', 'DEEPSEEK_API_KEY',
+	'OPENAI_API_KEY', 'UYA_AGENT_MODEL', 'UYA_AGENT_API', 'UYA_AGENT_PROVIDER',
+]);
+
+/* One user-facing line the page shows in its terminal/HUD (page.js renders
+ * every adapter log line that starts with `[agent]` through hostNotice()).
+ * It says what is actually true -- no endpoint was configured -- and does
+ * not blame the network stack. */
+export const AGENT_NO_ENDPOINT_NOTICE =
+	'[agent] uya-agent: no endpoint configured (the agent default ' +
+	'https://api.deepseek.com/v1 has no API key). Set UYA_AGENT_BASE_URL (or run ' +
+	'`uya-agent --base-url https://host/v1`) to reach your endpoint; ' +
+	'UYA_AGENT_OFFLINE=1 opts into the dead ' + AGENT_OFFLINE_ENDPOINT + ' default.';
+export const AGENT_OFFLINE_NOTICE =
+	'[agent] uya-agent: offline mode (UYA_AGENT_OFFLINE=1) uses the dead ' +
+	AGENT_OFFLINE_ENDPOINT + ' endpoint; set UYA_AGENT_BASE_URL or ' +
+	'--base-url to reach a real endpoint.';
+
+/* `160.202.238.28:7866/v1`, `host/v1`, `127.0.0.1:8080/v1` are the shapes
+ * users type.  The agent's URL parser rejects them as HcBadUrl before it
+ * opens a socket, so a value without a scheme gets `https://`.  An explicit
+ * `http://…`, `https://…` (or any other `scheme://`) is returned
+ * byte-identical, as is an empty/flag-like value. */
+export function normalizeAgentEndpoint(value) {
+	const s = value == null ? '' : String(value);
+	if (s === '' || s.includes('://') || s.startsWith('-')) return s;
+	return 'https://' + s;
+}
+
+function agentOfflineRequested(env) {
+	const prefix = AGENT_OFFLINE_ENV + '=';
+	for (const entry of env) {
+		const s = String(entry);
+		if (!s.startsWith(prefix)) continue;
+		const value = s.slice(prefix.length).trim().toLowerCase();
+		return !(value === '' || value === '0' || value === 'false' ||
+			value === 'no' || value === 'off');
+	}
+	return false;
+}
+
+/* Pure launch plan for the shell builtin: returns the argv the module gets,
+ * the (possibly rewritten in place) envp vector, and the endpoint decision
+ * recorded in stats().agent.  `endpoint: null` means the agent runs on its
+ * own default and `notice` explains how to configure one; when an endpoint is
+ * configured `notice` is a compact `endpoint=… (source: …)` line. */
+export function planAgentModuleArgv(userArgv, envp) {
+	const env = Array.isArray(envp) ? envp : [];
+	const user = Array.isArray(userArgv) ? userArgv.slice(1) : [];
+
+	/* 1. UYA_AGENT_BASE_URL is forwarded to the agent from *this* vector, so
+	 *    the normalization has to land in the vector itself. */
+	const envNames = new Set();
+	let endpointFromEnv = null;
+	for (let i = 0; i < env.length; i += 1) {
+		const s = String(env[i]);
+		const eq = s.indexOf('=');
+		const name = eq < 0 ? s : s.slice(0, eq);
+		envNames.add(name);
+		if (name !== 'UYA_AGENT_BASE_URL') continue;
+		const value = eq < 0 ? '' : s.slice(eq + 1);
+		const normalized = normalizeAgentEndpoint(value);
+		endpointFromEnv = normalized || null;
+		if (normalized !== value) env[i] = name + '=' + normalized;
+	}
+
+	/* 2. Same rule for both argv shapes: `--base-url VALUE` and
+	 *    `--base-url=VALUE`.  Everything else in the string is untouched. */
+	let endpointFromArgv = null;
+	for (let i = 0; i < user.length; i += 1) {
+		const a = String(user[i]);
+		if (a === '--base-url') {
+			if (i + 1 >= user.length) continue;
+			const value = String(user[i + 1]);
+			const normalized = normalizeAgentEndpoint(value);
+			endpointFromArgv = normalized || null;
+			user[i + 1] = normalized;
+			i += 1;
+			continue;
+		}
+		if (a.startsWith('--base-url=')) {
+			const value = a.slice('--base-url='.length);
+			const normalized = normalizeAgentEndpoint(value);
+			endpointFromArgv = normalized || null;
+			user[i] = '--base-url=' + normalized;
+		}
+	}
+
+	/* 3. A key/model alone still counts as a configured endpoint group: the
+	 *    offline triple must not be injected next to the user's own values. */
+	const endpointGiven = AGENT_ENDPOINT_ENV.some((k) => envNames.has(k)) ||
+		user.some((a) => AGENT_ENDPOINT_ARGS.some((f) => a === f || a.startsWith(f + '=')));
+
+	/* 4. Offline is opt-in and a user endpoint always wins over it. */
+	const offline = !endpointGiven && agentOfflineRequested(env);
+
+	const argv = ['uya-agent', ...AGENT_LAUNCH_ARGS];
+	if (offline) argv.push(...AGENT_OFFLINE_ARGS);
+	argv.push(...user);
+
+	const endpoint = endpointFromArgv || endpointFromEnv ||
+		(offline ? AGENT_OFFLINE_ENDPOINT : null);
+	const endpointSource = endpointFromArgv
+		? 'argv'
+		: endpointFromEnv ? 'env' : offline ? 'offline' : null;
+	/* Every launch reports its endpoint decision in one `[agent]` line, so
+	 * the page's HUD cannot keep a stale "no endpoint" marker after the user
+	 * follows the notice and configures one. */
+	const notice = endpoint === null
+		? AGENT_NO_ENDPOINT_NOTICE
+		: offline ? AGENT_OFFLINE_NOTICE
+			: agentEndpointNotice(endpoint, endpointSource);
+
+	return { argv, envp: env, endpoint, endpointSource, offline, notice };
+}
+
+/* One compact line for a launch whose endpoint *is* configured. */
+export function agentEndpointNotice(endpoint, source) {
+	return '[agent] uya-agent: endpoint=' + endpoint +
+		' (source: ' + (source || 'default') + ')';
 }

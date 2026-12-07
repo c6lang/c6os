@@ -975,3 +975,275 @@ export function decideInterrupt(probe = {}) {
 	}
 	return { action: INTERRUPT_ACTION.NONE, reason: 'grace-not-elapsed', clearInput: false, notice: null };
 }
+/* ------------------------------------------------------------------------- *
+ * Boot source: a guest wasm / firmware the user supplies
+ *
+ * The page boots one bundled pair (`build/busybox-sh-uya.wasm` +
+ * `image/manifest.json` + `image/image.bin`).  D6 lets a user point the same
+ * page at their own artifacts -- most importantly at the *dynamic* guest
+ * (`docs/x64lang-dynamic-linking.md` §9), which is being fixed in parallel and
+ * is not committed here.
+ *
+ * Two sources per artifact, plus the bundled default:
+ *
+ *   1. `?guest=<url>` / `?firmware=<url>` -- a URL parameter, resolved against
+ *      `document.baseURI` by the page (the Worker always receives an absolute
+ *      URL, exactly like the bundled assets);
+ *   2. an upload / drag-drop in the page (guest `.wasm`, firmware `.c6img.gz`);
+ *   3. the bundled default.
+ *
+ * The selection and the validation are pure functions here, not in page.js,
+ * for the same reason `decideInterrupt` is: load-progress.mjs is the only page
+ * module that imports without a DOM, so `tests/check-guest-override-node.mjs`
+ * can pin the priority order and every rejection code without a browser.
+ * Which *bytes* are booted is then proved by booting the same file the page
+ * would fetch through the real adapter (see that test).
+ *
+ * `?guest=` is fetched and validated by the page itself, then handed to the
+ * Worker as a `blob:` URL of the validated bytes: the Worker keeps its single
+ * `fetch(guestUrl) -> WebAssembly.compile -> createRuntime({guestWasm})` path,
+ * a rejected module never reaches it, and an 11 MB guest crosses the network
+ * once instead of twice.  `?firmware=` is inflated and parsed with the same
+ * `image-firmware.mjs` the upload box uses, so a `/2` firmware carries its
+ * `/lib/c6os/*.c6wasm` modules through the *existing* module store
+ * (worker.js -> `createRuntime({modules})` -> `createModuleStore` ->
+ * `__x64_host_load_module`); there is no second loader.
+ * ------------------------------------------------------------------------- */
+
+/** What `chooseBootSource()` picked.  `kind` is always one of these three. */
+export const BOOT_SOURCE_KIND = Object.freeze({
+	QUERY: 'query',
+	UPLOAD: 'upload',
+	DEFAULT: 'default',
+});
+
+/* A URL parameter is a cache key + a path, not a document: 2 KiB is far more
+ * than any real asset URL and small enough that a garbage value cannot be
+ * mistaken for a data: payload. */
+const MAX_BOOT_URL_CHARS = 2048;
+const WASM_MAGIC = [0x00, 0x61, 0x73, 0x6d]; // "\0asm"
+const WASM_VERSION = 1;
+
+function bootError(code, message) {
+	return { ok: false, code, message };
+}
+
+/**
+ * Accept one `?guest=` / `?firmware=` value.
+ *
+ * Accepted: an `http:`/`https:` URL, a protocol-relative `//host/path` (it
+ * inherits the document's scheme, which the page only allows to be http(s)),
+ * or any document-relative path.  Rejected with a stable `code`:
+ *   EEMPTYURL   nothing was given at all
+ *   EBADURL     empty, whitespace/control characters, or over 2 KiB
+ *   EBADSCHEME  a scheme that is not http(s) -- `javascript:`, `data:`,
+ *               `blob:`, `file:` are refused here rather than handed to fetch
+ *
+ * The returned `url` is the value verbatim (the page resolves it against
+ * `document.baseURI`); nothing is decoded or rewritten.
+ */
+export function sanitizeBootUrl(value) {
+	if (value === null || value === undefined) {
+		return bootError('EEMPTYURL', 'the URL parameter has no value');
+	}
+	let raw;
+	try {
+		raw = String(value).trim();
+	} catch (_) {
+		return bootError('EBADURL', 'the URL parameter is not a string');
+	}
+	if (!raw) return bootError('EBADURL', 'the URL is empty: give a relative path or an http(s) URL');
+	if (raw.length > MAX_BOOT_URL_CHARS) {
+		return bootError('EBADURL', `the URL is ${raw.length} chars; the limit is ${MAX_BOOT_URL_CHARS}`);
+	}
+	if (/[\s\u0000-\u001f\u007f]/.test(raw)) {
+		return bootError('EBADURL', 'the URL contains whitespace or a control character');
+	}
+	const scheme = /^([A-Za-z][A-Za-z0-9+.-]*):/.exec(raw);
+	if (scheme) {
+		const name = scheme[1].toLowerCase();
+		if (name !== 'http' && name !== 'https') {
+			return bootError('EBADSCHEME', `only http(s) or a relative URL is accepted, got '${name}:'`);
+		}
+	}
+	return { ok: true, url: raw };
+}
+
+/**
+ * Parse the two override parameters out of a query string.
+ *
+ * @param {string|URLSearchParams} search `location.search` (with or without
+ *   the leading `?`) or an already-built URLSearchParams
+ * @returns {{guest: object|null, firmware: object|null}} one entry per
+ *   parameter that was present: `{ ok:true, url }` or
+ *   `{ ok:false, code, message }`.  `null` means "not requested".
+ */
+export function parseBootQuery(search) {
+	let params;
+	if (typeof URLSearchParams !== 'undefined' && search instanceof URLSearchParams) {
+		params = search;
+	} else {
+		let text = String(search === null || search === undefined ? '' : search);
+		if (text.startsWith('?')) text = text.slice(1);
+		try {
+			params = new URLSearchParams(text);
+		} catch (_) {
+			params = new URLSearchParams('');
+		}
+	}
+	const read = (name) => {
+		if (!params.has(name)) return null;
+		const check = sanitizeBootUrl(params.get(name));
+		return check.ok
+			? { ok: true, url: check.url, name, code: null, message: null }
+			: { ok: false, url: '', name, code: check.code, message: check.message };
+	};
+	return { guest: read('guest'), firmware: read('firmware') };
+}
+
+/**
+ * Validate that some bytes really are a wasm module, before anything is
+ * booted from them.
+ *
+ * Two independent gates, because each catches what the other cannot:
+ *   - the 8-byte header (magic `\0asm` + version 1) rejects an HTML 404 page,
+ *     a PNG, a gzip file or a truncated download immediately, with a message
+ *     that names the byte that is wrong;
+ *   - `WebAssembly.validate()` rejects a file that has the header but a
+ *     corrupt section/type layout.  It is the same validation
+ *     `WebAssembly.compile()` would do, so "validated here" means "the Worker
+ *     will not fail to compile this", not merely "the header looks right".
+ *
+ * @param {Uint8Array|ArrayBuffer|ArrayBufferView} bytes
+ * @returns {{ok:true, bytes:number, version:number, validated:boolean}|
+ *   {ok:false, code:string, message:string}}
+ *   `validated:false` only when the host has no WebAssembly.validate (the
+ *   header checks still ran); it is reported instead of implied.
+ */
+export function validateGuestWasm(bytes) {
+	let u8 = null;
+	if (bytes instanceof Uint8Array) {
+		u8 = bytes;
+	} else if (typeof ArrayBuffer !== 'undefined' && bytes instanceof ArrayBuffer) {
+		u8 = new Uint8Array(bytes);
+	} else if (typeof ArrayBuffer !== 'undefined' && ArrayBuffer.isView(bytes)) {
+		u8 = new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+	}
+	if (!u8) return bootError('EBADTYPE', 'expected the guest wasm as a Uint8Array, ArrayBuffer or view');
+	const n = u8.byteLength;
+	if (n === 0) return bootError('EEMPTY', 'the guest wasm is 0 bytes');
+	if (n < 8) {
+		return bootError('ETOOSHORT',
+			`the guest is ${n} B; a wasm module needs at least 8 B (magic + version)`);
+	}
+	for (let i = 0; i < WASM_MAGIC.length; i += 1) {
+		if (u8[i] !== WASM_MAGIC[i]) {
+			const got = '0x' + Number(u8[i]).toString(16).padStart(2, '0');
+			return bootError('EBADMAGIC',
+				`not a wasm module: byte ${i} is ${got}, expected 00 61 73 6d ("\\0asm")`);
+		}
+	}
+	const version = ((u8[4] | (u8[5] << 8) | (u8[6] << 16) | (u8[7] << 24)) >>> 0);
+	if (version !== WASM_VERSION) {
+		return bootError('EBADVERSION',
+			`wasm binary version ${version} is not supported (only ${WASM_VERSION} is)`);
+	}
+	const canValidate = typeof WebAssembly !== 'undefined' &&
+		typeof WebAssembly.validate === 'function';
+	if (canValidate) {
+		let valid = false;
+		try {
+			valid = WebAssembly.validate(u8) === true;
+		} catch (_) {
+			valid = false;
+		}
+		if (!valid) {
+			return bootError('EINVALID',
+				'the bytes have the wasm magic and version but WebAssembly.validate() ' +
+				'rejected the module (corrupt section or type layout)');
+		}
+	}
+	return { ok: true, bytes: n, version, validated: canValidate };
+}
+
+/**
+ * Apply the override priority: URL parameter, then upload, then the bundled
+ * default.  A *rejected* parameter or upload never blocks the next source; it
+ * is reported in `error` so the page can say why the default is what ran.
+ *
+ * @param {{query?:object|null, upload?:{url:string,label?:string}|null,
+ *   fallback?:{url:string,label?:string}|null, what?:string}} input
+ *   `query` is one entry from parseBootQuery(); `upload` is the already-read
+ *   file (`url` may be a `blob:` URL the page created); `fallback` is the
+ *   bundled artifact (`what` only names it in messages).
+ * @returns {{kind:string, url:string, label:string, error:object|null}}
+ *   `kind` is 'query' | 'upload' | 'default'; `error` is
+ *   `{ source, code, message }` for the highest-priority source that was
+ *   rejected while a lower one ran, or null.
+ */
+export function chooseBootSource(input) {
+	const options = input || {};
+	const { query = null, upload = null, fallback = null, what = 'guest' } = options;
+	let rejected = null;
+	if (query) {
+		if (query.ok === true && query.url) {
+			return {
+				kind: BOOT_SOURCE_KIND.QUERY,
+				url: String(query.url),
+				label: String(query.url),
+				error: null,
+			};
+		}
+		rejected = {
+			source: BOOT_SOURCE_KIND.QUERY,
+			code: query.code || 'EBADURL',
+			message: query.message || ('the ?' + what + '= value was rejected'),
+		};
+	}
+	if (upload && upload.url) {
+		return {
+			kind: BOOT_SOURCE_KIND.UPLOAD,
+			url: String(upload.url),
+			label: String(upload.label || upload.url),
+			error: rejected,
+		};
+	}
+	const fbUrl = fallback && fallback.url ? String(fallback.url) : '';
+	const fbLabel = fallback && fallback.label ? String(fallback.label) : fbUrl;
+	return {
+		kind: BOOT_SOURCE_KIND.DEFAULT,
+		url: fbUrl,
+		label: fbLabel,
+		error: rejected,
+	};
+}
+
+/**
+ * Advisory name check for `?guest=` / an uploaded guest.  The bytes are the
+ * authority (`validateGuestWasm`); the name is what a user reads, so a `.bin`
+ * that really is a module still boots -- with one line saying why the name
+ * looked wrong.
+ *
+ * @returns {string|null} null when the name looks right, else the message
+ */
+export function guestWasmNameWarning(url) {
+	const path = String(url === null || url === undefined ? '' : url).split(/[?#]/)[0];
+	const base = path.split('/').pop().toLowerCase();
+	if (!base) return 'the guest URL has no file name';
+	if (base.endsWith('.wasm')) return null;
+	return `the guest is named "${base}", not *.wasm; it boots only if the bytes are a wasm module`;
+}
+
+/**
+ * The same advisory check for firmware: the HUD accepts `<name>.c6img.gz` (and
+ * a bare `<name>.c6img`); the container magic + manifest remain the authority.
+ *
+ * @returns {string|null}
+ */
+export function firmwareNameWarning(name) {
+	const base = String(name === null || name === undefined ? '' : name)
+		.split(/[\\/]/).pop().toLowerCase();
+	if (!base) return 'the firmware has no file name';
+	if (base.endsWith('.c6img') || base.endsWith('.c6img.gz') || base.endsWith('.gz')) return null;
+	return `"${base}" does not end in .c6img or .c6img.gz; it boots only if the container magic and manifest parse`;
+}

@@ -95,6 +95,91 @@ is written to the Origin Private File System (`web/image-cache.mjs`, directory
 Tests: `node --test web/x64-alpine/tests/image-cache.test.mjs` (in-memory fake
 OPFS, no browser, no guest wasm).
 
+## Boot your own guest wasm / firmware
+
+The page boots one bundled pair (`build/busybox-sh-uya.wasm` +
+`image/manifest.json` + `image/image.bin`).  You can point it at artifacts you
+supply instead — in particular at the **dynamic** guest of
+`docs/x64lang-dynamic-linking.md` §9, which resolves `/lib/c6os/*.c6wasm`
+modules out of the firmware image:
+
+```sh
+python3 -m http.server 8088 --directory web/x64-alpine
+# then, in the address bar:
+#   http://127.0.0.1:8088/?guest=...            (relative to the page, or an http(s) URL)
+#   http://127.0.0.1:8088/?firmware=fw/busybox-dyn.c6img.gz
+```
+
+Or pick/drop the file in the page: the HUD has a `guest wasm` box next to
+`upload image`, and dropping a `.wasm` / `.c6img(.gz)` anywhere on the page
+does the same (the name routes it; when the name says nothing the first four
+bytes do).
+
+**Priority order** (one implementation: `chooseBootSource()` in
+`web/load-progress.mjs`):
+
+1. `?guest=` / `?firmware=`;
+2. a file picked in the HUD or dropped on the page;
+3. the bundled guest / image.
+
+A URL parameter decides the *first* boot; picking or dropping a file in that
+same tab supersedes it for the rest of the tab (page.js clears `?guest=` then),
+and a reload goes back to the parameter / bundled default — a picked guest is
+memory-only and a `?firmware=` override is deliberately **not** written to the
+OPFS image cache.
+
+### What is validated, and what a rejection does
+
+Guest (`?guest=` and the `guest wasm` box; `validateGuestWasm()`):
+
+- the value must be a relative path, a protocol-relative `//host/path`, or an
+  `http(s)` URL.  An empty value, whitespace/control characters and any other
+  scheme (`javascript:`, `data:`, `file:`, `blob:`) are refused
+  (`EBADURL` / `EBADSCHEME`) before anything is fetched;
+- the bytes must carry the wasm magic `\0asm` and version 1
+  (`ETOOSHORT` / `EBADMAGIC` / `EBADVERSION` / `EEMPTY`) **and** pass
+  `WebAssembly.validate()` (`EINVALID`) — the same gate
+  `WebAssembly.compile()` would apply, run before the running guest is
+  touched, so a rejected file cannot kill the shell;
+- a file whose name is not `*.wasm` still boots if the bytes are a module, with
+  one advisory line (`guestWasmNameWarning`).
+
+Firmware (`?firmware=` and `upload image`): the gzip/raw container is inflated
+and parsed by `web/image-firmware.mjs` (the existing upload path, unchanged).
+Its `FirmwareError` codes (`EBADMAGIC`, `ETRUNCATED`, `EBADBLOBLEN`, …) reject
+the file while the current guest keeps running; a name that is not
+`.c6img`/`.c6img.gz` only warns (`firmwareNameWarning`).
+
+A rejection never stops the page: the active source stays what it was (bundled
+guest/image), and the reason is shown in the HUD next to the build id
+(`guest: bundled … · rejected my.wasm: EBADMAGIC …`) and returned as data by
+`window.__C6OS.bootSource()` / `status().guestSource`.
+
+### Handoff to the Worker (no second loader)
+
+- **guest**: the page fetches (or reads) and validates the bytes, then passes a
+  `blob:` URL as `startMessage.guestUrl`.  worker.js keeps its single
+  `fetchAsset('guest') -> WebAssembly.compile -> createRuntime({ guestWasm })`
+  path, and an 11 MB override crosses the network once, not twice;
+- **firmware**: the decompressed container goes in
+  `startMessage.imageFirmwareBytes`, exactly like a HUD upload.  worker.js
+  re-parses it (`loadUploadedFirmware`), so a `/2` container's `modules` table
+  becomes `createRuntime({ modules })` -> `createModuleStore` ->
+  `__x64_host_load_module` — the *existing* installed-module store.  A guest
+  that needs `/lib/c6os/*.c6wasm` finds them there, and a missing one stays a
+  typed `ModuleStoreError` rather than a silent ENOENT.
+
+### What the HUD says
+
+`#guest-source` sits next to the build id (the boot overlay repeats it):
+`guest: bundled busybox-sh-uya.wasm`, `guest: ?guest=/tmp/busybox-dyn.wasm ·
+11346841 B · sha256 a1b2c3d4…` or `guest: uploaded my-guest.wasm …`, in the
+warning colour while the last override was rejected.  The full text (including
+the Worker's `guestUrl`) is in the element's tooltip, and
+`window.__C6OS.bootSource()` returns the same facts as data — `guest.sha256` is
+the digest of exactly the bytes that were booted, which is how a reader proves
+an override really replaced the bundled guest.
+
 ## uya-agent asset cache (OPFS)
 
 `build/uya-agent-tui.wasm.gz` is 15.7 MB on the wire and 172.9 MB inflated, and
@@ -149,6 +234,15 @@ own copy of the page tables and frames: protection/fault/COW semantics are
 real inside a process, but frames are **not** shared across processes, so the
 page does not claim cross-process COW or a memory saving on fork.  A real
 hardware MMU is still out of scope.
+
+### Frames are the memory numbers
+
+`/proc/meminfo`, `/proc/<pid>/status` and `top` bill these frames, not the
+linear-memory reservation: `MemTotal` is the frame pool the live processes
+hold, `VmRSS` / `top`'s RSS column / stat field 24 is the frames a process
+actually has, and `VmSize` / stat field 23 stays the address space.  A reaped
+or zombie child bills nothing.  The definitions, the non-MMU fallback and the
+before/after measurements are in `docs/x64-proc-memory-accounting.md`.
 
 ### Capability, not proof
 
@@ -227,6 +321,119 @@ only measured values.  `ping -c 1` therefore prints a real RTT; probes 2..N of
 `ping -c N` need `setitimer`/SIGALRM in the guest runtime, which is still
 missing (see `docs/c6os-wasm-ping-raw-socket.md`).
 
+## writev(2): the syscall musl stdio writes through
+
+### What was missing
+
+`writev(2)` is x86-64 syscall 20, and until this fix **nobody implemented it**:
+the c6os wasm ABI's `wasm_syscall_impl` has no row for 20 (it ends in
+`-ENOSYS`), and `web/adapter.mjs` only carried the *name* — `20: 'writev'` in
+the name map, plus an `nrBig === 20n` clause in `kernelCall()`'s console-split
+tagging that could never fire — with no `case 20:` in `dispatchInner`'s switch
+and no `sysWritev` anywhere.
+
+The consequence was not a visible error but **silence**.  musl's
+`__stdio_write()` (`src/stdio/__stdio_write.c`) treats `cnt < 0` as "throw the
+buffer away": it clears `wbase`/`wpos`/`wend`, sets `F_ERR` and returns 0, and
+no applet checks `printf`'s return value.  So every applet that prints through
+stdio wrote into a hole and exited 0:
+
+| command | mechanism | before (page path, alpine:3.22 pair) |
+| --- | --- | --- |
+| `cat /etc/os-release`, `echo hello`, `busybox --list` | `write(2)` | real bytes (188 B / 6 B / 2031 B) |
+| `ls /`, `uname -a`, `df -h` | `writev(2)` | **0 B, exit 0** — `writev×1` in `stats().syscalls`, no bytes |
+
+`docs/x64lang-s5-tcb-argv-plan.md` §5.6.4 has the full profile that separates
+the two groups; `writev` was exactly the dividing line.
+
+### What the adapter now implements
+
+`sysWritev(fd, iov, iovcnt)` sits next to `sysWrite()` and is dispatched by
+`case 20:`; the ABI is `man 2 writev`, the reference implementation is Linux
+`fs/read_write.c` (`do_writev()` → `vfs_writev()` → `import_iovec()` /
+`do_iter_writev()`):
+
+- **fd first, then the vector.**  `fdget()` runs before `vfs_writev()`, so a bad
+  fd is `-EBADF` even when the vector is malformed, and not one byte moves.
+  The descriptor question is answered by `fdIsOpenForWrite()`: the three
+  descriptor kinds the adapter owns itself (socketpair ends, no-relay control
+  sockets, relay sockets) have no kernel row, everything else (files, pipes,
+  ptys, the console) is the same `fstat(2)` probe `lowestFdOf()` documents.  The
+  probe goes through `kernelProbe()`, i.e. it is *not* counted into
+  `stats().syscalls`: the guest asked for a writev, not for an fstat.
+- **`iovcnt`.** 64-bit compare: `< 0` or `> IOV_MAX` (`UIO_MAXIOV` = 1024) is
+  `-EINVAL` (so a `2^32` argument is refused instead of wrapping to 0), `0` is
+  success with 0 — after the fd check, as in Linux.
+- **The vector.** `struct iovec { void *iov_base; size_t iov_len; }`
+  (`include/uapi/linux/uio.h`), 16 bytes per entry on x86-64, read out of guest
+  memory; an array that does not fit there, an `iov_base`/`iov_len` past the end
+  of guest memory, or a length past 4 GiB are `-EFAULT` — the host never faults
+  on a guest address.
+- **Order and partials.** Segments are written in order and the loop stops at
+  the first error, answering the bytes already written when there are any
+  (Linux accumulates `tot_len` and returns it), and a short write ends the call
+  the way a short `vfs_write` does.  Zero-length segments are skipped.
+- **One write implementation, not two.**  Each segment is handed to
+  `sysWrite()` unchanged, so the console-byte tagging (`consoleSplit` /
+  `_splitFd`), the `EAGAIN` blocking path, the SIGPIPE-then-EPIPE order and the
+  socketpair-end path are literally the same code `write(2)` uses.  A writev to
+  a console fd produces the same tagged output as the equivalent sequence of
+  writes — pinned by the test, both for fd 1 and fd 2.
+- **Pointers.** 20 is not in x64lang's `WM_SYS_PTR` table, so the emitter hands
+  over guest addresses (the array and every `iov_base`); `ptrOf()` translates
+  them through the module's window rows exactly as it does for `write(2)`, and
+  passing the raw base to `sysWrite()` keeps that one translation path.
+
+`stats().syscalls` shows both halves of the truth for a writev: the guest's ask
+(`writev`) and the kernel writes it turned into (`write`) — `df -h` is
+`writev×1, write×2, open, fstat×3, read×2, close, exit_group`.
+
+### Tests
+
+`web/x64-alpine/tests/check-writev-node.mjs` (registered as the `writev` suite in
+`tools/ci/run-node-suites.mjs`; 39 assertions):
+
+- **dispatch leg** (through `rt._guestDispatch`, the closure wired as the guest's
+  `linux.syscall` import): one iovec == the same `write(2)` (count, bytes and
+  console tagging); several iovecs concatenate in program order across buffers;
+  `iovcnt` 0 → 0; `-1` / `1025` / `2^32` → `-EINVAL`; a bad fd → `-EBADF` with
+  nothing written, and `-EBADF` outranks a malformed vector; out-of-range
+  `iov_base`, an `iov_len` past 4 GiB and an iovec array that does not fit →
+  `-EFAULT`; a fault on a later segment → the partial count with only the prefix
+  written; zero-length segments skipped; the fd probe not charged to the guest
+  profile; fd 2 tagging identical for `write` and `writev`.
+- **boot leg** (runs when `WRITEV_GUEST=` or `/tmp/all_df.wasm` exists): the real
+  direct `busybox df -h` guest boots through the page path
+  (`ImageFs` + `createRuntime`, the construction
+  `tools/x64lang/s5-four-commands.mjs` uses) and prints its header.
+
+### `df -h` before / after (same artifact, page path)
+
+```
+before:  rc=0  bytes=0   syscalls writev×1, open, fstat×3, read×2, close, exit_group
+after:   rc=0  bytes=67  syscalls writev×1, write×2, open, fstat×3, read×2, close, exit_group
+         Filesystem                Size      Used Available Use% Mounted on
+```
+
+The 67-byte header is byte-identical to the one the native `alpine:3.22`
+container prints (`docker run --rm alpine:3.22 /bin/busybox df -h`).  The same
+fix gives `ls /` its 283 B back (the length the plan doc records for native) and
+`uname -a` 57 B — its content is the guest's own `utsname`, which §5.2 of the
+plan doc already compares as `uname-fields`, not as bytes.
+
+### What `df` still needs (not a syscall)
+
+The row after the header is missing because of the **mount table**, not because
+of a missing syscall: `/proc/mounts` is one line, `rootfs / rootfs rw,relatime 0
+0` (`web/procfs.mjs`'s `mountsText()`, plus whatever `fs.procMounts()` reports),
+and busybox `df` prints only the header from it — `df /` answers `df: /: can't
+find mount point`.  Appending the container-shaped line `overlay / overlay
+rw,relatime 0 0` through the documented `fs.procMounts()` hook makes the same
+guest print a real row and call `statfs(137)`, so the next owner is the
+`/proc/mounts` content (and the numeric columns still come from different
+filesystems — `docs/x64lang-s5-tcb-argv-plan.md` §5.6.7 already says not to
+compare them byte for byte).
+
 ## Alternate full-feature route: `/c6os/full/`
 
 The build also stages the committed `web/alpine/` page under `full/`: the
@@ -252,6 +459,16 @@ node web/x64-alpine/tests/smoke-shell-agent-node.mjs
 # ps/top/wget/ifconfig/ping.
 node web/x64-alpine/tests/check-full-applets-node.mjs
 
+# The same gate on ANY guest wasm (the dynamic guest included):
+GUEST=/tmp/busybox-dyn.wasm node web/x64-alpine/tests/check-full-applets-node.mjs --dist web/x64-alpine
+# GUEST= works like check-agent-argv.mjs (resolved path, staged default when
+# unset); the kernel and the image still come from --dist.
+
+# Node check: ?guest= / ?firmware= override (a byte-different guest really
+# boots, an invalid wasm falls back with a message, /2 firmware modules resolve
+# through the existing module store).
+node web/x64-alpine/tests/check-guest-override-node.mjs
+
 # Adapter-level check for ifconfig/top and fork+exec cwd inheritance (real
 # guest output: lo 127.0.0.1, top batch/interactive, wc/touch/mkdir).
 node web/x64-alpine/tests/check-top-ifconfig-node.mjs
@@ -259,6 +476,12 @@ node web/x64-alpine/tests/check-top-ifconfig-node.mjs
 # Guest software-MMU capability: shipped guest reports 'soft' + API names,
 # a non-MMU module reports 'none', requireSoftMmu:true rejects it cleanly.
 node web/x64-alpine/tests/check-mmu-capability-node.mjs
+
+# writev(2) (nr 20), the syscall musl stdio writes through: every iovec in
+# order through write(2)'s own path, -EBADF/-EINVAL/-EFAULT, partial writes,
+# console tagging, plus the real `busybox df -h` guest when WRITEV_GUEST=
+# (or /tmp/all_df.wasm) is present.
+node web/x64-alpine/tests/check-writev-node.mjs
 
 # Headless Chromium against http://127.0.0.1:<port>/c6os/ (GitHub Pages
 # semantics: no COOP/COEP headers; isolation comes from coi-serviceworker).
@@ -318,6 +541,34 @@ Not built in (the same probe checks each name is absent): `awk` `base64` `bzip2`
 
 ## Known limitations (2026-12-05)
 
+- **The guest is not the image's `/bin/busybox`** (applet surface differs).
+  The page execs the *lifted* static BusyBox 1.38.0 from
+  `build/busybox-sh-uya.wasm` (docs/PROVENANCE.md, `busybox-tty-lift.elf`,
+  48 applets), never the image's `/bin/busybox` -- that one is Alpine 3.22's
+  `v1.37.0`, `ELF 64-bit LSB pie ... dynamically linked, interpreter
+  /lib/ld-musl-x86_64.so.1`, and there is no ELF loader in the wasm runtime,
+  so it cannot be lifted as-is.  "A program lifted from the image behaves like
+  the same binary natively" therefore holds for the *same* binary (that is what
+  `tools/parity/applets.json` gates) but not between this guest build and
+  Alpine's; measured divergences of that config:
+
+  | invocation | Docker (`alpine:3.22`) | this page's guest |
+  | --- | --- | --- |
+  | `df -h` | human-readable table, rc 0 | `df: unrecognized option: h` + usage `df [-PkT]`, rc 1 |
+  | `du -h` | human-readable size, rc 0 | `du: unrecognized option: h` + usage `du [-aHLdclsxk]`, rc 1 |
+  | `ls -h` | human-readable size, rc 0 | `ls: unrecognized option: h` + usage `ls [-1AaCxdlins]`, rc 1 |
+  | `df -k` / `df -P` / `free -m` | table | same table shape (statvfs(2)//proc work) |
+  | `id -u` | `0` | `id: applet not found` (applet not in the 48) |
+
+  The cause is the guest's `.config`, not the kernel: `df --help` prints
+  `df [-PkT]` (no `h`/`m`/`a`/`i`/`B`), `getopt32` rejects the flag before any
+  syscall, and the same BusyBox 1.38.0 built natively with
+  `CONFIG_FEATURE_HUMAN_READABLE` unset reproduces both the usage line and the
+  rejection (`df [-PkmhT]` + a working `df -h` once the symbol is on).
+  Restoring it needs a guest rebuild (recipe: docs/PROVENANCE.md
+  `build_command`, plus `CONFIG_FEATURE_HUMAN_READABLE=y` in the x86_64-musl
+  `.config`); `web/x64-alpine/tests/check-full-applets-node.mjs` pins the
+  current surface (`FLAG_SURFACE`) so the rebuild cannot land silently.
 - **BusyBox `wget` HTTPS works through an adapter-owned socketpair**:
   `FEATURE_WGET_HTTPS` (internal TLS, `BB_MMU`) makes `wget` call
   `socketpair(AF_UNIX, SOCK_STREAM, 0, sp)`, fork, and run the TLS copier
