@@ -306,6 +306,29 @@ const SUITES = [
 			'(synthesized ELFs, no docker, no x64lang, no network)',
 	},
 	{
+		id: 'linux-syscall-errors',
+		file: 'tools/wasm-linux-abi/check-linux-syscall-errors.mjs',
+		args: ['web/x64-alpine/c6os/build/wasm-load/c6os.wasm'],
+		why: 'the design\'s 620-probe number matrix as an enforced gate on the committed ' +
+			'kernel: all 78 handled x86-64 numbers keep a proven error path (66 ' +
+			'success+errno; 12 named success-only allowlist entries, each with the reason it ' +
+			'has no error path), 0 errno-only / 0 zero-hit / 0 generic probes, and the 12 ' +
+			'honest refusals (12/43/46/47/48/49/50/51/52/53/288/299) stay -ENOSYS at the ' +
+			'source, runtime and corpus level — a half-implemented number, a legacy rewire or ' +
+			'an implemented brk/accept/bind turns it red',
+	},
+	{
+		id: 'page-syscalls',
+		file: 'tools/wasm-linux-abi/check-page-syscalls.mjs',
+		args: ['--dist', 'web/x64-alpine'],
+		why: 'freezes what the real page workload reaches: the 50 shell commands and the 27 ' +
+			'syscall numbers they hit (26/78 handled, 49:bind served above linux_syscall) are ' +
+			'a baseline, so a broken applet/VFS path or a syscall that stops being dispatched ' +
+			'cannot silently narrow coverage — the 52 handled-but-unreached numbers stay as an ' +
+			'explicit pending list and any new number is reported as progress (offline, no ' +
+			'docker, no kernel build)',
+	},
+	{
 		id: 'c6app-sign',
 		file: 'tools/c6app-sign.test.mjs',
 		args: [],

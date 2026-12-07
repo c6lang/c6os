@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /*
- * coverage-matrix.mjs — wasm-linux ABI 的号级覆盖矩阵（**原型，未接 CI**）。
+ * coverage-matrix.mjs — wasm-linux ABI 的号级覆盖矩阵。
  *
  * 它回答三个问题，全部来自实测而不是静态猜测：
  *
@@ -20,13 +20,24 @@
  * 覆盖（syscall-number coverage）。行/分支覆盖需要往 .c6 里注入命中位图，
  * 那是设计文档 §3.2 的方案，不在这里实现。
  *
- * 用法：
+ * 用法（CLI 部分，仅在作为入口脚本运行时执行）：
  *   node tools/wasm-linux-abi/coverage-matrix.mjs              # 人类可读
  *   node tools/wasm-linux-abi/coverage-matrix.mjs --json       # 机器可读
  *   node tools/wasm-linux-abi/coverage-matrix.mjs --strict     # 有缺口就退出 1
+ *   node tools/wasm-linux-abi/coverage-matrix.mjs --no-net     # 无 relay 降级
+ *   node tools/wasm-linux-abi/coverage-matrix.mjs --cov        # 插桩内核命中
+ *   node tools/wasm-linux-abi/coverage-matrix.mjs --page --dist web/x64-alpine
  *   WASM_LINUX_ABI_C6OS=/path/c6os.wasm node tools/...         # 换内核
  *
  * 退出码：0 = 跑完（--strict 下无缺口），1 = --strict 且有缺口，2 = 用法/环境错。
+ *
+ * **同时是库**（P0 gate 共用同一套探针，绝不 fork 探针表）：
+ *   - `runMatrix({ c6os, net, cov })`   → 内核号矩阵（620 探针）+ 桶/判定/缺口
+ *   - `runPageCorpus({ dist, corpus })` → 页面链路 50 条命令打到的号
+ *   - `buildInventory()` / `loadX86Table()` / `PAGE_CORPUS` / `E` / `specFor()`
+ *     / `probe modes` 等机器供 `check-linux-syscall-errors.mjs` 与
+ *     `check-page-syscalls.mjs` 直接 import。gate 里因此只有"断言"和
+ *     "允许清单/基线"，没有第二份探针定义。
  *
  * 宿主 import 面：本脚本从 wasm 的 import 段**解析真实函数签名**，未显式实现
  * 的导入按签名生成"返回 0"的桩，所以内核以后新增导入也不会让这个矩阵脚本
@@ -34,29 +45,29 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
-const REPO = path.resolve(HERE, '../..');
-const argv = process.argv.slice(2);
-const JSON_OUT = argv.includes('--json');
-const STRICT = argv.includes('--strict');
 
-const C6OS = path.resolve(
-	process.env.WASM_LINUX_ABI_C6OS ||
-		path.join(REPO, 'build/wasm-core/c6os.wasm')
-);
+/** 仓库根（gate 用它拼默认产物路径）。 */
+export const REPO = path.resolve(HERE, '../..');
+
 const ABI_C6 = path.join(REPO, 'abi/wasm-linux/wasm_linux_abi.c6');
 const SYSCALL_C6 = path.join(REPO, 'abi/wasm-linux/wasm_syscall.c6');
 const ABI_HEADER = path.join(REPO, 'abi/wasm-linux/wasm_abi.h');
 const NR_TABLE = path.join(REPO, 'tools/wasm-abi/coverage.mjs');
 
+/* 默认内核：CLI 与 gate 一样先看环境变量，再看构建产物。页面链路那份
+ * 已提交的内核（web/x64-alpine/c6os/build/wasm-load/c6os.wasm）在 CI 里
+ * 才有；选它的是 gate（见 check-linux-syscall-errors.mjs 的 resolveKernel）。*/
+export const DEFAULT_C6OS = path.join(REPO, 'build/wasm-core/c6os.wasm');
+
 /* 内核线性内存的两个事实（abi/wasm-linux/wasm_abi.h）：窗口
  * [0x180000, 0x200000) 是唯一允许的指针区间，arena 在它外面。 */
-const GUEST_BASE = 0x180000;
-const MEM_LIMIT = 0x200000;
+export const GUEST_BASE = 0x180000;
+export const MEM_LIMIT = 0x200000;
 
-const E = Object.freeze({
+export const E = Object.freeze({
 	EPERM: 1, ENOENT: 2, ESRCH: 3, EINTR: 4, EIO: 5, EBADF: 9, EAGAIN: 11,
 	ENOMEM: 12, EACCES: 13, EFAULT: 14, EBUSY: 16, EEXIST: 17, ENODEV: 19,
 	ENOTDIR: 20, EISDIR: 21, EINVAL: 22, ENFILE: 23, EMFILE: 24, ENOTTY: 25,
@@ -64,7 +75,7 @@ const E = Object.freeze({
 	ENAMETOOLONG: 36, ENOSYS: 38, ENOTEMPTY: 39, ELOOP: 40, ENOPROTOOPT: 92,
 });
 const ERRNO_NAME = new Map(Object.entries(E).map(([k, v]) => [v, k]));
-function errnoName(ret) {
+export function errnoName(ret) {
 	if (ret >= 0) return 'ok';
 	return ERRNO_NAME.get(-ret) || `E${-ret}`;
 }
@@ -76,7 +87,7 @@ function errnoName(ret) {
  * 本矩阵与既有的 docs/wasm-linux-abi-coverage.md 生成器用同一份事实。那个
  * 文件是脚本，直接 import 会写文档，所以这里只做文本抽取。
  * ------------------------------------------------------------------------ */
-function loadX86Table() {
+export function loadX86Table() {
 	const src = fs.readFileSync(NR_TABLE, 'utf8');
 	const m = /const X86_64_RAW = `([\s\S]*?)`;/.exec(src);
 	if (!m) throw new Error('X86_64_RAW not found in ' + NR_TABLE);
@@ -222,7 +233,7 @@ function legacyPath(nr, legacySrc) {
 	return null;
 }
 
-function buildInventory() {
+export function buildInventory() {
 	const abiSrc = fs.readFileSync(ABI_C6, 'utf8');
 	const legacySrc = fs.readFileSync(SYSCALL_C6, 'utf8');
 	const x86 = loadX86Table();
@@ -273,7 +284,7 @@ function buildInventory() {
  * 不硬编码 47 个导入的签名：直接读二进制 type/import 段。这样内核加一个
  * 导入，本脚本仍然能链接（新导入按签名给一个返回 0 的桩，并在报告里计数）。
  * ------------------------------------------------------------------------ */
-function parseImportTypes(bytes) {
+export function parseImportTypes(bytes) {
 	let p = 8; // magic + version
 	function uleb() {
 		let result = 0;
@@ -331,7 +342,7 @@ function parseImportTypes(bytes) {
 /* 探针用的确定值：全部落在 [GUEST_BASE, MEM_LIMIT) 内，且每个区域都被
  * 完整清零过一次（早期版本只清 4 字节，导致 timespec 的高位是脏数据 →
  * nanosleep 假 EINVAL）。 */
-const P = {
+export const P = {
 	str: GUEST_BASE + 0x40, // "/etc/passwd\0"
 	str2: GUEST_BASE + 0x80, // "/tmp/c6os-link\0"
 	absent: GUEST_BASE + 0xc0, // "/tmp/c6os-missing\0"
@@ -347,8 +358,8 @@ const REGION = [
 	[P.stat, 512], // statx 用 256，留足余量
 	[P.intbuf, 64],
 ];
-const POINTER_TOKENS = new Set(['str', 'str2', 'absent', 'buf', 'buf2', 'stat', 'intbuf', 'addrlen']);
-const FD_TOKENS = new Set(['fd0', 'fd1', 'fd9', 'fd10']);
+export const POINTER_TOKENS = new Set(['str', 'str2', 'absent', 'buf', 'buf2', 'stat', 'intbuf', 'addrlen']);
+export const FD_TOKENS = new Set(['fd0', 'fd1', 'fd9', 'fd10']);
 
 /* 每个号的参数规格：数组 = a0..a5 的 token。未列出的 handled 号一律全零，
  * 报告里标成 generic，提示"它的成功路径还没被本脚本说清"。 */
@@ -433,7 +444,8 @@ const SPEC = new Map([
 	[439, ['at', 'str', 'zero', 'zero']], // faccessat2
 ]);
 
-function specFor(nr) {
+/** 探针参数 token（含 generic 标记），gate 也用它判断"这个号有没有指针/fd"。 */
+export function specFor(nr) {
 	const raw = SPEC.get(nr);
 	if (!raw) return { tokens: new Array(6).fill('zero'), generic: true };
 	/* linux_syscall 是 i64×7：不足 6 个参数的号补 zero，否则 JS 会把
@@ -446,7 +458,7 @@ function specFor(nr) {
 /* ---------------------------------------------------------------------------
  * 4. 宿主导入（真实的假 VFS + 管道/套接字桩）
  * ------------------------------------------------------------------------ */
-function makeHost(getMem, opts) {
+export function makeHost(getMem, opts) {
 	const st = { writes: 0, opens: 0, stubbed: new Set(), selfPid: 0 };
 	const mem = () => new Uint8Array(getMem().buffer);
 	const dv = () => new DataView(getMem().buffer);
@@ -651,7 +663,7 @@ function makeHost(getMem, opts) {
 /* ---------------------------------------------------------------------------
  * 5. 探针
  * ------------------------------------------------------------------------ */
-function resetRegions(mem) {
+export function resetRegions(mem) {
 	mem.set(Buffer.from('/etc/passwd\0', 'latin1'), P.str);
 	mem.set(Buffer.from('/tmp/c6os-link\0', 'latin1'), P.str2);
 	mem.set(Buffer.from('/tmp/c6os-missing\0', 'latin1'), P.absent);
@@ -662,7 +674,7 @@ function resetRegions(mem) {
 }
 
 /* token -> 具体参数值；mode 决定指针/fd 槽是否被故意弄坏。 */
-function argValue(token, mode, ctx) {
+export function argValue(token, mode, ctx) {
 	const ptrMode = (good) => {
 		if (mode === 'null') return 0;
 		if (mode === 'wild') return 0x40000000; // 窗口外的高地址
@@ -702,18 +714,32 @@ function argValue(token, mode, ctx) {
 	}
 }
 
-function main() {
-	if (!fs.existsSync(C6OS)) {
-		console.error(`coverage-matrix: kernel wasm not found: ${C6OS}`);
-		console.error('  build it with `make check-wasm-core`, or set WASM_LINUX_ABI_C6OS');
-		process.exit(2);
+/** 探针模式：每一种都是一条独立的"这个号怎么坏"的证据。 */
+export const PROBE_MODES = Object.freeze(['ok', 'null', 'wild', 'high', 'badfd', 'huge']);
+
+/* ---------------------------------------------------------------------------
+ * 6. 内核号矩阵（原 main() 的主体；CLI 只是打印器）
+ *
+ * 返回 { summary, kernel, importCount }：summary 的键/顺序与历史输出一致
+ * （--json 的字节不变），gate 直接读 summary.rows / summary.gaps。
+ * ------------------------------------------------------------------------ */
+export function runMatrix(options = {}) {
+	const c6os = path.resolve(
+		options.c6os || process.env.WASM_LINUX_ABI_C6OS || DEFAULT_C6OS
+	);
+	if (!fs.existsSync(c6os)) {
+		const err = new Error(
+			`coverage-matrix: kernel wasm not found: ${c6os}\n` +
+			'  build it with `make check-wasm-core`, or set WASM_LINUX_ABI_C6OS'
+		);
+		err.code = 'KERNEL_MISSING';
+		throw err;
 	}
+	const opts = { net: options.net !== false };
 	const inv = buildInventory();
-	const bytes = fs.readFileSync(C6OS);
+	const bytes = fs.readFileSync(c6os);
 	const module0 = new WebAssembly.Module(bytes);
 	const { imports: importTypes } = parseImportTypes(bytes);
-
-	const opts = { net: !argv.includes('--no-net') };
 
 	/* 每个探针一个**全新内核实例**：close(9)、dup2(9,1)、dup3(9,1) 这类
 	 * 探针会改掉 fd 行，共用一个实例会把后面的号污染成 EBADF（早期版本就
@@ -851,14 +877,13 @@ function main() {
 	 * 只能在一个实例里累加。fd 表会被探针改动，因此这个命中率只回答
 	 * "问到了多少基本块"，不参与上面的判定。 */
 	let covHit = null;
-	const covKernel = argv.includes('--cov') ? newKernel() : null;
+	const covKernel = options.cov ? newKernel() : null;
 	if (covKernel && typeof covKernel.exp.lx_cov_count === 'function') {
 		const k = covKernel;
 		openProbeFd(k);
-		const modes = ['ok', 'null', 'wild', 'high', 'badfd', 'huge'];
 		for (const row of inv.rows) {
 			const { tokens } = specFor(row.nr);
-			for (const mode of modes) {
+			for (const mode of PROBE_MODES) {
 				const args = tokens.map((t) => argValue(t, mode, ctx));
 				try {
 					k.call(row.nr, args);
@@ -884,7 +909,7 @@ function main() {
 	const unknown = results.filter((r) => r.bucket === 'unknown');
 
 	const summary = {
-		kernel: path.relative(REPO, C6OS),
+		kernel: path.relative(REPO, c6os),
 		counts,
 		total: inv.rows.length,
 		setup: {
@@ -912,101 +937,126 @@ function main() {
 	};
 
 	summary.covHit = covHit;
-	if (JSON_OUT) {
-		console.log(JSON.stringify(summary, null, 2));
-	} else {
-		const fmt = (v) => {
-			if (v === null || v === undefined) return '-';
-			if (typeof v === 'string') return v;
-			return v >= 0 ? String(v) : `${v}:${errnoName(v)}`;
-		};
-		console.log('# wasm-linux ABI coverage matrix');
-		console.log(`kernel: ${summary.kernel}`);
-		console.log(
-			`imports: ${importTypes.length}` +
-			(stubbed.size ? ` (auto-stubbed: ${[...stubbed].join(',')})` : '')
-		);
-		console.log(
-			`setup: proc_slot=${setup.slot} pid=${setup.pid} open("/etc/passwd")=${setup.opened}`
-		);
-		console.log('');
-		console.log('## inventory (x86-64 numbers in tools/wasm-abi/coverage.mjs)');
-		console.log(
-			`handled=${counts.handled} rejected=${counts.rejected} ` +
-			`unknown=${counts.unknown} total=${inv.rows.length}`
-		);
-		console.log(
-			`handled-spec: bespoke=${handled.length - generic.length} generic=${generic.length}` +
-			(inv.unmapped.length
-				? ` unmapped=${inv.unmapped.map((u) => u.nr + ':' + u.reason).join(',')}`
-				: '')
-		);
-		console.log('');
-		console.log('## matrix (handled; value = ret or ret:errno)');
-		const head = ['nr', 'name', 'code', 'valid', 'null', 'wild', 'high', 'badfd', 'verdict'];
-		const w = [5, 18, 22, 14, 14, 14, 14, 14, 0];
-		console.log(head.map((h, i) => (w[i] ? h.padEnd(w[i]) : h)).join(''));
-		for (const r of handled) {
-			const cells = [
-				String(r.nr), r.name, r.code, fmt(r.valid), fmt(r.nullPtr), fmt(r.wildPtr),
-				fmt(r.highPtr), fmt(r.badFd), r.verdict,
-			];
-			console.log(cells.map((c, i) => (w[i] ? c.slice(0, w[i] - 1).padEnd(w[i]) : c)).join(''));
-		}
-		console.log('');
-		console.log('## rejected (lx_reject_nr: must be -ENOSYS, comment = the rule)');
-		for (const r of rejected) {
-			const why = r.why.length > 110 ? r.why.slice(0, 110) + '…' : r.why;
-			console.log(
-				`${String(r.nr).padEnd(5)}${r.name.padEnd(14)}${fmt(r.valid).padEnd(12)}${why}`
-			);
-		}
-		console.log('');
-		console.log('## gaps');
-		const list = (xs, f) => '  ' + (xs.length ? xs.map(f).join(' ') : '(none)');
-		console.log(`A. zero-hit (no success, no documented errno): ${zeroHit.length}`);
-		console.log(list(zeroHit, (r) => `${r.nr}:${r.name}=${errnoName(r.valid)}`));
-		console.log(`B. success-only (no EFAULT/EBADF path proven): ${successOnly.length}`);
-		console.log(list(successOnly, (r) => `${r.nr}:${r.name}`));
-		console.log(`C. errno-only (no successful call reachable): ${errnoOnly.length}`);
-		console.log(list(errnoOnly, (r) => `${r.nr}:${r.name}=${errnoName(r.valid)}`));
-		console.log(`D. generic-probe (success args not specified): ${generic.length}`);
-		console.log(list(generic, (r) => `${r.nr}:${r.name}`));
-		if (traps.length) console.log('E. traps: ' + traps.map((r) => `${r.nr}:${r.name}`).join(' '));
-		if (unexpected.length) {
-			console.log('F. bucket violation: ' + unexpected.map((r) => `${r.nr}:${r.name}`).join(' '));
-		}
-		console.log('');
-		console.log(
-			`matrix: handled=${counts.handled} rejected=${counts.rejected} ` +
-			`unknown=${counts.unknown} total=${inv.rows.length} ` +
-			`success+errno=${good.length} success-only=${successOnly.length} ` +
-			`errno-only=${errnoOnly.length} zero-hit=${zeroHit.length} ` +
-			`enosys-proven=${rejected.length + unknown.length}`
-		);
-		if (covHit !== null) {
-			console.log(`sancov: hit=${covHit} (本实例内发号的 guard 数；总数见 .cov.ll 里 ` +
-				'__sanitizer_cov_trace_pc_guard 的调用点)');
-		}
-	}
+	return { summary, kernel: c6os, importCount: importTypes.length };
+}
 
-	const gapCount = zeroHit.length + successOnly.length + errnoOnly.length +
-		generic.length + traps.length + unexpected.length;
-	if (STRICT && gapCount > 0) {
-		console.error(`coverage-matrix: ${gapCount} gap(s) under --strict`);
-		process.exit(1);
+/** 人类可读打印（与重构前的输出逐字一致；--json 走 JSON.stringify(summary)）。 */
+export function printMatrix({ summary, importCount }, { json = false } = {}) {
+	const fmt = (v) => {
+		if (v === null || v === undefined) return '-';
+		if (typeof v === 'string') return v;
+		return v >= 0 ? String(v) : `${v}:${errnoName(v)}`;
+	};
+	if (json) {
+		console.log(JSON.stringify(summary, null, 2));
+		return;
+	}
+	const counts = summary.counts;
+	const handled = summary.rows.filter((r) => r.bucket === 'handled');
+	const rejected = summary.rows.filter((r) => r.bucket === 'rejected');
+	const generic = handled.filter((r) => r.generic);
+	const traps = summary.rows.filter((r) => r.verdict === 'TRAP');
+	const unexpected = summary.rows.filter((r) => r.verdict === 'UNEXPECTED');
+	const zeroHit = handled.filter((r) => r.verdict === 'no-evidence');
+	const successOnly = handled.filter((r) => r.verdict === 'success-only');
+	const errnoOnly = handled.filter((r) => r.verdict === 'errno-only');
+	const good = handled.filter((r) => r.verdict === 'success+errno');
+	const stubbed = summary.stubbedImports;
+
+	console.log('# wasm-linux ABI coverage matrix');
+	console.log(`kernel: ${summary.kernel}`);
+	console.log(
+		`imports: ${importCount}` +
+		(stubbed.length ? ` (auto-stubbed: ${stubbed.join(',')})` : '')
+	);
+	console.log(
+		`setup: proc_slot=${summary.setup.procSlot} pid=${summary.setup.procPid} ` +
+		`open("/etc/passwd")=${summary.setup.openFd}`
+	);
+	console.log('');
+	console.log('## inventory (x86-64 numbers in tools/wasm-abi/coverage.mjs)');
+	console.log(
+		`handled=${counts.handled} rejected=${counts.rejected} ` +
+		`unknown=${counts.unknown} total=${summary.total}`
+	);
+	console.log(
+		`handled-spec: bespoke=${handled.length - generic.length} generic=${generic.length}` +
+		(summary.gaps.unmapped.length
+			? ` unmapped=${summary.gaps.unmapped.map((u) => u.nr + ':' + u.reason).join(',')}`
+			: '')
+	);
+	console.log('');
+	console.log('## matrix (handled; value = ret or ret:errno)');
+	const head = ['nr', 'name', 'code', 'valid', 'null', 'wild', 'high', 'badfd', 'verdict'];
+	const w = [5, 18, 22, 14, 14, 14, 14, 14, 0];
+	console.log(head.map((h, i) => (w[i] ? h.padEnd(w[i]) : h)).join(''));
+	for (const r of handled) {
+		const cells = [
+			String(r.nr), r.name, r.code, fmt(r.valid), fmt(r.nullPtr), fmt(r.wildPtr),
+			fmt(r.highPtr), fmt(r.badFd), r.verdict,
+		];
+		console.log(cells.map((c, i) => (w[i] ? c.slice(0, w[i] - 1).padEnd(w[i]) : c)).join(''));
+	}
+	console.log('');
+	console.log('## rejected (lx_reject_nr: must be -ENOSYS, comment = the rule)');
+	for (const r of rejected) {
+		const why = r.why.length > 110 ? r.why.slice(0, 110) + '…' : r.why;
+		console.log(
+			`${String(r.nr).padEnd(5)}${r.name.padEnd(14)}${fmt(r.valid).padEnd(12)}${why}`
+		);
+	}
+	console.log('');
+	console.log('## gaps');
+	const list = (xs, f) => '  ' + (xs.length ? xs.map(f).join(' ') : '(none)');
+	console.log(`A. zero-hit (no success, no documented errno): ${zeroHit.length}`);
+	console.log(list(zeroHit, (r) => `${r.nr}:${r.name}=${errnoName(r.valid)}`));
+	console.log(`B. success-only (no EFAULT/EBADF path proven): ${successOnly.length}`);
+	console.log(list(successOnly, (r) => `${r.nr}:${r.name}`));
+	console.log(`C. errno-only (no successful call reachable): ${errnoOnly.length}`);
+	console.log(list(errnoOnly, (r) => `${r.nr}:${r.name}=${errnoName(r.valid)}`));
+	console.log(`D. generic-probe (success args not specified): ${generic.length}`);
+	console.log(list(generic, (r) => `${r.nr}:${r.name}`));
+	if (traps.length) console.log('E. traps: ' + traps.map((r) => `${r.nr}:${r.name}`).join(' '));
+	if (unexpected.length) {
+		console.log('F. bucket violation: ' + unexpected.map((r) => `${r.nr}:${r.name}`).join(' '));
+	}
+	console.log('');
+	console.log(
+		`matrix: handled=${counts.handled} rejected=${counts.rejected} ` +
+		`unknown=${counts.unknown} total=${summary.total} ` +
+		`success+errno=${good.length} success-only=${successOnly.length} ` +
+		`errno-only=${errnoOnly.length} zero-hit=${zeroHit.length} ` +
+		`enosys-proven=${rejected.length + summary.rows.filter((r) => r.bucket === 'unknown').length}`
+	);
+	if (summary.covHit !== null) {
+		console.log(`sancov: hit=${summary.covHit} (本实例内发号的 guard 数；总数见 .cov.ll 里 ` +
+			'__sanitizer_cov_trace_pc_guard 的调用点)');
 	}
 }
 
+/** --strict 的缺口数（与重构前同口径：success-only 也算缺口）。 */
+export function strictGapCount(summary) {
+	const handled = summary.rows.filter((r) => r.bucket === 'handled');
+	return summary.gaps.zeroHit.length +
+		handled.filter((r) => r.verdict === 'success-only').length +
+		summary.gaps.errnoOnly.length +
+		summary.gaps.genericProbe.length +
+		summary.rows.filter((r) => r.verdict === 'TRAP').length +
+		summary.gaps.unexpected.length;
+}
+
 /* ---------------------------------------------------------------------------
- * 6. --page：页面链路的实测命中（adapter.stats().syscalls）
+ * 7. --page：页面链路的实测命中（adapter.stats().syscalls）
  *
  * 这一段回答"**今天**真实工作负载打到了哪些号"。它 boot 的是页面同一套栈
  * （adapter + vfs + tty-host + c6os.wasm + 提升后的 BusyBox guest），每条
  * 命令一个全新 ImageFs（/tmp 写入不串味），最后把每条命令的
  * stats().syscalls 并起来。key 是 adapter 自己的 normName 名字。
+ *
+ * `check-page-syscalls.mjs`（P0-2）把 PAGE_CORPUS 原样锁成基线：
+ * 命令集、27 个号、52 个 handled-but-unreached 的 pending 清单。
  * ------------------------------------------------------------------------ */
-const PAGE_CORPUS = [
+export const PAGE_CORPUS = [
 	['sh', '-c', 'echo hi | cat'], // pipe2 + fork + execve
 	['cat', '/etc/passwd'],
 	['cat', '/proc/cpuinfo'],
@@ -1064,24 +1114,37 @@ const PAGE_CORPUS = [
 	['top', '-b', '-n', '1'],
 ];
 
-async function pageMode() {
-	const { pathToFileURL } = await import('node:url');
-	let dist = path.join(REPO, 'web/x64-alpine');
-	const di = argv.indexOf('--dist');
-	if (di >= 0) dist = path.resolve(argv[di + 1]);
-	const load = (name) => import(pathToFileURL(path.join(dist, 'web', name)).href);
-	const need = [
-		'c6os/build/wasm-load/c6os.wasm',
-		'build/busybox-sh-uya.wasm',
-		'image/manifest.json',
-	];
-	const missing = need.filter((rel) => !fs.existsSync(path.join(dist, rel)));
+/** 页面栈的产物（相对 dist）：缺一个都不是"可测的页面树"。 */
+export const PAGE_ARTIFACTS = [
+	'c6os/build/wasm-load/c6os.wasm',
+	'build/busybox-sh-uya.wasm',
+	'image/manifest.json',
+];
+
+/**
+ * 跑页面语料，返回并集。离线、确定性：只读 dist 下的提交产物，不碰 docker
+ * 与网络。
+ *
+ * @param {{dist?: string, corpus?: string[][], log?: (line: string) => void}} o
+ * @returns {Promise<{dist, corpus, rows, perCmd, handledCovered, handledTotal,
+ *   notHit, outsideAbi}>}
+ */
+export async function runPageCorpus(o = {}) {
+	const dist = path.resolve(o.dist || path.join(REPO, 'web/x64-alpine'));
+	const corpus = o.corpus || PAGE_CORPUS;
+	const log = o.log || (() => {});
+	const missing = PAGE_ARTIFACTS.filter((rel) => !fs.existsSync(path.join(dist, rel)));
 	if (missing.length) {
-		console.error(`coverage-matrix --page: ${dist} is not a staged page tree`);
-		console.error('  missing: ' + missing.join(', '));
-		console.error('  stage it with `node tools/wasm-browser/build-x64-alpine.mjs`');
-		process.exit(2);
+		const err = new Error(
+			`coverage-matrix --page: ${dist} is not a staged page tree\n` +
+			`  missing: ${missing.join(', ')}\n` +
+			'  stage it with `node tools/wasm-browser/build-x64-alpine.mjs`'
+		);
+		err.code = 'PAGE_TREE_MISSING';
+		throw err;
 	}
+	const { pathToFileURL } = await import('node:url');
+	const load = (name) => import(pathToFileURL(path.join(dist, 'web', name)).href);
 	const { createRuntime } = await load('adapter.mjs');
 	const { ImageFs } = await load('vfs.mjs');
 	const { SabTty } = await load('tty-host.mjs');
@@ -1128,15 +1191,8 @@ async function pageMode() {
 
 	const hits = new Map();
 	const perCmd = [];
-	/* --limit N / --only I：诊断用。每条命令可能卡在 guest 里（例如一个
-	 * 等 stdin 的 applet），所以先打印进度再跑，卡住时能定位到具体命令。 */
-	const limIdx = argv.indexOf('--limit');
-	const onlyIdx = argv.indexOf('--only');
-	const corpus = onlyIdx >= 0
-		? [PAGE_CORPUS[Number(argv[onlyIdx + 1])]]
-		: limIdx >= 0 ? PAGE_CORPUS.slice(0, Number(argv[limIdx + 1])) : PAGE_CORPUS;
 	for (const cmd of corpus) {
-		if (!JSON_OUT) console.error(`[page] ${cmd.join(' ')}`);
+		log(`[page] ${cmd.join(' ')}`);
 		const image = { manifest, blob, fs: new ImageFs(manifest, blob) };
 		const sab = createTtySab();
 		const tty = new SabTty(sab, { log: () => {} });
@@ -1177,22 +1233,36 @@ async function pageMode() {
 	const notHit = handled.filter((nr) => !hits.has(nr));
 	const outside = rows.filter(([nr]) => !handled.includes(nr));
 
-	if (JSON_OUT) {
+	return {
+		dist,
+		corpus,
+		rows,
+		perCmd,
+		handledTotal: handled.length,
+		handledCovered: handled.length - notHit.length,
+		notHit,
+		outsideAbi: outside.map(([nr, r]) => ({ nr, name: r.name })),
+	};
+}
+
+/** --page 的人类可读 / --json 打印（与重构前一致）。 */
+export function printPage(result, { json = false } = {}) {
+	const { dist, corpus, rows, perCmd, handledTotal, handledCovered, notHit, outsideAbi } = result;
+	if (json) {
 		console.log(JSON.stringify({
 			dist: path.relative(REPO, dist),
-			commands: PAGE_CORPUS.length,
+			commands: corpus.length,
 			rows: rows.map(([nr, r]) => ({ nr, name: r.name, count: r.count, cmds: [...r.cmds] })),
-			handledCovered: handled.length - notHit.length,
-			handledTotal: handled.length,
+			handledCovered,
+			handledTotal,
 			notHit,
-			outsideAbi: outside.map(([nr, r]) => ({ nr, name: r.name })),
+			outsideAbi,
 			perCmd,
 		}, null, 2));
 		return;
 	}
-
 	console.log('# page-side syscall hits (adapter.stats().syscalls, union over the corpus)');
-	console.log(`dist: ${path.relative(REPO, dist)}  commands: ${PAGE_CORPUS.length}`);
+	console.log(`dist: ${path.relative(REPO, dist)}  commands: ${corpus.length}`);
 	console.log('');
 	console.log('nr    name                 count  cmds');
 	for (const [nr, row] of rows) {
@@ -1207,12 +1277,66 @@ async function pageMode() {
 	}
 	console.log('');
 	console.log(`page-hits: ${rows.length} distinct numbers, handled-covered=` +
-		`${handled.length - notHit.length}/${handled.length}`);
+		`${handledCovered}/${handledTotal}`);
 	console.log(`handled-but-not-reached: ${notHit.length}`);
 	console.log('  ' + notHit.join(' '));
-	console.log(`reached-but-not-in-ABI (served above linux_syscall): ${outside.length}`);
-	console.log('  ' + outside.map(([nr, r]) => `${nr}:${r.name}`).join(' '));
+	console.log(`reached-but-not-in-ABI (served above linux_syscall): ${outsideAbi.length}`);
+	console.log('  ' + outsideAbi.map((r) => `${r.nr}:${r.name}`).join(' '));
 }
 
-if (argv.includes('--page')) await pageMode();
-else main();
+/* ---------------------------------------------------------------------------
+ * 8. CLI（只有直接运行本文件时才跑；被 gate import 时一个字节都不打印）
+ * ------------------------------------------------------------------------ */
+async function cli() {
+	const argv = process.argv.slice(2);
+	const JSON_OUT = argv.includes('--json');
+	const STRICT = argv.includes('--strict');
+	if (argv.includes('--page')) {
+		let dist = path.join(REPO, 'web/x64-alpine');
+		const di = argv.indexOf('--dist');
+		if (di >= 0) dist = path.resolve(argv[di + 1]);
+		/* --limit N / --only I：诊断用。每条命令可能卡在 guest 里（例如一个
+		 * 等 stdin 的 applet），所以先打印进度再跑，卡住时能定位到具体命令。 */
+		const limIdx = argv.indexOf('--limit');
+		const onlyIdx = argv.indexOf('--only');
+		const corpus = onlyIdx >= 0
+			? [PAGE_CORPUS[Number(argv[onlyIdx + 1])]]
+			: limIdx >= 0 ? PAGE_CORPUS.slice(0, Number(argv[limIdx + 1])) : PAGE_CORPUS;
+		let result;
+		try {
+			result = await runPageCorpus({
+				dist,
+				corpus,
+				log: JSON_OUT ? () => {} : (line) => console.error(line),
+			});
+		} catch (err) {
+			console.error(err.message);
+			process.exit(2);
+		}
+		printPage(result, { json: JSON_OUT });
+		return;
+	}
+	let matrix;
+	try {
+		matrix = runMatrix({
+			c6os: process.env.WASM_LINUX_ABI_C6OS || DEFAULT_C6OS,
+			net: !argv.includes('--no-net'),
+			cov: argv.includes('--cov'),
+		});
+	} catch (err) {
+		console.error(err.message);
+		process.exit(2);
+	}
+	printMatrix(matrix, { json: JSON_OUT });
+	if (STRICT) {
+		const gapCount = strictGapCount(matrix.summary);
+		if (gapCount > 0) {
+			console.error(`coverage-matrix: ${gapCount} gap(s) under --strict`);
+			process.exit(1);
+		}
+	}
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+	await cli();
+}
