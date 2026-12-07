@@ -281,6 +281,123 @@ S5d 是发现期的大改（+33 MB 产物），必须在 S5b/S5c 之后做，否
     scratch + 2 模块 = 8，离上限还有 8 行。
   - `W_WIN_MAX=16` 的 `wm_win_add` 在 8 行时不会溢出。
 
+### 4.1b S5a 实测（发布 TCB）
+
+**落地形态**：`tools/x64lang/patches/d3-s5a-tcb.patch`（`patch -p1`，接在 §0 的
+十一张补丁之后），`src/x64/link/tls.c6` +17/−4、`src/x64/link.c6` +27、
+`src/main.c6` +13、`src/x64/wasm/module.c6` +60，合计 **+117/−4**，没有一行落在
+`src/x64/lift/`、`src/x64/wasm/lower.c6`、`blocks.c6`、`encode.c6` 里。三处与 §4.1
+的字面写法不同，理由一并记下：
+
+| §4.1 写的 | 实测怎么写 | 为什么 |
+|---|---|---|
+| `link_assign_tls` 自己判 `!tls_any && nmod > 1` | `!lk->tls_any && force_tcb()`；gate 在 `run_direct` 里 `lk->nmod > 1` | `tls.c6` 够不到 `plan`/`nmod`，而且要和 IR 补丁的 `force_tcb` 同形（一个进程级模式，`module_mode()` 的同款形状） |
+| `WSoft.tls_base` 由 `main.c6` 填 | 填在 `direct_soft_windows`：`lk->tls_any ? lk->tls_tp : 0` | 那是唯一同时看见 TLS 决策和窗口行的地方；0 = 本次构建不发布 TCB，`wm_body_wrapper` 因此一个字节都不发 |
+| `wm_layout` 按 `soft->tls_base` 找 TLS 行 | 同左，另在 `WMem` 里也存一份 `tls_base`/`tls_host` | 行按 base 排序过，`kind==2` 还有 stack 和 rt 两行，只有 base 能唯一命名 TLS 行 |
+
+**监控方独立复核**（另建 `/tmp/ch12`：十一张补丁 + 本片共十二张 `-p1` 全干净、
+`sh build.sh` 通过）：静态单模块产物仍是 42,202,113 B / sha256 `fb2f5fa3…`（负验收 1
+成立）；用 `/tmp/s5probe/libc.musl-x86_64.so.1`（24 个 x87 站点全换成 `87 c0`，sha256
+`d30843e0…`）配镜像自带的 busybox，`soft_mmu=1 windows=8 mem_pages=489
+mem_bytes=32047104`（与本节逐字相同，产物 9,609,601 B）；运行侧 A/B：十一张补丁树
+`bad guest address 0x0000000000000000 width 8`（exit 134），十二张补丁树
+`guest trap at 0x000000001104142b reason 4 (unknown control-flow target)`（exit 132）
+——墙确实从"TCB 没人写"挪到 `__cstart` 只被 `lea` 命名（S5b）。单元测试
+`wasm/module` 186/0、`blocks` 13/0、`lower` 4/0、`encode` 4/0、`lift` 512/0、`link` 52/0。
+未能复核的一项：`/tmp/d3s1/out/d2-subset.sh` 已随 `/tmp` 清理消失（本轮多个施工目录
+都被清过），所以 D2 子集这一条既不是绿也不是红，是**未测**。
+
+**现象 1：`--stats` 的 `soft_mmu` 行多一行**（C4 同一探针对、同一条命令）
+
+| 累计状态 | 产物 | `soft_mmu` 行 |
+|---|---|---|
+| 十一张补丁（无 S5a） | 9,609,555 B | `soft_mmu=1 windows=7 mem_pages=473 mem_bytes=30998528` |
+| **+S5a** | **9,609,601 B（+46 B）** | **`soft_mmu=1 windows=8 mem_pages=489 mem_bytes=32047104`** |
+
+8 行布局（宿主读 `__w_win_table`，与 §1.1 预测逐字相同）：
+
+| # | guest base | size | host | kind |
+|---|---|---|---|---|
+| 0 | `0x100` | `0xf00` | `0x0` | 0 scratch |
+| 1 | `0x4000000` | `0x400000` | `0x10000` | 4 heap |
+| 2 | `0x6000000` | `0x10000` | `0x410000` | 2 rt |
+| 3 | `0x10000000` | `0xc7000` | `0x420000` | 1 mod0 |
+| 4 | `0x11000000` | `0xa6000` | `0x4e7000` | 1 mod1 |
+| 5 | **`0x20000000`** | **`0x100000`** | **`0x58d000`** | 2 **TLS** |
+| 6 | `0x80000000` | `0x1000000` | `0x68d000` | 3 mmap |
+| 7 | `0x7fffff010000` | `0x801000` | `0x168d000` | 2 stack |
+
+**现象 2：墙往前挪一格**（`node tests/direct_host.mjs <产物> --expect-exit 0`）
+
+| 累计状态 | 运行时诊断（精确） | 退出 |
+|---|---|---|
+| 十一张补丁 | `x64lang: bad guest address 0x0000000000000000 width 8` | 134 |
+| **+S5a** | **`x64lang: guest trap at 0x000000001104142b reason 4 (unknown control-flow target)`** | **132** |
+
+TCB 真的被写了，不只是"没再坏地址"：同一产物在宿主里 `_start()` 抓 trap 之后读线性
+内存，`0x58d000 = 0x0000000020000000`（`%fs:0` 自指针 = TP）而
+`0x58d028 = 0x9e3779b97f4a0015`——正是 `__init_ssp` 通过自指针写下的 canary，也就是
+guest 真的**用过**那个自指针（对应 §3.3 的 poison 证明：读和用两件事都到了）。
+
+**负验收 1：静态单模块逐字节不变**：`/tmp/bb/busybox --argv busybox,--list
+--soft-mmu` → **42,202,113 B**、sha256 `fb2f5fa33b1fd79e0e181c15371109a57f12
+c087dbc82aa82077ee7cdd1549b7`，S5a 前后**同一个 sha**（`soft_mmu=1 windows=7
+mem_pages=484 mem_bytes=31719424` 也一字不变）。注意这个 sha **不是** §5.4 记的
+`94dce234…`（43,040,452 B）：本链含 `d5-s0-data-carve` + `d5-s1-memory` +
+`d5-s2-code-chunks`，同一份输入会把可重建的镜像字节改发成代码并重新切段，
+少 838,339 B——`fb2f5fa3…` 就是 D5 那几片的登记值（`docs/x64lang-lifter-memory.md`），
+S5a 只负责守"前后不变"。1:1 形状（不带 `--soft-mmu`）的静态产物同样 `cmp` 相同
+（38,910,334 B、sha256 `7ab969b6a5b7ceb1582a8704f936c009c93dc8cc17240a18d71d81f7
+32128b26`），`--survey` 的 `refused=0`/`plan=1916 reached=1813` 也一字不变。
+
+**负验收 2：S3 fixture 行为不变**：`fixmain --lib libdso.so --soft-mmu` →
+`modules=2 relocs=3 copies=0 plts=1`、宿主 **exit 7**、stdout **`42\n`**（3 B，
+`--expect-out` 逐字节）。它**会**多一行 TLS：`windows=7→8`、`mem_pages=451→467`、
+产物 7,312→7,358 B（+46 B，与动态对同一个数），所以这里只断言行为。
+
+**单元测试**：`module` **186/0**、`wasm/blocks` **13/0**、`wasm/lower` **4/0**、
+`wasm/encode` **4/0**、`lift` **512/0**、`link` **52/0**（S5a 没加测试，也没有
+一条既有断言需要改）。
+
+**补丁本身**：全新 `51efc9f` 副本依次 `patch -p1` 十二张补丁全部干净（S5a 这张
+零 offset/零 fuzz），`diff -r src` 与施工树完全相同，`sh build.sh` 通过
+（22,261,019 B / 64,128 符号），新构建的二进制重出的动态产物 `cmp` 相同
+（sha256 `afe613e4abd89dd80db3be93650ce05f4e72ebeb6fe67775c98d77fa53a61070`）、
+静态产物 `cmp` 相同。
+
+**与 §3.4 那张表的差额**：表里记的 S5a 是 9,923,325 B / 9,923,276 B（无 D5 的树），
+本链同一点是 9,609,601 B / 9,609,555 B；**窗口三项（`windows=8 mem_pages=489
+mem_bytes=32047104`）与运行期那一行完全一致**，所以增量只来自 D5 的产物缩小，不是
+S5a 的语义差异。
+
+**S5a 不修的事（诚实清单）**
+
+1. **S5b 就是新的第一堵墙**：`0x1104142b` 是 `__cstart`，它只被 `_start` 的
+   `lea -0x5e(%rip),%rax; jmp *%rax` 命名，`wm_mark_reachable` 看不见
+   RIP-relative 的 `disp`（增量不是绝对地址）→ reason 4。S5a 把"坏地址"换成
+   "不可达目标"，性质从数据变控制流。
+2. **S5c**：loader 的 pending-initialiser 表 `libc+0xa4f08` 仍然没人写，S5b 之后
+   的墙是 `0x100071ba`。
+3. **S5d**：ET_DYN 的 RELATIVE/RELR addend 对发现期仍不可见，390 个指针表入口
+   （applet 表）没有被命名，产物不会从 9.61 MB 级涨到 34 MB 级，栈行尾部那处
+   `bad guest address 0x1e8dd…` 连位置都还没出现。
+4. **S5e**：TCB 只写了 `%fs:0` 和 `%fs:0x28`（后者还是 guest 自己写的）；
+   `0x20`（sysinfo）/`0x30`（tid）/`0x38`（detach_state）/`0x88`（robust_list）/
+   `0xa8`（locale）都是 0，所以 `mbsrtowcs`/`btowc` 一族（IR 链的 F1）仍会空指针；
+   `AT_BASE` 还是硬编码 0；`--wasm-case` 那条 argv 通道没跑过。
+5. **不做且继续不做**：TLS block/DTV（`%fs:0x8` 全库只有 `dlsym` 一处）、线程、
+   wrapper 里跑 DT_INIT/DT_INIT_ARRAY。
+6. **一处 fail-closed 的局限**：TLS 行按 `base == tls_tp` 匹配，即只有"TP 就是窗口
+   base"的 TCB-only 布局能命中。真有 `PT_TLS` 的直出程序会把 block 放在 TP 之下，
+   匹配不到行 → 不发自指针，与打补丁前一样（这类程序今天不存在于直出路径）。
+   S5e 若要扩，按"包含 TP 的行 + 行内偏移"取 host 即可。
+7. **未测量**：`/tmp/d3s1/out/d2-subset.sh`（D2 子集 32 ok）在本机不存在
+   （`/tmp/d3s1` 已被清理），这条没跑；S3 fixture 也是**重建**的
+   （`/tmp/d3s3/fix` 同样不在，按 §393 的配方用 llvm-19 的 clang 重造：
+   `/tmp/s5a/fix/fixmain` 与 `/tmp/s5a/fix/libdso.so`），产物 7,312 B 与记录的
+   6,655 B 不同
+   （编译器版本差异），只有行为可比。
+
 ### 4.2 S5b — 可达性跟 RIP-relative LEA（`__cstart` 这一类"只被地址命名"的函数）
 
 - **改哪些文件**：`src/x64/wasm/module.c6::wm_operand_fn`（:1962）加一个
