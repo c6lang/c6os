@@ -69,11 +69,16 @@ LLVM IR / clang / wasm-ld / wasm-opt）能处理**带 `PT_INTERP` + `DT_NEEDED` 
   按镜像语料自动生成（每个 ELF 一条 `--survey`，按助记符聚合），作为 D4 的进度表。
 - **实测缺什么**（对镜像自带的动态对 `busybox` + `libc.musl-x86_64.so.1` 跑
   `--survey`，全部 refusal 只有两类）：`xadd` 5 处；x87 13 处，反汇编确认是
-  `f2xm1` 4、`fyl2x` 4、`fpatan` 4、`fyl2xp1` 1（`fsqrt`/`fscale` 已支持）。
-- **改动（用户决定：按 a 实现真模型，2026-12-07）**：`xadd` 在
-  `src/x64/wasm/alu.c6` 里真实现（load-add-store + flags）。四个 x87 超越指令
-  （`f2xm1`/`fyl2x`/`fyl2xp1`/`fpatan`）**实现真正的 80-bit 模型**，不发近似值、
-  不 trap、不降级成警告。
+  `f2xm1` 4、`fyl2x` 4、`fpatan` 4、`fyl2xp1` 1。
+  **订正（S4 实测，见 §8.3）**：本节早先写"`fsqrt`/`fscale` 已支持"是错的——解码把整个
+  `d9 f0..ff` 归成 `X87_TRANS_REG`（`src/x64/decode.c6:970`），直接后端对它整体按名拒绝，
+  `fsqrt`/`fscale` 都在里面；libc 里该组共 17 个 long-double body，13 个进了 plan。
+- **改动（用户决定：按 a 实现真模型，2026-12-07）**：`xadd` 真实现（**已落地**，
+  位置订正：在发射路径 `src/x64/wasm/lower.c6`，不是只被单测引用的 `alu.c6`，见
+  `d3-s4-xadd.patch` 与 §8.1）。x87 这一侧按**整组 `d9 f0..ff`** 做：其中
+  `fsqrt`/`fscale`/`frndint`/`fprem`/`fprem1`/`fxtract`/`fdecstp`/`fincstp` 是**可精确
+  计算**的（不需要超越函数模型，先做），`f2xm1`/`fyl2x`/`fyl2xp1`/`fpatan`/`fsin`/
+  `fcos`/`fsincos`/`fptan` 走下面那个真 80-bit 模型。不发近似值、不 trap、不降级成警告。
 - **参考标准（必须先钉死，否则"精确"没有定义）**：以 **80-bit 扩展精度、64-bit
   尾数、round-to-nearest-even 的合成结果**为准，黄金向量由 60 位十进制精度的
   `bc -l`（`e()`/`l()`/`a()`）生成后用 64-bit 尾数正确舍入。注意：真硬件对这四个
@@ -85,8 +90,11 @@ LLVM IR / clang / wasm-ld / wasm-opt）能处理**带 `PT_INTERP` + `DT_NEEDED` 
   发射一组数学 helper：80-bit 加/乘/除/开方（double-double，2×f64 ≈ 106 位有效位）
   → 参数规约 → `f2xm1`（exp2）、`fyl2x`/`fyl2xp1`（log2/log1p）、`fpatan`（atan2）
   内核 → 按 64-bit 尾数舍入。全部用 c6 直接发射 wasm 指令，不引入 clang。
-- **分步**：S4a = 80-bit 存取/加乘除法核 + `f2xm1` + 黄金向量对拍；S4b = `fyl2x`/
-  `fyl2xp1`；S4c = `fpatan`。每一步单独出 patch，验收各自的对拍报告。
+- **分步**：S4a = 80-bit 存取/加乘除法核 + `f2xm1` + 黄金向量对拍；S4a′ = 整组里可精确
+  计算的那批（`fsqrt`/`fscale`/`frndint`/`fprem`/`fprem1`/`fxtract`，各自都有真值可对：
+  如 `fsqrt` 是正确舍入的平方根、`fscale` 是精确乘 2 的幂）；S4b = `fyl2x`/`fyl2xp1`；
+  S4c = `fpatan`；S4d = 三角（`fsin`/`fcos`/`fsincos`/`fptan`）。每一步单独出 patch，
+  验收各自的对拍报告。
 - **不做**：近似值、`--allow-unsupported`、警告式降级、按可达性剪枝。
 - **验收**：动态对 `--survey` 的 refusal 归零；`x64lang dyn --lib libc --soft-mmu -o
   dyn.wasm` 真的发射出文件；Node 宿主能启动到第一个运行期事件（把该事件精确定位，
