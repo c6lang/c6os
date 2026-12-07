@@ -183,3 +183,38 @@ S2 起手点（实测到的具体缺口）：`src/x64/wasm/module.c6:299` 的 `W
 要按模块索引；`wm_layout`(:341) 的 image 行只有一行；`wm_exec_section_at`(:425)、
 `wm_bytes`(:440)、`wm_data_image`(:1327) 都按单个 ELF 取值。`lift_plan` 侧已把
 `PlanFunc.mod` 填好（`src/x64/lift/dispatch.c6:1029` 那个拼接循环），不需要再改。
+
+## 6. S2 实测（`tools/x64lang/patches/d3-s2-modules.patch`，基线 `51efc9f` + `d3-s1-libs.patch`）
+
+以下全部是对 lifter `main` `51efc9f` 干净副本（先 `patch -p1 < d3-s1-libs.patch`，
+再 `patch -p1 < d3-s2-modules.patch`，`sh build.sh` 通过）的实测输出。
+`PATH=/usr/bin:/bin`，clang 在 `/usr/lib/llvm-19/bin`，该 PATH 够不到它；只有第 3 行的
+D2 子集需要 IR 参考链，那一条在带 clang 的 PATH 下跑。
+
+| 验收 | 命令 / 事实 |
+|---|---|
+| 多模块镜像成立 | `WImage` 变成按模块索引（`src/x64/wasm/module.c6` 的 `mod[]/modbase[]/nmod`，`WFunc.mod` → `WFnState.mod`），`wm_layout` 每个模块加一行 `W_WIN_KIND_IMAGE`（基址取 `link_assign_bases` 的 `m->base`），`WMem.mod_host[]` 让每个模块的数据镜像落在自己那一行；`wm_bytes/wm_exec_section_at/wm_decode` 按 `mod` 取该模块 ELF。地址换算是 `elf_vaddr = image_base + (guest_addr - base)`，即 `lift/discover.c6:8` 的逆；单模块 ET_EXEC 两侧 base 相等、位移 0 |
+| 动态程序：发射走到第一个没有 body 的分支 | `x64lang /tmp/dyn/busybox --lib /tmp/dyn/libc.musl-x86_64.so.1 --soft-mmu -o dyn.wasm --stats` → `x64lang: stats backend=direct modules=2 relocs=1540`，然后 `x64lang: /tmp/dyn/busybox: emission stopped in module 0 'busybox' at 0x0000000010006ed1: jump target is neither a block of this function nor a lifted function` + `x64lang: d3: the remaining gap is the .plt alias: …(src/x64/wasm/blocks.c6:843 wb_tail)…`，exit 1，`dyn.wasm` 未创建（`write_direct_path` 在整模块完成后才打开文件） |
+| 单模块逐字节不变 | 静态 `/tmp/bb/busybox --argv busybox,--list --soft-mmu`：sha256 `94dce2347b03dac75e3c05f8152c2b4789dabc9b2d77fc4359a3f26f50e15f7f`（43,040,452 B），`unsupported_insns=0`，`windows=7`，`modules=1 relocs=0`；与 S1 逐字节相同 |
+| 四个 fixture 全绿 | D2 直出四例（hello/sumloop/aluops/callind）：**32 ok**，且四个 `.wasm` 与 S1 的产物逐字节相同（`afc1e0ed2d67a18e`/`b86f3f634558a2ee`/`260d487fbe7fd76f`/`8e54788fa062f0b6`） |
+| `--survey` 每模块报数 | 同一动态输入 `--survey`：`survey backend=direct plan=1916 reached=1813 emitted=1916 … refused=30 …`，然后 `survey module=0 name=busybox plan=78 reached=34 emitted=78 refused=2`、`survey module=1 name=libc.musl-x86_64.so.1 plan=1838 reached=1779 emitted=1838 refused=28`、`survey refusal x87=13`、`survey refusal xadd=5`；静态程序的聚合行与 S1 一字不差（`plan=3932 reached=3916 emitted=3930 … first_refusal=0x0000000000000000`） |
+| 1:1 多模块的具名拒绝 | 去掉 `--soft-mmu`：`x64lang: d3: a multi-module program needs --soft-mmu: module 1 is placed at MODULE_BASE 0x10000000 (src/x64/link.c6:65), outside the 1:1 shape's 453 pages (src/x64/wasm/module.c6:W_GUEST_PAGES)`，exit 1，`modules=2 relocs=1540` 仍打印，无产物 |
+| 单元测试 | `c6c -I src -test src/x64/wasm/module.c6`：186 test(s)，PASS 集合与 S1 完全相同（两个软 MMU 布局用例改传 `&WImage`，语义不变）；`c6c -I src -test src/x64/lift.c6`：`512 test(s), 0 failure(s)` |
+| 补丁本身 | 在全新 `51efc9f` 副本上 `patch -p1 < d3-s1-libs.patch` 再 `patch -p1 < d3-s2-modules.patch` 均干净应用（2 文件，+402/−102），`sh build.sh` 通过，`src/` 与施工树逐文件相同 |
+
+S3 起手点（实测到的具体缺口）：
+
+- 重定位引擎仍然不存在：`src/x64/wasm/*.c6` 里只有注释；`Plan.relocs=1540` 行是
+  `lf_count_rows`（`lift/relocs.c6:133`）算出来、没人发射的。每模块的重定位表应当挂在
+  `WImage.mod[]/modbase[]` 和 `WMem.mod_host[]` 旁边（`wm_program_into` 末尾的数据段循环
+  就是了：现在每个模块只发 PT_LOAD）。
+- **第一个硬阻断是 `.plt` 别名，不是重定位本身**：`_start` 在 0x6f05 用
+  `jmp 6020 <__libc_start_main@plt>` 尾跳 PLT stub，而 stub 永远没有 body —— 别名只喂
+  `lf_emit_plt_aliases`（`lift/dispatch.c6:393`，由 `lift/plt.c6:60 lf_plt_alias_add` 填），
+  进不了 `Plan`。直出因此在 `src/x64/wasm/blocks.c6:843` 的 `wb_tail` 报硬错（这是对的：
+  换成 reason-4 trap 会把启动期失败伪装成运行期失败）。S3/S4 要么把别名带进 `Plan`，
+  要么把 stub 提升成函数（那时 `jmp *GOT(%rip)` 需要 JUMP_SLOT 行先落地）。
+- libc 那 1779 个"可达"函数是靠 `wm_mark_data_ptrs` 的 RELATIVE 平移（`shift = modbase −
+  image_base`）拿到的，属于重定位模型的近似；S3 落地 `@x64_reloc_*` 之后这段应交给真表。
+- 30 个 survey 拒绝（x87=13、xadd=5）在 libc 自己的 body 里，是 D4 的指令覆盖缺口；
+  重定位通了之后它们才是动态程序能否启动的下一个拦路点（S6 之前必须清零）。
