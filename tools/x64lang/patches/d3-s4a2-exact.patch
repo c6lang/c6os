@@ -1,0 +1,1238 @@
+# d3-s4a2-exact.patch -- D3 S4a': the rest of the "exactly computable" batch of
+# the x87 `d9 f0..ff` group leaves the refusal list -- `fscale` (d9 fd), `fprem`
+# (d9 f8), `fprem1` (d9 f5) and `fsqrt` (d9 fa). With d3-s4a-f2xm1,
+# d3-s4a2-frndint, d3-s4c-fpatan and d3-s4b-fyl2x already in, every member of
+# the group the corpus covers is modelled and only fptan, fsin, fcos, fsincos,
+# fxtract, fdecstp and fincstp are still named refusals.
+#
+# ORDER: `patch -p1` from the repo root, AFTER d3-s5f-push-mem.patch -- this is
+# the LAST patch of the D3 chain. It is the integrated re-cut of the S4a' slice,
+# whose first cut was authored on top of d3-s5b-lea-reach and therefore collided
+# additively with two slices that landed after it: d3-s4b-fyl2x (both number the
+# XT_* helper enum in src/x64/wasm/lower.c6 and both extend the same
+# WX87_TRANS_REG dispatcher and the same module.c6 scanner) and
+# d3-s5f-push-mem (same file, different region). Two files, 11 hunks,
+# +1016/-24: lower.c6 +1001/-14 (8 hunks) and module.c6 +15/-10 (3 hunks).
+#
+# INTEGRATION (what this re-cut changes relative to the first cut; no landed
+# patch is modified and nothing was dropped)
+#   * XT_* is renumbered behind S4b: XT_FYL2X = 3 and XT_FYL2XP1 = 4 stay S4b's,
+#     then XT_FSCALE = 5, XT_FPREM = 6, XT_FPREM1 = 7, XT_FSQRT = 8,
+#     XT_NHELP = 9. Both XTransHelper declarations move together and
+#     wl_xt_helpers emits in that order, so declarations and bodies still agree.
+#   * the WX87_TRANS_REG member mask is the union of the two slices:
+#     0, 1, 3, 5, 8, 9, 10, 12, 13 (f2xm1, fyl2x, fpatan, fprem1, fprem,
+#     fyl2xp1, fsqrt, frndint, fscale).
+#   * module.c6's cheap filter looks for the union of the two slices' pairs
+#     (d9 f0/f1/f3/f5/f8/f9/fa/fc/fd) and the decoder confirmation accepts the
+#     union of the members.
+#   * the four helper bodies are inserted after S4b's two logarithm bodies (the
+#     insertion anchor is the one both slices used) and the S4b/S5f lines are
+#     untouched: over S4b + S5f this patch is purely additive.
+#   * the WX87_TRANS_REG comment now lists every modelled member; the first cut
+#     left `fsqrt` in the "unmodelled" list by accident.
+#
+# WHAT IT DOES
+#
+#   fscale   ST(0) = ST(0) * 2^trunc(ST(1)). The truncation is toward zero
+#            whatever RC says (that is the instruction, not a rounding), the
+#            product is exact in the 80-bit format whenever it is representable,
+#            and everything outside the range clamps to an infinity or a zero
+#            without ever forming 2^x: k = the truncated integer fetched from
+#            ST(1)'s payload, then one compare of the result exponent against
+#            the two ends. C2 = 1 with ST(0) untouched is the "ST(1) is not an
+#            integer" answer, and NaN/infinity/unnormal operands take the
+#            group's #IA shape or the propagated-NaN shape.
+#
+#   fprem    ST(0) = ST(0) - ST(1)*Q, Q = trunc(ST(0)/ST(1)), and
+#   fprem1   Q = the nearest-even quotient of the same division (IEEE 754
+#            remainder), both with the SDM's C2 partial-reduction protocol: a
+#            quotient of 64 bits or fewer finishes in one pass (C2 = 0, the
+#            remainder exact), a wider one keeps the top 64 quotient bits, rounds
+#            the remainder to the 64-bit significand and sets C2 so the caller
+#            comes back. C0/C3 carry Q[0]/Q[1] and C1 carries Q[2], in two's
+#            complement when Q is negative. The arithmetic is one 128/64
+#            restoring divide on the significands after both are normalised
+#            (which is what makes the divide's "divisor's bit 63 is set"
+#            precondition hold for denormals too).
+#
+#   fsqrt    ST(0) = sqrt(ST(0)), correctly rounded to the 64-bit significand
+#            with RNE over the whole 80-bit range, denormals included. e =
+#            bitlen(M)-1+p, es = floor(e/2), K = 127-bitlen(M)+(e&1) is always
+#            in 63..127, so N = M<<K has 127 or 128 bits and its integer square
+#            root is the significand; the rounding test is "N-s^2 > s", which is
+#            exactly 4N > (2s+1)^2 in integers (a tie cannot occur for an
+#            integer N). Newton from above with one 128/64 divide per pass, the
+#            same iteration the committed reference's isqrt runs. A negative
+#            operand that is not -0 is the documented #IA.
+#
+# The four helpers are indices 5..8 of the transcendental group (XT_NHELP 9),
+# emitted only when the scanner saw one of the members, so an image that lowers
+# none of them is byte-identical to one built before this patch.
+#
+# Everything is exact integer work on the 80-bit payload: no f64 anywhere, so no
+# error of the model's own can reach a corpus row. The shared primitives are a
+# 128/64 restoring division (xe_div128), a 64x64 -> 128 product from four 32x32
+# limbs, and the store path of the group's earlier slices (XF_ROUND for fscale,
+# fprem and fprem1; fsqrt writes its already-rounded significand and retags).
+#
+# MEASURED (this patch on top of the twenty-one patches above, freshly applied
+# and rebuilt with C6C=c6c-v2)
+#   corpus   fscale 200/0   fprem 200/0   fprem1 200/0   fsqrt 200/0
+#            (the committed rows of tools/x64lang/x87-exact-golden.json, flags
+#             compared -- the 19 C2 = 1 rows per remainder instruction included)
+#   edges    fscale  42/0   fprem  61/0   fprem1  61/0   fsqrt  26/0
+#   earlier  frndint 200/0, f2xm1 200/0, fpatan 200/0, fyl2x 200/0,
+#            fyl2xp1 200/0 (unchanged)
+#   unit     wasm/module 186/0, wasm/lower 4/0, wasm/blocks 13/0,
+#            wasm/encode 4/0, wasm/flags 9/0, wasm/alu 23/0, lift 512/0,
+#            link 52/0, decode 129/0, elf 20/0
+#   static   42,202,113 B, sha256
+#            7a6530ed3f100532b8acdce086613cd99283e59f951383196c192980dee1920e
+#            (the S5f value; the four instructions do not occur in that program,
+#             so they cannot appear in its bytes) and the five `--stats` lines
+#             unchanged
+#   applets  405/405 byte-identical, mismatched 0 (the --lift-all parity guest
+#            rebuilt by this build is 42,278,564 B, sha256 2a5c8d53... -- the
+#            same artifact as before this patch)
+#   image    the dynamic pair's x87 refusal is gone: `--survey` reports
+#            refused=0 (module 0 refused=0, module 1 refused=0) and the real
+#            image pair lifts whole (30,467,808 B, unsupported_insns=0,
+#            modules=2 relocs=1540 copies=7 plts=7). At run time it now stops on
+#            `guest trap at 0x0000000011041453 reason 4`, the startup callback
+#            `call *%r12` in libc's __cstart -- the guest's `main` is a
+#            value-named plan function that no slice emits yet
+#            (docs/x64lang-s5-tcb-argv-plan.md 4.2b), not an x87 wall.
+#
+# The first cut's numbers (static sha `fb2f5fa3...` and `--survey` refused=2)
+# are superseded by the rows above.
+
+--- a/src/x64/wasm/lower.c6
++++ b/src/x64/wasm/lower.c6
+@@ -6199,8 +6199,8 @@
+     XF_COUNT,
+ };
+ 
+-/* The transcendental group's helpers (f2xm1 and fpatan today, fyl2x/fyl2xp1
+- * when they land). They are deliberately outside XF_COUNT: a module that lowers no
++/* The transcendental group's helpers (f2xm1, fpatan, frndint, fyl2x, fyl2xp1,
++ * fscale, fprem, fprem1 and fsqrt). They are deliberately outside XF_COUNT: a module that lowers no
+  * transcendental must emit the same bytes it did before this group existed,
+  * which is a byte-for-byte acceptance control on the static busybox artifact.
+  * Their declarations and bodies are emitted together, only when `uses_trans`
+@@ -6211,7 +6211,13 @@
+     XT_FRNDINT = 2,
+     XT_FYL2X = 3,
+     XT_FYL2XP1 = 4,
+-    XT_NHELP = 5,
++    /* S4a': the exactly computable rest of the d9 f0..ff group, after S4b's
++     * two logarithms (the indices only fix the emitted order). */
++    XT_FSCALE = 5,
++    XT_FPREM = 6,
++    XT_FPREM1 = 7,
++    XT_FSQRT = 8,
++    XT_NHELP = 9,
+ };
+ 
+ /* How many transcendental helper functions the module reserves. */
+@@ -8662,19 +8668,49 @@
+     }
+     case (u32)WX87_TRANS_REG: {
+         /* d9 f0..ff: the transcendental group, with the member in the low
+-         * nibble of the ModRM byte the decoder kept. f2xm1 (0), fpatan (3) and
+-         * frndint (12, i.e. d9 fc) are modelled exactly (S4a, S4c and S4a' of
+-         * the D3 plan:
+-         * src/x64/wasm/lower.c6's xb_f2xm1, xb_fpatan and xb_frndint). The rest
+-         * stay named refusals -- fyl2x and fyl2xp1 are the S4b slice, and fptan,
+-         * fsin, fcos, fsincos, fxtract, fprem, fprem1, fsqrt, fscale, fdecstp
+-         * and fincstp are unmodelled, with no approximation and no opt-in
+-         * flag. */
++         * nibble of the ModRM byte the decoder kept. f2xm1 (0), fyl2x (1),
++         * fpatan (3), fprem1 (5), fprem (8), fyl2xp1 (9), fsqrt (10),
++         * frndint (12) and fscale (13) are modelled exactly (S4a, S4a', S4b,
++         * S4c of the D3 plan: src/x64/wasm/lower.c6's xb_f2xm1, xb_fyl2x,
++         * xb_fyl2xp1, xb_fpatan, xb_frndint, xb_fscale, xb_fprem and
++         * xb_fsqrt). The rest stay named refusals -- fptan, fsin, fcos,
++         * fsincos, fxtract, fdecstp and fincstp are unmodelled, with no
++         * approximation and no opt-in flag. */
+         u32 member = (u32)(aux & 0x0fu);
+-        if (member != 0 && member != 1 && member != 3 && member != 9
+-                && member != 12)
++        if (member != 0 && member != 1 && member != 3 && member != 5 &&
++            member != 8 && member != 9 && member != 10 && member != 12 &&
++            member != 13)
+             return err(UNSUPPORTED, wl_unsupported(ins));
+         l->uses_trans = 1;
++        if (member == 13) {
++            /* fscale (d9 fd): ST(0) = ST(0) * 2^trunc(ST(1)), in place. The
++             * helper writes the status word itself -- C2 is its out-of-range
++             * flag and C0/C1/C3 are undefined -- so its return value is only
++             * dropped. */
++            try xw_physk(m, l, 0, WL_X0);
++            try xw_physk(m, l, 1, WL_X1);
++            try xw_i(m, (u32)WL_X0);
++            try xw_i(m, (u32)WL_X1);
++            try xw_callxt(m, l, (u32)XT_FSCALE);
++            return w_op_drop(m);
++        }
++        if (member == 8 || member == 5) {
++            /* fprem (d9 f8) and fprem1 (d9 f5): ST(0) = ST(0) - ST(1)*Q, in
++             * place, no pop. The quotient's low bits land in C0/C1/C3 and C2 is
++             * the "reduction incomplete, call me again" flag, so the helper owns
++             * the whole status word -- the result is dropped and no swfin runs
++             * over its C1. */
++            try xw_physk(m, l, 0, WL_X0);
++            try xw_physk(m, l, 1, WL_X1);
++            try xw_i(m, (u32)WL_X0);
++            try xw_i(m, (u32)WL_X1);
++            if (member == 8) {
++                try xw_callxt(m, l, (u32)XT_FPREM);
++            } else {
++                try xw_callxt(m, l, (u32)XT_FPREM1);
++            }
++            return w_op_drop(m);
++        }
+         if (member == 0) {
+             /* ST(0) = 2^ST(0) - 1, in place: the helper takes the slot as both
+              * its destination and its source, exactly like the arithmetic
+@@ -8687,6 +8723,15 @@
+             try xw_s(m, (u32)WL_X0);
+             return xw_swfin(m, l, (u32)WL_X0);
+         }
++        if (member == 10) {
++            /* fsqrt: ST(0) = sqrt(ST(0)), in place, same call shape as f2xm1. */
++            try xw_physk(m, l, 0, WL_X0);
++            try xw_i(m, (u32)WL_X0);
++            try xw_i(m, (u32)WL_X0);
++            try xw_callxt(m, l, (u32)XT_FSQRT);
++            try xw_s(m, (u32)WL_X0);
++            return xw_swfin(m, l, (u32)WL_X0);
++        }
+         if (member == 12) {
+             /* frndint: ST(0) = round_to_integer(ST(0), per CW.RC), in place --
+              * no push and no pop. Same call shape as f2xm1, and the rounding
+@@ -8820,7 +8865,13 @@
+     XT_FRNDINT = 2,
+     XT_FYL2X = 3,
+     XT_FYL2XP1 = 4,
+-    XT_NHELP = 5,
++    /* S4a': the exactly computable rest of the d9 f0..ff group, after S4b's
++     * two logarithms (the indices only fix the emitted order). */
++    XT_FSCALE = 5,
++    XT_FPREM = 6,
++    XT_FPREM1 = 7,
++    XT_FSQRT = 8,
++    XT_NHELP = 9,
+ };
+ 
+ /* The local frame shared by every transcendental helper: two i64 parameters
+@@ -8940,6 +8991,41 @@
+     XA_NLOCALS,
+ };
+ 
++/* The frames of the S4a' instructions that are plain exact integer work:
++ * fscale, fprem/fprem1 and fsqrt. Each is a helper body of its own, so each
++ * numbers its locals from 2 (locals 0 and 1 are the two slot parameters).
++ * Local 2 is the stack-underflow guard's documented "second operand" slot --
++ * the guard reads the operand addresses straight out of locals 1 and 2 -- so
++ * every body parks the address of the register it reads second there before
++ * the guard runs. */
++enum XSLocal {          /* fscale: y = ST(0) is both operand and destination */
++    XS_PARK = 2,
++    XS_YM, XS_YSE, XS_YSG, XS_YEF, XS_YCL,
++    XS_XM, XS_XSE, XS_XSG, XS_XEF, XS_XCL,
++    XS_PY, XS_KK, XS_P, XS_SH, XS_S, XS_E, XS_Q,
++    XS_TM, XS_T0, XS_T1, XS_T2, XS_T3, XS_T4, XS_T5,
++    XS_NLOCALS,
++};
++
++enum XRLocal {          /* fprem / fprem1: y = ST(0), x = ST(1) */
++    XR_PARK = 2,
++    XR_YM, XR_YSE, XR_YSG, XR_YEF, XR_YCL,
++    XR_XM, XR_XSE, XR_XSG, XR_XEF, XR_XCL, XR_AY, XR_AX,
++    XR_PY, XR_PX, XR_D, XR_C, XR_BL, XR_C2, XR_K,
++    XR_QH, XR_R0, XR_MAG, XR_QE, XR_SGN, XR_LOW3, XR_EXC, XR_CC,
++    XR_NH, XR_NL, XR_KN, XR_EF, XR_PH, XR_PL,
++    XR_TM, XR_T0, XR_T1, XR_T2, XR_T3, XR_T4, XR_T5, XR_T6, XR_T7,
++    XR_NLOCALS,
++};
++
++enum XQLocal {          /* fsqrt: one operand, destination == source */
++    XQ_PARK = 2,
++    XQ_M, XQ_SG, XQ_SE, XQ_EF, XQ_CLS, XQ_P, XQ_B, XQ_E, XQ_ES, XQ_QE, XQ_K,
++    XQ_NH, XQ_NL, XQ_S, XQ_LO, XQ_HI, XQ_PH, XQ_PL, XQ_MID, XQ_Q, XQ_EXC, XQ_TM,
++    XQ_T0, XQ_T1, XQ_T2, XQ_T3, XQ_T4, XQ_T5, XQ_T6,
++    XQ_NLOCALS,
++};
++
+ /* The double-double constants. The hi word is the nearest f64 and the lo word
+  * its exact remainder, so each pair carries ~106 bits: ln2 to 2^-107 relative,
+  * and 1/n! likewise, which is what makes the series' coefficients as accurate
+@@ -10741,6 +10827,903 @@
+     return w_end_body(m);
+ }
+ 
++/* ---------------------------------------------------------------------------
++ * S4a': the rest of the exactly computable group -- fscale, fprem, fprem1,
++ * fsqrt
++ * ---------------------------------------------------------------------------
++ *
++ * §8.4 sorts the d9 f0..ff block by what can be computed exactly, and these four
++ * are the members that need no transcendental kernel: a scale is an exponent
++ * add, the two remainders are exact integer division, and the square root is
++ * exact integer work on the payload. Their standard is the one §9 fixed -- one
++ * right answer per input, 64-bit significand, RNE, whole 15-bit exponent range
++ * -- and unlike the transcendentals the hardware agrees with it, which is why
++ * tools/x64lang/x87-exact-golden.json carries no tolerance at all.
++ *
++ * Three properties of this section are what a reviewer should look at first:
++ *
++ *   - The four condition codes are not XF_SWFIN's business. Its mask (0x23f)
++ *     keeps the six exception bits and C1, because the arithmetic instructions
++ *     never write C0/C2/C3; fprem/fprem1 must write all four (the quotient's low
++ *     three bits plus the incomplete flag) and fscale must write C2, so these
++ *     bodies own the status word through xe_swset: replace C0..C3, OR the
++ *     exception bits in, one place, one mask.
++ *   - Every out-of-range answer (fscale) and every partial reduction
++ *     (fprem/fprem1 with C2 = 1) leaves ST(0) through the same store path as
++ *     the ordinary case: normalize the 64-bit significand, take the exponent
++ *     from its bit length, retag from the class. There is no second encoder.
++ *   - Nothing here uses the double-double layer. These are integer algorithms:
++ *     a 128/64 division (the same 64-step restoring loop XF_DIV unrolls), a
++ *     64x64 -> 128 product (the same four 32x32 limbs XF_MUL uses) and a
++ *     bisection integer square root. Every bit is exact, so no rounding error
++ *     of the model's own can reach a corpus row.
++ * ------------------------------------------------------------------------- */
++
++/* Replace the four condition codes in the status word with `cc` (already
++ * positioned: XS_C0|XS_C1|XS_C2|XS_C3) and OR `exc` into the sticky low six. */
++static void!error xe_swset(WModule *m, i64 cc, i64 exc, u32 t0)
++{
++    try xw_ldc(m, (u64)XM_SW, t0);
++    try xw_bink(m, WOP_I64_AND, t0, t0, -18177);        /* ~(C0|C1|C2|C3) */
++    try xw_bink(m, WOP_I64_OR, t0, t0, cc & (i64)XS_CC);
++    try xw_bink(m, WOP_I64_OR, t0, t0, exc & (i64)XS_EXC);
++    return xw_stc(m, (u64)XM_SW, t0);
++}
++
++/* The same, with the exception bits taken from the runtime local `exc`. */
++static void!error xe_swsetl(WModule *m, i64 cc, u32 exc, u32 t0, u32 t1)
++{
++    try xw_ldc(m, (u64)XM_SW, t0);
++    try xw_bink(m, WOP_I64_AND, t0, t0, -18177);
++    try xw_bink(m, WOP_I64_OR, t0, t0, cc & (i64)XS_CC);
++    try xw_bink(m, WOP_I64_AND, t1, exc, (i64)XS_EXC);
++    try xw_bin(m, WOP_I64_OR, t0, t0, t1);
++    return xw_stc(m, (u64)XM_SW, t0);
++}
++
++/* The §8.4 masked #IA answer at `slot`: the real-indefinite QNaN, tagged
++ * special, C0..C3 = 1 and IE. Leaves the helper's i64 result on the value
++ * stack and returns, so the caller only closes its `if` afterwards. c0..c5 are
++ * six scratch locals for the tag store. */
++static void!error xe_invalid(WModule *m, WLower *l, u32 slot, u32 c0, u32 c1,
++                             u32 c2, u32 c3, u32 c4, u32 c5)
++{
++    try xw_k(m, (i64)0xc000000000000000ull);
++    try xw_s(m, c0);
++    try xw_st(m, slot, 0, c0);
++    try xw_k(m, 0xffff);
++    try xw_s(m, c0);
++    try xw_st(m, slot, 8, c0);
++    try xw_retag(m, l, slot, c0, c1, c2, c3, c4, c5);
++    try xe_swset(m, (i64)(XS_C0 | XS_C1 | XS_C2 | XS_C3), (i64)XS_IE, c0);
++    /* C1 goes back in the result bits as well: the caller folds them with
++     * XF_SWFIN, which replaces C1 rather than accumulating it, and the #IA
++     * answer is the only one of this group that has C1 set. */
++    try xw_k(m, (i64)XS_C1);
++    try xw_s(m, c0);
++    try xw_i(m, c0);
++    return xw_ret(m);
++}
++
++/* A NaN operand becomes the result: its payload is stored at `slot`, the quiet
++ * bit is set (bit 62 of the significand -- bit 63 is the explicit integer bit,
++ * §9d's third trap), IE is raised when it was signaling, and the destination is
++ * retagged special. Also leaves the result on the stack and returns. */
++static void!error xe_nanback(WModule *m, WLower *l, u32 slot, u32 mant, u32 se,
++                             u32 c0, u32 c1, u32 c2, u32 c3, u32 c4, u32 c5)
++{
++    try xw_bink(m, WOP_I64_OR, c0, mant, (i64)0x4000000000000000ull);
++    try xw_bink(m, WOP_I64_AND, c1, mant, (i64)0x4000000000000000ull);
++    try xw_cmpk(m, WOP_I64_EQ, c1, c1, 0);               /* c1 = signaling */
++    try xw_st(m, slot, 0, c0);
++    try xw_st(m, slot, 8, se);
++    try xw_retag(m, l, slot, c0, c1, c2, c3, c4, c5);
++    try xw_bink(m, WOP_I64_AND, c0, mant, (i64)0x4000000000000000ull);
++    try xw_cmpk(m, WOP_I64_EQ, c0, c0, 0);
++    try xw_selkk(m, c1, c0, (i64)XS_IE, 0);
++    try xe_swsetl(m, 0, c1, c2, c3);
++    try xw_zero(m, c0);
++    try xw_i(m, c0);
++    return xw_ret(m);
++}
++
++/* fscale's out-of-range exit: C2 set, ST(0) untouched (it already holds the
++ * unchanged operand), nothing else in the status word changed. */
++static void!error xe_c2(WModule *m, u32 t0)
++{
++    try xe_swset(m, (i64)XS_C2, 0, t0);
++    try xw_zero(m, t0);
++    try xw_i(m, t0);
++    return xw_ret(m);
++}
++
++/* ---- XF_TRANS(FSCALE): dst = ST(0) * 2^trunc(ST(1)) ---------------------- */
++
++/* ST(0) * 2^trunc(ST(1)), exact: the significand never changes, only the
++ * exponent, so the answer is representable iff the shifted exponent stays inside
++ * the format's range. The SDM's "out of range" is therefore three tests on
++ * integers, and the truncation runs regardless of the control word's RC (the SDM
++ * is explicit that fscale truncates ST(1) whatever RC says), which is why no
++ * control word is read here at all.
++ *
++ *   |ST(1)| >= 2^15   the scale is not a number the instruction models: C2 = 1
++ *                     and ST(0) unchanged (the SDM's documented answer);
++ *   e > 16383         the product overflows the largest finite value: C2 = 1;
++ *   e < -16445        the product is below the smallest denormal: C2 = 1;
++ *   otherwise         str = S >> sh with the dropped bits tested for zero: if
++ *                     any is set the result is not representable and C2 = 1.
++ *
++ * NaN, infinity and the signed zero are the ISA's own cases (a NaN propagates,
++ * an infinite ST(0) stays, an infinite ST(1) is "out of range"), and they are
++ * handled before any exponent arithmetic. The §8.4 rule "never silently an
++ * infinity or a zero" is exactly the C2 answer above. */
++static void!error xb_fscale(WModule *m, WLower *l, u32 fn)
++{
++    u32 dst = 0, src = 1;
++    u32 park = XS_PARK, ym = XS_YM, yse = XS_YSE, ysg = XS_YSG, yef = XS_YEF;
++    u32 ycl = XS_YCL, xm = XS_XM, xse = XS_XSE, xsg = XS_XSG, xef = XS_XEF;
++    u32 xcl = XS_XCL, py = XS_PY, kk = XS_KK, p = XS_P, sh = XS_SH, s = XS_S;
++    u32 e = XS_E, q = XS_Q;
++    u32 t0 = XS_T0, t1 = XS_T1, t2 = XS_T2, t3 = XS_T3, t4 = XS_T4, t5 = XS_T5;
++    WLocal locs[1] = {0};
++    locs[0].count = (u32)XS_NLOCALS - 2;
++    locs[0].type = WT_I64;
++    try w_begin_body(m, fn, locs, 1);
++    /* The stack-underflow guard reads its two operand addresses out of locals 1
++     * and 2 (it is shared with the arithmetic helpers, where those are their
++     * second and third parameters), so ST(0)'s address is parked in local 2
++     * first. dst == ST(0) and src == ST(1). */
++    try xw_mov(m, park, dst);
++    try xw_empty_guard(m, l, XS_TM, dst, t0, t1, t2, t3, t4, t5);
++    try xw_fields(m, dst, ym, ysg, yef, t0);
++    try xw_ldse(m, dst, yse);
++    try xw_fields(m, src, xm, xsg, xef, t0);
++    try xw_ldse(m, src, xse);
++    try xw_class(m, l, dst, ycl);
++    try xw_class(m, l, src, xcl);
++
++    /* ST(0) a NaN or an unnormal encoding. The unnormal form is not a number at
++     * all -- the architecture answers with the real indefinite and #IA -- while
++     * a NaN goes back (quieted) with IE when it was signaling. */
++    try xw_cmpk(m, WOP_I64_EQ, t0, ycl, (i64)XC_NAN);
++    try xw_cmpk(m, WOP_I64_EQ, t1, ycl, (i64)XC_UNDEF);
++    try xw_bin(m, WOP_I64_OR, t0, t0, t1);
++    try xw_ifc(m, t0);
++    try xw_cmpk(m, WOP_I64_EQ, t0, ycl, (i64)XC_UNDEF);
++    try xw_ifc(m, t0);
++    try xe_invalid(m, l, dst, t0, t1, t2, t3, t4, t5);
++    try xw_end(m);
++    try xe_nanback(m, l, dst, ym, yse, t0, t1, t2, t3, t4, t5);
++    try xw_end(m);
++    /* ST(1) a NaN or an unnormal encoding: the same two answers, but the NaN
++     * that propagates is ST(1)'s, so its payload becomes ST(0)'s. */
++    try xw_cmpk(m, WOP_I64_EQ, t0, xcl, (i64)XC_NAN);
++    try xw_cmpk(m, WOP_I64_EQ, t1, xcl, (i64)XC_UNDEF);
++    try xw_bin(m, WOP_I64_OR, t0, t0, t1);
++    try xw_ifc(m, t0);
++    try xw_cmpk(m, WOP_I64_EQ, t0, xcl, (i64)XC_UNDEF);
++    try xw_ifc(m, t0);
++    try xe_invalid(m, l, dst, t0, t1, t2, t3, t4, t5);
++    try xw_end(m);
++    try xe_nanback(m, l, dst, xm, xse, t0, t1, t2, t3, t4, t5);
++    try xw_end(m);
++    /* An infinite ST(0) stays: the scale cannot change an infinity. */
++    try xw_cmpk(m, WOP_I64_EQ, t0, ycl, (i64)XC_INF);
++    try xw_ifc(m, t0);
++    try xe_swset(m, 0, 0, t0);
++    try xw_zero(m, t0);
++    try xw_i(m, t0);
++    try xw_ret(m);
++    try xw_end(m);
++    /* An infinite ST(1) is an unbounded scale: C2 = 1, ST(0) unchanged. */
++    try xw_cmpk(m, WOP_I64_EQ, t0, xcl, (i64)XC_INF);
++    try xw_ifc(m, t0);
++    try xe_c2(m, t0);
++    try xw_end(m);
++    /* |ST(1)| >= 2^15. For a normal ST(1) the biased field is floor(log2)+16383,
++     * so the test is one comparison; a denormal or zero has field 0 and can
++     * never reach it. */
++    try xw_cmpk(m, WOP_I64_GE_U, t0, xef, 16398);
++    try xw_ifc(m, t0);
++    try xe_c2(m, t0);
++    try xw_end(m);
++    /* k = trunc(ST(1)): with |ST(1)| < 2^15 the shift below stays inside the
++     * word on the way up, and on the way down the amount can be up to 16445, so
++     * it is clamped (a shift of 64 or more is all zeros). */
++    try xw_cmpk(m, WOP_I64_EQ, t0, xef, 0);
++    try xw_addk(m, p, xef, -16446);
++    try xw_selk(m, p, t0, -16445, p);
++    try xw_cmpk(m, WOP_I64_GE_S, t0, p, 0);
++    try xw_ifc(m, t0);
++    try xw_bin(m, WOP_I64_SHL, q, xm, p);
++    try xw_else(m);
++    try xw_k(m, 0);
++    try xw_s(m, t1);
++    try xw_bin(m, WOP_I64_SUB, sh, t1, p);               /* -p */
++    try xw_k(m, 64);
++    try xw_s(m, t2);
++    try xw_cmp(m, WOP_I64_GE_U, t3, sh, t2);
++    try xw_bin(m, WOP_I64_SHR_U, t1, xm, sh);            /* wasm masks sh mod 64 */
++    try xw_selk(m, q, t3, 0, t1);
++    try xw_end(m);
++    /* kk = ST(1) < 0 ? -k : k, then ST(0)'s quantum exponent plus it. */
++    try xw_k(m, 0);
++    try xw_s(m, t1);
++    try xw_bin(m, WOP_I64_SUB, t1, t1, q);
++    try xw_sel(m, kk, xsg, t1, q);
++    try xw_cmpk(m, WOP_I64_EQ, t0, yef, 0);
++    try xw_addk(m, py, yef, -16446);
++    try xw_selk(m, py, t0, -16445, py);
++    try xw_bin(m, WOP_I64_ADD, py, py, kk);
++    /* ST(0) zero: the product is that signed zero for every scale. */
++    try xw_cmpk(m, WOP_I64_EQ, t0, ym, 0);
++    try xw_ifc(m, t0);
++    try xw_zero(m, t1);
++    try xw_st(m, dst, 0, t1);
++    try xw_bink(m, WOP_I64_SHL, t2, ysg, 15);
++    try xw_st(m, dst, 8, t2);
++    try xw_retag(m, l, dst, t0, t1, t2, t3, t4, t5);
++    try xe_swset(m, 0, 0, t0);
++    try xw_zero(m, t0);
++    try xw_i(m, t0);
++    try xw_ret(m);
++    try xw_end(m);
++    /* e = floor(log2 |product|) = (bitlen(ym) - 1) + the new quantum exponent. */
++    try xw_i(m, ym);
++    try xw_o(m, WOP_I64_CLZ);
++    try xw_s(m, t0);
++    try xw_k(m, 63);
++    try xw_s(m, t1);
++    try xw_bin(m, WOP_I64_SUB, t1, t1, t0);
++    try xw_bin(m, WOP_I64_ADD, e, t1, py);
++    try xw_cmpk(m, WOP_I64_GT_S, t0, e, 16383);
++    try xw_ifc(m, t0);
++    try xe_c2(m, t0);
++    try xw_end(m);
++    try xw_cmpk(m, WOP_I64_LT_S, t0, e, -16445);
++    try xw_ifc(m, t0);
++    try xe_c2(m, t0);
++    try xw_end(m);
++    /* q = the significand quantum the result would have (63 below its exponent,
++     * or the denormal quantum) and sh = q - py the right shift it asks for. A
++     * normal ST(0) gives sh <= 0 (a left shift that normalizes it); only a
++     * denormal ST(0) scaled down needs a right shift, and then sh <= 63. */
++    try xw_cmpk(m, WOP_I64_GE_S, t0, e, -16382);
++    try xw_addk(m, q, e, -63);
++    try xw_selk2(m, q, t0, q, (i64)-16445);
++    try xw_bin(m, WOP_I64_SUB, sh, q, py);
++    try xw_cmpk(m, WOP_I64_GT_S, t0, sh, 0);
++    try xw_ifc(m, t0);
++    try xw_k(m, 1);
++    try xw_s(m, t1);
++    try xw_bin(m, WOP_I64_SHL, t1, t1, sh);
++    try xw_addk(m, t1, t1, -1);                          /* 2^sh - 1 */
++    try xw_bin(m, WOP_I64_AND, t2, ym, t1);
++    try xw_cmpk(m, WOP_I64_NE, t0, t2, 0);
++    try xw_ifc(m, t0);
++    try xe_c2(m, t0);
++    try xw_end(m);
++    try xw_bin(m, WOP_I64_SHR_U, s, ym, sh);
++    try xw_else(m);
++    try xw_k(m, 0);
++    try xw_s(m, t1);
++    try xw_bin(m, WOP_I64_SUB, t1, t1, sh);
++    try xw_bin(m, WOP_I64_SHL, s, ym, t1);
++    try xw_end(m);
++    /* Encode: bit 63 set means normal and q + 16446 is the biased exponent,
++     * otherwise the value is denormal and the exponent field is 0. */
++    try xw_cmpk(m, WOP_I64_GE_U, t0, s, (i64)0x8000000000000000ull);
++    try xw_ifc(m, t0);
++    try xw_addk(m, t1, q, 16446);
++    try xw_else(m);
++    try xw_zero(m, t1);
++    try xw_end(m);
++    try xw_st(m, dst, 0, s);
++    try xw_bink(m, WOP_I64_SHL, t2, ysg, 15);
++    try xw_bin(m, WOP_I64_OR, t2, t2, t1);
++    try xw_st(m, dst, 8, t2);
++    try xw_retag(m, l, dst, t0, t1, t2, t3, t4, t5);
++    try xe_swset(m, 0, 0, t0);
++    try xw_zero(m, t0);
++    try xw_i(m, t0);
++    return w_end_body(m);
++}
++
++/* The same status-word write, with the condition codes taken from the runtime
++ * local `cc` (fprem/fprem1's C0/C1/C3 are the quotient's low bits, so they are
++ * not a constant). */
++static void!error xe_swsetv(WModule *m, u32 cc, u32 exc, u32 t0, u32 t1)
++{
++    try xw_ldc(m, (u64)XM_SW, t0);
++    try xw_bink(m, WOP_I64_AND, t0, t0, -18177);
++    try xw_bink(m, WOP_I64_AND, t1, cc, (i64)XS_CC);
++    try xw_bin(m, WOP_I64_OR, t0, t0, t1);
++    try xw_bink(m, WOP_I64_AND, t1, exc, (i64)XS_EXC);
++    try xw_bin(m, WOP_I64_OR, t0, t0, t1);
++    return xw_stc(m, (u64)XM_SW, t0);
++}
++
++/* "Nothing happened to ST(0)": leave the four condition codes at zero (the
++ * quotient is zero, so fprem's C0/C1/C3 are zero and C2 says "complete") and
++ * return. fscale's out-of-range exit is the same code with C2 = 1. */
++static void!error xe_cczero(WModule *m, u32 t0)
++{
++    try xe_swset(m, 0, 0, t0);
++    try xw_zero(m, t0);
++    try xw_i(m, t0);
++    return xw_ret(m);
++}
++
++/* "The answer is the dividend, unchanged": its normalized significand My at
++ * the quantum 2^(py - ay), which is exactly y. Storing it through XF_ROUND
++ * rather than leaving ST(0) alone is what normalizes a denormal encoding whose
++ * value is in fact normal. */
++static void!error xe_same(WModule *m, u32 mag, u32 qe, u32 ym, u32 py, u32 ay)
++{
++    try xw_mov(m, mag, ym);
++    try xw_bin(m, WOP_I64_SUB, qe, py, ay);
++    return 0;
++}
++
++/* C0/C1/C2/C3 from fprem's quotient bits and partial flag: the SDM places
++ * Q[0] in C0, Q[2] in C1, Q[1] in C3, and "reduction incomplete" in C2 -- the
++ * bit order of the flags token is C0 C1 C2 C3, so bit 0 -> 0x100, bit 1 ->
++ * 0x4000, bit 2 -> 0x200, partial -> 0x400. */
++static void!error xe_remcc(WModule *m, u32 low3, u32 c2, u32 cc, u32 t0, u32 t1)
++{
++    try xw_bink(m, WOP_I64_AND, t0, low3, 1);
++    try xw_bink(m, WOP_I64_SHL, t0, t0, 8);
++    try xw_bink(m, WOP_I64_AND, t1, low3, 2);
++    try xw_bink(m, WOP_I64_SHL, t1, t1, 13);
++    try xw_bin(m, WOP_I64_OR, t0, t0, t1);
++    try xw_bink(m, WOP_I64_AND, t1, low3, 4);
++    try xw_bink(m, WOP_I64_SHL, t1, t1, 7);
++    try xw_bin(m, WOP_I64_OR, t0, t0, t1);
++    try xw_bink(m, WOP_I64_AND, t1, c2, 1);
++    try xw_bink(m, WOP_I64_SHL, t1, t1, 10);
++    try xw_bin(m, WOP_I64_OR, cc, t0, t1);
++    return 0;
++}
++
++/* A 128/64 restoring division, 64 quotient bits: (nh:nl) / dv -> q, r. dv must
++ * have bit 63 set -- every finite non-zero x87 significand does -- which is what
++ * lets "carry out of the shifted remainder" stand in for "remainder >= dv"
++ * without a 65-bit compare. nh and nl are consumed, q must start clear. */
++static void!error xe_div128(WModule *m, u32 q, u32 r, u32 nh, u32 nl, u32 dv,
++                            u32 i, u32 cy, u32 t0, u32 t1)
++{
++    try xw_mov(m, r, nh);
++    try xw_zero(m, q);
++    try xw_zero(m, i);
++    try w_op_block(m, (u8)WT_VOID);
++    try w_op_loop(m, (u8)WT_VOID);
++    try xw_bink(m, WOP_I64_SHR_U, cy, r, 63);
++    try xw_bink(m, WOP_I64_SHR_U, t0, nl, 63);
++    try xw_bink(m, WOP_I64_SHL, r, r, 1);
++    try xw_bin(m, WOP_I64_OR, r, r, t0);
++    try xw_bink(m, WOP_I64_SHL, nl, nl, 1);
++    try xw_bink(m, WOP_I64_SHL, q, q, 1);
++    try xw_cmp(m, WOP_I64_GE_U, t0, r, dv);
++    try xw_bin(m, WOP_I64_OR, t0, t0, cy);
++    try xw_ifc(m, t0);
++    try xw_bin(m, WOP_I64_SUB, r, r, dv);
++    try xw_bink(m, WOP_I64_OR, q, q, 1);
++    try xw_end(m);
++    try xw_addk(m, i, i, 1);
++    try xw_cmpk(m, WOP_I64_LT_U, t1, i, 64);
++    try xw_ifc(m, t1);
++    try w_op_br(m, 1);
++    try xw_end(m);
++    try w_op_end(m);
++    try w_op_end(m);
++    return 0;
++}
++
++/* ---- XF_TRANS(FPREM/FPREM1): dst = ST(0) - ST(1)*Q ----------------------- */
++
++/* ST(0) - ST(1)*Q, Q = trunc(ST(0)/ST(1)) for fprem and the nearest-even
++ * quotient for fprem1. The SDM's protocol is the model here:
++ *
++ *   - |Q| <= 2^64 - 1: one pass finishes, C2 = 0, and the remainder is exact;
++ *   - |Q| >= 2^64: only the 64 most significant quotient bits are used, the
++ *     remainder is rounded to the 64-bit significand (PE) and C2 = 1 asks for
++ *     another call -- repeated calls walk the exponent down by 64 bits at a
++ *     time with |remainder| < |ST(1)| * 2^64;
++ *   - C0/C3 hold Q[0]/Q[1] and C1 holds Q[2], C2 the incompleteness.
++ *
++ * The arithmetic is exact integer work. Writing d = py - px and My/Mx for the
++ * two significands, the quotient is  My*2^d / Mx  for d >= 0 (Mx << -d is the
++ * divisor otherwise), and the only two cases that need it are
++ *
++ *   d >= 0, bitlen(My) + d <= 64   the whole quotient: divide My << d by Mx;
++ *   d >= 0, bitlen(My) + d > 64    the top 64 bits: since
++ *                                  k = d + [My >= Mx] - 64, the kept bits are
++ *                                  floor(My << (64-c) / Mx), one 128/64 divide.
++ *
++ * Two identities make the remainder fall out of the same division instead of a
++ * 128-bit subtract on operands that may be thousands of bits wide:
++ *
++ *   y - x*Q = (My << (64-c) - Mx*qh) << k  =  r << k      (partial case)
++ *   y - x*Q =  My << d - Mx*q               =  r          (complete case)
++ *
++ * i.e. the remainder's magnitude is the division's own remainder shifted by k,
++ * always below 2^64, so it is one 64-bit significand. A nearest-even quotient
++ * that came out one too large flips that magnitude to Mx - r and the answer's
++ * sign with it.
++ *
++ * fprem1's nearest quotient differs from the truncation by one when the scaled
++ * remainder passes half the divisor, and that increment can only reach the kept
++ * 64 bits when the dropped bits are all ones. For k = 1 that is exactly "the
++ * single dropped bit is 1", which is the same test as the rounding decision
++ * (2r >= Mx), so one comparison covers both; for k >= 2 the all-ones condition
++ * needs the next k quotient bits to be ones, and a tie at the same time would
++ * need them all zero, so the increment never lands in the kept bits and is not
++ * computed. */
++static void!error xb_fprem(WModule *m, WLower *l, u32 fn, u32 near)
++{
++    u32 dst = 0, src = 1;
++    u32 park = XR_PARK, ym = XR_YM, yse = XR_YSE, ysg = XR_YSG, yef = XR_YEF;
++    u32 ycl = XR_YCL, xm = XR_XM, xse = XR_XSE, xsg = XR_XSG, xef = XR_XEF;
++    u32 ay = XR_AY, ax = XR_AX;
++    u32 xcl = XR_XCL, py = XR_PY, px = XR_PX, dd = XR_D, c = XR_C, bl = XR_BL;
++    u32 c2 = XR_C2, k = XR_K, qh = XR_QH, r0 = XR_R0, mag = XR_MAG;
++    u32 qe = XR_QE, sgn = XR_SGN, low3 = XR_LOW3, exc = XR_EXC, cc = XR_CC;
++    u32 nh = XR_NH, nl = XR_NL, kn = XR_KN, ef = XR_EF, ph = XR_PH, pl = XR_PL;
++    u32 tm = XR_TM, t0 = XR_T0, t1 = XR_T1, t2 = XR_T2, t3 = XR_T3;
++    u32 t4 = XR_T4, t5 = XR_T5, t6 = XR_T6, t7 = XR_T7;
++    WLocal locs[1] = {0};
++    locs[0].count = (u32)XR_NLOCALS - 2;
++    locs[0].type = WT_I64;
++    try w_begin_body(m, fn, locs, 1);
++    try xw_mov(m, park, dst);
++    try xw_empty_guard(m, l, tm, dst, t0, t1, t2, t3, t4, t5);
++    try xw_fields(m, dst, ym, ysg, yef, t0);
++    try xw_ldse(m, dst, yse);
++    try xw_fields(m, src, xm, xsg, xef, t0);
++    try xw_ldse(m, src, xse);
++    try xw_class(m, l, dst, ycl);
++    try xw_class(m, l, src, xcl);
++    /* Every NaN and every infinity is the invalid operation here -- unlike
++     * fscale, a NaN does not propagate -- and so is a zero divisor and an
++     * unnormal encoding on either side. */
++    try xw_cmpk(m, WOP_I64_EQ, t0, ycl, (i64)XC_NAN);
++    try xw_cmpk(m, WOP_I64_EQ, t1, ycl, (i64)XC_INF);
++    try xw_bin(m, WOP_I64_OR, t0, t0, t1);
++    try xw_cmpk(m, WOP_I64_EQ, t1, ycl, (i64)XC_UNDEF);
++    try xw_bin(m, WOP_I64_OR, t0, t0, t1);
++    try xw_ifc(m, t0);
++    try xe_invalid(m, l, dst, t0, t1, t2, t3, t4, t5);
++    try xw_end(m);
++    try xw_cmpk(m, WOP_I64_EQ, t0, xcl, (i64)XC_NAN);
++    try xw_cmpk(m, WOP_I64_EQ, t1, xcl, (i64)XC_INF);
++    try xw_bin(m, WOP_I64_OR, t0, t0, t1);
++    try xw_cmpk(m, WOP_I64_EQ, t1, xcl, (i64)XC_ZERO);
++    try xw_bin(m, WOP_I64_OR, t0, t0, t1);
++    try xw_cmpk(m, WOP_I64_EQ, t1, xcl, (i64)XC_UNDEF);
++    try xw_bin(m, WOP_I64_OR, t0, t0, t1);
++    try xw_ifc(m, t0);
++    try xe_invalid(m, l, dst, t0, t1, t2, t3, t4, t5);
++    try xw_end(m);
++    /* A zero dividend: the answer is that signed zero, Q = 0, C2 = 0. */
++    try xw_cmpk(m, WOP_I64_EQ, t0, ym, 0);
++    try xw_ifc(m, t0);
++    try xe_cczero(m, t0);
++    try xw_end(m);
++    /* The two quantum exponents. A denormal's field is 0 and its quantum is
++     * 2^-16445, exactly the value the field-0 case of the 80-bit format uses. */
++    try xw_cmpk(m, WOP_I64_EQ, t0, yef, 0);
++    try xw_addk(m, py, yef, -16446);
++    try xw_selk(m, py, t0, (i64)-16445, py);
++    try xw_cmpk(m, WOP_I64_EQ, t0, xef, 0);
++    try xw_addk(m, px, xef, -16446);
++    try xw_selk(m, px, t0, (i64)-16445, px);
++    try xw_bin(m, WOP_I64_SUB, dd, py, px);
++    /* Both significands enter normalized: a denormal's is not a 64-bit
++     * normalized value, while the quotient's bit length and the division's
++     * "remainder < divisor, divisor's bit 63 set" invariant are both stated in
++     * terms of the normalized forms. Shifting both by the same amount leaves
++     * |y/x| alone; e = d + ax - ay and the remainder's quantum base becomes
++     * 2^(px - ax). */
++    try xw_i(m, ym);
++    try xw_o(m, WOP_I64_CLZ);
++    try xw_s(m, ay);
++    try xw_i(m, xm);
++    try xw_o(m, WOP_I64_CLZ);
++    try xw_s(m, ax);
++    try xw_bin(m, WOP_I64_SHL, ym, ym, ay);
++    try xw_bin(m, WOP_I64_SHL, xm, xm, ax);
++    try xw_bin(m, WOP_I64_SUB, dd, dd, ay);
++    try xw_bin(m, WOP_I64_ADD, dd, dd, ax);
++    try xw_bin(m, WOP_I64_SUB, px, px, ax);
++    try xw_zero(m, c2);
++    try xw_zero(m, k);
++    try xw_zero(m, low3);
++    try xw_zero(m, exc);
++    try xw_zero(m, mag);
++    try xw_mov(m, sgn, ysg);
++    try xw_mov(m, qe, px);
++    try xw_cmpk(m, WOP_I64_LT_S, t0, dd, 0);
++    try xw_ifc(m, t0);
++    /* |y| < |x|. The truncated quotient is zero and the answer is y itself --
++     * but it still leaves through the store path, because a denormal encoding
++     * whose value is in fact normal comes back normalized, exactly as the
++     * committed reference has it. fprem1's nearest quotient is 1 only for
++     * |y| >= |x|/2, which needs d = -1 and My > Mx. */
++    if (near) {
++        try xw_cmpk(m, WOP_I64_EQ, t0, dd, -1);
++        try xw_cmp(m, WOP_I64_GT_U, t1, ym, xm);
++        try xw_bin(m, WOP_I64_AND, t0, t0, t1);
++        try xw_ifc(m, t0);
++        /* Q = -+1 and |x| = 2*Mx at y's quantum, so the remainder is
++         * My - 2*Mx < 0: its magnitude is 2*Mx - My (< Mx) and the dividend's
++         * sign flips. */
++        try xw_bink(m, WOP_I64_SHL, t1, xm, 1);
++        try xw_bin(m, WOP_I64_SUB, mag, t1, ym);
++        try xw_not1(m, t1, ysg);
++        try xw_mov(m, sgn, t1);
++        try xw_addk(m, qe, px, -1);
++        try xw_k(m, 1);
++        try xw_s(m, qh);
++        try xw_else(m);
++        try xe_same(m, mag, qe, ym, py, ay);
++        try xw_end(m);
++    } else {
++        try xe_same(m, mag, qe, ym, py, ay);
++    }
++    try xw_else(m);
++    /* d >= 0. c says which side of 1 the significand ratio falls on, so the
++     * quotient's bit length is d + c on the nose. */
++    try xw_cmp(m, WOP_I64_GE_U, c, ym, xm);
++    try xw_bin(m, WOP_I64_ADD, bl, dd, c);
++    try xw_cmpk(m, WOP_I64_GT_U, t0, bl, 64);
++    try xw_ifc(m, t0);
++    /* Partial: the kept quotient bits are floor(My << (64-c) / Mx). */
++    try xw_addk(m, k, bl, -64);
++    try xw_k(m, 1);
++    try xw_s(m, c2);
++    try xw_cmpk(m, WOP_I64_EQ, t0, c, 0);
++    try xw_ifc(m, t0);
++    try xw_mov(m, nh, ym);
++    try xw_zero(m, nl);
++    try xw_else(m);
++    try xw_bink(m, WOP_I64_SHR_U, nh, ym, 1);
++    try xw_bink(m, WOP_I64_SHL, nl, ym, 63);
++    try xw_end(m);
++    try xe_div128(m, qh, r0, nh, nl, xm, t0, t1, t2, t3);
++    try xw_mov(m, mag, r0);
++    if (near) {
++        /* k = 1: the dropped bit is the rounding decision itself. */
++        try xw_cmpk(m, WOP_I64_EQ, t0, k, 1);
++        try xw_ifc(m, t0);
++        try xw_bin(m, WOP_I64_SUB, t4, xm, r0);
++        try xw_cmp(m, WOP_I64_GE_U, t4, r0, t4);
++        try xw_ifc(m, t4);
++        try xw_bin(m, WOP_I64_SUB, mag, xm, r0);
++        try xw_not1(m, t2, ysg);
++        try xw_mov(m, sgn, t2);
++        try xw_addk(m, qh, qh, 1);
++        try xw_end(m);
++        try xw_end(m);
++    }
++    try xw_bin(m, WOP_I64_ADD, qe, px, k);
++    try xw_else(m);
++    /* Complete: the whole quotient fits in 64 bits. */
++    try xw_cmpk(m, WOP_I64_GE_U, t0, dd, 64);
++    try xw_ifc(m, t0);
++    try xw_mov(m, nh, ym);
++    try xw_zero(m, nl);
++    try xw_else(m);
++    try xw_cmpk(m, WOP_I64_EQ, t0, dd, 0);
++    try xw_ifc(m, t0);
++    try xw_zero(m, nh);
++    try xw_mov(m, nl, ym);
++    try xw_else(m);
++    try xw_k(m, 64);
++    try xw_s(m, t1);
++    try xw_bin(m, WOP_I64_SUB, t1, t1, dd);
++    try xw_bin(m, WOP_I64_SHR_U, nh, ym, t1);
++    try xw_bin(m, WOP_I64_SHL, nl, ym, dd);
++    try xw_end(m);
++    try xw_end(m);
++    try xe_div128(m, qh, r0, nh, nl, xm, t0, t1, t2, t3);
++    try xw_mov(m, mag, r0);
++    try xw_mov(m, qe, px);
++    if (near) {
++        /* t = round the division's own remainder to nearest, ties to even:
++         * r > Mx/2 rounds up, r = Mx/2 rounds up only when Q is odd. */
++        try xw_bink(m, WOP_I64_SHR_U, t4, xm, 1);
++        try xw_cmp(m, WOP_I64_GT_U, t0, r0, t4);
++        try xw_cmp(m, WOP_I64_EQ, t1, r0, t4);
++        try xw_bink(m, WOP_I64_AND, t2, xm, 1);
++        try xw_cmpk(m, WOP_I64_EQ, t2, t2, 0);
++        try xw_bin(m, WOP_I64_AND, t1, t1, t2);
++        try xw_bink(m, WOP_I64_AND, t2, qh, 1);
++        try xw_bin(m, WOP_I64_AND, t1, t1, t2);
++        try xw_bin(m, WOP_I64_OR, t0, t0, t1);
++        try xw_ifc(m, t0);
++        try xw_cmpk(m, WOP_I64_EQ, t1, qh, (i64)-1);
++        try xw_ifc(m, t1);
++        /* 2^64 - 1 rounds up to 2^64: that is the partial case with k = 1 and
++         * the kept bits equal to 2^63. */
++        try xw_k(m, 1);
++        try xw_s(m, c2);
++        try xw_k(m, 1);
++        try xw_s(m, k);
++        try xw_k(m, (i64)0x8000000000000000ull);
++        try xw_s(m, qh);
++        try xw_addk(m, qe, px, 1);
++        try xw_else(m);
++        try xw_addk(m, qh, qh, 1);
++        try xw_end(m);
++        try xw_bin(m, WOP_I64_SUB, mag, xm, r0);
++        try xw_not1(m, t2, ysg);
++        try xw_mov(m, sgn, t2);
++        try xw_end(m);
++    }
++    /* The quotient is zero only when it never reached 1, and then nothing was
++     * subtracted: the answer is y itself, through the same store path (see the
++     * d < 0 branch). */
++    try xw_cmpk(m, WOP_I64_EQ, t0, qh, 0);
++    try xw_ifc(m, t0);
++    try xe_same(m, mag, qe, ym, py, ay);
++    try xw_end(m);
++    try xw_end(m);
++    try xw_end(m);
++    /* The quotient's low three bits, then the two's-complement form when the
++     * quotient is negative. */
++    try xw_cmpk(m, WOP_I64_GE_U, t0, k, 3);
++    try xw_bin(m, WOP_I64_SHL, t1, qh, k);
++    try xw_bink(m, WOP_I64_AND, t1, t1, 7);
++    try xw_selk(m, low3, t0, 0, t1);
++    try xw_bin(m, WOP_I64_XOR, t0, ysg, xsg);
++    try xw_ifc(m, t0);
++    try xw_k(m, 8);
++    try xw_s(m, t1);
++    try xw_bin(m, WOP_I64_SUB, t1, t1, low3);
++    try xw_bink(m, WOP_I64_AND, low3, t1, 7);
++    try xw_end(m);
++    try xe_remcc(m, low3, c2, cc, t0, t1);
++    /* A zero remainder takes the dividend's sign and nothing else. */
++    try xw_cmpk(m, WOP_I64_EQ, t0, mag, 0);
++    try xw_ifc(m, t0);
++    try xw_zero(m, t1);
++    try xw_st(m, dst, 0, t1);
++    try xw_bink(m, WOP_I64_SHL, t2, sgn, 15);
++    try xw_st(m, dst, 8, t2);
++    try xw_retag(m, l, dst, t0, t1, t2, t3, t4, t5);
++    try xe_swsetv(m, cc, exc, t0, t1);
++    try xw_zero(m, t0);
++    try xw_i(m, t0);
++    try xw_ret(m);
++    try xw_end(m);
++    /* r = mag * 2^qe, one 64-bit significand: normalize it and hand it to
++     * XF_ROUND, which rounds to the 64-bit significand under the control word's
++     * RC, stores the payload and retags the destination. ef = qe - (the
++     * normalization shift) + 16446 is the format's biased exponent. */
++    try xw_i(m, mag);
++    try xw_o(m, WOP_I64_CLZ);
++    try xw_s(m, kn);
++    try xw_bin(m, WOP_I64_SHL, ph, mag, kn);
++    try xw_zero(m, pl);
++    try xw_bin(m, WOP_I64_SUB, t1, qe, kn);
++    try xw_addk(m, ef, t1, 16446);
++    try xw_i(m, dst);
++    try xw_i(m, sgn);
++    try xw_i(m, ef);
++    try xw_i(m, ph);
++    try xw_i(m, pl);
++    try xw_call(m, l, (u32)XF_ROUND);
++    try xw_s(m, exc);
++    try xe_swsetv(m, cc, exc, t0, t1);
++    try xw_zero(m, t0);
++    try xw_i(m, t0);
++    return w_end_body(m);
++}
++
++/* ---- XF_TRANS(FSQRT): ST(0) = sqrt(ST(0)) -------------------------------- */
++
++/* The integer square root of the 128-bit N = (nh:nl). N's bit length is 127 or
++ * 128 and the root is a 64-bit significand, so the reference's own isqrt is the
++ * cheapest exact form: Newton from above in integers, x_{k+1} = (x_k + N/x_k)/2
++ * with one 128/64 divide per pass. x starts at the first iterate of 2^64, which
++ * does not fit in a word but has a closed form: (2^64 + N/2^64)/2 =
++ * 2^63 + (nh >> 1). Every later iterate stays in [2^63, 2^64), so the divide's
++ * "the divisor's bit 63 is set" precondition always holds, and the quotient is
++ * at most the root (x >= sqrt(N) gives N/x <= sqrt(N)), so it fits as well. The
++ * loop stops when the iterate stops shrinking -- the reference's own exit -- and
++ * `lim` bounds it at a count no input can reach, because the relative error
++ * squares every pass and starts below 1.
++ *
++ * nh/nl are consumed by the divide, so the caller passes copies (tnh/tnl); `q`
++ * is the last quotient, `r` the last remainder, `i`/`cy`/`t0`/`t1` the divide's
++ * scratch, `y` this loop's iterate and `cnt` its pass count. The root comes back
++ * in `s`. */
++static void!error xe_isqrt(WModule *m, u32 s, u32 nh, u32 nl, u32 tnh, u32 tnl,
++                           u32 q, u32 r, u32 i, u32 cy, u32 y, u32 t0, u32 t1,
++                           u32 cnt, i64 lim)
++{
++    try xw_bink(m, WOP_I64_SHR_U, y, nh, 1);
++    try xw_bink(m, WOP_I64_ADD, s, y, (i64)0x8000000000000000ull);
++    try xw_zero(m, cnt);
++    try w_op_block(m, (u8)WT_VOID);
++    try w_op_loop(m, (u8)WT_VOID);
++    try xw_mov(m, tnh, nh);
++    try xw_mov(m, tnl, nl);
++    try xe_div128(m, q, r, tnh, tnl, s, i, cy, t0, t1);
++    /* y = (s + q) >> 1 without the 65-bit sum: half each, then the carry that
++     * both low bits contribute. */
++    try xw_bink(m, WOP_I64_SHR_U, y, s, 1);
++    try xw_bink(m, WOP_I64_SHR_U, t0, q, 1);
++    try xw_bin(m, WOP_I64_ADD, y, y, t0);
++    try xw_bink(m, WOP_I64_AND, t0, s, 1);
++    try xw_bink(m, WOP_I64_AND, t1, q, 1);
++    try xw_bin(m, WOP_I64_AND, t0, t0, t1);
++    try xw_bin(m, WOP_I64_ADD, y, y, t0);
++    try xw_cmp(m, WOP_I64_GE_U, t0, y, s);
++    try xw_ifc(m, t0);
++    try w_op_br(m, 0);                  /* stopped shrinking: s is the root */
++    try xw_end(m);
++    try xw_mov(m, s, y);
++    try xw_addk(m, cnt, cnt, 1);
++    try xw_cmpk(m, WOP_I64_LT_U, t0, cnt, lim);
++    try xw_ifc(m, t0);
++    try w_op_br(m, 1);
++    try xw_end(m);
++    try w_op_end(m);
++    try w_op_end(m);
++    return 0;
++}
++
++/* sqrt(ST(0)), correctly rounded to the 64-bit significand with RNE, for every
++ * finite non-negative operand -- normal, denormal and zero. Integer work
++ * throughout, one store path, no double-double:
++ *
++ *   M, p   the payload and its quantum exponent (p = -16445 for a denormal,
++ *          the biased exponent less 16446 otherwise), so x = M*2^p;
++ *   bM     bitlen(M), e = bM - 1 + p = floor(log2 x), es = floor(e/2);
++ *   qe     es - 63, the quantum of the result significand;
++ *   K      127 - bM + (e & 1), always in 63..127, so N = M << K has bit length
++ *          127 or 128 and its integer square root is the significand s < 2^64;
++ *   round  s + 1 when the remainder N - s^2 exceeds s, which is exactly "the
++ *          fractional part of the root is above 1/2" (4N > (2s+1)^2) in
++ *          integers, ties staying even -- and 4N = (2s+1)^2 cannot happen for
++ *          an integer N, so the tie rule is unreachable, as the reference notes;
++ *   carry  s + 1 = 2^64 halves to 2^63 and bumps es by one.
++ *
++ * The root of any 80-bit value lies far above the denormal range and far below
++ * overflow, so neither the reference's subnormal nor its overflow branch can
++ * fire; the committed reference also raises no exception for an inexact root, so
++ * all six sticky bits stay clear and only the condition codes are rewritten. */
++static void!error xb_fsqrt(WModule *m, WLower *l, u32 fn)
++{
++    WLocal locs[1] = {0};
++    locs[0].count = (u32)XQ_NLOCALS - 2;
++    locs[0].type = WT_I64;
++    try w_begin_body(m, fn, locs, 1);
++    /* dst == src, so the stack-underflow guard takes f2xm1's shape: local 1 is
++     * this helper's source parameter and local 2 (XQ_PARK) is parked at XM_TA,
++     * above the last tagged slot, so the second check cannot fire. */
++    try xw_k(m, (i64)XM_TA);
++    try xw_s(m, XQ_PARK);
++    try xw_mov(m, XQ_T0, 1);
++    try xw_k(m, (i64)XM_TA);
++    try xw_s(m, XQ_T1);
++    try xw_empty_guard(m, l, XQ_TM, 1, XQ_T0, XQ_T1,
++                       XQ_T2, XQ_T3, XQ_T4, XQ_T5);
++    try xw_ld(m, 1, 0, XQ_M);
++    try xw_ldse(m, 1, XQ_SE);
++    try xw_bink(m, WOP_I64_SHR_U, XQ_SG, XQ_SE, 15);
++    try xw_bink(m, WOP_I64_AND, XQ_SG, XQ_SG, 1);
++    try xw_bink(m, WOP_I64_AND, XQ_EF, XQ_SE, 0x7fff);
++    try xw_class(m, l, 1, XQ_CLS);
++    /* A NaN operand comes back as itself with the quiet bit set (bit 62: bit 63
++     * is the explicit integer bit), IE when it was signaling. */
++    try xw_cmpk(m, WOP_I64_EQ, XQ_T0, XQ_CLS, (i64)XC_NAN);
++    try xw_ifc(m, XQ_T0);
++    try xe_nanback(m, l, 1, XQ_M, XQ_SE, XQ_T0, XQ_T1, XQ_TM, XQ_T2, XQ_T3, XQ_T4);
++    try xw_end(m);
++    /* An unnormal encoding is not a number: the real-indefinite QNaN with IE and
++     * C0..C3 = 1, the group's documented #IA. */
++    try xw_cmpk(m, WOP_I64_EQ, XQ_T0, XQ_CLS, (i64)XC_UNDEF);
++    try xw_ifc(m, XQ_T0);
++    try xe_invalid(m, l, 1, XQ_T0, XQ_T1, XQ_TM, XQ_T2, XQ_T3, XQ_T4);
++    try xw_end(m);
++    /* A zero or an infinity is its own square root, sign and all: no exception,
++     * no byte changed, and the four condition codes come out clear. */
++    try xw_cmpk(m, WOP_I64_EQ, XQ_T0, XQ_CLS, (i64)XC_INF);
++    try xw_cmpk(m, WOP_I64_EQ, XQ_T1, XQ_CLS, (i64)XC_ZERO);
++    try xw_bin(m, WOP_I64_OR, XQ_T0, XQ_T0, XQ_T1);
++    try xw_ifc(m, XQ_T0);
++    try xe_swset(m, 0, 0, XQ_T0);
++    try xw_zero(m, XQ_T0);
++    try xw_i(m, XQ_T0);
++    try xw_ret(m);
++    try xw_end(m);
++    /* A negative operand (-0 is a zero and left above) is the invalid operation. */
++    try xw_ifc(m, XQ_SG);
++    try xe_invalid(m, l, 1, XQ_T0, XQ_T1, XQ_TM, XQ_T2, XQ_T3, XQ_T4);
++    try xw_end(m);
++    /* The quantum exponent: a denormal's payload is worth 2^-16445 per unit. */
++    try xw_addk(m, XQ_P, XQ_EF, -16446);
++    try xw_cmpk(m, WOP_I64_EQ, XQ_T0, XQ_EF, 0);
++    try xw_selk(m, XQ_P, XQ_T0, (i64)-16445, XQ_P);
++    /* bM = 64 - clz(M), e = bM - 1 + p, es = floor(e/2). */
++    try xw_i(m, XQ_M);
++    try xw_o(m, WOP_I64_CLZ);
++    try xw_s(m, XQ_B);
++    try xw_zero(m, XQ_T0);
++    try xw_bin(m, WOP_I64_SUB, XQ_B, XQ_T0, XQ_B);
++    try xw_addk(m, XQ_B, XQ_B, 64);
++    try xw_addk(m, XQ_E, XQ_B, -1);
++    try xw_bin(m, WOP_I64_ADD, XQ_E, XQ_E, XQ_P);
++    try xw_bink(m, WOP_I64_SHR_S, XQ_ES, XQ_E, 1);
++    /* K = 127 - bM + (e & 1), and N = M << K as the pair (nh:nl). K is never
++     * below 63, so the low branch's shift is 0 or 1 and the high branch's is
++     * 0..63: no shift amount is ever masked. */
++    try xw_bink(m, WOP_I64_AND, XQ_T0, XQ_E, 1);
++    try xw_zero(m, XQ_K);
++    try xw_bin(m, WOP_I64_SUB, XQ_K, XQ_K, XQ_B);
++    try xw_addk(m, XQ_K, XQ_K, 127);
++    try xw_bin(m, WOP_I64_ADD, XQ_K, XQ_K, XQ_T0);
++    try xw_cmpk(m, WOP_I64_GE_U, XQ_T0, XQ_K, 64);
++    try xw_ifc(m, XQ_T0);
++    try xw_addk(m, XQ_T1, XQ_K, -64);
++    try xw_bin(m, WOP_I64_SHL, XQ_NH, XQ_M, XQ_T1);
++    try xw_zero(m, XQ_NL);
++    try xw_else(m);
++    try xw_zero(m, XQ_T1);
++    try xw_bin(m, WOP_I64_SUB, XQ_T1, XQ_T1, XQ_K);
++    try xw_addk(m, XQ_T1, XQ_T1, 64);
++    try xw_bin(m, WOP_I64_SHR_U, XQ_NH, XQ_M, XQ_T1);
++    try xw_bin(m, WOP_I64_SHL, XQ_NL, XQ_M, XQ_K);
++    try xw_end(m);
++    /* The root, then the two halves of N - s^2. */
++    try xe_isqrt(m, XQ_S, XQ_NH, XQ_NL, XQ_PH, XQ_PL, XQ_Q, XQ_LO,
++                 XQ_T4, XQ_T5, XQ_T2, XQ_T0, XQ_T1, XQ_T3, 128);
++    try xw_bink(m, WOP_I64_SHR_U, XQ_T0, XQ_S, 32);
++    try xw_bink(m, WOP_I64_AND, XQ_T1, XQ_S, 0xffffffff);
++    try xw_bin(m, WOP_I64_MUL, XQ_LO, XQ_T1, XQ_T1);    /* b*b */
++    try xw_bin(m, WOP_I64_MUL, XQ_MID, XQ_T0, XQ_T1);   /* a*b */
++    try xw_bin(m, WOP_I64_MUL, XQ_HI, XQ_T0, XQ_T0);    /* a*a */
++    /* s^2 = hi:lo with mid = (lo >> 32) + 2*(ab & 0xffffffff). */
++    try xw_bink(m, WOP_I64_SHR_U, XQ_T2, XQ_LO, 32);
++    try xw_bink(m, WOP_I64_AND, XQ_T1, XQ_MID, 0xffffffff);
++    try xw_bink(m, WOP_I64_SHL, XQ_T1, XQ_T1, 1);
++    try xw_bin(m, WOP_I64_ADD, XQ_T2, XQ_T2, XQ_T1);
++    try xw_bink(m, WOP_I64_AND, XQ_T1, XQ_LO, 0xffffffff);
++    try xw_bink(m, WOP_I64_SHL, XQ_T3, XQ_T2, 32);
++    try xw_bin(m, WOP_I64_OR, XQ_T3, XQ_T1, XQ_T3);
++    try xw_bink(m, WOP_I64_SHR_U, XQ_T1, XQ_MID, 32);
++    try xw_bink(m, WOP_I64_SHL, XQ_T1, XQ_T1, 1);
++    try xw_bin(m, WOP_I64_ADD, XQ_HI, XQ_HI, XQ_T1);
++    try xw_bink(m, WOP_I64_SHR_U, XQ_T1, XQ_T2, 32);
++    try xw_bin(m, WOP_I64_ADD, XQ_HI, XQ_HI, XQ_T1);
++    /* rem = N - s^2 (s^2 <= N, so the borrow cannot run past the top). */
++    try xw_cmp(m, WOP_I64_LT_U, XQ_T0, XQ_NL, XQ_T3);
++    try xw_bin(m, WOP_I64_SUB, XQ_T4, XQ_NL, XQ_T3);
++    try xw_bin(m, WOP_I64_SUB, XQ_T5, XQ_NH, XQ_HI);
++    try xw_bin(m, WOP_I64_SUB, XQ_T5, XQ_T5, XQ_T0);
++    /* Round up iff rem > s. */
++    try xw_cmpk(m, WOP_I64_NE, XQ_T1, XQ_T5, 0);
++    try xw_cmp(m, WOP_I64_GT_U, XQ_T2, XQ_T4, XQ_S);
++    try xw_bin(m, WOP_I64_OR, XQ_T1, XQ_T1, XQ_T2);
++    try xw_bin(m, WOP_I64_ADD, XQ_Q, XQ_S, XQ_T1);
++    /* s + 1 = 2^64 carries into the exponent as 2^63. */
++    try xw_cmpk(m, WOP_I64_EQ, XQ_T0, XQ_Q, 0);
++    try xw_ifc(m, XQ_T0);
++    try xw_k(m, (i64)0x8000000000000000ull);
++    try xw_s(m, XQ_Q);
++    try xw_addk(m, XQ_ES, XQ_ES, 1);
++    try xw_end(m);
++    try xw_addk(m, XQ_T0, XQ_ES, 16383);
++    try xw_st(m, 1, 0, XQ_Q);
++    try xw_st(m, 1, 8, XQ_T0);
++    try xw_retag(m, l, 1, XQ_CLS, XQ_TM, XQ_T1, XQ_T2, XQ_T3, XQ_T4);
++    try xe_swset(m, 0, 0, XQ_T0);
++    try xw_zero(m, XQ_T0);
++    try xw_i(m, XQ_T0);
++    return w_end_body(m);
++}
+ /* Emit the transcendental helpers' bodies, in declaration order. module.c6
+  * declares the functions (and fixes l->trans_fn) only when the image contains
+  * one of them, and calls this right after the x87 helpers' bodies -- so the code
+@@ -10753,6 +11736,10 @@
+     try xb_frndint(m, l, l->trans_fn + (u32)XT_FRNDINT);
+     try xb_fyl2x(m, l, l->trans_fn + (u32)XT_FYL2X);
+     try xb_fyl2xp1(m, l, l->trans_fn + (u32)XT_FYL2XP1);
++    try xb_fscale(m, l, l->trans_fn + (u32)XT_FSCALE);
++    try xb_fprem(m, l, l->trans_fn + (u32)XT_FPREM, 0);
++    try xb_fprem(m, l, l->trans_fn + (u32)XT_FPREM1, 1);
++    try xb_fsqrt(m, l, l->trans_fn + (u32)XT_FSQRT);
+     return 0;
+ }
+ 
+--- a/src/x64/wasm/module.c6
++++ b/src/x64/wasm/module.c6
+@@ -860,16 +860,19 @@
+     wm_bytes(img, f->mod, f->addr, f->size, &code) catch ex {
+         return 0;
+     };
+-    /* The cheap filter first: `d9 f0` is f2xm1, `d9 f1` fyl2x, `d9 f3` fpatan,
+-     * `d9 f9` fyl2xp1 and `d9 fc` frndint, and no other instruction is any of
+-     * the five pairs. */
++    /* The cheap filter first: `d9 f0` is f2xm1, `d9 f1` fyl2x, `d9 f3` is
++     * fpatan, `d9 f5` is fprem1, `d9 f8` is fprem, `d9 f9` fyl2xp1, `d9 fa` is
++     * fsqrt, `d9 fc` is frndint and `d9 fd` is fscale, and no other instruction
++     * is any of those pairs. */
+     bool maybe = 0;
+     u64 k = 0;
+     while (k + 1 < (u64)code.len) {
+         if (code.data[k] == 0xd9
+                 && (code.data[k + 1] == 0xf0 || code.data[k + 1] == 0xf1
+-                    || code.data[k + 1] == 0xf3 || code.data[k + 1] == 0xf9
+-                    || code.data[k + 1] == 0xfc)) {
++                    || code.data[k + 1] == 0xf3 || code.data[k + 1] == 0xf5
++                    || code.data[k + 1] == 0xf8 || code.data[k + 1] == 0xf9
++                    || code.data[k + 1] == 0xfa || code.data[k + 1] == 0xfc
++                    || code.data[k + 1] == 0xfd)) {
+             maybe = 1;
+             break;
+         }
+@@ -878,9 +881,10 @@
+     if (!maybe)
+         return 0;
+     /* The pair can also be data inside the function, so confirm it with the
+-     * decoder: only a real instruction of the transcendental group with member 0,
+-     * 1, 3, 9 or 12 counts. A function the decoder refuses has no body, so it
+-     * cannot contain a call either. */
++     * decoder: only a real instruction of this group with member 0, 1, 3, 5,
++     * 8, 9, 10, 12 or 13 counts (f2xm1, fyl2x, fpatan, fprem1, fprem, fyl2xp1,
++     * fsqrt, frndint, fscale). A function the decoder refuses has no body, so
++     * it cannot contain a call either. */
+     char msg[192] = {0};
+     if (wm_try_decode(img, f, msg, sizeof(msg)) != 0)
+         return 0;
+@@ -891,8 +895,9 @@
+         i++;
+         if ((u32)in->x87_op == (u32)WX87_TRANS_REG) {
+             u32 member = (u32)in->aux.imm & 0x0fu;
+-            if (member == 0 || member == 1 || member == 3 || member == 9
+-                    || member == 12)
++            if (member == 0 || member == 1 || member == 3 || member == 5
++                    || member == 8 || member == 9 || member == 10
++                    || member == 12 || member == 13)
+                 found = 1;
+         }
+     }
