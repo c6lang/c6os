@@ -28,8 +28,8 @@
  *      and writes the gzipped container.
  *
  * WHY A SECOND CONTAINER AND NOT THE DEFAULT ONE
- *   The agent module is 95,687,817 B of wasm (~91 MiB) — a boot that carries it
- *   inflates a ~140 MB container and compiles 95 MB of wasm before the shell
+ *   The agent module is 96,571,793 B of wasm (~92 MiB) — a boot that carries it
+ *   inflates a ~140 MB container and compiles 96 MB of wasm before the shell
  *   prompt.  That is not the default boot's job (image/image.c6img.gz stays
  *   byte-identical, 6,456,775 B), so this container is a SEPARATE asset:
  *   image/image-agent.c6img.gz, booted with `?firmware=./image/image-agent.c6img.gz`.
