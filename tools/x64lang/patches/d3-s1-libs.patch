@@ -1,0 +1,244 @@
+# d3-s1-libs.patch -- D3 S1: the direct backend accepts a dynamic program's
+# program model (--lib / --lib-path) and reports its multi-module plan, while
+# still refusing, by name, to emit cross-module code.
+#
+# Baseline: lifter `main` `51efc9f`. Applies with `patch -p1` from the repo
+# root (paths below are base/ and fixed/ style, one -p strip).
+#
+# Failing stop this removes (the same input on the baseline):
+#   x64lang: --lib/--lib-path belong to the IR path's program model (D3)
+# i.e. a dynamic program (PT_INTERP + DT_NEEDED, alpine:3.22's /bin/busybox +
+# libc.musl-x86_64.so.1) was refused at the flag even though the lifter's plan
+# (lift_plan, lift/dispatch.c6:959) already carries every module's functions
+# and blocks.
+#
+# What it changes (3 files, +98/-7):
+#
+#   src/main.c6      run_direct(): the --lib/--lib-path refusal is gone;
+#                    run() loads the DSOs before the backend is chosen
+#                    (load_libs) and the direct branch resolves DT_NEEDED
+#                    before assigning bases, in the IR path's own order.
+#                    --module/--rtld/--table-base/--program-module/--cache-dir
+#                    keep their existing messages, unchanged.
+#                    A new named refusal, after lift_plan:
+#                      x64lang: d3: multi-module emission not implemented
+#                               (needs the guest-addr resolver)
+#                    exit 1, before anything is lowered, so no output file and
+#                    no partial write. --survey on a multi-module program gets
+#                     x64lang: d3: multi-module survey not implemented
+#                             (needs the per-module image)
+#                    because the survey decodes each planned function out of one
+#                    image (measured: letting it through gives "a function is
+#                    outside every executable section", not a d3 answer).
+#                    --stats grows one line of its own,
+#                      x64lang: stats backend=direct modules=<n> relocs=<n>
+#                    and the frozen `stats backend=direct funcs=...` line is
+#                    untouched (tests/run.sh:5209 pins it with a $-anchored
+#                    regex, and the repo's own convention puts each new shape on
+#                    its own line, like coverage= and soft_mmu=).
+#
+#   src/x64/lift/driver.c6   struct Plan gains `u64 relocs`.
+#   src/x64/lift/dispatch.c6 lift_plan() fills it with lf_count_rows(), i.e.
+#                    the very rows lf_emit_apply_relocs puts into @x64_reloc_*,
+#                    so direct and IR report one reloc model, not two.
+#
+# Verification (all of it measured, PATH=/usr/bin:/bin so clang is unreachable):
+#
+#   x64lang busybox --lib libc.musl-x86_64.so.1 -o x.wasm --soft-mmu --stats
+#     x64lang: stats backend=direct modules=2 relocs=1540
+#     x64lang: d3: multi-module emission not implemented (needs the guest-addr resolver)
+#     exit 1, x.wasm not written. The IR chain on the same input prints
+#     "modules=2 relocs=1540" too (`--backend=ir --stats`).
+#
+#   static busybox (`--argv busybox,--list --soft-mmu`) before and after:
+#     sha256 94dce2347b03dac75e3c05f8152c2b4789dabc9b2d77fc4359a3f26f50e15f7f
+#     both times, unsupported_insns=0, modules=1 relocs=0.
+#
+#   the four D2 fixtures (hello, sumloop, aluops, callind) through
+#   tests/direct_host.mjs and the IR chain: 32 ok, artifacts byte-identical to
+#   the baseline lifter's.
+#
+#   x64.lift unit tests: 512 test(s), 0 failure(s), same on the baseline.
+
+--- d3s1-base/src/main.c6	2026-12-07 05:29:07.000000000 +0800
++++ d3s1/src/main.c6	2026-12-07 15:18:48.549053895 +0800
+@@ -1384,6 +1384,23 @@
+     soft->nrows = n;
+ }
+ 
++/* The program-model half of --stats: how many modules the plan carries and how
++ * many load-time relocation rows the lifter counted for them (Plan.relocs is
++ * lf_count_rows' answer, the same rows the IR chain prints as relocs=, so the
++ * two backends describe one model, not two).
++ *
++ * It is its own line and not a field of the `stats backend=direct ...` line
++ * below: that line is the default shape's contract -- tests/run.sh pins it with
++ * a `$`-anchored regex -- and must not grow, exactly like the coverage= and
++ * soft_mmu= lines. So the module/reloc summary is as greppable without
++ * redefining the frozen one. It prints on the refusal path too: the numbers are
++ * what the refusal is about. */
++static void print_model_stats(const Plan *plan)
++{
++    fprintf(stderr, "x64lang: stats backend=direct modules=%u relocs=%llu\n",
++            (unsigned)plan->nmod, (unsigned long long)plan->relocs);
++}
++
+ /* --backend=direct: ELF -> wasm32, with no LLVM IR and no clang in the path.
+  *
+  * The direct backend has its own artifact (a .wasm, not a .ll) and works from the
+@@ -1392,6 +1409,14 @@
+  * means something to the IR path is refused by name here instead of being
+  * silently ignored, so a command line can never look like it asked for something
+  * the emitted module does not do.
++ *
++ * D3 S1 moves one option across that line: --lib/--lib-path build the *program
++ * model* (the DSOs and their DT_NEEDED closure) and the direct backend now
++ * accepts them, because the plan already carries every module's functions and
++ * blocks. Emission of more than one module is still refused, by name, at the
++ * one place that knows the plan (see the `d3:` check below): the artifact this
++ * emitter writes is one self-contained module, and turning a two-module program
++ * into it silently would be a lie about the program.
+  */
+ static int run_direct(Cli *c, Linker *lk, Elf *e)
+ {
+@@ -1399,8 +1424,6 @@
+         return cli_error("-o <out.wasm> is required with --backend=direct");
+     if (c->dump_ir || c->dump)
+         return cli_error("--dump-ir/--dump-symbols describe the LLVM IR path");
+-    if (c->nlibs != 0 || c->nlib_paths != 0)
+-        return cli_error("--lib/--lib-path belong to the IR path's program model (D3)");
+     if (c->module || c->rtld || c->table_base_set)
+         return cli_error("--module/--rtld/--table-base describe IR loader metadata (D3)");
+     /* --program-module is the IR path's link shape (imported Memory+Table, the
+@@ -1420,6 +1443,44 @@
+     if (plan.nfunc == 0)
+         return fail_input(c->input, "cannot emit wasm directly",
+                           "the program has no functions");
++    /* D3 S1: a multi-module program is now *accepted and planned* -- the DSOs
++     * are loaded, DT_NEEDED resolved, every module's functions and blocks are
++     * in the plan -- but nothing here can emit it yet, and the gap is named
++     * rather than papered over:
++     *
++     *   - WImage is keyed by one Elf (x64/wasm/module.c6:299), and the data
++     *     image, the exec-section lookup and the window rows all read that one
++     *     ELF, so a second module's bytes have nowhere to go (S2);
++     *   - a cross-module call needs the guest-address resolver, i.e. PLT/JUMP_SLOT
++     *     and GLOB_DAT rows landing in a shared table (S3), and
++     *   - the loader metadata a second module implies (S4).
++     *
++     * Emitting the main module and dropping the other one would be a valid
++     * .wasm of the wrong program, so this exits 1 before anything is lowered
++     * and before -o is opened: no output file, no partial write. --stats still
++     * prints the model summary, because those two numbers are what the refusal
++     * is about and what S2/S3 have to move.
++     *
++     * --survey is refused here too, and for the same reason: it decodes each
++     * planned function out of one image (WImage.e, the main ELF), so a DSO's
++     * functions land outside every executable section it knows. Measured, not
++     * guessed: letting it through gives "a function is outside every executable
++     * section" -- a message about sections, for a program whose real problem is
++     * that S2 has not landed -- so it gets a d3 name instead. */
++    if (plan.nmod > 1) {
++        if (c->stats)
++            print_model_stats(&plan);
++        if (c->survey) {
++            fprintf(stderr,
++                    "x64lang: d3: multi-module survey not implemented "
++                    "(needs the per-module image)\n");
++            return 1;
++        }
++        fprintf(stderr,
++                "x64lang: d3: multi-module emission not implemented "
++                "(needs the guest-addr resolver)\n");
++        return 1;
++    }
+     /* The plan crosses into x64.wasm.module as plain arrays: no lifter type is
+      * visible on the other side of the backend boundary. The block table rides
+      * along because the direct backend needs the lifter's own answer to "which
+@@ -1570,6 +1631,11 @@
+                     "mem_bytes=%llu\n", (unsigned)st.windows,
+                     (unsigned)st.mem_pages,
+                     (unsigned long long)st.mem_pages * 65536ull);
++        /* The program model, on its own line for the same reason: modules= is
++         * the plan's module count and relocs= the load-time relocation rows the
++         * lifter counted (Plan.relocs), so a one-module program says
++         * modules=1 relocs=0 exactly like the IR chain would. */
++        print_model_stats(&plan);
+     }
+     return 0;
+ }
+@@ -1611,12 +1677,27 @@
+     x64.link.link_add_input(&lk, &e, c->input, 0) catch ex {
+         return fail_input(c->input, "cannot add the main module", ex.msg);
+     };
++    /* The --lib DSOs and the DT_NEEDED closure are part of the *program
++     * model*, not of one backend: D3 S1 lets the direct backend accept them,
++     * so they are loaded before the backend is chosen and resolved in the same
++     * order the IR path always used (load_libs, link_resolve_needed,
++     * link_assign_bases, link_build_scope). A program with no --lib and no
++     * DT_NEEDED loads nothing and resolves nothing, which is what keeps the
++     * static direct artifact byte-identical. */
++    Elf libs[MODULE_MAX] = {0};
++    u32 nlib = 0;
++    defer release_libs(libs, nlib);
++    if (load_libs(c, &lk, libs, &nlib) != 0)
++        return 1;
+     /* The direct backend shares the linker and the lifter's *discovery* (so its
+      * function and block split is the IR chain's own split) and nothing else: no
+      * IR is built, no cache is read and clang is never run. An absent --backend
+      * keeps BACKEND_IR and the bytes it always wrote. The bases are assigned here
+      * because every absolute address the plan reports is module-base relative. */
+     if (c->backend == BACKEND_DIRECT) {
++        x64.link.link_resolve_needed(&lk) catch ex {
++            return fail_input(c->input, "cannot resolve DT_NEEDED", ex.msg);
++        };
+         x64.link.link_assign_bases(&lk) catch ex {
+             return fail_input(c->input, "cannot assign module bases", ex.msg);
+         };
+@@ -1626,12 +1707,6 @@
+         return run_direct(c, &lk, &e);
+     }
+ 
+-    Elf libs[MODULE_MAX] = {0};
+-    u32 nlib = 0;
+-    defer release_libs(libs, nlib);
+-    if (load_libs(c, &lk, libs, &nlib) != 0)
+-        return 1;
+-
+     if (c->output == 0 && !c->dump_ir && !c->dump)
+         return cli_error("-o <out.ll> is required (try --help)");
+ 
+--- d3s1-base/src/x64/lift/dispatch.c6	2026-12-07 05:29:07.000000000 +0800
++++ d3s1/src/x64/lift/dispatch.c6	2026-12-07 15:16:27.301386820 +0800
+@@ -1017,6 +1017,15 @@
+     out->nmod = p->nmod;
+     out->dispatcher = (u64)p->ndisp;
+     out->skips = (u32)p->nskips;
++    /* The relocation rows this program needs at load time: counted, not
++     * emitted, by the same lf_count_rows/lf_reloc_row pair that fills
++     * @x64_reloc_* in the IR chain (lift/relocs.c6), so a backend that cannot
++     * apply them yet can still report how many it is missing instead of
++     * guessing. It walks every module's Elf->relocs, so the number belongs to
++     * the program and not to the main module. */
++    u32 nrows = 0;
++    try lf_count_rows(p, &nrows);
++    out->relocs = (u64)nrows;
+     /* Function table: every module's, concatenated (the direct backend lifts
+      * one program, and a program is one module until D3 brings DSOs in). */
+     u32 total = 0;
+--- d3s1-base/src/x64/lift/driver.c6	2026-12-07 05:29:07.000000000 +0800
++++ d3s1/src/x64/lift/driver.c6	2026-12-07 15:16:09.600430458 +0800
+@@ -312,6 +312,13 @@
+     u32 nmod;
+     u32 skips;
+     u64 dispatcher;     /* rows the IR chain's dispatcher would hold */
++    /* Load-time relocation rows across every module, counted by
++     * lf_count_rows (lift/relocs.c6) -- the very rows lf_emit_apply_relocs
++     * would put in @x64_reloc_* tables, so this is the IR chain's `relocs=`
++     * number and not a second reloc model. A backend that cannot apply the
++     * rows yet (the direct emitter before D3 S3) reports the size of the
++     * gap with it instead of guessing. */
++    u64 relocs;
+ };
+ 
+ /* Diagnostics for errors that are not about one instruction; 512 bytes is the
