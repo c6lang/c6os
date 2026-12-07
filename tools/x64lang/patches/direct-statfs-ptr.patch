@@ -1,0 +1,54 @@
+# direct-statfs-ptr.patch -- teach the direct backend's syscall pointer table
+# that statfs/fstatfs carry guest pointers too.
+#
+# Failing stop this fixes (statically linked /bin/busybox, direct backend, no
+# clang anywhere in the path):
+#   x64lang /tmp/bb/busybox -o bb-df.wasm --soft-mmu --argv busybox,df,-h
+#   -> the guest runs, reads /proc/mounts, and calls statfs(137) with the
+#      struct statfs buffer on its own stack (guest VA 0x7fffff0805a0).
+#      env.__x64_bad_addr never fires and nothing traps: the module hands the
+#      import that *guest VA* while the ABI both backends document
+#      (wasm/x64_runtime.c sys_statfs: sys_path_offset(path) +
+#      linux_offset(x64_out_ptr(buf, X64_STATFS_SIZE))) promises a
+#      linear-memory offset. An ABI-strict host then writes the 120-byte struct
+#      through the raw guest address and dies with
+#      `"offset" is outside of buffer bounds`, i.e. a wrong answer rather than
+#      a trap -- exactly the failure mode module.c6's WM_SYS_PTR comment warns
+#      about.
+#
+# What it changes:
+#   - x64.wasm.module's WM_SYS_PTR gains the three missing rows: 137 twice
+#     (statfs' path string and its struct statfs buffer) and 138 once
+#     (fstatfs' buffer). Nothing else moves: the table is the only list, no
+#     emission order or stats field changes.
+#
+# Verification: with the rows in place the same lift's df probe runs to exit 0
+# on an ABI-strict host (statfs pointers arrive translated:
+# 0x1e3e5a0 instead of 0x7fffff0805a0) and prints
+#   Filesystem  Size  Used  Available  Use%  Mounted on
+#   /dev/root   4.0G  1.0G       3.0G   25%  /
+# The three other direct-leg acceptance commands are unchanged and still
+# byte-identical to the native static busybox: `echo hello` -> hello,
+# `--list` -> 404 lines identical to `/tmp/bb/busybox --list`, `sh -c 'echo hi'`
+# -> hi, all with unsupported_insns=0 in --stats.
+
+diff -Naur base/src/x64/wasm/module.c6 fixed/src/x64/wasm/module.c6
+--- base/src/x64/wasm/module.c6	2026-12-07 05:22:46.392002567 +0800
++++ fixed/src/x64/wasm/module.c6	2026-12-07 15:01:44.206635213 +0800
+@@ -651,6 +651,16 @@
+     {90, 1, 0},     /* chmod(path, mode) */
+     {92, 1, 0},     /* chown(path, owner, group) */
+     {96, 1, 0},     /* gettimeofday(tv, tz) */
++    /* statfs/fstatfs: the same two-pointer rule as stat -- the path string and
++     * the struct statfs buffer. The IR runtime's sys_statfs/sys_fstatfs
++     * translate both (wasm/x64_runtime.c, sys_path_offset + linux_offset), so a
++     * direct module that hands the import a guest address instead answers a
++     * `df` probe with a *wrong answer rather than a trap*: the host writes the
++     * 120-byte struct through the guest address as if it were an offset, and
++     * the number that comes back is the caller's stack, not its own row. */
++    {137, 1, 0},    /* statfs(path, buf): the path */
++    {137, 2, 0},    /* statfs(path, buf): the buffer */
++    {138, 2, 0},    /* fstatfs(fd, buf): the buffer */
+     {160, 2, 0},    /* setrlimit(resource, rlim): the rlim, not the resource */
+     {228, 2, 0},    /* clock_gettime(clk, ts) */
+     {257, 2, 0},    /* openat(dirfd, path, flags, mode) */

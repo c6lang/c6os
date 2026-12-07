@@ -4,298 +4,260 @@
 `PT_INTERP` + `DT_NEEDED` 的动态可执行文件），用 x64lang 把 main + 依赖
 `.so` 一起 lift 成多模块 c6os wasm guest，页面可直接上传运行。
 
-> **2026-12-07 实测结论：lift 这一层已经过了；阻塞点整体后移到运行期。**
-> 在本机把 canonical lifter（`/media/winger/_dde_data/x64lang`，`main` =
-> `51efc9f`）复制到 `/tmp/canon/tree` 重新编译后，`7267ec0` 声称的那次 lift
-> **可以复现**：alpine 3.22 的 `/bin/busybox` + 它的 musl `libc.musl-x86_64.so.1`
-> 用 `--lib … --lift-all --soft-mmu --backend=ir` 一次 lift 成功，`dispatcher=19765`、
-> `skipped=0`（逐字节核对：IR 里没有一行 `; skipped `）。旧快照上那些解码/边界
-> 失败（`cvtsd2si`、`unpcklpd`、x87 `logl`、`memset` 重叠）在 `main` 上**都已不再
-> 出现**，本文件旧版把它们当作"第一个阻塞"的结论**已被推翻**。
+> **2026-12-07 第二轮实测结论：动态 busybox 已经能跑出 guest 输出，"boot 阻塞"
+> 从 1 条变成 0 条，剩下的是 3 条互不相同的功能缺口（§5.4）。**
 >
-> 现在真正的、可测量的阻塞只有一条链，而且**不在页面适配层**：lift 出来的程序在
-> 静态 TLS / TCB 这一层跑不起来。裸 native 链接和页面（`web/x64-alpine`）里跑的是
-> **同一个失败**：`x64lang: bad guest address 0x0000000000000000 width 8`，位置在
-> musl `libc` 的 `__libc_start_main` 内联的 `__init_ssp`（`libc+0x414ff`）——它从
-> GOT 槽 `libc+0xa1f88` 取 `__stack_chk_guard` 的地址，运行期这个槽是 **0**。
-> 详细定位、以及补上 TCB 之后暴露出的第二个 null（`libc+0x37c86`），见 §5。
+> 上一轮把 lift 那层做完了，并把运行期阻塞挂在两处（G1 = 没有 TCB，`%fs:0` 是 0；
+> G2 = `libc+0xa4f08` 是 0）。本轮在 canonical lifter（`/media/winger/_dde_data/x64lang`，
+> `main` = `51efc9f`，从未被改动）的 `/tmp/canon2/tree` 副本上把两处都修掉，并按
+> "walking stops" 又抓到第三条（G3 = 动态镜像的函数指针表没有被 discovery 播种）。
+> 三条都落成补丁，见 §7 与 `tools/x64lang/patches/`：
+>
+> | 补丁 | 修的东西 | 失败点 |
+> | --- | --- | --- |
+> | `tls-tcb.patch` | 没有任何模块带 `PT_TLS` 时也要建 TCB、写 `%fs:0` 自指 | `bad guest address 0x0 width 8` @ `libc+0x4151c` |
+> | `loader-seed-musl-dso-list.patch` | 发布 musl ld.so 自己会写的那一个 loader 数据字 | `bad guest address 0x0 width 8` @ `libc+0x37c86` |
+> | `dyn-fnpointer-seed.patch` | 动态镜像从 `R_X86_64_RELATIVE`/`DT_RELR` 槽播种函数入口 | `guest trap … reason 4` @ `busybox+0x73805` |
+> | `native-argv0.patch` | native 参考实现的 `argv[0]` 可编译期覆盖（仅为验收） | `x64lang: applet not found`（guest 自己的诊断） |
+>
+> 修完之后 native 四条命令的实测（§3）：`echo hello` **完全一致**；
+> `sh -c 'echo hi'` **打印一致但随后 reason-4 trap**；`--list` **内容逐字节一致但
+> 写在 fd 2**；`df -h` 仍是一条 null 访问（`libc mbsrtowcs` 里）。页面侧本轮没有
+> 重跑（§4 的结论仍是上一轮的：适配层不是阻塞）。
+>
+> **第三轮（§12，直出后端）：默认后端 `--backend=direct` 已经能把静态
+> `busybox` 直接编码成 wasm32（无 clang，43 040 512 B，`unsupported_insns=0`），
+> 并从 Node 宿主跑出 `echo hello` / `--list` / `sh -c 'echo hi'` / `df -h`
+> 四条命令；动态镜像在直出后端仍被 CLI 按名字拒绝（D3 program model，§12.3），
+> 所以 §1–§11 那条 IR + clang 的路仍然有效，两条路并存。**
 
 ## 1. 实测输入与工具链
 
 | 项 | 值 |
 | --- | --- |
 | 主程序 | `alpine:3.22` 的 `/bin/busybox`，808 712 B，sha256 `6dcd5f01…2fde1302`，`ET_DYN` PIE，`e_entry=0x6ed1`，`PT_INTERP=/lib/ld-musl-x86_64.so.1`，`DT_NEEDED=libc.musl-x86_64.so.1`，`DT_RELR` 200 B（1058 槽），`FLAGS_1=NOW PIE`，`.dynsym` 382 个 FUNC 里 375 个 `st_size=0`，**无 `PT_TLS`** |
-| 依赖 DSO | 同一镜像的 `libc.musl-x86_64.so.1`（= `/lib/ld-musl-x86_64.so.1`），662 120 B，sha256 `6600020a…cb067552`，`SONAME=libc.musl-x86_64.so.1`，`DT_RELR` 48 B（82 槽），`.text` = `0x14080..0x6adfb`，`e_entry=0x6a9cf`（dynlinker 自举，**本次一次都没执行**），`.dynsym` 1613 个 FUNC 里 32 个 `st_size=0`，**无 `PT_TLS`** |
-| 真二进制对照 | 同目录下 `./ld-musl-x86_64.so.1 --library-path . ./busybox echo hello` → `hello`，exit 0。同一对文件在真内核上完全正常，因此下面所有失败都是 lift/运行期的问题 |
-| canonical lifter | `/media/winger/_dde_data/x64lang`，`main` = `51efc9f`（**未被本次工作改动**）；`cp -a` 到 `/tmp/canon/tree` 作为 scratch（29 MB，`build/` 已删） |
-| c6c | `/home/winger/.local/bin/c6c`（`build.sh` 默认值指向 superc，本机可用前者） |
-| lifter 产物（未打任何补丁） | `/tmp/canon/tree/build/x64lang` 23 376 856 B，sha256 `e25ab7070d2fb3e5f79486406df161ef5d61ea7633d935fded75845778561706` |
-| lifter 产物（仅加 §5 的 scratch 探针） | 21 846 216 B，sha256 `9d3b7682dc562ab1de4ec40bb63b933c6d5b88fc9357c8489fa1aca837ce74f7` |
-| 页面 | `web/x64-alpine`（本仓库 HEAD `69deb5b`），`node` 侧真实栈：`adapter.mjs` + `vfs.mjs` + `tty-*`，guest 二进制 `busybox-sh-uya.wasm` 未改动 |
+| 依赖 DSO | 同一镜像的 `libc.musl-x86_64.so.1`（= `/lib/ld-musl-x86_64.so.1`），662 120 B，sha256 `6600020a…cb067552`，`SONAME=libc.musl-x86_64.so.1`，`DT_RELR` 48 B（82 槽），`.text` = `0x14080..0x6adfb`，`e_entry=0x6a9cf`（dynlinker 自举，**至今一次都没执行**），**无 `PT_TLS`** |
+| 真二进制对照 | `./libc.musl-x86_64.so.1 ./busybox <cmd>` → 与 Docker 一致；本轮所有"一致/不一致"都是跟它逐字节比 |
+| canonical lifter | `/media/winger/_dde_data/x64lang`，`main` = `51efc9f`（**未被本次工作改动**）；`cp -a` 到 `/tmp/canon2/tree` 作为 scratch |
+| c6c | `/home/winger/.local/bin/c6c`（本机可用） |
 
-### 1.1 补丁集判定（逐个 `patch --dry-run`，没有猜测）
+### 1.1 §7 四个补丁在 main 上的判定
 
-canonical `main` 已经吸收了绝大多数补丁；`-p1` 是这些补丁的自然 `-p`，例外单独标注。
-判定标准：dry-run 报 "Reversed (or previously applied)" = **已在 main**；hunk 全部
-干净应用 = **可应用但 main 没有**；有 hunk/整文件失败 = **不适用**。
+`51efc9f` 已经吸收了上一轮列出的绝大多数补丁（`callseed`、`dt-relr`、
+`identity-syscalls`、`jump-table`、`lift-opcode-gaps`、`stripped-entry`、
+`tls`、`tests-dt-relr-cache` 的 dry-run 都报 Reversed），所以**本轮四个补丁是
+新的**，它们都在 `51efc9f` 上干净应用（§7.1 有逐条 `patch -p1` 的链式校验）。
 
-| 补丁 | 判定 |
-| --- | --- |
-| `callseed`、`dt-relr`、`identity-syscalls`、`jump-table`、`lift-opcode-gaps`、`stripped-entry`、`stripped-entry-original`、`tests-dt-relr-cache`、`tls` | **已在 main**（dry-run 全部报 Reversed） |
-| `argv-env`（6 hunk）、`mremap`（12）、`signal-engine`（3） | **可应用，main 还没有**；但它们的 diff 多带一层路径（`x64lang/`、`a/`），`-p1` 会 "can't find file"，必须 `-p2` 才干净 |
-| `smp-threads` | `-p2` 下 10 hunk 成功、**9 hunk 拒绝**——不适用 |
-| `ctxswitch-setcontext`（`-p1` 6 hunk 失败）、`fault-signals`（23）、`flat-call-stack`（2）、`msg-sendmsg-recvmsg`（2）、`preempt-sched`（30）、`sigframe-rsp-parity`（2）、`socketpair`（3）、`sse-shufps`（5）、`softmmu-ceiling-windows`（4） | **不适用**：属于页面静态 guest 那条补丁链，基线不同；其中 `softmmu-ceiling-windows` 的 `machine.c6` hunk 已被 `soft_mmu_heap_size()`/`soft_mmu_mmap_size()` 取代，`sse-shufps` 的 `decode/sse.c6` 已被 `decode/sse_forms.c6` 取代 |
-
-**结论：本次 lift 不需要任何补丁，`patch` 一行都不用打。** 这也回答了旧版 §1 的
-"必须打 6 个补丁重建"——那是快照落后 20+ 个提交造成的。
-
-## 2. lift 复现（一次成功）
-
-简报里给的命令**现在会被拒绝**，因为 `--backend=direct` 已是默认，而
-`--lib/--lib-path/--lift-all/--soft-mmu` 只属于 IR 路径的程序模型：
+## 2. lift 复现
 
 ```
-$ build/x64lang /tmp/dyn/busybox --lib /tmp/dyn/libc.musl-x86_64.so.1 --lift-all --soft-mmu -o /tmp/dynrt/bb.ll
-x64lang: --lib/--lib-path belong to the IR path's program model (D3)      # exit 2
+$ /tmp/canon2/tree/build/x64lang /tmp/dyn/busybox --lib /tmp/dyn/libc.musl-x86_64.so.1 \
+      --lift-all --backend=ir --stats -o /tmp/dynrt/bb4-plain.ll
+x64lang: wrote /tmp/dynrt/bb4-plain.ll (185725755 bytes of LLVM IR)
+x64lang: stats functions=4192 instructions=273117 syscalls=504 traps=294 modules=2 relocs=1541 exports=1663 dispatcher=57305
 ```
 
-加上 `--backend=ir` 即成功：
+| 形状 | 产物 | stats |
+| --- | --- | --- |
+| 未打 §7 的 4 个补丁（上一轮） | `bb-stats.ll` 143 061 998 B（soft-MMU） | functions=1916 instructions=94593 traps=109 **relocs=1540** dispatcher=19765 |
+| 只打 `tls-tcb` + `loader-seed-…` | `bb3-plain.ll` 75 289 864 B（1:1） | functions=1916 instructions=94593 traps=109 **relocs=1541** dispatcher=19765 |
+| 再打 `dyn-fnpointer-seed` | `bb4-plain.ll` 185 725 755 B（1:1） | **functions=4192 instructions=273117 traps=294 dispatcher=57305** |
 
-```
-$ build/x64lang /tmp/dyn/busybox --lib /tmp/dyn/libc.musl-x86_64.so.1 \
-      --lift-all --soft-mmu --backend=ir --stats -o /tmp/dynrt/bb-stats.ll
-x64lang: wrote /tmp/dynrt/bb-stats.ll (143061998 bytes of LLVM IR)
-x64lang: stats functions=1916 instructions=94593 syscalls=503 traps=109 modules=2 relocs=1540 exports=1663 dispatcher=19765
-```
+- `relocs` 从 1540 变 1541 是 `loader-seed` 那一行（`libc+0xa4f08 ← libc+0xa4800`），
+  它和其它数据重定位走同一条 `@x64_apply_relocs`。
+- `functions`/`dispatcher` 涨 2.2/2.9 倍是 `dyn-fnpointer-seed` 的必然结果：
+  动态 busybox 有 **462/1058** 个 RELR 槽装的是 `.text` 地址（`applet_main[]`
+  一项一个 applet），补上之后这些函数才进 dispatcher。
+- `traps` 从 109 涨到 294 同样是"多发现 = 多登记"：`--lift-all` 把新发现但属于
+  x87/AVX 家族的函数记成 skip，不是新失败。
+- 逐字节核对没有跳过：`grep -c '^; skipped ' bb4-plain.ll` → `0`。
 
-- **`dispatcher=19765`，不是提交里写的 19762。** 差别来自 `7267ec0` 之后又落了
-  `51efc9f`（soft-MMU 测试套件）和 `2c70d46`（interior-block 重入），多了 3 行
-  dispatcher 表项；`skipped=0` 与提交声明**逐字一致**，可独立核对：
-  `grep -c '^; skipped ' /tmp/dynrt/bb-stats.ll` → `0`。
-- 同一对二进制在**非** soft-MMU 形状下也 lift 成功（`/tmp/dynrt/bb-plain.ll`，
-  75 288 774 B），用来做 §3 的 1:1 对照。
-- 提交 `7267ec0` 里**没有**在树内的 harness（canonical 树里没有任何测试引用 alpine
-  动态 busybox），所以"native boot matches"这句只能靠 `scripts/build-wasm.sh --native`
-  + lift 出来的 `@_start` 自己搭；本次就是这么做的（§3）。
+## 3. NATIVE BOOT：四条命令的实测（本轮）
 
-## 3. NATIVE BOOT：四条命令，同一条诊断
+`scripts/build-wasm.sh --native` 的链接行 + 一个编译期 `argv[0]`
+（`native-argv0.patch`，否则 native 参考实现固定 `argv[0]="x64lang"`，busybox 只会
+回一句 `applet not found`，见 §5.4）：
 
-`scripts/build-wasm.sh --native <ir> <out>` 链接出 `/tmp/dynrt/bb.native`
-（8 775 072 B，1:1 输入形状）后，四条命令**全部**在打印任何 guest 输出之前退出：
-
-```
-=== busybox echo hello ===
-x64lang: bad guest address 0x0000000000000000 width 8        # exit 134
-=== busybox --list ===
-x64lang: bad guest address 0x0000000000000000 width 8        # exit 134
-=== busybox sh -c 'echo hi' ===
-x64lang: bad guest address 0x0000000000000000 width 8        # exit 134
-=== busybox df -h ===
-x64lang: bad guest address 0x0000000000000000 width 8        # exit 134
+```sh
+clang -O2 -Wno-override-module -fno-builtin -nostdlib -static \
+      -Wl,-e,x64_native_entry -DX64_ARGV0='"busybox"' \
+      /tmp/dynrt/bb4-plain.ll wasm/x64_runtime.c -o /tmp/dynrt/busybox4
 ```
 
-gdb 定位（`break __x64_bad_addr`，同一二进制）：
+| 命令 | 结果 | 与真 musl `ld.so` 对照 |
+| --- | --- | --- |
+| `busybox echo hello` | `hello`，**rc=0** | 一致 |
+| `busybox sh -c 'echo hi'` | `hi`（正确）然后 `guest trap at 0x0000000010047ed9 reason 4 (unknown control-flow target)`，rc=132 | 输出一致，退出码不一致 |
+| `busybox --list` | 304 行、与 `./libc.musl-x86_64.so.1 ./busybox --list` **`cmp` 逐字节相同**，但写在 **fd 2**（对照：fd 1） | 内容一致，fd 不一致 |
+| `busybox df -h` | `bad guest address 0x0 width 8`，rc=134；`#1 libc+0x16ec0 (mbsrtowcs)` | 不一致 |
 
-```
-#0  __x64_bad_addr (addr=0, width=8, write=…)      rdi=0 rsi=8
-#1  x64_m1_00000000110414ff  (libc + 0x414ff, __libc_start_main 内联的 __init_ssp)
-#2  x64_m1_0000000011026d40  (libc + 0x26d40, __init_libc)
-#3  x64_m1_000000001104145d  (libc + 0x4145d, __libc_start_main)
-#4  x64_m0_0000000010006ed1  (busybox e_entry 0x6ed1，模块 0 窗口 0x10000000)
-```
+另外 `busybox printf 'PF\n'` 也是 rc=1、无输出（同一类 stdio 缺口，未定位）。
 
-`libc+0x414ff` 的机器码（`objdump -d`）：
+所以"guest 打印输出"这条目标已经达到（`echo hello`、`sh -c` 都打印了正确内容），
+剩下的是 §5.4 的三条功能缺口，不再是 boot 阻塞。
 
-```
-414ff: 53                      push %rbx
-41500: 48 85 ff                test %rdi,%rdi
-41503: 74 2d                   je   41532
-41505: 48 8b 1d 7c 0a 06 00    mov  0x60a7c(%rip),%rbx      # a1f88  ← GOT 槽
-4150c: 48 89 fe                mov  %rdi,%rsi              ; entropy
-4150f: ba 08 00 00 00          mov  $0x8,%edx
-41514: 48 89 df                mov  %rbx,%rdi              ; dst = &__stack_chk_guard
-41517: e8 1d 37 02 00          call 64c39 <memcpy>
-4151c: c6 43 01 00             movb $0x0,0x1(%rbx)
-41520: 48 8b 13                mov  (%rbx),%rdx
-41523: 64 48 8b 04 25 00 00 00 mov  %fs:0x0,%rax
-```
+## 4. PAGE：适配层仍然不是阻塞
 
-`rbx` 从 `libc+0xa1f88` 取出来就是 **0**，于是 `memcpy(dst=0, …)` 和
-`mov (%rbx),%rdx` 都变成"地址 0、宽度 8"的访问——与诊断完全吻合（`rdi=0,rsi=8`）。
-真 musl 运行同一个二进制时该槽是 `0x7ffff7ffd800`（即 `&__stack_chk_guard`），
-所以这**不是**这个二进制自己的问题。
+上一轮在真实页面栈（`web/x64-alpine/web/adapter.mjs` + `vfs.mjs` + `tty-*.mjs`
++ 固件）里跑过 13.99 MB 的 `bb-dyn.wasm`，得到的是与 native **同一条**诊断，
+导入面全部被 `adapter.mjs` 的 `guestEnv` 满足（`linux.syscall` + 8 个
+`__x64_host_*`），`instantiateGuest()` 的导入校验直接通过，**页面适配层不需要
+改动**。本轮没有重跑页面：`dyn-fnpointer-seed` 把 1:1 IR 从 75 MB 涨到 185 MB，
+soft-MMU 形状与 wasm 产物需要重新出（`build-guest-fast.sh --split 4 --jobs 4`
+的缓存也失效），这一步与 §5.4 的功能缺口无关，单独一轮再做。
 
-## 4. PAGE：在真实页面栈里启动同一个 guest
+## 5. 三个运行期阻塞的定位与修复
 
-页面侧的 boot 用的是仓库里的真实适配层（`web/x64-alpine/web/adapter.mjs` +
-`vfs.mjs` + `tty-host.mjs` + `tty-layout.mjs`）与真实固件
-（`web/x64-alpine/c6os/build/wasm-load/c6os.wasm` + `image/manifest.json`），
-没有走 `tests/check-full-applets-node.mjs`（它把 guest 硬编码成
-`build/busybox-sh-uya.wasm`，不读 `GUEST`）。
+### 5.1 G1（已修）：没有任何东西建 TCB，`%fs:0` 是 0
 
-**对照：页面栈本身是健康的。** 同一个 host、同一个发行目录：
+- 上一轮的判断"`libc+0xa1f88` 的 GOT 槽运行期是 0"**是错的**。本轮用
+  `watch *(unsigned long*)0xdaa6d8`（= `&x64_mod_1 + 0xa1f88`）实测：该槽由
+  `@x64_apply_relocs` 在 `pc=0x401462` **写过一次**，值 `0x110a4d68`
+  （= 模块 1 窗口里的 `__stack_chk_guard`），之后到 `__init_ssp` 读回时仍然是
+  `0x110a4d68`。**重定位没有丢，MMU 也没有吞写。**
+- 真正的失败在**下一条指令**：`pc=0x1104151c`（`c6 43 01 00`）之前的那次
+  `call memcpy` 里 `rdi=0`——`rdi` 来自 `mov %rdx,0x28(%rax)` 那条链上的
+  `mov %fs:0x0,%rax`，而 `%fs` 基址是 **0**（两个 ELF 都没有 `PT_TLS`，
+  `link_assign_tls` 直接 early-out，`@x64_tls`/`@x64_tls_tp`/`x64_tls_setup`
+  一个都没发射）。`__init_ssp` 先把 canary 写进 `%fs:0x28`、再 `memcpy` 进
+  `&__stack_chk_guard`，所以先在 `dst=0` 上炸。
+- **修复**（`tls-tcb.patch`）：`x64.link` 新增 `set_force_tcb()/force_tcb()`，
+  由 lift 在"整动态程序"模式下置位（`lift_all || module_like`），
+  `link_assign_tls` 对这种程序发布 TCB-only 布局（`tls_used = TLS_TCB_SIZE`、
+  `tls_tp = TLS_BASE`）；`x64_tls_setup` 在设 FS 基址之前把 TCB 首字写成自指
+  （`%fs:0 = TP`）并清掉 `__init_tp(__copy_tls(mem))` 会清的槽。
+- **验证**：`fs_base = 0x20000000`、`*(u64*)&x64_tls = 0x20000000`、
+  `tp+8/0x10/0x28` 为 0；失败的 pc 从 `libc+0x4151c` 前进到 `libc+0x37c86`。
 
-```
-$ node web/x64-alpine/tests/check-full-applets-node.mjs --dist web/x64-alpine
-… PASS  list/ps/top/ifconfig -a/wget --help/ping --help        # exit 0
-```
+### 5.2 G2（已修）：`libc+0xa4f08` 是 ld.so 自己写的 loader 数据
 
-**动态 guest：**
+- 新失败点 `libc+0x37c86`（`49 8b 1e` = `mov (%r14),%rbx`，`r14=[libc+0xa4f08]=0`），
+  调用点 `libc+0x6acac`：`mov 0x3a251(%rip),%rdi # a4f08; call 0x37c20`。
+  `libc+0x37c20` 按 dso 的 dynamic 向量跑一遍 `DT_INIT`（tag 位 12 →
+  `call *%rdx`）和 `DT_INIT_ARRAY`（tag 位 25 → 循环 `call *-0x8(%r15)`），
+  用 `0xa9/0xd0` 两个标记保证只跑一次——也就是 **`__libc_start_main` 在 `main`
+  之前调的那次"把所有还没初始化的 dso 初始化掉"**。
+- 真 musl 里这个字是 **`0x7ffff7ffd800` = `libc+0xa4800`**（本次 gdb 实测：
+  `base=0x7ffff7f59000`，`[a4f08]=0x7ffff7ffd800`，`%fs` = `0x7ffff7ffdb28`
+  = `libc+0xa4b28`，都是 libc 自己的 .bss）。写入者是 `__dls3`
+  （`mov %rax,0x6b4c0(%rip) # a4f08`，`libc+0x39a41`），**而这段自举在整程序
+  lift 里不执行**——所以这不是漏掉的重定位（`0xa4f08` 也不在 RELR 覆盖的
+  `0xa1aa0..0xa23d0` 里）。
+- **修复**（`loader-seed-musl-dso-list.patch`）：新增 `src/x64/link/seed.c6`，
+  把 load-time 数据域里"真实 ld.so 会算"的字作为一行 loader seed 附到
+  `@x64_apply_relocs` 的表尾：`libc+0xa4f08 ← libc+0xa4800`。值是 ld.so 自己
+  的那个指针（`&builtin_dsos`），而那 8 个字节在镜像里是 0 = **空表**，正是
+  本模型该有的状态：`@x64_init_program` 已经在 guest 入口之前跑完了每个模块的
+  `DT_INIT`/`DT_INIT_ARRAY`，所以这条遍历应该什么都找不到。row 只对
+  musl 命名的 libc/loader 模块生成，且要求模块镜像真的覆盖这两个偏移。
+- **验证**：`relocs 1540 → 1541`，表尾一行 `(285888264 ← 285886464)`；
+  在 gdb 里把该字手写成 `0x110a4800` 之后 guest 就跑到了 busybox 代码里
+  （当时 argv[0] 还是 `x64lang`，所以它回的是 `applet not found`）。
+- **没有做的事（写清楚，不糊）**：loader 的其余 dso 记账（`struct dso` 对象本身、
+  fini 链表 `libc+0xa4f60`、`dlopen`/`dl_iterate_phdr`/`dladdr` 的状态）仍然没有
+  建模，静态 loader 模型没有 dso 对象可发布。
 
-```
-$ node /tmp/probe-page.mjs /tmp/dynrt/bb-dyn.wasm web/x64-alpine -- busybox echo hello
-rc=134 exitNr=231
-stats={"traps":[{"kind":2,"pc":"0x0","pcValue":0,"bytes":"","name":"","pid":1,
-                 "module":-1,"offset":"0x0","reason":8,"addr":"0x0"}]}
---- guest output ---
-x64lang: bad guest address 0x0000000000000000 width 8
---- end ---
-```
+### 5.3 G3（已修）：动态镜像的函数指针表没有被播种
 
-- **host 报的原文**：`x64lang: bad guest address 0x0000000000000000 width 8`；wasm
-  trap → 页面侧 `rc=134`、`exitNr=231`。
-- **trap 记录**：`kind=2`（BAD_ADDR）、`addr=0x0`、宽度 8、`reason=8`；
-  `module=-1` / `offset=0x0` 是**设计如此**——`trap_record_fill` 对 kind 2 不做
-  pc/符号捕获（`docs/m3-design.md §6.2`），所以这两个字段不能用来定位，必须靠
-  §5 的探针。
-- **导入面不是阻塞**：`bb-dyn.wasm` 只导入 `linux.syscall` 与
-  `env.__x64_host_{argc,envc,env,arg,fork,wait4,execve}`，`adapter.mjs` 的
-  `guestEnv` 全部提供，`instantiateGuest()` 的导入校验直接通过；guest 代码确实
-  被执行到了（否则不会有 libc 里的诊断）。**`adapter.mjs` 本次不需要任何改动**，
-  auxv/`AT_BASE`/模块窗口/TLS 这些"页面侧接线"里，前三个都没问题（见 §5）。
+- G2 修完、argv[0] 修完之后的第一条失败：
+  `guest trap at 0x0000000010073805 reason 4 (unknown control-flow target)`。
+  `busybox+0x73805` 是一段正常函数序言（`push %r15; push %r14; …`），
+  它是 `run_applet_no_and_exit` 通过 `applet_main[applet_no]` 间接调用的那个
+  applet 入口。
+- 为什么没被 lift：`discover.c6` 的两趟数据表扫描（绝对字、相对 32 位跳表）
+  **都只对 `ET_EXEC` 开**，理由写在代码里——动态镜像的指针槽放的是重定位
+  addend，直接读文件字节就是在猜。实测：busybox 的 1058 个 RELR 槽里有 **462**
+  个值是 `.text` 地址（`applet_main[]` 就在 `.data.rel.ro`，`0xc2820…`），
+  而 `0x73805` 就是其中之一。
+- **修复**（`dyn-fnpointer-seed.patch`）：新增 `lf_seed_dynamic_pointers()`，
+  读**重定位声明的值**而不是文件字节（`R_X86_64_RELATIVE` 的 `r_addend`，
+  `DT_RELR` 展开后就是同一类行），套用 `ET_EXEC` 那套规则：sized `STT_FUNC`
+  入口 = 硬种子；落在已 lift 函数内部 = 额外块标签；无符号的 stripped 映像 =
+  可选的合成入口（`lf_try_synth_seed`）。位置在 `lf_seed_stripped_pointers`
+  旁边（可达集已知之后）。
+- **验证**：`busybox+0x73805` 有了自己的 lift body，`functions 1916 → 4192`、
+  `dispatcher 19765 → 57305`，这条 reason-4 不再出现。
 
-产物（全部在 `/tmp/dynrt/`，不进仓库）：`bb-dyn.wasm` 13 991 089 B
-sha256 `f4043402…c2a60d2`（1:1+`--lift-all`，页面实测同一条诊断）。
+### 5.4 剩下的三条功能缺口（未修，均已有精确定位）
 
-## 5. 精确阻塞与最小修复
+| 缺口 | 现象 | 定位 |
+| --- | --- | --- |
+| F1 `df -h` | `bad guest address 0x0 width 8`，rc=134 | `#1 libc+0x16ec0 mbsrtowcs` ← `#2 libc+0x57042 mbstowcs` ← `busybox+0x9c35a`；`rdi=0`，是 musl 里某个 `MB_CUR_MAX`/locale 结构解引用还是 lift 读错全局，尚未分辨 |
+| F2 `sh -c` 退出路径 | 先打印 `hi`，再 `reason 4` @ `busybox+0x47ed9`，rc=132 | `0x47ed9` 是某个间接目标，需在新的 4192 函数集上重新看它是不是 skip 家族（x87/AVX）或又一个未播种的指针表 |
+| F3 `--list`/`printf` 走错 fd | `--list` 304 行逐字节正确但写在 fd 2；`printf 'PF\n'` rc=1 无输出 | 同一份 `stdout` FILE 在 `echo` 路径上是 fd 1（`echo hello >f` 落在 f 里），说明不是 FILE 对象错，而是这两条 applet 路径上还缺别的状态；待查 |
 
-给 lifter 和 runtime 各加了**临时探针**（全部标了 `SCRATCH PROBE (not upstream)`，
-只在 `/tmp/canon/tree` 里）：`@_start` 把主 `%x64.state` 存进 runtime 的
-`@__x64_probe_st`，`__x64_bad_addr` 在诊断后追加 `pc/st/f2/f3/rbx/r14`。于是页面里
-同一个失败可以精确到块和寄存器：
+这三条与 §5.1–§5.3 不是同一类问题：前三条是"loader 该做的数据/发现没有做"，
+F1–F3 是"libc 运行期状态/未建模函数"。它们都不再挡住 guest 启动。
 
-```
-x64lang: bad guest address 0x0000000000000000 width 8 pc 0x000000001104151c
-         st 0x0000000001014b18 f2 0x0000000000000246 f3 0x0
-         rbx 0x0 r14 0x0
-```
-
-`pc=0x1104151c` = 模块 1（`libc.musl-x86_64.so.1`，窗口基址 `0x10000000`）+ `0x4151c`，
-即 §3 那条 `call memcpy` 的返回地址；`rbx=0`。**页面和 native 是同一个失败**，
-不是页面适配层的问题。
-
-### 5.1 阻塞 G1（当前第一个）：`libc+0xa1f88` 的 GOT 槽运行期是 0
-
-- 该槽应当是 `&__stack_chk_guard`。lift 确实发射了这条重定位：
-  `@x64_reloc_addr` 第 **1438**/1540 行 = `0x110a1f88`，`@x64_reloc_value` 同一行
-  = `0x110a4d68`（= 模块 1 窗口内的 `__stack_chk_guard`），`@x64_apply_relocs`
-  对每一行都走 `x64_addr(addr, width)`（即通过窗口写），并且在 `@_start` 里排在
-  guest 入口之前（`x64_load_image → x64_mmu_bootstrap → x64_apply_relocs →
-  x64_apply_ifuncs → x64_init_stack → x64_init_program → guest _start`）。
-- 但 guest 读回来是 0（`rbx=0`，native 1:1 与页面 soft-MMU 两种形状都是 0），
-  所以问题在"写进去的值 guest 看不到"，不在解码、不在符号解析、不在 `AT_BASE`。
-- **下一步（一个实验即可分辨）**：在 `@x64_apply_relocs` 返回后立刻 dump
-  `0x110a1f88`（临时 printf 或对 1:1 native 链接下 `watch`）：若此刻已是
-  `0x110a4d68`，则是之后被覆盖/重映射（查 `x64_init_program` 的 init 链与
-  TLB/frame 失效）；若此刻仍是 0，则 `x64_addr` 的 miss 路径在建窗口时把该页
-  物化成了零页，是 bootstrap 顺序 bug。
-
-### 5.2 阻塞 G2（同一个根因的另一半）：没有任何东西创建 TCB，`%fs:0` 是 0
-
-- 两个 ELF **都没有 `PT_TLS`**（`readelf -l` 逐段核过），也没有 loader 去建 TCB，
-  而 musl 的自举代码假设 `%fs:0` 已经是线程指针（`__pthread_self()` 指向的
-  TCB 首字自指）。
-- 在 scratch 里给 `link_assign_tls` 加了一个 **TCB-only** 的临时开关
-  （`X64LANG_RUNTIME_TP=1` → `tls_used=TLS_TCB_SIZE`, `tls_tp=TLS_BASE`），并让
-  `x64_tls_setup` 写 `*(tp) = tp`（`%fs:0` 自指指针），重新 lift 出的
-  `/tmp/dynrt/bb-sm-tp4.wasm`（sha256 `15709ddf…56a295`）在**页面里**前进到下一处：
-
-```
-x64lang: bad guest address 0x0000000000000000 width 8 pc 0x0000000011037c86
-```
-
-  `0x11037c86` = `libc+0x37c86`，机器码 `49 8b 1e` = `mov (%r14),%rbx`，
-  在 musl 的 TLS/DSO 链表遍历里（`0x37c20`），调用点 `libc+0x6acac`
-  （`mov 0x3a251(%rip),%rdi # a4f08; call 0x37c20; … movq $0,a4f08`）。
-  全局 `libc+0xa4f08` 在 lift 出来的进程里是 0（真 musl 是 `0x7ffff7ffd800`），
-  而它**不在** `DT_RELR` 覆盖范围内（RELR 只覆盖 `0xa1aa0..0xa23d0`，82 槽），
-  所以这不是漏掉的相对重定位，而是"loader/libc 自举代码本来会初始化它"——
-  这段自举在整程序 lift 里不执行。
-- **最小修复（两行 + 两行，owner = lifter/runtime 维护者）**：
-  1. `x64_tls_setup` 无条件建 TCB（即使 `tls_size==0`）：`TP = TLS_BASE`，
-     `*(i64*)x64_addr(TP,8) = TP`（`%fs:0` 自指），并把 TCB 的
-     `dtv`/`self` 槽清零；`link_assign_tls` 里"没有任何模块有 `PT_TLS` 就跳过"
-     这个 early-out 要保留 TCB 部分。
-  2. `%fs:0x28`（canary 槽）的初始化交给 MSR/TCB 侧，不要指望 `__init_ssp` 跑通。
-
-### 5.3 已经排除的候选（都有实测）
+### 5.5 已经排除的候选（都有实测）
 
 | 候选 | 实测 |
 | --- | --- |
-| 解码 / 边界（旧版 T1..T5） | **已消除**：`main` 上一次 lift 成功（§2），`cvtsd2si`/`unpcklpd`/`logl`/`memset` 重叠均不再出现 |
-| `AT_BASE=0` prelude | **不涉及**：动态 busybox 的 `_start` 是 busybox 自己的 `0x6ed1`，libc 的 dynlinker 入口 `0x6a9cf` 一次都没执行；`AT_BASE` 只对"真跑 loader"的路线有意义 |
-| 页面导入面 / `adapter.mjs` | **不是阻塞**：`linux.syscall` + 7 个 `__x64_host_*` 全部被 `guestEnv` 提供（§4） |
-| auxv / 模块窗口（reason 4） | **不是阻塞**：`stats` 里的 109 行 trap 是 `--lift-all` 登记下来的未建模函数（survey skip），本次运行执行的 libc 代码没有落在其中；失败点是普通指令 |
-| TLS 解码（`%fs:` 偏移、`TPOFF`） | **不是阻塞**：`%fs:0`/`%fs:0x28` 都正确解码成 base+offset 访问；错的是 base 是 0 |
-| 漏掉的 `DT_RELR` 行 | **不是**：`libc+0xa4f08` 不在 RELR 范围；G1 那条 GLOB_DAT 也确实发射了（1438 行） |
+| 解码 / 边界（旧版 T1..T5） | **已消除**：`main` 上一次 lift 成功，`cvtsd2si`/`unpcklpd`/`logl`/`memset` 重叠都不再出现 |
+| GOT 槽写入不可见 / MMU 吞写（上一轮 §5.1） | **不成立**：watchpoint 证明 `0x110a1f88 = 0x110a4d68` 且一直被读到；真正的 0 是 `%fs` 基址 |
+| `AT_BASE=0` prelude | **不涉及**：libc 的 dynlinker 入口 `0x6a9cf` 一次都没执行 |
+| 页面导入面 / `adapter.mjs` | **不是阻塞**：`linux.syscall` + 8 个 `__x64_host_*` 全部被 `guestEnv` 提供 |
+| TLS 解码（`%fs:` 偏移、`TPOFF`） | **不是**：`%fs:0`/`%fs:0x28` 都正确解码成 base+offset，错的是 base |
 | 符号解析 / SONAME | **不是**：模块 1 的 1663 个导出与 1540 条重定位全部落表 |
 
 ## 6. 复现命令（全部在 `/tmp`，不碰仓库）
 
 ```sh
-# 1) lifter：canonical main 的 scratch 副本（不要改 /media/winger/_dde_data/x64lang）
-cp -a /media/winger/_dde_data/x64lang /tmp/canon/tree && rm -rf /tmp/canon/tree/build
-cd /tmp/canon/tree && C6C=/home/winger/.local/bin/c6c sh ./build.sh
-sha256sum build/x64lang     # e25ab707…61706（未打补丁）
+# 1) lifter：canonical main 的 scratch 副本 + 本轮四个补丁
+cp -a /media/winger/_dde_data/x64lang /tmp/canon2/tree && rm -rf /tmp/canon2/tree/build
+cd /tmp/canon2/tree
+for p in tls-tcb loader-seed-musl-dso-list native-argv0 dyn-fnpointer-seed; do
+    patch -p1 --no-backup-if-mismatch < <repo>/tools/x64lang/patches/$p.patch
+done
+C6C=/home/winger/.local/bin/c6c sh ./build.sh
 
-# 2) lift（注意必须 --backend=ir）
+# 2) lift（1:1 形状，native 用这个）
 ./build/x64lang /tmp/dyn/busybox --lib /tmp/dyn/libc.musl-x86_64.so.1 \
-    --lift-all --soft-mmu --backend=ir --stats -o /tmp/dynrt/bb-stats.ll
-grep -c '^; skipped ' /tmp/dynrt/bb-stats.ll        # 0
+    --lift-all --backend=ir --stats -o /tmp/dynrt/bb4-plain.ll
+grep -c '^; skipped ' /tmp/dynrt/bb4-plain.ll        # 0
 
-# 3) native 参考链接 + 四条命令（全部 exit 134）
-sh scripts/build-wasm.sh --native /tmp/dynrt/bb-plain.ll /tmp/dynrt/bb.native
-/tmp/dynrt/bb.native echo hello
-/tmp/dynrt/bb.native --list
-/tmp/dynrt/bb.native sh -c 'echo hi'
-/tmp/dynrt/bb.native df -h
+# 3) native + 四条命令（argv[0] 用编译期开关给成 "busybox"）
+clang -O2 -Wno-override-module -fno-builtin -nostdlib -static \
+      -Wl,-e,x64_native_entry -DX64_ARGV0='"busybox"' \
+      /tmp/dynrt/bb4-plain.ll wasm/x64_runtime.c -o /tmp/dynrt/busybox4
+/tmp/dynrt/busybox4 echo hello                       # hello, rc=0
+/tmp/dynrt/busybox4 sh -c 'echo hi'                  # hi，然后 §5.4 F2 的 trap
+/tmp/dynrt/busybox4 --list                           # 304 行，§5.4 F3 的 fd
+/tmp/dynrt/busybox4 df -h                            # §5.4 F1 的 null 访问
 
-# 4) 页面 guest（wasm32 + soft-MMU + linux ABI）
-cd <repo> && sh tools/x64lang/build-guest-fast.sh --ir /tmp/dynrt/bb-stats.ll \
-    --out /tmp/dynrt/bb-dyn.wasm --opt O1 --split 4 --jobs 4 \
-    --runtime-dir /tmp/canon/tree/wasm
-node /tmp/probe-page.mjs /tmp/dynrt/bb-dyn.wasm web/x64-alpine -- busybox echo hello
-
-# 5) 对照：页面栈自身健康
-node web/x64-alpine/tests/check-full-applets-node.mjs --dist web/x64-alpine
+# 4) 对照：真 musl ld.so
+cd /tmp/dyn && ./libc.musl-x86_64.so.1 ./busybox echo hello
 ```
 
-`build-guest-fast.sh` 从 143 MB 的 soft-MMU IR 出 13.3 MB wasm 约 120 s
-（`--split 4 --jobs 4`，内容哈希缓存 `~/.cache/x64lang-wasm`）。
+## 7. 本轮补丁（`tools/x64lang/patches/`）
 
-## 7. M2 正面对照（机制仍然成立，别混为一谈）
+| 补丁 | 文件 | 说明 |
+| --- | --- | --- |
+| `tls-tcb.patch` | `src/x64/link.c6`、`src/x64/link/tls.c6`、`src/x64/lift/dispatch.c6`、`wasm/x64_runtime.c` | §5.1 |
+| `loader-seed-musl-dso-list.patch` | `src/x64/link/seed.c6`（新）、`src/x64/link.c6`、`src/x64/lift/relocs.c6` | §5.2 |
+| `native-argv0.patch` | `wasm/x64_runtime.c` | §5.4 的验收前提：native 参考实现 `argv[0]` 固定为 `x64lang`，加一个编译期覆盖（默认不变） |
+| `dyn-fnpointer-seed.patch` | `src/x64/lift/discover.c6`、`src/x64/lift/plt.c6` | §5.3 |
 
-手工构造的动态对（`dmain` ET_DYN + `PT_INTERP` + `NEEDED libfoo.so`，
-`libfoo.so` 导出 `foo`）经 `--lib libfoo.so --lift-all --soft-mmu` →
-modules=2、relocs=1、exports=1，wasm 在真实 Node host 上 exit 0、stdout 15 字节
-逐字节一致。**多模块机制成立**；本期结论是：真实 Alpine 的那一对二进制在
-**运行期**卡在 TCB/GOT 两处（§5），而不是文档旧版说的解码/边界。
+### 7.1 补丁链校验
+
+四个补丁按上表顺序 `patch -p1` 叠在 `51efc9f` 的干净树上，结果与产生它们的
+`/tmp/canon2/tree` **逐文件相同**（`diff -r` 无输出）；每个补丁开头的注释写明
+它修什么、失败点（pc/地址）、以及怎么验。
 
 ## 8. 分阶段（更新状态）
 
-1. **DT_RELR / stripped 入口 / DSO 边界 / SSE2 覆盖** — **完成**（canonical
-   `main` 全含；本次 lift 不适用任何补丁，§1.1、§2）。
-2. **静态多 DSO 启动验证** — **lift 完成、boot 阻塞**：`busybox echo hello`、
-   `--list`、`sh -c 'echo hi'`、`df -h` 四条命令都在 guest 打印任何输出前
-   exit 134（§3、§4），阻塞点 = §5.1 的 GOT 槽 + §5.2 的 TCB。
+1. **DT_RELR / stripped 入口 / DSO 边界 / SSE2 覆盖** — **完成**。
+2. **静态多 DSO 启动验证** — **boot 通了**：guest 能打印输出（§3），
+   四条命令里 2 条输出一致、1 条内容一致但 fd 不同、1 条仍 null 访问。
 3. **Docker 动态镜像管线** — 未开始；`tools/x64-docker-guest.mjs` 仍拒绝
-   `PT_INTERP`（拒绝信息引用本文件的实测阻塞）。
-4. **运行时补齐** — 部分开始：ir 路径的 reloc 表/MMU/`x64_tls_setup` 都在，
-   缺 TCB 与 `%fs:0` 自指（§5.2）；GOT 写入可见性待查（§5.1）。
-5. **页面/固件集成** — **页面侧无阻塞**：适配层不需要改动，动态 guest wasm 能
-   加载、能跑到 libc 里并给出明确诊断（§4）。
+   `PT_INTERP`。直出后端（默认后端）今天只吃单模块静态程序，`--lib`/`--rtld`
+   被 `run_direct()` 按名字拒绝——这是 D3，见 §12.3–§12.4；在那之前动态镜像
+   只能走 `--backend=ir`。
+4. **运行时补齐** — TCB/`%fs:0`、loader 数据 seed、动态函数指针播种都已落补丁；
+   剩 §5.4 的 F1–F3。
+5. **页面/固件集成** — 页面侧无阻塞（上一轮结论，本轮未重跑，见 §4）。
 
-## 9. 验收命令（lift 已可达，boot 仍不可达）
+## 9. 验收命令与今天的结果
 
 ```sh
 node tools/x64-docker-guest.mjs alpine:3.22 --exe /bin/busybox \
@@ -303,25 +265,156 @@ node tools/x64-docker-guest.mjs alpine:3.22 --exe /bin/busybox \
 GUEST=/tmp/busybox-dyn.wasm node web/x64-alpine/tests/check-full-applets-node.mjs --dist web/x64-alpine
 ```
 
-第二条今天会 FAIL（`GUEST` 也还不被那个脚本读取——那是 §8.5 之外的独立小改动，
-见 `web/x64-alpine/tests/check-agent-argv.mjs` 里已支持 `GUEST` 的写法）。
+第一条仍被管线拒绝（第 3 阶段未开始）；第二条今天仍 FAIL，而且
+`check-full-applets-node.mjs` 还不读 `GUEST`（`check-agent-argv.mjs` 里有现成
+写法）。native 侧的四条命令见 §3。
 
 ## 10. 风险
 
-- §5.1 的"写进去看不到"如果落在 MMU 的 frame/TLB 失效上，影响面会超出动态
-  guest：需要同时回归静态镜像（`web/x64-alpine/build/**` 逐字节相同）。
-- TCB-only 的 TLS 种子（§5.2）会改变 `TP`、`%fs:0`、stack canary 三处的既有约定，
-  必须和 `docs/m2-design.md §13` 的静态 TLS 模型对齐后再落地。
-- 真实 DSO 的代码覆盖仍是长期工作：musl `.text` 92 101 条指令里 x87 3 438 条按
-  设计不入模型（现在被 `--lift-all` 登记成 reason-4 trap，不再是硬错误）；
-  IFUNC/versioning 仍未动。
-- 动态镜像的 rootfs 仍需随固件提供（`.c6img.gz`），否则运行时缺库。
+- `loader-seed-musl-dso-list` 的两个偏移是 musl 1.2 的布局，只对名字里带
+  `musl` 且镜像覆盖这两个字的模块生效；换一个 musl 版本就**静默不生效**而不是
+  写坏（§5.2 末段），但也不会自动适配——真要支持第二个 libc，得把 seed 表变成
+  按符号/版本识别。
+- `dyn-fnpointer-seed` 让 IR 涨了 2.5 倍（75 → 185 MB）。soft-MMU 形状、wasm
+  分片和 `build-guest-fast.sh` 的缓存都要重新估时；页面回归
+  （`web/x64-alpine/build/**` 逐字节相同）本轮没重跑。
+- `%fs:0x28` 的 canary 现在由 guest 自己的 `__init_ssp` 写（TCB 已存在），
+  和 `docs/m2-design.md §13` 的静态 TLS 模型一致；但 TCB-only 布局只对
+  "整动态程序"打开，静态镜像产物不变。
+- musl `.text` 里 x87/AVX 家族仍按设计不入模型（现在被 `--lift-all` 登记成
+  reason-4 trap，共 294 条）；`df`/`sh` 的残缺口里有没有落在这些函数上的，
+  §5.4 已经给了下一步要看的位置。
 
 ## 11. 与旧版结论的差异（避免误引）
 
-旧版（快照 `/tmp/base-x64lang`，lifter 14 576 902 B）写着"第一个硬失败是
-`cvtsd2si`，随后是 `unpcklpd`、x87 `logl`、`memset` 重叠，所以页面今天不能跑"。
-那段**每一级都在 `main` 上被修掉了**：今天的第一个失败在**运行期**，是一条
-`x64lang: bad guest address 0x0 width 8`，位置 `libc+0x414ff/0x4151c`（§3、§5.1），
-第二个在 `libc+0x37c86`（§5.2）。旧版的 §2/§4/§5 因此只保留为历史记录，
-不应再被引用为现状。
+- 旧版说"第一个硬失败是 `cvtsd2si`/`unpcklpd`/`logl`/`memset` 重叠"——都在 `main`
+  上修掉了。
+- 上一版说"第一个运行期阻塞是 `libc+0xa1f88` 的 GOT 槽运行期是 0"——**错**，
+  §5.1 有 watchpoint 实测；真正的 0 是 `%fs` 基址。
+- 上一版说"G2 是 loader 本来会初始化它，lift 不执行"——**对**，本轮把它做成了
+  一行 loader seed，并顺带发现第三条（G3，动态镜像的函数指针表）。
+
+## 12. 直出后端（默认）在两种镜像上的实测
+
+`x64lang` 的默认后端是 `src/x64/wasm/` 里的 **x86-64 → wasm32 直出编码器**：
+命令行里没有 `clang`、没有 `opt`、没有 `wasm-ld`、没有 `wasm-opt`，`-o` 直接写
+`.wasm`，整条链路是一次纯函数（ELF 字节 → wasm 字节）。`--backend=ir` 才是
+本文 §2–§11 那条 IR + clang 的旧管线。
+
+### 12.1 静态镜像：四条命令全部跑通
+
+```sh
+# PATH 里没有 clang（本机 clang 在 /usr/lib/llvm-19/bin/clang，/usr/bin 里只有
+# clang-19，所以 `command -v clang` 在这个 PATH 下失败，构建不可能碰到它）
+$ PATH=/usr/bin:/bin /tmp/directl/build/x64lang /tmp/bb/busybox \
+      -o /tmp/dynrt/bb-direct.wasm --soft-mmu --stats
+x64lang: wrote /tmp/dynrt/bb-direct.wasm (43040512 bytes of wasm)
+x64lang: stats backend=direct funcs=3921 blocks=75178 instructions=273379 syscalls=216
+         bytes=43040512 structured=2751 dispatcher=1165 reachable=3916 plan=3932
+         direct_functions=3916 direct_insns=273379 unsupported_insns=0
+x64lang: stats coverage=82 opcodes
+x64lang: stats soft_mmu=1 windows=7 mem_pages=484 mem_bytes=31719424
+```
+
+输入 `/tmp/bb/busybox` 是**静态**链接的 1 145 088 B x86-64 ELF（`file` 报
+"statically linked"，和 `alpine:3.22` 镜像里的 `/bin/busybox` 不是同一份）。
+四条命令都用 `--argv` 把进程参数烧进模块（直出后端没有 `PT_INTERP`，启动栈
+是 lift 期生成的），宿主是 lifter 自带的 `tests/direct_host.mjs`：
+
+| 命令 | 结果 |
+| --- | --- |
+| `--argv busybox,echo,hello` | stdout `hello\n`，rc 0，与 native `/tmp/bb/busybox echo hello` 逐字节相同 |
+| `--argv busybox,--list` | 404 行，与 native `/tmp/bb/busybox --list` **逐字节相同**（`diff -q` 无输出） |
+| `--argv "busybox,sh,-c,echo hi"` | stdout `hi\n`，rc 0 |
+| `--argv "busybox,df,-h"` | 见 §12.2（guest 侧全通，卡在宿主的 fixture 表） |
+
+产物尺寸（同一份静态 busybox）：
+
+| 形状 | 原始 | `gzip -9` |
+| --- | --- | --- |
+| 直出后端 + `--soft-mmu` | 43 040 512 B | 3 508 350 B |
+| 直出后端，1:1（不带 `--soft-mmu`） | 39 748 425 B | — |
+| IR + clang 出厂产物（`web/x64-alpine/build/busybox-sh-uya.wasm`） | 11 346 777 B | 1 831 681 B |
+
+- 直出后端**不优化**：一条 x86 指令就展开成若干 wasm 操作加溢出/重载，
+  所以原始体积是 clang `-Oz` 管线的 3.8 倍、gzip 后 1.9 倍。这是 D1 起就写在
+  `src/x64/wasm/module.c6` 头注释里的取舍，不是回归。
+- 1:1 形状对这份 guest **不可用**：启动栈在 guest `0x7fffff010000`，32 位线性
+  内存里放不下，跑 `echo hello` 就直接
+  `x64lang: bad guest address 0xfffffff8 width 4`。`--soft-mmu`（D5 的窗口表）
+  对静态 busybox 也是必需的，不是可选项。
+- `unsupported_insns=0`：整份静态 busybox 里没有一条超出直出后端的指令，所以
+  这一轮没有 `lift-opcode-gaps` 那类补丁的位置。
+
+### 12.2 `df -h`：guest 侧全通，宿主侧是 fixture
+
+`tests/direct_host.mjs` 是**最小宿主**（它自己的头注释就这么写）：只有一张
+fixture 的系统调用表，没有文件系统模型。`df -h` 依次要 `open(2)`、`read(3)`、
+`stat(4)`、`statfs(137)`，于是：
+
+```
+$ node tests/direct_host.mjs /tmp/dynrt/bb-df.wasm --expect-exit 0
+FAIL: /tmp/dynrt/bb-df.wasm: the guest could not run: unsupported syscall 2
+```
+
+在 `/tmp` 里给同一个模块补一个**一次性**的 fixture 根（`/proc/mounts` 三行 +
+`stat`/`statfs` 固定值，只存在于 `/tmp/dynrt/host-fixture.mjs`，不进仓库）之后：
+
+```
+Filesystem                Size      Used Available Use% Mounted on
+/dev/root                 4.0G      1.0G      3.0G  25% /
+proc                      4.0G      1.0G      3.0G  25% /proc
+tmpfs                     4.0G      1.0G      3.0G  25% /dev
+```
+
+即：`df` 的 guest 代码路径（读 mounts、逐个 statfs、按 `-h` 换算）全部走通，
+缺的是宿主提供的根文件系统。要和 Docker 对齐 `df -h`，需要的是**页面/宿主**
+（`web/x64-alpine` 那一层）而不是 lifter。
+
+顺带暴露了一个**真实的直出后端缺口**，已落补丁
+`tools/x64lang/patches/direct-statfs-ptr.patch`：`src/x64/wasm/module.c6` 的
+`WM_SYS_PTR` 少 `statfs`/`fstatfs` 三行，于是 `statfs` 的路径和
+`struct statfs` 缓冲区被当作线性偏移**直接交给宿主**（IR 路径的
+`sys_statfs` 是翻译过的）。这不是 trap 而是**错误答案**——按 ABI 严格写的宿主
+会在写结构体时越界（实测 `"offset" is outside of buffer bounds`）。补上
+`{137,1,0}` / `{137,2,0}` / `{138,2,0}` 之后同一个 `df` 模块在严格宿主上 exit 0。
+
+### 12.3 动态镜像：直出后端还差 D3（program model）
+
+```sh
+$ PATH=/usr/bin:/bin x64lang /tmp/dyn/busybox --lib /tmp/dyn/libc.musl-x86_64.so.1 \
+      --module --rtld --soft-mmu -o /tmp/dynrt/bbdyn-direct.wasm
+x64lang: --lib/--lib-path belong to the IR path's program model (D3)
+
+$ PATH=/usr/bin:/bin x64lang /tmp/dyn/busybox --soft-mmu -o /tmp/dynrt/bbdyn-direct.wasm
+x64lang: /tmp/dyn/busybox: busybox: relocation at 0x00000000000c5418
+         (R_X86_64_JUMP_SLOT) needs symbol '__libc_start_main', which no module defines
+```
+
+也就是说直出后端今天只吃**单模块静态程序**，`--lib`/`--lib-path`/`--module`/
+`--rtld`/`--table-base`/`--program-module` 都被 `src/main.c6::run_direct()`
+按名字拒绝（`src/main.c6:1402`–`1412`），这是 lifter 自己命名的 D3 阶段。
+
+| D3 需要的东西 | 现状 |
+| --- | --- |
+| 链接器基址/全局作用域/`DT_NEEDED` 解析 | **已存在**，`src/x64/link/deps.c6:263/324/398`、`src/x64/link/tls.c6:63`；直出分支已经在调 `link_assign_bases`/`link_build_scope`（`src/main.c6:1619`–`1626`），只是**从不 `load_libs`/`link_resolve_needed`** |
+| 多模块函数/块计划 | **已存在**：`lift_plan`（`src/x64/lift/dispatch.c6:959`）本来就按模块拼接函数表，注释就写着"a program is one module until D3 brings DSOs in"（`:1020`）；`PlanFunc.mod` 也已经带了模块号 |
+| 单 ELF 假设 | **缺**：`WImage` 是 `{Elf *e}`（`src/x64/wasm/module.c6:299`），`wm_layout(Elf*)`（`:341`）、`wm_exec_section_at(Elf*)`（`:425`）、`wm_bytes`（`:440`）、`wm_data_image(Elf*)`（`:1327`）全部按一份 ELF 取字节 → 需要一个 guest 地址 → 模块的解析器（可以照抄 IR 路径 `src/x64/lift.c6:309` 的 `@x64_mod_<i>` 窗口划分） |
+| 重定位/`R_X86_64_*` 引擎 | **完全没有**（`src/x64/wasm/*.c6` 里只有注释提到 reloc）：静态 ET_EXEC 不需要它，但每个 DSO 的 `RELATIVE`/`GLOB_DAT`/`JUMP_SLOT` 必须在 lift 期或运行期落到数据镜像上。IR 路径有 `lf_collect_rows`/`@x64_apply_relocs`，也正好是我那三个 IR 补丁挂的位置 |
+| 跨模块 `call_indirect` / 共享表窗口 | **缺**：直出模块是自包含的（一个 memory、自己的函数索引空间，`wm_fn_index`/`wm_fn_slot` 在 `:564`/`:580`），没有 `--rtld` 那种把本模块 dispatch 表发布到共享 `WebAssembly.Table` 的形状（IR 路径见 `src/x64/lift/dispatch.c6:27`–`49` 的 `@x64_rtld_slot_*`） |
+| loader 元数据块 / import 行 | **缺**：直出模块只导出 `memory`/`_start`/`__w_win_table` 和两个全局，没有任何模块登记信息（IR 路径 `src/x64/lift.c6:539`–`574`） |
+| 窗口表 | **可复用**：`W_WIN_MAX = 16` 行 / 每模块 ≤ 16 MiB（`src/x64/wasm/module.c6:166`–`180`，`docs/semantics.md §10`），动态程序今天也只要 7 行（§12.1 的 `windows=7`） |
+
+粗略量级：不是"接线"，是**一个新阶段**——地址→模块解析、多模块数据镜像、
+重定位引擎、跨模块调用与元数据块，估计 1 500–2 500 行 c6（集中在
+`src/x64/wasm/module.c6` 与 `lower.c6`）外加宿主侧 loader，按本仓库的节奏
+2–4 周。所以动态镜像今天继续走 IR 路径，直出后端先吃静态镜像。
+
+### 12.4 §7 那四个 IR 补丁在 D3 里的命运
+
+| 补丁 | 迁移判定 |
+| --- | --- |
+| `dyn-fnpointer-seed` | **不用移植**：它改的是 `src/x64/lift/discover.c6` + `plt.c6` 的 discovery，而 `lift_plan` 走的正是同一个 discovery，所以直出后端自动共享；但它只对 `ET_DYN` + 带重定位的模块生效，静态 busybox 两条都不满足，本轮看不到它的效果（`plan=3932 / reachable=3916` 里没有它）。 |
+| `tls-tcb` | **一半迁移**：`src/x64/link/tls.c6` 那半（没有 `PT_TLS` 也发布 TCB-only 布局）与后端无关，直出模块的 `tls` 窗口行就是 `x64.link.TLS_BASE`；`wasm/x64_runtime.c` 那半（`x64_tls_setup` 写 `%fs:0` 自指）是 IR 运行时专属；直出模块的 `arch_prctl` 由模块自己的全局 `fs_base`/`gs_base` 回答（`src/x64/wasm/module.c6:702`–`734`），所以 D3 要补的是「谁往 TCB 里写 `%fs:0`」这一行，不是 `arch_prctl` 本身。 |
+| `loader-seed-musl-dso-list` | **IR-only**：它把一行 seed 塞进 `lf_collect_rows` 的重定位表，而直出后端没有重定位表；D3 建起来之后同样的"一行数据字"要落在新的重定位/loader 数据路径上。 |
+| `native-argv0` | **IR-only**：改的是 `__x64_host_arg`；直出后端用 lift 期的 `--argv`（`wm_set_proc`/`wm_initial_stack`，`src/x64/wasm/module.c6:1178`/`1212`），不需要它。 |
