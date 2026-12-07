@@ -929,14 +929,14 @@ scratch 行（kind 0）的 guest base 与 stack 行（最大的 kind 2）的顶�
 | 腿 | 今日 | 怎么跑 |
 |---|---|---|
 | native 腿（四条 docker 命令，真字节、真退出码） | 绿 4/4 | `--native-only` |
-| 自测（22 组合成对 + 14 条结构断言，其中 6 条是 rootfs 先决条件） | 绿 36/36 | `--self-test` |
-| wasm 腿（镜像自己的动态 busybox） | 红：`0x110541e7 [d9 f3] fpatan`（§0） | 整跑不带 `--guest`，或 S5 之后带真实产物 |
-| 静态 busybox 产物（`build/parity/guest.wasm`） | 2/4 绿、2/4 红（原因见下，不是闸门的问题） | `--guest build/parity/guest.wasm` |
+| 自测（22 组合成对 + 23 条结构断言：6 条 rootfs 先决条件、4 条 `/2` store、5 条 blocker 分类） | 绿 45/45 | `--self-test` |
+| wasm 腿（镜像自己的动态 busybox） | 红：`BLOCKED`，一行 blocker **从 trap 文本里读出来**（今天是 TCB 的 `bad guest address 0x0 width 0x8`，§3.3；x87 那面墙已挪到 `fscale`，一行也只报 lifter 自己给的地址/字节） | 整跑不带 `--guest`，或 S5 之后带真实产物 |
+| 静态 busybox 产物（`build/parity/guest.wasm`、`/tmp/b0.wasm`） | 2/4 绿、2/4 红（原因见下，不是闸门的问题） | `--guest build/parity/guest.wasm` |
 
 ```
 node tools/x64lang/s5-four-commands.mjs --self-test
 node tools/x64lang/s5-four-commands.mjs --native-only
-node tools/x64lang/s5-four-commands.mjs --firmware <c6img>            # 只跑 rootfs 先决条件
+node tools/x64lang/s5-four-commands.mjs --firmware <c6img>            # 只跑 rootfs 先决条件（/1 或 /2 都收）
 node tools/x64lang/s5-four-commands.mjs --guest <wasm> [--firmware <c6img>] [--json <file>]
 node tools/x64lang/s5-four-commands.mjs --dry-run [--json <file>]
 ```
@@ -955,11 +955,12 @@ fd 1/2 打标签的合成对来钉住"per-fd 字节相同、交错顺序不同 �
 **自测**。22 组合成对，每对都标明它练的是哪条规则，并在构造时就断言自己确实只差那
 一处：四条命令 × {identical→PASS、stdout 一字节→FAIL、stderr 一字节→FAIL、写序
 交换→FAIL、退出码→FAIL} = 20，加 `uname -a` 的两条（三个排除字段不同而其余相同
-→PASS；非排除字段 `machine` 差一字节→FAIL）。另有 14 条结构断言："写序交换对的
-per-fd 字节完全相同"4 条、四条命令的定义 4 条、以及 rootfs 先决条件 6 条（同一
-rootfs→OK、只有注入项不同→OK 且四条都记为 waived、顶层缺目录→拒、os-release
-不同→拒、busybox 不同→拒、每条 ignored 都带理由），合计 36/36。不需要任何 guest、
-docker 或工具链。
+→PASS；非排除字段 `machine` 差一字节→FAIL）。另有 23 条结构断言：
+"写序交换对的 per-fd 字节完全相同"4 条、四条命令的定义 4 条、rootfs 先决条件 6 条
+（同一 rootfs→OK、只有注入项不同→OK 且四条都记为 waived、顶层缺目录→拒、
+os-release 不同→拒、busybox 不同→拒、每条 ignored 都带理由）、blocker 分类 5 条、
+`/2` 的 store 4 条（见下），合计 45/45。不需要任何 guest、docker 或工具链
+（`/2` 那 4 条只 import `image-firmware.mjs` 与 `adapter.mjs` 的纯函数）。
 
 **fd 类型也是前置条件（对 §5.1 的一处必要补充）**。guest 的 fd 1/2 是**终端**：
 adapter 把 tty 装在 console 上、内核 `wasm_syscall.c6` 的 `g_obj_kind[2..3]=OBJ_TTY`
@@ -1003,18 +1004,23 @@ JSON 里逐条记录（`ignored[]` 带两侧取值和理由）：
 不同）、换一份 `/etc/os-release`、顶层少一个目录，都判 **FAIL**（不是 SKIP）。
 
 **负验收（真的不同就必须拒）**：`--firmware build/parity/guest.c6img.gz`（busybox
-fixture 的 rootfs）→ 顶层少 `lib/media/mnt/opt/run/sbin/srv`、`/etc/os-release` 根本
+fixture 的 rootfs，`/1`）→ 顶层少 `lib/media/mnt/opt/run/sbin/srv`、`/etc/os-release` 根本
 不存在、`/bin/busybox` 的 sha256 不是 `6dcd5f01…`，三条问题一次报全，exit 1；四个
-case 判 FAIL 而不是"跳过"。同一套规则在 `--self-test` 里离线钉住（6 条 identity
-断言：同一 rootfs→OK、只有 4 条注入项不同→OK 且四条都记为 waived、顶层缺目录→拒、
-os-release 不同→拒、busybox 不同→拒、每条 ignored 都带理由）。
+case 判 FAIL 而不是"跳过"。`/2` 的负样本同样合法：`tools/x64-docker-guest.mjs` 产出的
+firmware 只带它自己的小 rootfs（实测 6 entries），于是缺
+`dev/etc/home/…/var` 15 个顶层目录、`/etc/os-release` 不在，判 FAIL——`/2` 被接受
+不等于它的 rootfs 被接受，先决条件这一层没有放宽。同一套规则在 `--self-test` 里
+离线钉住（6 条 identity 断言：同一 rootfs→OK、只有 4 条注入项不同→OK 且四条都记为
+waived、顶层缺目录→拒、os-release 不同→拒、busybox 不同→拒、每条 ignored 都带理由）。
 
-**firmware 怎么来**（同一条命令，可复现）：
+**firmware 怎么来**（两条命令，都可复现）：
 ```
 node tools/x64-docker-image.mjs alpine:3.22 --no-pull --out /tmp/alpine322_x86_64.c6img.gz
-# 525 entries, blob 8,297,189 B, 3,759,671 B gz
+# /1：525 entries, blob 8,297,189 B, 3,759,671 B gz
+node tools/x64-docker-guest.mjs --backend direct --rootfs <extracted rootfs> --firmware /tmp/dg-fw.c6img.gz
+# /2：同一份 rootfs 条目 + modules[] 行 + 它们背后的 .c6wasm
 ```
-它带 `.dockerenv` 与三个 0 B 的 `/etc/*`（export 把被覆盖的路径写成 0 B），
+`/1` 那份带 `.dockerenv` 与三个 0 B 的 `/etc/*`（export 把被覆盖的路径写成 0 B），
 `/bin/busybox` 808,712 B、sha256 `6dcd5f0190e8f4b0…`，与 native 侧、与 committed
 镜像**全同**。头部把两边并排打出来（native image 的 id 与 `/bin/busybox` sha256 一行，
 guest rootfs 的同一条 sha256 一行 + `same ELF`），所以"同一份构建"是看出来的，不是
@@ -1024,12 +1030,44 @@ guest rootfs 的同一条 sha256 一行 + `same ELF`），所以"同一份构建
 case 用 adapter 自己的 `createRuntime` + `ImageFs` 起一次（argv/envp 由
 `directProcessImage` 重写，§4.6，所以四条共用一个产物）。rootfs 默认用
 `web/x64-alpine/image/`（它就是 alpine:3.22 那份 rootfs），`--firmware` 可换成打包
-容器（`/1` 或 `/2`；`/2` 的 `modules` 会同时接进 `moduleStore`）。
+容器（`/1` 或 `/2`，见下段）。
 **不走 `all-applets.mjs --wasm-case`**：那条通道无条件把 `/work` 和 `/fixture` 加进
 firmware manifest，`ls /` 会变成比两个文件系统（§5.3.3 明令禁止）。guest 抛错时
 `classifyBlocker()` 把它压成一行（`bad guest address A width W` → §3.3 的 TCB、
 `guest trap at PC reason N`、x87 拒收、`-ENOSYS` 等），绝不打印调用栈。rootfs 先决
 条件不满足与"guest 跑不动"是两种结论：前者 FAIL（§5.3.3），后者 BLOCKED（还没比）。
+
+**`/2` 容器（两种版本都收）**。`--firmware` 现在按文件自身的 `format` 分派：
+`parseFirmwareContainerAny()` 读头部，`c6os-x64-alpine-image/1` 走原来的
+`parseFirmwareContainer()`（行为一字未变），`/2` 走 `parseFirmwareContainerV2()`。
+`/2` 的 `entries`/`blob` 就是 guest rootfs（与 `/1` 同一套 entry 校验），而
+`modules[]` 的每一行连同 `parseFirmwareContainerV2()` 返回的 `modules` Map（键是
+`m.path`，值是 modules blob 里的那段窗口）一起交给 adapter 自己的
+`createModuleStore({manifest, modules, modulesBlob})`，再以
+`createRuntime({ moduleStore })` 起 guest。这正是页面 Worker 唯一的那条模块通道
+（`worker.js` → `createModuleStore` → `__x64_host_load_module`），工具里没有第二条
+loader；`directProcessImage` 依旧按窗口表重写 argv，所以四条命令仍共用一个产物。
+`/1`（以及默认的 committed rootfs）没有 `modules` 行，store 是 `null`，
+boot 与 `/2` 出现之前逐字节相同。头部会多打一行
+`modules N row(s) -> adapter module store M entry(ies), … B of .c6wasm [paths]`，
+JSON 里是 `wasm.firmware.modules = { rows, bytes, storeEntries, paths }`。
+`/2` 的直接多模块产物（`tools/x64-docker-guest.mjs --backend direct` 的 `--out`）
+今天能端到端跑通这条管道：解析 → store → adapter boot → 四条判定，四条都给
+`BLOCKED` 和一行 `lift-side trap: bad guest address 0x0 width 0x8`（TCB，§3.3），
+不是崩溃也不是字节差。缺行/缺字节是**带类型的错误**（`ModuleStoreError`
+`ENOTFOUND`/`ENOBYTES`，自测里离线钉住）。
+
+**blocker 行不再钉地址**。以前那行写死成 `0x110541e7 [d9 f3] fpatan`，而 x87 的墙
+之后又挪了三格（`fpatan` → `frndint` → 按施工上下文今天是 `0x1105428a [d9 fd]` =
+`fscale`；闸门自己不 lift，这个位置它只从 lifter 给的行里读），钉死的三元组早就
+过期。现在 `classifyBlocker()` 只从 trap 文本里取：lifter 的行是
+`0x… [d9 fd] x87 unsupported by the direct backend`（§3.1 的格式），地址与字节都在
+里面，**助记符由字节推出来**（x87 `d9 f0..ff` 组的小表，ISA 事实，与镜像里的点位
+无关）；文本自己点了名就采用文本的。没有地址窗口的行明说"没有窗口"，绝不编一个。
+"这个产物还跑不了、下一片负责"的人话保留；`--self-test` 用三条真实格式的 trap 行
+（fpatan/frndint/fscale）钉住"读文本而不是读常量"，并断言 fscale 那行里没有旧
+fpatan 三元组的影子。只给 `--firmware`（没有产物）时只打印"哪一片拥有它"的一句，
+不带任何地址。
 
 **拿静态产物跑一遍会看到什么**。今天能拿到的"能启动"的产物只有静态 busybox 的直出
 （`build/parity/guest.wasm`，或 `/tmp/b0.wasm`，sha256 `fb2f5fa3…`，都是 busybox
@@ -1044,8 +1082,16 @@ firmware manifest，`ls /` 会变成比两个文件系统（§5.3.3 明令禁止
   换句话说，**第 3、4 条要的是镜像自己的 ELF**，换成另一份 busybox 就必然不同；
   这正是先决条件里 `/bin/busybox` 的 sha256 那条在管的事。
 - 真正的红是"没有那份产物"：整跑不带 `--guest`（只给 `--firmware` 也够）时，四个
-  case 是 `BLOCKED`，一行写明 §0 的 `0x110541e7 [d9 f3] fpatan` 与 S5a–S5e，
+  case 是 `BLOCKED`，一行是"这个产物还跑不了、下一片负责"+"哪一片拥有它"，
   **不是** rootfs 那一行——rootfs 对拍此时是 OK 的。
+
+同一对命令把 `/1` 换成 `/2`（rootfs 同样是 alpine:3.22，只是多了 `modules[]`
+两行）得到**同一张表**（283/188/61/2777 B、2 绿 2 红），头部多一行
+`modules 2 row(s) -> adapter module store 2 entry(ies)`——即 `/2` 的 rootfs 是同一份
+文件系统、store 也真的建起来了，四条判定的字节与 `/1` 完全一致。再换成
+`--guest /tmp/dg-out`（`tools/x64-docker-guest.mjs --backend direct` 打出的动态多模块
+直出，sha256 `6de92214…`），四条给 `BLOCKED` + `lift-side trap: bad guest address
+0x0 width 0x8`：管道跑到底了，红在 TCB（§3.3/§4.1），不在闸门。
 
 **JSON**（`--json <file>`）是确定性的：无时间戳、无绝对临时路径，两侧的合并字节以
 `mergedB64` 一起记入（一份文档就是证据），`rootfs.{committed,native,guest}` 记录三样
@@ -1059,8 +1105,12 @@ wasm 工具链、网络或特定的宿主 PATH。这个闸门需要 docker，因
 
 **每条命令等哪一片**（§5.2 的表的复述，便于对照红/绿）：四条全部等 S5a–S5d 落地；
 `ls /`、`busybox --list` 还要求 S5d 的 390 个指针表入口全对；`cat /etc/os-release`、
-`uname -a` 可能还要 S5e 的 `td->locale`。今天这四条的 wasm 侧一行 blocker 是 §0 的
-x87 拒收，不是别的原因。
+`uname -a` 可能还要 S5e 的 `td->locale`。今天这四条的 wasm 侧一行 blocker **是读出来的、
+不是写死的**：拿一个能启动的动态直出（`/tmp/dg-out`）跑，四条都在
+`bad guest address 0x0 width 0x8`（§3.3/§4.1 的 TCB）上 `BLOCKED`；拿真正的镜像自己
+那份动态 busybox 去 lift，按施工上下文 lifter 还停在 libc 的 `0x1105428a [d9 fd]`
+（`fscale`，§0）——那一条本工具不测（它不 lift），只负责把 lifter 的行照读。
+两种红都落在 x87/TCB 那些切片上，不是闸门的比较逻辑。
 
 ## 6. 未测量（每条给原因）
 

@@ -65,10 +65,21 @@
  *
  * WASM LEG (red today)
  *   It boots the artifact through the existing machinery — the same
- *   createRuntime + ImageFs + parseFirmwareContainer the page and
+ *   createRuntime + ImageFs + parseFirmwareContainerAny the page and
  *   tools/parity/all-applets.mjs use — per case, with the spec's argv/envp
  *   rewritten by the adapter's directProcessImage (§4.6), so all four commands
  *   share *one* artifact once a liftable one exists.
+ *
+ *   `--firmware` accepts either container version.  A `/1` file is exactly the
+ *   rootfs it always was.  A `/2` file (what tools/x64-docker-guest.mjs writes
+ *   for a dynamic image) is parsed with parseFirmwareContainerAny(), whose
+ *   `entries` are the guest rootfs and whose `modules[]` rows — plus the Map of
+ *   `.c6wasm` bytes parseFirmwareContainerV2() returns — become the adapter's
+ *   module store through the page's own createModuleStore(input), passed to
+ *   createRuntime({moduleStore}).  That is the Worker's only module path
+ *   (worker.js -> createModuleStore -> __x64_host_load_module); there is no
+ *   second loader here.  A `/1` image, or the committed rootfs, has no rows
+ *   and boots with moduleStore null, exactly as before.
  *
  *   It does NOT go through `all-applets.mjs --wasm-case`: that channel adds
  *   `/work` and `/fixture` to the firmware manifest unconditionally, so `ls /`
@@ -78,10 +89,15 @@
  *
  *   The artifact is `--guest <wasm>` and nothing is rebuilt: no x64lang, no
  *   wasm-ld, no network, no docker.  A guest that traps is reported as one
- *   BLOCKED line that names the lift-side cause (today: the x87 refusal at
- *   0x110541e7 [d9 f3] fpatan, plan §0), never a stack trace.  A *rootfs*
- *   precondition failure is different: §5.3.3 makes it FAILED, so the cases are
- *   FAIL with that one reason (never a skip, never a byte diff).
+ *   BLOCKED line that names the lift-side cause, **derived from the trap text
+ *   itself**: the refusal line already carries the address and the bytes
+ *   (`0x… [d9 fd] x87 unsupported by the direct backend`), and the mnemonic is
+ *   derived from those bytes (the `d9 f0..ff` group), so the line never pins an
+ *   address/bytes/insn triple — the x87 wall moves as slices land (fpatan ->
+ *   frndint -> fscale today, plan §0), and a pinned triple would have rotted
+ *   twice already.  A *rootfs* precondition failure is different: §5.3.3 makes
+ *   it FAILED, so the cases are FAIL with that one reason (never a skip, never
+ *   a byte diff).
  *
  * EXCLUSIONS (§5.3, each with its reason)
  *   uname-a: nodename/release/version.  A container runtime injects the host's
@@ -97,16 +113,21 @@
  *
  * FLAGS
  *   --self-test       prove the comparison and the rootfs guard without any
- *                     guest: 22 synthetic (native, wasm) pairs + 14 structural
- *                     checks (6 of them the identity rules), each naming its rule.
+ *                     guest: 22 synthetic (native, wasm) pairs + structural
+ *                     checks (the identity rules, the `/2` module store and the
+ *                     blocker classifier), each naming its rule.  The count is
+ *                     printed, not hard-coded here.
  *   --native-only     run the four docker commands only (the green leg).
  *   --guest <wasm>    the direct artifact for the wasm leg.
- *   --firmware <c>    optional packed rootfs (/1 or /2 container); default is
- *                     the committed rootfs web/x64-alpine/image/.  Given alone
- *                     it runs the rootfs-identity check and nothing else (no
- *                     boot), which is how a firmware is validated before an
- *                     artifact exists.  Build one with
- *                     `node tools/x64-docker-image.mjs alpine:3.22 --no-pull`.
+ *   --firmware <c>    optional packed rootfs; `/1` or `/2`, either container
+ *                     version (default is the committed rootfs
+ *                     web/x64-alpine/image/).  Given alone it runs the
+ *                     rootfs-identity check and nothing else (no boot), which
+ *                     is how a firmware is validated before an artifact exists.
+ *                     Build a `/1` with
+ *                     `node tools/x64-docker-image.mjs alpine:3.22 --no-pull`,
+ *                     a `/2` (rootfs + modules[]) with
+ *                     `node tools/x64-docker-guest.mjs --firmware <out>`.
  *   --image <ref>     override the native image (default: the committed one).
  *   --json <file>     deterministic document (no timestamps, no temp paths).
  *   --dry-run         print the plan; touches no docker and no guest.
@@ -175,13 +196,34 @@ export const EXCLUSIONS = [{
  * refusal with the reason instead of a silent retarget. */
 export const IMAGE_CANDIDATES = ['alpine:3.22', 'c6os-wasm-tty:alpine3.22-20261203'];
 
-/* Named for the "no artifact yet" line and for the blocker classifier.  Kept
- * here so the tool never parses the plan document. */
-const KNOWN_REFUSAL = { addr: '0x110541e7', bytes: 'd9 f3', insn: 'fpatan' };
-const KNOWN_REFUSAL_LINE =
-	`the image's dynamic busybox cannot be lifted yet: refused at ` +
-	`${KNOWN_REFUSAL.addr} [${KNOWN_REFUSAL.bytes}] ${KNOWN_REFUSAL.insn} ` +
-	`(${DEFINITION_DOC} §0); needs S5a–S5e (§4.1–§4.5)`;
+/* Named for the "no artifact yet" line: there is no trap text to read, so this
+ * line names the *place* (libc's x87 long-double bodies, plan §0) and who owns
+ * it, and deliberately no address/bytes/insn.  Whenever a real artifact exists
+ * the blocker comes from classifyBlocker() instead, derived from the lifter's
+ * own line — a pinned triple rots as slices land, and it already has. */
+const NO_ARTIFACT_LINE =
+	`this artifact cannot run yet: the lifter still refuses the image's dynamic ` +
+	`busybox inside libc's x87 long-double bodies (${DEFINITION_DOC} §0), and the ` +
+	`next x87 slice owns it (S5a–S5e, §4.1–§4.5); pass --guest <wasm> once a ` +
+	`liftable artifact exists`;
+
+/* §0 x87 `d9` group (D9 /2, modrm byte 0xf0..0xff): the mnemonic belongs to the
+ * *bytes*, which is an ISA fact, not to a site in this image.  The lifter's
+ * refusal line is `0x… [d9 fd] x87 unsupported by the direct backend`, so the
+ * address and the bytes are already there; this table only turns them into a
+ * name.  Never add a pinned address here. */
+const X87_D9_NAMES = {
+	0xf0: 'f2xm1', 0xf1: 'fyl2x', 0xf2: 'fptan', 0xf3: 'fpatan',
+	0xf4: 'fxtract', 0xf5: 'fprem1', 0xf6: 'fdecstp', 0xf7: 'fincstp',
+	0xf8: 'fprem', 0xf9: 'fyl2xp1', 0xfa: 'fsqrt', 0xfb: 'fsincos',
+	0xfc: 'frndint', 0xfd: 'fscale', 0xfe: 'fsin', 0xff: 'fcos',
+};
+
+/* Names the lifter may spell out itself; used only when the bytes do not name a
+ * `d9` group member (e.g. a register-form opcode). */
+const X87_MNEMONICS = ['f2xm1', 'fyl2xp1', 'fyl2x', 'fpatan', 'fptan', 'fsincos',
+	'fsqrt', 'fscale', 'frndint', 'fprem1', 'fprem', 'fxtract', 'fdecstp',
+	'fincstp', 'fsin', 'fcos'];
 
 const USAGE =
 	`usage: node tools/x64lang/s5-four-commands.mjs [--self-test | --native-only] [--guest <wasm>]\n` +
@@ -643,6 +685,37 @@ export function selfTestCases() {
 	/* The rootfs precondition (§5.3.3), offline. */
 	for (const c of selfTestIdentity()) structural.push({ ok: c.ok, label: c.label, detail: c.detail });
 
+	/* The blocker classifier, offline: the x87 wall has already moved three
+	 * times (fpatan -> frndint -> fscale), so the line is assembled from the
+	 * trap text -- address, bytes, and the mnemonic those bytes name -- and
+	 * never from a pinned triple.  Every trap string below is the lifter's real
+	 * format: `0x… [d9 fd] x87 unsupported by the direct backend`. */
+	const REFUSAL_TRAPS = [
+		{ addr: '0x00000000110541e7', bytes: 'd9 f3', insn: 'fpatan' },
+		{ addr: '0x0000000011054280', bytes: 'd9 fc', insn: 'frndint' },
+		{ addr: '0x000000001105428a', bytes: 'd9 fd', insn: 'fscale' },
+	];
+	for (const t of REFUSAL_TRAPS) {
+		const trap = `x64lang: /tmp/dyn/busybox: ${t.addr} [${t.bytes}] x87 unsupported by the direct backend`;
+		const parsed = parseRefusal(trap);
+		const line = classifyBlocker({ trap, rc: null });
+		say(parsed.addr === t.addr && parsed.bytes === t.bytes && parsed.insn === t.insn &&
+			line === refusalLine(parsed) &&
+			line.includes(t.addr) && line.includes(`[${t.bytes}]`) && line.includes(t.insn),
+			`blocker line derives ${t.insn} [${t.bytes}] from the trap text, not from a constant`);
+	}
+	/* The derived line for the *current* wall must not echo the old pinned one:
+	 * fscale is not fpatan, and the triple that named fpatan rotted. */
+	const fscaleLine = classifyBlocker({ rc: null,
+		trap: 'x64lang: busybox: 0x000000001105428a [d9 fd] x87 unsupported by the direct backend' });
+	say(!/110541e7|fpatan/.test(fscaleLine) && /fscale/.test(fscaleLine),
+		'the fscale blocker carries no trace of the rotted fpatan triple');
+	/* A line with no window is still classified, and no address is invented. */
+	const windowless = parseRefusal('x64lang: x87 unsupported by the direct backend');
+	say(windowless.addr === null && windowless.insn === null &&
+		/no address window/.test(classifyBlocker({ trap: 'x64lang: x87 unsupported by the direct backend', rc: null })),
+		'an x87 line without an address window refuses without inventing one');
+
 	for (const def of CASES) {
 		const base = Buffer.from(SELF_BASELINE[def.id], 'utf8');
 		const stderrLine = Buffer.from('busybox: note: synthetic stderr line\n', 'utf8');
@@ -728,9 +801,93 @@ export function selfTestCases() {
 	return { cases, structural };
 }
 
-export function runSelfTest(log) {
+/* ------------------------------------------------------------------------ *
+ * --self-test, the `/2` half: a synthetic container proves the plumbing the
+ * page uses -- parseFirmwareContainerAny -> entries + `modules[]` Map ->
+ * adapter createModuleStore -> bytes -- with no guest, no toolchain and no
+ * committed image.  A row that is not in the store must be a *typed* error
+ * (ModuleStoreError), never a silent undefined that surfaces later as a crash.
+ * ------------------------------------------------------------------------ */
+export async function selfTestFirmwareV2() {
+	const checks = [];
+	const say = (label, ok, detail) => checks.push({ label, ok: !!ok, detail });
+	const firmware = await importEsm(path.join(BASE, 'web', 'image-firmware.mjs'));
+	const adapter = await importEsm(path.join(BASE, 'web', 'adapter.mjs'));
+
+	const bb = Buffer.from('synthetic /bin/busybox ELF payload for the /2 self-test\n', 'utf8');
+	const mod = Buffer.from('synthetic libc.musl .c6wasm payload for the /2 self-test\n', 'utf8');
+	const hex = (b) => sha256(Buffer.from(b));
+	const ROOT = { path: '/', kind: 'dir', mode: 0o755 };
+	const ENTRIES = [
+		ROOT,
+		{ path: '/bin', kind: 'dir', mode: 0o755 },
+		{ path: '/bin/busybox', kind: 'file', offset: 0, bytes: bb.length, mode: 0o755 },
+	];
+	const MODULE_PATH = '/lib/c6os/libc.musl-x86_64.so.1.c6wasm';
+	const rows = [{
+		path: MODULE_PATH, kind: 'dso', soname: 'libc.musl-x86_64.so.1', needed: [],
+		module: MODULE_PATH, sha256: hex(mod), elfSha256: hex(bb), offset: 0, bytes: mod.length,
+	}];
+	const v2 = {
+		format: firmware.FIRMWARE_FORMAT_V2, blob: 'image.bin', source: 'self-test /2',
+		modulesBytes: mod.length, writable: [], entries: ENTRIES, modules: rows,
+	};
+	const v2Bytes = firmware.serializeFirmwareContainerV2(v2, bb, mod);
+	const parsed = parseRootfs({ bytes: v2Bytes, source: 'self-test' }, { firmware });
+	const v2Manifest = parsed.manifest || {};
+
+	/* 1. the `/2` container parses with the page's dispatch: same entries, plus
+	 * one module row whose bytes came out of the modules blob. */
+	say('/2 firmware: format, entries and one modules[] row parse via parseFirmwareContainerAny',
+		parsed.format === firmware.FIRMWARE_FORMAT_V2 &&
+		Array.isArray(v2Manifest.entries) && v2Manifest.entries.length === ENTRIES.length &&
+		v2Manifest.modules.length === 1 && parsed.modules instanceof Map && parsed.modules.size === 1 &&
+		Buffer.compare(Buffer.from(parsed.modules.get(MODULE_PATH)), mod) === 0 &&
+		parsed.blob.length === bb.length,
+		`format=${parsed.format} entries=${(v2Manifest.entries || []).length} ` +
+		`rows=${(v2Manifest.modules || []).length} modules=${parsed.modules && parsed.modules.size}`);
+
+	/* 2. those rows become the adapter's store, and the store returns exactly
+	 * the bytes the container carried -- by path and by SONAME. */
+	const store = buildModuleStore(adapter, parsed);
+	const served = store ? adapter.resolveInstalledModule(store, 'libc.musl-x86_64.so.1') : null;
+	say('the modules[] rows populate the adapter store (bytes served by SONAME and by path)',
+		!!store && store.entries.length === 1 && store.entries[0].path === MODULE_PATH &&
+		!!served && Buffer.compare(Buffer.from(served.bytes), mod) === 0 &&
+		Buffer.compare(Buffer.from(adapter.resolveInstalledModule(store, MODULE_PATH).bytes), mod) === 0,
+		store ? `store entries=${store.entries.length} served=${served ? served.entry.path : 'none'}` : 'store is null');
+
+	/* 3. a path with no row is a typed error naming what IS installed. */
+	let missing = null;
+	try {
+		adapter.resolveInstalledModule(store, '/lib/libmissing-never-installed.so');
+	} catch (err) { missing = err; }
+	say('a missing module row is a typed ModuleStoreError (ENOTFOUND), not undefined',
+		!!missing && missing.name === 'ModuleStoreError' && missing.code === 'ENOTFOUND' &&
+		/libmissing-never-installed/.test(missing.message),
+		missing ? `${missing.name} ${missing.code}` : 'no error was thrown');
+
+	/* 4. a `/1` container (or the committed rootfs) has no rows: no store, and
+	 * therefore a boot identical to the one before `/2` existed. */
+	const v1Bytes = firmware.serializeFirmwareContainer({
+		format: firmware.FIRMWARE_FORMAT, blob: 'image.bin', source: 'self-test /1',
+		writable: [], entries: ENTRIES,
+	}, bb);
+	const v1 = parseRootfs({ bytes: v1Bytes, source: 'self-test' }, { firmware });
+	say('/1 firmware still parses and builds no store (the pre-/2 boot is unchanged)',
+		v1.format === firmware.FIRMWARE_FORMAT && v1.modules === null &&
+		buildModuleStore(adapter, v1) === null &&
+		(v1.manifest.entries || []).length === ENTRIES.length,
+		`format=${v1.format} modules=${v1.modules === null ? 'null' : 'present'} ` +
+		`store=${buildModuleStore(adapter, v1) === null ? 'null' : 'present'}`);
+
+	return checks;
+}
+
+export async function runSelfTest(log) {
 	const defs = new Map(CASES.map((c) => [c.id, c]));
 	const { cases, structural } = selfTestCases();
+	structural.push(...await selfTestFirmwareV2());
 	let pairFail = 0;
 	let pairPass = 0;
 	let structFail = 0;
@@ -1222,15 +1379,38 @@ export function wasmRootfs(opts) {
 	return { bytes, source: 'firmware' };
 }
 
+/** Either container version, through the page's own dispatch: a `/1` is the
+ * rootfs it always was, a `/2` is the same rootfs plus a `modules[]` table and
+ * the `.c6wasm` bytes behind it (both parseFirmwareContainerAny() and
+ * parseFirmwareContainerV2() live in web/x64-alpine/web/image-firmware.mjs). */
 function parseRootfs(rootfs, harness) {
-	if (rootfs.manifest) return rootfs;
-	const container = harness.firmware.parseFirmwareContainer(rootfs.bytes);
+	if (rootfs.manifest) {
+		return { ...rootfs, modules: null, modulesBlob: null, format: rootfs.manifest.format || null };
+	}
+	const container = harness.firmware.parseFirmwareContainerAny(rootfs.bytes);
 	return {
 		manifest: container.manifest,
 		blob: container.blob,
 		modules: container.modules || null,
+		modulesBlob: container.modulesBlob || null,
+		format: container.manifest.format || null,
 		source: rootfs.source,
 	};
+}
+
+/** The adapter's module store for a parsed firmware — the same
+ * createModuleStore() the page's Worker calls, over a `/2` manifest's
+ * `modules[]` rows plus the Map parseFirmwareContainerV2() produced.  A `/1`
+ * container (or the committed rootfs) has no rows, so this is null and the
+ * guest boots exactly as it did before `/2` existed. */
+export function buildModuleStore(adapterMod, rootfs) {
+	const manifest = rootfs && rootfs.manifest;
+	if (!manifest || !Array.isArray(manifest.modules) || manifest.modules.length === 0) return null;
+	return adapterMod.createModuleStore({
+		manifest,
+		modules: rootfs.modules || null,
+		modulesBlob: rootfs.modulesBlob || null,
+	});
 }
 
 /** One guest boot per case; the artifact is never rebuilt. */
@@ -1248,7 +1428,11 @@ async function runWasmCase(caseDef, cfg, harness) {
 		guestWasm: cfg.guestBytes,
 		image: { manifest: cfg.rootfs.manifest, blob: cfg.rootfs.blob, fs: fsObj },
 		fs: fsObj,
-		modules: cfg.rootfs.modules ? { manifest: cfg.rootfs.manifest, modules: cfg.rootfs.modules } : null,
+		/* A `/2` firmware's modules[] rows, already resolved by the page's
+		 * createModuleStore() into a store the adapter's execve/dlopen path
+		 * resolves through; null for a `/1` image, which keeps the pre-`/2`
+		 * boot byte-for-byte identical. */
+		moduleStore: cfg.moduleStore || null,
 		tty,
 		argv: ['/bin/busybox', ...caseDef.argv],
 		envp: ENVP.slice(),
@@ -1271,6 +1455,51 @@ async function runWasmCase(caseDef, cfg, harness) {
 	return { capture: captureOf(tty.output(), rc), trap, stats };
 }
 
+/** The mnemonic of an x87 `d9` group instruction, from its own bytes; null when
+ * the bytes are not that group.  An ISA fact, so it cannot rot the way a site
+ * address does. */
+export function x87Mnemonic(bytes) {
+	const parts = String(bytes || '').toLowerCase().split(/\s+/).filter(Boolean);
+	if (parts[0] !== 'd9' || parts.length < 2) return null;
+	const modrm = parseInt(parts[1], 16);
+	if (!Number.isInteger(modrm)) return null;
+	return X87_D9_NAMES[modrm] || null;
+}
+
+/**
+ * Read the lifter's refusal line: address, bytes, mnemonic — all three out of
+ * the text, none out of a constant.  The lifter prints
+ * `0x000000001105428a [d9 fd] x87 unsupported by the direct backend`; a line
+ * that names the instruction itself is honoured when the bytes cannot.
+ * Returns `{ addr, bytes, insn, tail }` with nulls when the line has no window.
+ */
+export function parseRefusal(trap) {
+	const text = String(trap || '');
+	const window = /(0x[0-9a-f]{4,})\s*\[([0-9a-f]{2}(?:\s+[0-9a-f]{2})*)\]\s*([^\n]*)/i.exec(text);
+	if (!window) {
+		return { addr: null, bytes: null, insn: null, tail: text.trim().split('\n')[0].slice(0, 160) };
+	}
+	const bytes = window[2].toLowerCase();
+	const tail = window[3].trim();
+	const fromBytes = x87Mnemonic(bytes);
+	let named = null;
+	for (const m of X87_MNEMONICS) {
+		if (new RegExp(`\\b${m}\\b`, 'i').test(tail)) { named = m; break; }
+	}
+	return { addr: window[1].toLowerCase(), bytes, insn: fromBytes || named, tail };
+}
+
+/** One line from a parsed refusal: the derived triple, then who owns the fix. */
+export function refusalLine(refusal) {
+	if (!refusal || !refusal.addr) {
+		return `lift-side x87 refusal, but the lifter's line names no address window: ` +
+			`${JSON.stringify(refusal ? refusal.tail : '')} (${DEFINITION_DOC} §0)`;
+	}
+	const insn = refusal.insn ? ` ${refusal.insn}` : '';
+	return `lift-side x87 refusal at ${refusal.addr} [${refusal.bytes}]${insn} — ` +
+		`this artifact cannot run yet; the next x87 slice owns it (${DEFINITION_DOC} §0, S5a–S5e)`;
+}
+
 /** One line naming the lift-side cause; never a stack trace. */
 export function classifyBlocker(res) {
 	const trap = String((res && res.trap) || '');
@@ -1287,10 +1516,8 @@ export function classifyBlocker(res) {
 	}
 	const guest = /guest trap at (0x[0-9a-f]+) reason (\d+)/i.exec(trap);
 	if (guest) return `lift-side trap: guest trap at ${guest[1]} reason ${guest[2]}`;
-	if (/fpatan|x87|unsupported instruction|refus/i.test(trap)) {
-		const addr = /(0x[0-9a-f]{4,})/i.exec(trap);
-		return `lift-side x87 refusal` + (addr ? ` at ${addr[1]}` : '') +
-			` [${KNOWN_REFUSAL.bytes}] ${KNOWN_REFUSAL.insn} (plan §0/§5a)`;
+	if (/x87|unsupported instruction|refus/i.test(trap) || parseRefusal(trap).insn) {
+		return refusalLine(parseRefusal(trap));
 	}
 	if (/Function not implemented|not implemented|-ENOSYS/i.test(trap)) {
 		return 'host is missing a syscall the guest needs (-ENOSYS)';
@@ -1363,7 +1590,7 @@ async function main() {
 			console.log(`${TOOL} --self-test: the comparison logic, no guest, no docker`);
 			const log = (s) => console.log(s);
 			log.verbose = verbose;
-			const r = runSelfTest(log);
+			const r = await runSelfTest(log);
 			console.log(`\nself-test: ${r.pairs.passed}/${r.pairs.total} synthetic pairs + ` +
 				`${r.structural.passed}/${r.structural.total} structural checks = ` +
 				`${r.pairs.passed + r.structural.passed}/${r.pairs.total + r.structural.total} behaved as specified` +
@@ -1392,7 +1619,7 @@ async function main() {
 					note: 'checked against the committed rootfs when read (even without --guest)',
 				},
 				rebuilds: false,
-				blockerToday: opts.guest ? null : KNOWN_REFUSAL_LINE,
+				blockerToday: opts.guest ? null : NO_ARTIFACT_LINE,
 			};
 			doc.rootfsIdentityPlan = {
 				compared: ['/ top level', '/etc/os-release', '/bin/busybox'],
@@ -1483,7 +1710,7 @@ async function main() {
 			wasmFatal = 'skipped (--native-only)';
 		} else if (!opts.guest && !opts.firmware) {
 			wasmFatal = 'no --guest artifact';
-			wasmBlocker = KNOWN_REFUSAL_LINE;
+			wasmBlocker = NO_ARTIFACT_LINE;
 		} else {
 			if (opts.guest && !fs.existsSync(opts.guest)) {
 				throw new Fail(`--guest ${opts.guest} does not exist`);
@@ -1500,6 +1727,15 @@ async function main() {
 			const identity = checkRootfsIdentity(committedView, viewFromRootfs(guestView),
 				'guest rootfs (' + (opts.firmware ? path.basename(opts.firmware) : 'committed image') + ')');
 			doc.rootfs.guest = identityDoc(identity);
+			/* A `/2` container's modules[] rows are the adapter store's rows;
+			 * build the store once, here, so the count is reported before any
+			 * boot and the same store feeds all four cases.  A `/1` file has no
+			 * rows, so the adapter is not even imported for it. */
+			let moduleStore = null;
+			if (Array.isArray(parsed.manifest.modules) && parsed.manifest.modules.length) {
+				const adapterMod = await importEsm(path.join(BASE, 'web', 'adapter.mjs'));
+				moduleStore = buildModuleStore(adapterMod, parsed);
+			}
 			doc.wasm = {
 				guest: opts.guest ? path.basename(opts.guest) : null,
 				firmware: identityDoc(identity) ? {
@@ -1508,14 +1744,28 @@ async function main() {
 					format: parsed.manifest.format || null,
 					entries: Array.isArray(parsed.manifest.entries) ? parsed.manifest.entries.length : null,
 					blobBytes: parsed.blob ? parsed.blob.length : null,
+					/* `/2` only: the rows, the bytes behind them and what the
+					 * adapter's store made of them (null for `/1`). */
+					modules: Array.isArray(parsed.manifest.modules) ? {
+						rows: parsed.manifest.modules.length,
+						bytes: parsed.manifest.modulesBytes === undefined ? null : parsed.manifest.modulesBytes,
+						storeEntries: moduleStore ? moduleStore.entries.length : 0,
+						paths: parsed.manifest.modules.map((m) => m.path),
+					} : null,
 					busyboxElf: identityDoc(identity) ? identityDoc(identity).busyboxElf : null,
 				} : null,
 				rebuilds: false,
-				blockerToday: opts.guest ? null : KNOWN_REFUSAL_LINE,
+				blockerToday: opts.guest ? null : NO_ARTIFACT_LINE,
 			};
 			console.log(`\n${TOOL}: guest rootfs — ${opts.firmware ? path.basename(opts.firmware) : 'web/x64-alpine/image/ (committed rootfs)'}` +
 				`  ${parsed.manifest.format || '?'}  ${Array.isArray(parsed.manifest.entries) ? parsed.manifest.entries.length : '?'} entries  ` +
 				`blob ${parsed.blob ? parsed.blob.length : '?'} B`);
+			if (Array.isArray(parsed.manifest.modules)) {
+				console.log(`  modules     ${parsed.manifest.modules.length} row(s) -> adapter module store ` +
+					`${moduleStore ? moduleStore.entries.length : 0} entry(ies), ` +
+					`${Number(parsed.manifest.modulesBytes || 0)} B of .c6wasm ` +
+					`[${parsed.manifest.modules.map((m) => m.path).join(', ')}]`);
+			}
 			console.log(`  side by side — native image ${image.selected.ref} ${shortId(image.selected.id)}  ` +
 				`/bin/busybox ${String((rootfsNative.busyboxElf || {}).image || '').slice(0, 16)}…`);
 			console.log(`                 guest rootfs                          ` +
@@ -1527,16 +1777,18 @@ async function main() {
 				rootfsFailDetail = identity.problems.join('; ');
 			} else if (!opts.guest) {
 				wasmFatal = 'no --guest artifact';
-				wasmBlocker = KNOWN_REFUSAL_LINE;
+				wasmBlocker = NO_ARTIFACT_LINE;
 			} else {
 				const harness = await loadHarness();
 				const cfg = {
 					c6osWasm: harness.c6osWasm,
 					guestBytes: fs.readFileSync(opts.guest),
 					rootfs: parsed,
+					moduleStore,
 				};
 				console.log(`\n${TOOL}: wasm leg — ${path.basename(opts.guest)} (${cfg.guestBytes.length} B) ` +
-					`through the adapter, one boot per case, no rebuild`);
+					`through the adapter, one boot per case, no rebuild` +
+					(moduleStore ? `, module store ${moduleStore.entries.length} row(s)` : ''));
 				for (const caseDef of CASES) {
 					try {
 						const r = await runWasmCase(caseDef, cfg, harness);
@@ -1636,9 +1888,14 @@ async function main() {
 			if (rootfsFail) {
 				console.log(`${TOOL}: the guest rootfs precondition failed (§5.3.3) — ${rootfsFailDetail}`);
 			} else if (tally.blocked) {
+				/* The reason is the first blocked case's own derived line (a TCB
+				 * trap, an x87 refusal, a missing artifact): never a canned
+				 * sentence that could name the wrong wall. */
+				const firstBlocked = doc.cases.find((c) => c.verdict === 'BLOCKED');
 				console.log(`${TOOL}: the wasm leg is BLOCKED, not a byte mismatch — ` +
-					(wasmBlocker || wasmFatal || 'the lift refuses the image\'s dynamic busybox (plan §0)') +
-					`; the four commands turn green on S5a–S5e (${DEFINITION_DOC} §5.2)`);
+					(wasmBlocker || wasmFatal || (firstBlocked && firstBlocked.note) ||
+						'the guest traps before the first comparison') +
+					`; the four commands turn green when the slices named above land (${DEFINITION_DOC} §5.2)`);
 			}
 		}
 		writeJson(opts.json, doc);
