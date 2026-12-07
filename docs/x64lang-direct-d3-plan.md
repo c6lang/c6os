@@ -59,14 +59,22 @@ LLVM IR / clang / wasm-ld / wasm-opt）能处理**带 `PT_INTERP` + `DT_NEEDED` 
   `R_X86_64_JUMP_SLOT … '__libc_start_main', which no module defines` 的早期失败消失）；
   `--stats` 的 `relocs=` 与实际表项数一致。
 
-### S4 — 跨模块调用与装载器元数据
+### S4 — 指令覆盖：把缺的指令补进后端（不是降级成警告）
 
-- **改动**：共享 imported table（`env.__indirect_function_table`）+ slot 映射；
-  跨模块 `call_indirect`；发射与 IR 同形的元数据块（`__x64_host_load_module` 可读），
-  导出 `memory/_start/__w_win_table` + 模块表。
-- **验收**：两模块互调跑通（fixture：exe 调 DSO 里的函数）；`--module --rtld
-  --table-base 4096/8192` 不再被拒；`tools/x64-docker-guest.mjs` 的 `--dry-run`
-  可以对动态镜像打印直出 argv。
+- **政策（用户决定，2026-12-07）**：**表外指令一律硬错误，不允许警告/跳过/可达性白名单**。
+  理由：静默降级会让缺陷沉到运行期，只有硬错误才能逼着后端及时升级。
+- **实测缺什么**（对镜像自带的动态对 `busybox` + `libc.musl-x86_64.so.1` 跑
+  `--survey`，全部 refusal 只有两类）：`xadd` 5 处；x87 13 处，反汇编确认是
+  `f2xm1` 4、`fyl2x` 4、`fpatan` 4、`fyl2xp1` 1（`fsqrt`/`fscale` 已支持）。
+- **改动**：在 `src/x64/wasm/alu.c6` / `lower.c6` 里实现 `xadd` 与这四个 x87 超越
+  指令；x87 用 wasm 的 f64 数学 + 80-bit 扩展实现，**精度与硬件 x87 的 64-bit 尾数
+  不全等**，必须在代码注释与 `docs/x64lang-dynamic-linking.md` 里写明偏差（musl 的
+  long-double 路径才会用到，busybox 四个命令不走）。
+- **验收**：动态对 `--survey` 的 refusal 归零；`x64lang dyn --lib libc --soft-mmu -o
+  dyn.wasm` 真的发射出文件；Node 宿主能启动到第一个运行期事件（把该事件精确定位，
+  留给 S5）；静态 busybox 产物 sha 不变、D2 subset 32 ok。
+- **不做**：`--allow-unsupported`/警告式降级/按可达性剪枝——这些都是把硬错误变成
+  静默缺陷，用户明确否决。
 
 ### S5 — TCB 与 argv
 
