@@ -1,0 +1,70 @@
+# native-argv0.patch -- let a diagnostic native build choose argv[0].
+#
+# The native reference pins argv[0] to "x64lang" (docs/m3-design.md 2.7) so its
+# fixtures do not depend on the host path. A lifted program that dispatches on
+# its own basename cannot be exercised that way: BusyBox resolves the applet
+# from argv[0], so `busybox echo hello` answered
+#   x64lang: applet not found
+# (exit 127, the guest's own diagnostic) no matter what the host typed.
+#
+# What it changes: -DX64_ARGV0='"busybox"' overrides that one string in
+# __x64_host_arg(); argv[1..] still come from the host initial stack, the
+# environment stays empty, and a build without the define emits the same bytes
+# as before.
+#
+# Verification: one native binary built with -DX64_ARGV0='"busybox"' runs all
+# four acceptance commands (echo hello / --list / sh -c 'echo hi' / df -h).
+
+
+diff -Naur base/wasm/x64_runtime.c fixed/wasm/x64_runtime.c
+--- base/wasm/x64_runtime.c	2026-12-06 17:19:42.913331540 +0800
++++ fixed/wasm/x64_runtime.c	2026-12-07 14:14:42.274386806 +0800
+@@ -783,6 +783,21 @@
+     return host_copy_literal(src, len, dst, cap);
+ }
+ 
++/* The pinned argv[0] above keeps the fixtures stable, but a lifted program may
++ * dispatch on its own basename before it looks at argv[1]: BusyBox resolves the
++ * applet from argv[0], so with "x64lang" it answers "applet not found" no
++ * matter what the host typed. A diagnostic native build may therefore override
++ * that one string and nothing else:
++ *
++ *   clang ... -DX64_ARGV0='"busybox"' ...
++ *
++ * argv[1..] still come from the host initial stack, the environment stays
++ * empty, and a build without the define emits exactly the bytes it did
++ * before. */
++#ifndef X64_ARGV0
++#define X64_ARGV0 "x64lang"
++#endif
++
+ #if defined(__x86_64__)
+ /* The lifted @_start is a C function: the kernel's initial %rsp is 16-byte
+  * aligned, but a call-shaped entry expects 8 mod 16.  This small entry wrapper
+diff -Naur base/wasm/x64_runtime.c fixed/wasm/x64_runtime.c
+--- base/wasm/x64_runtime.c	2026-12-06 17:19:42.913331540 +0800
++++ fixed/wasm/x64_runtime.c	2026-12-07 14:14:42.274386806 +0800
+@@ -823,21 +838,19 @@
+ 
+ int __x64_host_arg(int index, void *dst, int cap)
+ {
+-    static const char name[] = "x64lang";
+-
+ #if defined(__x86_64__)
+     if (x64_native_initial_sp != 0 && x64_native_initial_sp[0] > 1) {
+         if (index < 0 || (u64)index >= x64_native_initial_sp[0])
+             return -1;
+         if (index == 0)
+-            return host_copy_literal(name, 7, dst, cap);
++            return host_copy_cstr(X64_ARGV0, dst, cap);
+         return host_copy_cstr((const char *)x64_native_initial_sp[1 + index],
+                               dst, cap);
+     }
+ #endif
+     if (index != 0)
+         return -1;
+-    return host_copy_literal(name, 7, dst, cap);
++    return host_copy_cstr(X64_ARGV0, dst, cap);
+ }
+ 
+ int __x64_host_env(int index, void *dst, int cap)

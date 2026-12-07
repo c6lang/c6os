@@ -1,0 +1,211 @@
+# loader-seed-musl-dso-list.patch -- publish the one word of loader bookkeeping
+# that is on the mandatory path from __libc_start_main, because the lift never
+# executes the ld.so bootstrap that computes it.
+#
+# Failing stop this fixes (same input as tls-tcb.patch, after that patch):
+#   x64lang: bad guest address 0x0000000000000000 width 8 pc 0x0000000011037c86
+# i.e. libc+0x37c86 `mov (%r14),%rbx` inside libc+0x37c20, reached from
+# libc+0x6acac (`mov 0x3a251(%rip),%rdi # a4f08; call 0x37c20`), the
+# initialiser walk `__libc_start_main` runs before `main`. libc+0x37c20 runs one
+# dso's DT_INIT (tag bit 12) and DT_INIT_ARRAY (tag bit 25) once, so it needs
+# [libc+0xa4f08] to be a NULL-terminated array of `struct dso *`. A real ld.so
+# stores &builtin_dsos = libc+0xa4800 there from __dls3 (libc+0x39a41); the lift
+# substitutes its own loader and never runs that code, so the word stayed 0.
+#
+# What it adds:
+#   - src/x64/link/seed.c6: a loader-domain seed table. seed 1 is that word,
+#     gated on a musl libc/loader module name and on the module image actually
+#     covering both offsets. It publishes the loader's own pointer
+#     (libc+0xa4800, which is zero in the image) so the walk finds an empty
+#     list and returns -- the faithful state, because @x64_init_program has
+#     already run every module's DT_INIT/DT_INIT_ARRAY before the guest entry.
+#   - the seed is appended to @x64_apply_relocs' (addr, value, width) table, so
+#     it is applied through the same window-checked @x64_addr path as any other
+#     data relocation and before the guest entry.
+#
+# Verification: `--stats` goes from relocs=1540 to relocs=1541 with the last
+# row (libc+0xa4f08 <- libc+0xa4800); the gdb-visible word at module1+0xa4f08
+# is 0x110a4800 at the guest entry; the run passes G2 and reaches busybox code.
+
+
+diff -Naur base/src/x64/link/seed.c6 fixed/src/x64/link/seed.c6
+--- base/src/x64/link/seed.c6	1970-01-01 08:00:00.000000000 +0800
++++ fixed/src/x64/link/seed.c6	2026-12-07 14:14:08.026354313 +0800
+@@ -0,0 +1,116 @@
++/* src/x64/link/seed.c6 -- part of x64.link: loader-domain data seeds. */
++module x64.link;
++
++/* A real dynamic loader writes its own bookkeeping into the libc module's
++ * .bss before it jumps to the program's entry. The whole-program lift replaces
++ * that loader with a static model -- load image, apply data relocations, apply
++ * IFUNCs, build the TCB, run every module's DT_INIT/DT_INIT_ARRAY -- so the
++ * words that describe the loader's own state have to be published by the model
++ * itself. No relocation in either image describes them: nothing but ld.so's
++ * bootstrap ever computes them, and that bootstrap is exactly what the lift
++ * does not execute.
++ *
++ * Seed 1: musl 1.2's pending-initialiser list (alpine:3.22
++ * `libc.musl-x86_64.so.1`, the image §5 of docs/x64lang-dynamic-linking.md
++ * measures). `__libc_start_main` calls `_init` before `main` -- libc+0x41446
++ * calls libc+0x6acac in this build -- and that walks the array of
++ * `struct dso *` at libc+0xa4f08, running each entry's DT_INIT and
++ * DT_INIT_ARRAY once (libc+0x37c20: tag bit 12 -> `call *%rdx`, tag bit 25 ->
++ * the INIT_ARRAY loop, guarded by the `init_done` byte at 0xd0/0xa9). Real
++ * ld.so stores `&builtin_dsos` = libc+0xa4800 there (`__dls3`, the
++ * `mov %rax,0x6b4c0(%rip)` at libc+0x39a41) with every entry already marked
++ * initialised, because it ran all initialisers itself before the entry.
++ *
++ * The lift runs them in @x64_init_program, i.e. before the guest entry, so the
++ * faithful seed is exactly the loader's own pointer: libc+0xa4800, whose image
++ * is zero -- an empty list. The walk then finds nothing pending and returns
++ * instead of dereferencing the 0 that a skipped bootstrap leaves behind (the
++ * `mov (%r14),%rbx` at libc+0x37c86 that traps as "bad guest address 0 width
++ * 8"). Publishing the pointer rather than a zero keeps the shape the guest
++ * expects: `%rdi` is a valid array, the loop terminates on its NULL entry.
++ *
++ * A seed is an ordinary loader fixup: it becomes one more row in
++ * @x64_apply_relocs (addr, value, width 8), applied through the same
++ * window-checked @x64_addr path and before the guest entry.
++ *
++ * Scope. The two offsets are musl 1.2's layout, so a row is only produced for
++ * a module whose name is a musl libc/loader AND whose loaded image covers both
++ * words. Another libc gets no seed instead of a corrupt one; the unresolved
++ * pointer then stays 0 and the guest's own diagnostic path reports it, which is
++ * what the lift did before this seed existed.
++ *
++ * Known gap, stated rather than papered over: the rest of the loader's dso
++ * bookkeeping (the `struct dso` objects themselves, the fini list at
++ * libc+0xa4f60, `dlopen`/`dl_iterate_phdr`/`dladdr` state) is still not
++ * modelled, because a static loader model has no dso objects to publish. */
++
++/* musl 1.2 libc/loader: `struct dso **` walked by `_init`, and the array it
++ * points at (both inside the module's own .bss). */
++#define LK_SEED_MUSL_DSO_LIST ((u64)0xa4f08)
++#define LK_SEED_MUSL_DSO_ARRAY ((u64)0xa4800)
++
++/* True when `name` is a musl SONAME/file name: libc.musl-x86_64.so.1,
++ * ld-musl-aarch64.so.1, ... Every musl libc and loader carries "musl" in its
++ * name and no other libc does. */
++static bool lk_seed_musl_name(const char *name)
++{
++    if (name == 0)
++        return 0;
++    u32 i = 0;
++    while (name[i] != 0) {
++        if (name[i] == 'm' && name[i + 1] == 'u' && name[i + 2] == 's' &&
++            name[i + 3] == 'l')
++            return 1;
++        i++;
++    }
++    return 0;
++}
++
++static bool lk_seed_module(Module *m)
++{
++    if (!m->active)
++        return 0;
++    if (!lk_seed_musl_name(m->soname) && !lk_seed_musl_name(m->name))
++        return 0;
++    /* Both words have to live inside the loaded image, otherwise a seed would
++     * write outside the module's window. `.bss` ends at image_size here, so
++     * the check is the same bound the loader's own p_memsz gives it. */
++    return m->image_size >= LK_SEED_MUSL_DSO_LIST + 8;
++}
++
++/* Number of loader-domain seed rows for this program. Zero for every program
++ * without a musl libc module, which is what keeps those artifacts
++ * byte-identical. */
++u32 link_seed_count(Linker *lk)
++{
++    u32 n = 0;
++    u32 mid = 0;
++    while (mid < lk->nmod) {
++        if (lk_seed_module(&lk->mods[mid]))
++            n++;
++        mid++;
++    }
++    return n;
++}
++
++/* Row `i` as (module, absolute guest address, absolute guest value). Returns
++ * false when `i` is out of range. */
++bool link_seed_row(Linker *lk, u32 i, u32 *mod, u64 *addr, u64 *value)
++{
++    u32 mid = 0;
++    u32 at = 0;
++    while (mid < lk->nmod) {
++        Module *m = &lk->mods[mid];
++        if (lk_seed_module(m)) {
++            if (at == i) {
++                *mod = mid;
++                *addr = m->base + LK_SEED_MUSL_DSO_LIST;
++                *value = m->base + LK_SEED_MUSL_DSO_ARRAY;
++                return 1;
++            }
++            at++;
++        }
++        mid++;
++    }
++    return 0;
++}
+\ 文件末尾没有换行符
+diff -Naur base/src/x64/link.c6 fixed/src/x64/link.c6
+--- base/src/x64/link.c6	2026-12-06 16:07:56.626240315 +0800
++++ fixed/src/x64/link.c6	2026-12-07 14:14:13.715360176 +0800
+@@ -383,6 +402,11 @@
+ /* x64.link part: the static TLS layout (src/x64/link/tls.c6, M2 TLS). */
+ #include "link/tls.c6"
+ 
++/* x64.link part: loader-domain data seeds (src/x64/link/seed.c6, musl 1.2
++ * pending-initialiser list). Produces the fixup rows @x64_apply_relocs also
++ * applies, so it has to be defined before the lift's row collection. */
++#include "link/seed.c6"
++
+ /* x64.link part: relocation symbol resolution (4.2) (src/x64/link/relocs.c6, was link.c6:1018-1498). */
+ #include "link/relocs.c6"
+ 
+diff -Naur base/src/x64/lift/relocs.c6 fixed/src/x64/lift/relocs.c6
+--- base/src/x64/lift/relocs.c6	2026-12-06 10:07:15.518379722 +0800
++++ fixed/src/x64/lift/relocs.c6	2026-12-07 14:14:22.423368787 +0800
+@@ -149,6 +149,9 @@
+         }
+         mid++;
+     }
++    /* Loader-domain seeds are applied exactly like a data relocation, so they
++     * are rows of the same table (x64.link's link_seed_count, seed.c6). */
++    *n = *n + x64.link.link_seed_count(p->lk);
+     return 0;
+ }
+ 
+diff -Naur base/src/x64/lift/relocs.c6 fixed/src/x64/lift/relocs.c6
+--- base/src/x64/lift/relocs.c6	2026-12-06 10:07:15.518379722 +0800
++++ fixed/src/x64/lift/relocs.c6	2026-12-07 14:14:22.423368787 +0800
+@@ -181,6 +184,28 @@
+         }
+         mid++;
+     }
++    /* Loader-domain seeds last, in module order: same rows lf_count_rows
++     * counted, same (addr, value, width 8) shape a data relocation has. */
++    u32 seeds = x64.link.link_seed_count(p->lk);
++    u32 si = 0;
++    while (si < seeds) {
++        u32 smod = 0;
++        u64 saddr = 0;
++        u64 svalue = 0;
++        if (x64.link.link_seed_row(p->lk, si, &smod, &saddr, &svalue)) {
++            if (*n >= cap) {
++                snprintf(lf_msg, sizeof(lf_msg),
++                         "%s: more loader seeds than the relocation table can hold",
++                         p->lk->mods[smod].name);
++                return err(x64.machine.TOO_MANY, lf_msg);
++            }
++            rows[*n].addr = saddr;
++            rows[*n].value = svalue;
++            rows[*n].width = 8;
++            *n = *n + 1;
++        }
++        si++;
++    }
+     return 0;
+ }
+ 

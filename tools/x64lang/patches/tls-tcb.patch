@@ -1,0 +1,143 @@
+# tls-tcb.patch -- give the lifted loader model a thread control block even
+# when no module in the program has a PT_TLS.
+#
+# Failing stop this fixes (alpine:3.22 /bin/busybox + libc.musl-x86_64.so.1,
+# --lib ... --lift-all --backend=ir, native link):
+#   x64lang: bad guest address 0x0000000000000000 width 8 pc 0x000000001104151c
+# i.e. musl's __init_ssp (libc+0x414ff) doing `mov %fs:0x0,%rax` and then
+# `mov %rdx,0x28(%rax)` with the FS base still 0: `%fs:0` is the TCB self
+# pointer and no PT_TLS in either image meant link_assign_tls returned before
+# emitting @x64_tls, @x64_tls_tp or the x64_tls_setup call at all.
+#
+# What it changes:
+#   - x64.link gains set_force_tcb()/force_tcb(), set by the lift when the
+#     whole dynamic program is lifted (lift_all || module_like); link_assign_tls
+#     keeps its early-out only for a program no loader ever started.
+#   - link_assign_tls publishes the TCB-only layout (tls_used = TLS_TCB_SIZE,
+#     tls_tp = TLS_BASE) for that case, so @x64_tls, the TLS window row and the
+#     @_start call chain (x64_load_tls -> x64_tls_setup) all appear.
+#   - x64_tls_setup writes the TCB self pointer (%fs:0 = TP) into the TLS
+#     window before it sets the FS base, and zeroes the slots musl's
+#     __init_tp(__copy_tls(mem)) would have zeroed.
+#
+# Verification: after this patch the relifted busybox run traps at
+# libc+0x37c86 instead of libc+0x4151c, i.e. the canary write and the memcpy
+# source resolve, and gdb shows state[seg_base] = 0x20000000 with
+# *(u64*)&x64_tls = 0x20000000.
+
+
+diff -Naur base/src/x64/lift/dispatch.c6 fixed/src/x64/lift/dispatch.c6
+--- base/src/x64/lift/dispatch.c6	2026-12-07 05:08:35.560298719 +0800
++++ fixed/src/x64/lift/dispatch.c6	2026-12-07 13:55:43.594118202 +0800
+@@ -835,7 +835,9 @@
+         main_path = "<program>";
+     /* The static TLS layout must exist before anything looks at a TLS symbol:
+      * the pre-scan below, the row collection and @x64_load_tls all read it.
+-     * link_assign_tls() is a no-op for a program with no PT_TLS. */
++     * link_assign_tls() is a no-op for a program with no PT_TLS, except in the
++     * loader model, where an ld.so would still have created the TCB. */
++    x64.link.set_force_tcb(lift_all || x64.link.module_like());
+     try x64.link.link_assign_tls(lk);
+     lf_tls_mode = lk->tls_any;
+     try lf_reject_unsupported_relocs(lk);
+@@ -964,6 +966,10 @@
+         return err(x64.machine.MODULE, diag.plain("more modules than MODULE_MAX"));
+     if (main_path == 0)
+         main_path = "<program>";
++    /* Same loader-model TCB rule as lift_program: the plan half must evaluate
++     * the TLS layout exactly like the emitting half, or the direct backend
++     * would plan against a window the IR path does publish. */
++    x64.link.set_force_tcb(lift_all || x64.link.module_like());
+     try x64.link.link_assign_tls(lk);
+     lf_tls_mode = lk->tls_any;
+     try lf_reject_unsupported_relocs(lk);
+diff -Naur base/src/x64/link/tls.c6 fixed/src/x64/link/tls.c6
+--- base/src/x64/link/tls.c6	2026-12-06 10:07:15.521379719 +0800
++++ fixed/src/x64/link/tls.c6	2026-12-07 13:55:28.333170741 +0800
+@@ -118,8 +118,22 @@
+         m->tls_id = id;
+         lk->tls_any = 1;
+     }
+-    if (!lk->tls_any)
+-        return 0;
++    if (!lk->tls_any) {
++        if (!x64.link.force_tcb())
++            return 0;
++        /* The loader model (--lift-all / --module / --program-module) is the
++         * half of a dynamic link an ld.so would have finished, and a real
++         * ld.so creates a thread control block even when *no* module carries a
++         * PT_TLS: musl's __init_tp(__copy_tls(mem)) also runs for a bare
++         * program, because %fs:0 (the TCB self pointer) and %fs:0x28 (the
++         * stack canary __init_ssp writes) live in the TCB, not in a module's
++         * TLS block. Without it the first %fs:0 access of libc's __init_ssp
++         * resolves to guest address 0 and traps.
++         *
++         * No block is placed (every module's tls_size stays 0), so TP is the
++         * window base and the TCB is the TLS_TCB_SIZE bytes there. */
++        lk->tls_any = 1;
++    }
+     /* TP is 16-byte aligned so the TCB (and therefore every %fs:0x?? slot a
+      * libc reads) shares the alignment a real thread pointer has. */
+     at = lk_align_up(at, 16);
+diff -Naur base/src/x64/link.c6 fixed/src/x64/link.c6
+--- base/src/x64/link.c6	2026-12-06 16:07:56.626240315 +0800
++++ fixed/src/x64/link.c6	2026-12-07 14:14:13.715360176 +0800
+@@ -316,6 +316,25 @@
+     return lk_program_module;
+ }
+ 
++/* --lift-all is the whole-dynamic-program lift: the program, the ld.so its
++ * PT_INTERP names and every --lib are linked by this linker instead of by the
++ * loader that would have run at start. In that model something *did* create a
++ * thread control block, so the lift has to publish one even when no module
++ * carries a PT_TLS (see link_assign_tls). Off by default, so a whole-program
++ * lift of a TLS-free static binary still emits no @x64_tls and keeps its
++ * bytes byte-identical. */
++static bool lk_force_tcb;
++
++void set_force_tcb(bool enabled)
++{
++    lk_force_tcb = enabled ? 1 : 0;
++}
++
++bool force_tcb(void)
++{
++    return lk_force_tcb;
++}
++
+ /* Both loader-facing shapes share their metadata and dispatch emission. The
+  * one difference is that a DSO declares the process windows external while a
+  * program module defines them: the loader owns the address space, not the
+diff -Naur base/wasm/x64_runtime.c fixed/wasm/x64_runtime.c
+--- base/wasm/x64_runtime.c	2026-12-06 17:19:42.913331540 +0800
++++ fixed/wasm/x64_runtime.c	2026-12-07 14:14:42.274386806 +0800
+@@ -1634,14 +1647,25 @@
+  * Fork and threads are not modelled, so "the thread pointer" is one value for
+  * the whole process (docs/m2-design.md §13).
+  *
+- * Nothing here touches the TLS window: the driver zero-fills it, @x64_load_tls
+- * copies the .tdata images in, and this only aims %fs at the TCB at TP, which is
+- * what makes %fs:0 (self pointer) and %fs:0x28 (stack canary) land in the
+- * reserved TCB bytes instead of in a block. */
++ * Nothing here touches the TLS blocks: the driver zero-fills the window,
++ * @x64_load_tls copies the .tdata images in, and this aims %fs at the TCB at
++ * TP and stores the self pointer, which is what makes %fs:0 (self pointer) and
++ * %fs:0x28 (stack canary) land in the reserved TCB bytes instead of in a block.
++ *
++ * The self pointer is the one TCB field every musl path reads: __pthread_self()
++ * is literally %fs:0, and a real ld.so writes it in __init_tp (`td->self = td`).
++ * It has to be written here rather than by the lifter because the value is the
++ * thread pointer itself, which only the runtime knows. Writing it twice (main
++ * context, then a constructor's scratch context) stores the same value. */
+ X64_ENTRY_API void x64_tls_setup(void *st)
+ {
+     if (&x64_tls_tp == 0 || x64_tls_tp == 0)
+         return;
++    {
++        u64 *td = (u64 *)x64_addr((i64)x64_tls_tp, 8);
++        if (td != 0)
++            *td = x64_tls_tp;
++    }
+     x64_state_set_seg_base(st, 1, (i64)x64_tls_tp);
+ }
+ 
