@@ -19,10 +19,11 @@ d3-s5b-lea-reach      d3-s5c-loader-seed    d3-s5d-relative-reach
 d3-s5e-tcb-rest       d3-s4b-fyl2x          d3-s5f-push-mem
 d3-s4a2-exact         d3-s5g-cmov-width     d3-s4b2-fyl2xp1-singular
 d3-s5f-value-names    d3-s5f2-setjmp-continuation
-d3-s6-ifunc-irelative
+d3-s6-ifunc-irelative d3-s6b-unbounded-modules
+d3-s6a-vex-jrcxz
 ```
 
-**这 27 片是一条链**；`patches/` 目录里另有 27 个更早的补丁（`tls.patch`、
+**这 29 片是一条链**；`patches/` 目录里另有 27 个更早的补丁（`tls.patch`、
 `signal-engine.patch`、`smp-threads.patch` 等），它们属于别的基线、**不在本链**，
 不要按文件名排序一股脑地贴。
 
@@ -61,6 +62,38 @@ d3-s6-ifunc-irelative
 里 0 行 IRELATIVE，产物与第 26 片逐字节相同；静态 busybox 也是 0 行，所以
 **静态单模块产物这一片一位没动**（`42,215,441` B / `43f6c48a…`），见 §3。
 
+第 28 片是 `d3-s6b-unbounded-modules`（S6b：模块/窗口几何随闭包走，见
+`docs/x64lang-direct-d3-plan.md` 9f.8），同样零 offset、零 fuzz，碰 12 个文件：
+`src/x64/link.c6`、`src/x64/link/deps.c6`、`src/x64/link/tls.c6`、
+`src/x64/link/tests.c6`、`src/x64/lift/addr.c6`、`src/x64/lift/relocs.c6`、
+`src/x64/elf.c6`、`src/x64/machine.c6`、`src/x64/wasm/module.c6`、
+`src/x64/wasm/lower.c6`、`src/main.c6`、`tests/run.sh`（`M2 L18`）。它把
+`MODULE_MAX` 从 16 抬到 64、`IMAGE_MAX`/`MAX_BLOB` 从 16 MiB 抬到 256 MiB，并让
+`link_assign_bases` 的光标跟着每个镜像自己的跨度走（TLS 窗口在模块越过 0x20000000 时上移）。
+它与前 27 片的分界：**所有镜像 ≤16 MiB 的闭包落在逐字节相同的基址上**，所以静态单模块
+产物（`42,215,441` B / `43f6c48a…`）与 alpine 真实对（`--list` 2,031 B、`echo hello` 6 B）
+一位不动；只有"第 17 个模块"和">16 MiB 的镜像"这两件事从拒绝变成可用。这一片的另一半
+（resolver/loader/adapter 的 64 模块、256 MiB/模块、2 GiB 闭包与 4,096×65 槽表）在
+c6os 树的 `tools/x64-docker-dynamic.mjs`、`tools/x64-docker-guest.mjs`、
+`tools/x64lang-install.mjs`、`web/x64-alpine/web/adapter.mjs` 里，不在本补丁内。
+
+第 29 片是 `d3-s6a-vex-jrcxz`（S6a：VEX 前缀与 `jrcxz` 在 direct 后端，见
+`docs/x64lang-direct-d3-plan.md` 9f.7），零 offset、零 fuzz 接在
+`d3-s6b-unbounded-modules` 之后，碰 10 个文件（2 个新增）：`src/x64/decode/vex.c6`、
+`src/x64/decode.c6`、`src/x64/decode/sse.c6`、`src/x64/decode/tests.c6`、
+`src/x64/lower/sse.c6`、`src/x64/wasm/module.c6`、`src/x64/wasm/lower.c6`、
+`src/x64/wasm/blocks.c6`、`tests/fixtures/vex128.c`、`tests/run.sh`。
+名字里的 `s6a` 是它起手时的编号：它原本排在 S6 之后（27 片树），施工期间 S6b 落库，
+按上面的"追加在末尾"规则它现在排第 29——两种顺序合出来的树逐字节相同，补丁本体的
+上下文是 S6b 之后那版（先 S6a 再 S6b 也能应用，只是 S6b 那边的 `lower.c6`/`run.sh`
+会带 27 / 12 行 offset，所以链序按本表走）。
+它与前 28 片的分界：**只对含 VEX/EVEX 形或 `e3` 的体发字节**。静态 busybox 四组旗标
+（plain / `--soft-mmu` / `--lift-all` / `--lift-all --soft-mmu`）与第 28 片逐字节相同
+（38,923,672 / 42,215,450 / 38,992,934 / 42,291,921 B，sha 分别 `ed80f540…`、
+`d1f614f7…`、`b189a9c4…`、`08bb94bc…`）；真实对（alpine busybox+musl）产物
+`33,377,167` B / `ffd99df0…`、`--list` 2,031 B、`echo hello` 6 B 也不动。能证明它的
+只有新增的 `vex128` fixture（11 条记录、exit 0）与 `decode` 单测（129 → 139）。
+
 ## 2. 构建
 
 ```sh
@@ -97,6 +130,11 @@ C6C=/tmp/c6v/superc/c6c/build/c6c-v2 PATH=/usr/bin:/bin sh build.sh
 - **S5f 值命名**（`d3-s5f-value-names`）只改**多模块**的可达性走查：动态真实对
   `reachable 3860 → 4159`，产物 `30,370,505 → 32,640,342` B（+2,269,837，+7.47%），
   而静态单模块那一列三位一体——产物、`--stats` 五行、`--list` 字节——全不变。
+- **S6b 模块几何**（`d3-s6b-unbounded-modules`）**静态侧一个字都不该变**：单模块
+  `windows=7 mem_pages=484 modules=1`，`IMAGE_MAX` 只在镜像跨度 >16 MiB 时才可达，
+  `link_assign_bases` 对 ≤16 MiB 的镜像仍给出 `MODULE_BASE + i*MODULE_SLOT`，
+  `TLS_BASE` 仍是 0x20000000。实测 `42,215,441` B / `43f6c48a…`、真实对 2,031 B / 6 B
+  逐字节相同；这一片若让静态 sha 动了，说明光标或 TLS 窗口被搬了，是真回归。
 - **S5f2 setjmp 续点**（`d3-s5f2-setjmp-continuation`）是**唯一一片让静态产物动了的**
   （`+11,474` B，42,203,967 → 42,215,441，`45e9b643… → 43f6c48a…`），原因写得出来、
   也对得上账：它给"间接调用之后"补上了 `wb_pending_guard`，而单模块程序同样有内部重入点

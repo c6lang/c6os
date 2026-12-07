@@ -423,7 +423,7 @@ x64lang: /tmp/dyn/busybox: busybox: relocation at 0x00000000000c5418
 | 重定位/`R_X86_64_*` 引擎 | **完全没有**（`src/x64/wasm/*.c6` 里只有注释提到 reloc）：静态 ET_EXEC 不需要它，但每个 DSO 的 `RELATIVE`/`GLOB_DAT`/`JUMP_SLOT` 必须在 lift 期或运行期落到数据镜像上。IR 路径有 `lf_collect_rows`/`@x64_apply_relocs`，也正好是我那三个 IR 补丁挂的位置 |
 | 跨模块 `call_indirect` / 共享表窗口 | **缺**：直出模块是自包含的（一个 memory、自己的函数索引空间，`wm_fn_index`/`wm_fn_slot` 在 `:564`/`:580`），没有 `--rtld` 那种把本模块 dispatch 表发布到共享 `WebAssembly.Table` 的形状（IR 路径见 `src/x64/lift/dispatch.c6:27`–`49` 的 `@x64_rtld_slot_*`） |
 | loader 元数据块 / import 行 | **缺**：直出模块只导出 `memory`/`_start`/`__w_win_table` 和两个全局，没有任何模块登记信息（IR 路径 `src/x64/lift.c6:539`–`574`） |
-| 窗口表 | **可复用**：`W_WIN_MAX = 16` 行 / 每模块 ≤ 16 MiB（`src/x64/wasm/module.c6:166`–`180`，`docs/semantics.md §10`），动态程序今天也只要 7 行（§12.1 的 `windows=7`） |
+| 窗口表 | **可复用**：`W_WIN_MAX_ROWS = 70` 行 = 64 个模块 + 5 个进程行 + 1 个 scratch（`src/x64/wasm/module.c6`，与 `src/x64/wasm/lower.c6` 的 `WX_MAX_ROWS` 同一公式，运行时由 `wl_max_rows()` 对表；S6b 之前是 16 行 / 每模块 ≤16 MiB），动态程序今天也只要 7 行（§12.1 的 `windows=7`） |
 
 粗略量级：不是"接线"，是**一个新阶段**——地址→模块解析、多模块数据镜像、
 重定位引擎、跨模块调用与元数据块，估计 1 500–2 500 行 c6（集中在

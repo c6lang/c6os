@@ -26,11 +26,13 @@
  *      symlinks, an exe that is itself a symlink, the no-realpath()/readlink()
  *      fallback note, SONAME match when the file name differs, the exact
  *      missing row, the zig `libc.so` vs musl SONAME near-miss (never matched
- *      by name), >16 modules, a >16 MiB module, a glibc interpreter/libc
+ *      by name), a 33-module closure (more than the old 16), >64 modules, a
+ *      >16 MiB module (which is legal now), a module at the 256 MiB span limit,
+ *      a closure over the shared-memory budget, a glibc interpreter/libc
  *      refused and allowed with allowGlibc, a NEEDED cycle,
  *      RUNPATH/$ORIGIN/extraLibDirs, and the byte-identical note;
  *   4. describePlan: role lists (interp+needed) with the alias, the total, the
- *      16 modules x 16 MiB hard limit line, and the refused-plan form.
+ *      64 modules x 256 MiB / 2048 MiB hard-limit line, and the refused form.
  *
  * Run: node tools/x64-docker-dynamic.test.mjs
  */
@@ -38,11 +40,13 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import {
+	CLOSURE_BYTES_LIMIT,
 	DEFAULT_LIB_DIRS,
 	ET_DYN,
 	ET_EXEC,
 	ElfFormatError,
 	ExeNotFoundError,
+	ClosureTooLargeError,
 	GlibcRefusedError,
 	MissingModuleError,
 	ModuleTooLargeError,
@@ -595,9 +599,25 @@ test('zig libc.so vs musl SONAME: reported as a near-miss, never matched by file
 	assert.match(notes, /its SONAME is libc\.musl-x86_64\.so\.1/);
 });
 
-test('more than 16 modules is a TooManyModulesError (and no partial plan)', () => {
+test('a 33-module closure plans: the retired 16-module cap is gone', () => {
 	const needed = [];
-	for (let i = 0; i < 17; i += 1) needed.push(`lib${i}.so.1`);
+	for (let i = 0; i < 32; i += 1) needed.push(`lib${i}.so.1`);
+	const files = { '/app/many': buildElf({ type: ET_EXEC, needed }) };
+	for (const soname of needed) {
+		files[`/lib/${soname}`] = buildElf({ type: ET_DYN, soname });
+	}
+	const plan = resolveDynamicModules(makeRootfs(files), '/app/many');
+	assert.equal(plan.ok, true, plan.errors.map((e) => e.message).join('; '));
+	assert.equal(plan.modules.length, 33);
+	assert.equal(plan.modules[0].guestPath, '/app/many');
+	assert.equal(plan.modules[32].guestPath, '/lib/lib31.so.1');
+	assert.equal(plan.limits.maxClosureBytes, CLOSURE_BYTES_LIMIT);
+	assert.ok(describePlan(plan).some((line) => line === 'modules: 33/64'));
+});
+
+test('more than 64 modules is a TooManyModulesError (and no partial plan)', () => {
+	const needed = [];
+	for (let i = 0; i < 65; i += 1) needed.push(`lib${i}.so.1`);
 	const files = { '/app/many': buildElf({ type: ET_EXEC, needed }) };
 	for (const soname of needed) {
 		files[`/lib/${soname}`] = buildElf({ type: ET_DYN, soname });
@@ -605,19 +625,32 @@ test('more than 16 modules is a TooManyModulesError (and no partial plan)', () =
 	const plan = resolveDynamicModules(makeRootfs(files), '/app/many');
 	assert.equal(plan.ok, false);
 	assert.deepEqual(plan.modules, []);
-	/* exe + lib0..lib14 is exactly 16 modules; lib15 and lib16 are refused. */
+	/* exe + lib0..lib62 is exactly 64 modules; lib63 and lib64 are refused. */
 	const tooMany = plan.overLimit.filter((row) => row.reason === 'too-many-modules');
 	assert.equal(tooMany.length, 2);
 	assert.equal(tooMany[0].index, MODULE_LIMIT);
-	assert.equal(tooMany[0].guestPath, '/lib/lib15.so.1');
-	assert.equal(tooMany[1].guestPath, '/lib/lib16.so.1');
+	assert.equal(tooMany[0].guestPath, '/lib/lib63.so.1');
+	assert.equal(tooMany[1].guestPath, '/lib/lib64.so.1');
 	assert.ok(plan.errors.some((err) => err instanceof TooManyModulesError && err.code === 'E_DYN_TOO_MANY_MODULES'));
 	const err = plan.errors.find((e) => e.code === 'E_DYN_TOO_MANY_MODULES');
-	assert.match(err.message, /18 modules/);
-	assert.match(err.message, /16/);
+	assert.match(err.message, /66 modules/);
+	assert.match(err.message, /64/);
 });
 
-test('a module larger than 16 MiB is a ModuleTooLargeError with its size row', () => {
+test('a module larger than 16 MiB plans (node-sized images are legal now)', () => {
+	const big = buildElf({ type: ET_DYN, soname: 'libbig.so.1', sizePad: 20 * 1024 * 1024 });
+	const root = makeRootfs({
+		'/app/x': buildElf({ type: ET_EXEC, needed: ['libbig.so.1'] }),
+		'/lib/libbig.so.1': big,
+	});
+	const plan = resolveDynamicModules(root, '/app/x');
+	assert.equal(plan.ok, true, plan.errors.map((e) => e.message).join('; '));
+	assert.equal(plan.modules.length, 2);
+	assert.equal(plan.modules[1].sizeBytes, big.length);
+	assert.equal(plan.closureBytes, plan.modules[0].sizeBytes + big.length);
+});
+
+test('a module at the 256 MiB span limit is a ModuleTooLargeError with its size row', () => {
 	const big = buildElf({ type: ET_DYN, soname: 'libbig.so.1', sizePad: MODULE_BYTES_LIMIT + 4096 });
 	const root = makeRootfs({
 		'/app/x': buildElf({ type: ET_EXEC, needed: ['libbig.so.1'] }),
@@ -633,8 +666,28 @@ test('a module larger than 16 MiB is a ModuleTooLargeError with its size row', (
 	assert.equal(plan.overLimit[0].limitBytes, MODULE_BYTES_LIMIT);
 	assert.ok(plan.errors[0] instanceof ModuleTooLargeError);
 	assert.equal(plan.errors[0].code, 'E_DYN_MODULE_TOO_LARGE');
-	assert.match(plan.errors[0].message, /16 MiB/);
+	assert.match(plan.errors[0].message, /256 MiB/);
 	assert.match(plan.errors[0].message, /libbig\.so\.1/);
+});
+
+test('a closure over the shared-memory budget is a ClosureTooLargeError with its numbers', () => {
+	/* The budget is an option, so the test does not have to synthesize 2 GiB:
+	 * what it pins is that the SUM is checked at all and that the refusal names
+	 * the module count, the total and the limit. */
+	const needed = ['liba.so.1', 'libb.so.1', 'libc.so.1'];
+	const files = { '/app/x': buildElf({ type: ET_EXEC, needed }) };
+	for (const soname of needed) files[`/lib/${soname}`] = buildElf({ type: ET_DYN, soname, sizePad: 600 });
+	const plan = resolveDynamicModules(makeRootfs(files), '/app/x', { maxClosureBytes: 1024 });
+	assert.equal(plan.ok, false);
+	assert.deepEqual(plan.modules, []);
+	const row = plan.overLimit.find((r) => r.reason === 'closure-too-large');
+	assert.ok(row, 'no closure row: ' + JSON.stringify(plan.overLimit));
+	assert.equal(row.moduleCount, 4);
+	assert.ok(row.sizeBytes > 1024);
+	const err = plan.errors.find((e) => e.code === 'E_DYN_CLOSURE_TOO_LARGE');
+	assert.ok(err instanceof ClosureTooLargeError);
+	assert.match(err.message, /4 modules/);
+	assert.match(err.message, /1024/);
 });
 
 test('a glibc interpreter and libc.so.6 are refused, and allowGlibc plans them', () => {
@@ -792,7 +845,7 @@ test('readElfInfo rejects malformed and non-x86-64 images with a clear ElfFormat
  * 5. describePlan
  * ------------------------------------------------------------------ */
 
-test('describePlan prints role lists, the total and the 16 modules x 16 MiB hard limit', () => {
+test('describePlan prints role lists, the total and the 64 modules x 256 MiB hard limits', () => {
 	const root = makeRootfs({
 		'/bin/busybox': buildElf({ interp: '/lib/ld-musl-x86_64.so.1', needed: ['libc.musl-x86_64.so.1'] }),
 		'/lib/libc.musl-x86_64.so.1': buildElf({ soname: 'libc.musl-x86_64.so.1', entry: 0x1020 }),
@@ -802,7 +855,7 @@ test('describePlan prints role lists, the total and the 16 modules x 16 MiB hard
 	const plan = resolveDynamicModules(root, '/bin/busybox');
 	const lines = describePlan(plan);
 	assert.match(lines[0], /^dynamic plan: \/bin\/busybox/);
-	assert.ok(lines.some((line) => line === 'modules: 2/16'), lines.join('\n'));
+	assert.ok(lines.some((line) => line === 'modules: 2/64'), lines.join('\n'));
 	assert.ok(lines.some((line) => /\[0\] exe\s+\/bin\/busybox/.test(line)));
 	assert.ok(lines.some((line) => /\[1\] interp\+needed\s+\/lib\/libc\.musl-x86_64\.so\.1/.test(line)), lines.join('\n'));
 	assert.ok(lines.some((line) => /soname=libc\.musl-x86_64\.so\.1/.test(line)));
@@ -810,9 +863,10 @@ test('describePlan prints role lists, the total and the 16 modules x 16 MiB hard
 	assert.ok(lines.some((line) => /^\s+total: .* in 2 module\(s\)/.test(line)));
 	const limits = lines.find((line) => line.startsWith('hard limits:'));
 	assert.ok(limits, 'no hard-limit line: ' + lines.join('\n'));
-	assert.match(limits, /16 modules/);
-	assert.match(limits, /16 MiB/);
+	assert.match(limits, /64 modules/);
+	assert.match(limits, /256 MiB/);
 	assert.match(limits, /per module/);
+	assert.match(limits, /2048 MiB of module bytes in total/);
 
 	const refused = describePlan(resolveDynamicModules(
 		makeRootfs({ '/app/x': buildElf({ type: ET_EXEC, needed: ['libmissing.so.9'] }) }),
@@ -821,8 +875,8 @@ test('describePlan prints role lists, the total and the 16 modules x 16 MiB hard
 	const text = refused.join('\n');
 	assert.match(text, /REFUSED/);
 	assert.match(text, /E_DYN_MISSING/);
-	assert.match(text, /modules: 0\/16/);
+	assert.match(text, /modules: 0\/64/);
 	assert.match(text, /missing: libmissing\.so\.9/);
-	assert.match(text, /hard limits: 16 modules x 16 MiB/);
+	assert.match(text, /hard limits: 64 modules x 256 MiB/);
 	assert.throws(() => describePlan({}), TypeError);
 });

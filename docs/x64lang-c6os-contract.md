@@ -449,7 +449,8 @@ x64lang 是独立仓库；以下按文件/函数描述，不引用行号。目�
   syscall 路径。
 - `src/x64/lift/*` 的 `@x64_addr`、`@x64_check_range` 已经是翻译边界；不要在
   lifter 里再生成 `linux.syscall` 调用。
-- `./build.sh`、ELF 解析、模块窗口、容量常量（`IMAGE_MAX=16 MiB`、
+- `./build.sh`、ELF 解析、模块窗口、容量常量（`IMAGE_MAX=256 MiB`（S6b 之前
+  16 MiB）、`MODULE_MAX=64`（S6b 之前 16）、
   `SYM_MAX/MAX_FUNCS/LF_MAX_FUNCS_TOTAL=65536`）不需要为本契约改动。
 - x64lang 自己的 `js/core.mjs` 宿主不是 c6os 桥；变体验收由 c6os 的 harness
   提供 `linux.syscall`。如果 x64lang 想本地 smoke，另加一个最小的
@@ -965,7 +966,8 @@ aarch64/riscv64 runtime and atomic subset gate`）。x64lang 侧以
 - x64lang lifter：`src/x64/lower/int.c6` 的 `emit_syscall` 生成
   `@__x64_syscall(ptr %st, i64 nr, i64 a1..a6)`；`src/x64/lift/addr.c6` 的
   `@x64_addr`/`@x64_check_range` 是 guest 地址翻译边界。
-- x64lang 容量：`src/x64/elf.c6` 的 `IMAGE_MAX=16 MiB`、`SYM_MAX=65536`；
+- x64lang 容量：`src/x64/elf.c6` 的 `IMAGE_MAX=256 MiB`（S6b 之前 16 MiB）、
+  `SYM_MAX=65536`；
   `docs/m2-design.md` 的 `MAX_FUNCS/MAX_FUNCS_TOTAL=65536`。
 - x64lang 变体：`tools/x64lang/README.md` 记录的实测是
   `imports: 1 [{"module":"linux","name":"syscall","kind":"function"}]`、

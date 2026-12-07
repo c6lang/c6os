@@ -89,11 +89,21 @@ const REPO = path.resolve(HERE, '..');
 export const MODULES_FORMAT = 'c6os-modules/1';
 /** Guest ABI version the adapter/loader contract uses (docs/wasm.md §2.6). */
 export const MODULES_ABI = 3;
-/** One Memory + one Table per guest; every module declares the same pair. */
-export const SHARED_MEMORY_BYTES = 64 * 1024 * 1024;
-export const SHARED_TABLE_SLOTS = 16384;
+/*
+ * One Memory + one Table per guest; every module declares the same pair.
+ *
+ * S6b: the geometry follows the module count instead of pinning 4 windows. The
+ * table is one 4096-slot window per module the resolver can plan (64) plus the
+ * whole-program window, and the shared Memory is 1 GiB, the budget the guest
+ * builder also enforces on a closure's total module bytes. Keep these three in
+ * sync with tools/x64-docker-guest.mjs; a mismatch is a module that cannot be
+ * instantiated. The installer checks nextTable against SHARED_TABLE_SLOTS
+ * before it assigns a window, so a table-base overflow is a named refusal.
+ */
+export const SHARED_MEMORY_BYTES = 1024 * 1024 * 1024;
 /** DSO table windows start past the whole-program windows (4096 = 1 window). */
 export const TABLE_BASE_STRIDE = 4096;
+export const SHARED_TABLE_SLOTS = TABLE_BASE_STRIDE * 65;
 
 const DEFAULT_X64LANG = '/home/winger/x64lang/build/x64lang';
 const C6OS_FALLBACK = path.join(REPO, 'web', 'x64-alpine', 'c6os', 'build', 'wasm-load', 'c6os.wasm');
@@ -1438,6 +1448,15 @@ export async function install(options) {
 		entry.signerKeyId = entry.provenance.signerKeyId;
 		if (entry.kind === 'dso' || entry.moduleKind === 'program-module') {
 			if (!tableBases.has(entry.elfSha256)) {
+				if (nextTable + TABLE_BASE_STRIDE > SHARED_TABLE_SLOTS) {
+					const e = new Error(
+						`the shared table holds ${SHARED_TABLE_SLOTS} slots = ` +
+						`${SHARED_TABLE_SLOTS / TABLE_BASE_STRIDE - 1} module windows, but ` +
+						`this install needs another for ${entry.path}; raise ` +
+						`SHARED_TABLE_SLOTS together with tools/x64-docker-guest.mjs`);
+					e.code = 'ETABLEFULL';
+					throw e;
+				}
 				tableBases.set(entry.elfSha256, nextTable);
 				nextTable += TABLE_BASE_STRIDE;
 			}

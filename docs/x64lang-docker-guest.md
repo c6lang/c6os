@@ -187,14 +187,15 @@ stripped 的 ELF 也放在这个路径，只是内容是原 ELF 的副本。
 ### 2.1 动态镜像的模块管线（默认路径）
 
 动态入口走的是模块契约，和 `tools/x64lang-install.mjs` 完全一致（一个导入的
-64 MiB Memory + 一个导入的 16384 槽 funcref Table，每个模块一个 4096 槽窗口，
-第一个窗口从 4096 开始；0..4095 是进程主窗口）：
+1 GiB Memory + 一个导入的 funcref Table（槽数 = 4096 ×（64 个模块 + 1 个进程窗口）），
+每个模块一个 4096 槽窗口，第一个窗口从 4096 开始；0..4095 是进程主窗口）：
 
 ```sh
 # 2.1a) 计划：在已导出的 rootfs 内解析 PT_INTERP + DT_NEEDED（纯库，无子进程）
 #       tools/x64-docker-dynamic.mjs 的 resolveDynamicModules(fsLike, '<entry>')
 #       模块身份是 realpath：alpine 的 /lib/ld-musl-x86_64.so.1 -> libc.musl-x86_64.so.1
-#       是**一个**模块，roles ['interp','needed']。上限：16 个模块 / 每模块 16 MiB /
+#       是**一个**模块，roles ['interp','needed']。上限：64 个模块 / 每模块 256 MiB /
+#       闭包模块字节合计 2 GiB（resolver）或 1 GiB（本工具的共享 Memory）/
 #       无 glibc loader。describePlan() 的表先打印出来。
 #       计划被拒（缺 NEEDED / 超限 / glibc）→ 打印该表、退出 1、**不启动任何编译器**
 #       （refused-not-partial：绝不 lift 半个闭包）
@@ -544,7 +545,7 @@ BusyBox ELF 由 `C6X_TEST_BUSYBOX_ELF` 决定，产物字节只对同一 ELF 可
 
 | 现象 | 原因 / 处理 |
 | --- | --- |
-| `the dynamic module plan … was refused`（`EDYNAMICPLAN`） | 计划不完整：看紧随其后的 `REFUSED` 表和 `error:` 行。缺 NEEDED → 该 SONAME 不在 `/lib`/`/usr/lib`/`/lib64`/`/usr/lib64`（可用 `--lib-path` 指目录）；`E_DYN_TOO_MANY_MODULES` → 闭包超过 16 个模块；`E_DYN_MODULE_TOO_LARGE` → 某模块超过 16 MiB 窗口；`E_DYN_GLIBC` → glibc loader/libc，运行时没有 glibc loader。**计划被拒时不会启动任何编译器** |
+| `the dynamic module plan … was refused`（`EDYNAMICPLAN`） | 计划不完整：看紧随其后的 `REFUSED` 表和 `error:` 行。缺 NEEDED → 该 SONAME 不在 `/lib`/`/usr/lib`/`/lib64`/`/usr/lib64`（可用 `--lib-path` 指目录）；`E_DYN_TOO_MANY_MODULES` → 闭包超过 64 个模块；`E_DYN_MODULE_TOO_LARGE` → 某模块超过 256 MiB 的镜像跨度；`E_DYN_CLOSURE_TOO_LARGE` → 模块字节合计超过 2 GiB（共享一个 wasm32 线性内存）；`E_DYN_GLIBC` → glibc loader/libc，运行时没有 glibc loader。**计划被拒时不会启动任何编译器** |
 | `module N (…, SONAME …) failed to lift` / `failed to link`（`ELIFTMODULE`/`ELINKMODULE`） | 定位到具体模块（序号、guest 路径、SONAME、roles、tableBase）。lift 失败通常是该 DSO 用到的指令/重定位还没建模；link 失败通常是 clang/wasm-ld 或 `--runtime-dir` 里缺 `x64_rtld.c` |
 | `the symbol table has no FUNC entries` | 有符号表但没有任何函数（例如只剩空 `.dynsym` 的 static-PIE）：工具不做合成；换未 strip 的构建或换镜像 |
 | `x64lang lift failed …` + 提示 `stripped-entry.patch` | 编译器早于 stripped 合成补丁：按 `tools/x64lang/README.md` 应用 `tools/x64lang/patches/stripped-entry.patch` 并重建 x64lang |

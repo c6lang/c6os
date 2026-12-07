@@ -22,7 +22,7 @@ LLVM IR / clang / wasm-ld / wasm-opt）能处理**带 `PT_INTERP` + `DT_NEEDED` 
 | 重定位 | `src/x64/wasm/*.c6` 里只有注释，引擎不存在 |
 | 跨模块调用 | 直出模块自包含（`wm_fn_index:564`、`wm_fn_slot:580`）；IR 侧的形态是 `@x64_rtld_slot_*`（`src/x64/lift/dispatch.c6:27`–`49`） |
 | 装载器元数据 | 直出只导出 `memory`/`_start`/`__w_win_table` + 2 个 global；IR 侧在 `src/x64/lift.c6:539`–`574` |
-| 窗口表 | 可复用：`W_WIN_MAX=16`、≤16 MiB/模块（`module.c6:166`–`180`），动态程序只需要 7 行 |
+| 窗口表 | 可复用：`W_WIN_MAX_ROWS=70` = 64 模块 + 5 进程行 + 1 scratch（`module.c6`，与 `lower.c6` 的 `WX_MAX_ROWS` 同公式、运行时对表；S6b 之前是 16 行/≤16 MiB 每模块），动态程序只需要 7 行 |
 | 寄存器/%fs | 直出模块用自己的 `fs_base` global 回答 `arch_prctl`（`module.c6:702`–`734`），**还没有人写 `%fs:0`（TCB）** |
 
 估算：**1,500–2,500 行 c6**（主要在 `module.c6`/`lower.c6`），加上宿主侧装载器；
@@ -1475,6 +1475,326 @@ trap——这正是 IR dispatcher 对同一个值的回答。候选表只影响*
 - 解析器跑在初始栈顶的暂存状态上，所以它若真的用栈（目前 glibc 的 ifunc 解析器都是
   纯 `test`/`lea`/`cmove`/`ret`），用掉的是程序自己的初始栈；要隔离得给 wrapper 一段
   独立的解析器栈，与"每个独立调用帧"是同一件事，留给需要它的那片。
+
+### 9f.7 VEX 前缀与 `jrcxz` 在 direct 后端（`d3-s6a-vex-jrcxz`，S6a）
+
+补丁是 `tools/x64lang/patches/d3-s6a-vex-jrcxz.patch`，接在
+`d3-s6b-unbounded-modules` 之后（本链第 29 片，零 offset、零 fuzz，10 个文件、2 个新增）：
+`src/x64/decode/vex.c6`（新增 +388，VEX 前缀解析、认领表、具名拒绝）、
+`src/x64/decode.c6`（+36 −1，`Insn.vex`/`vex_l`/`vsrc`）、
+`src/x64/decode/sse.c6`（+41 −1，`c4`/`c5` 入口与 `0x62` 的具名 EVEX 拒绝）、
+`src/x64/decode/tests.c6`（+227 −1，10 条 VEX 单测）、
+`src/x64/lower/sse.c6`（+43 −6，`sse_first()`）、
+`src/x64/wasm/module.c6`（+49 −1，可达性走查尊重计划里的 skip、`WInsn` 带 `vex`/`vsrc`）、
+`src/x64/wasm/lower.c6`（+101 −11，`WSkip` 表、`WM_JRCXZ`、`wl_cond_rcx()`、`wl_sse_first()`）、
+`src/x64/wasm/blocks.c6`（+58 −11，jrcxz 的条件块模型、跳到被跳过目标的 trap）、
+`tests/fixtures/vex128.c`（新增 +258）、`tests/run.sh`（+12 −1）。web 适配器、goal 闸与既有
+补丁都没碰。
+
+名字里的 `s6a` 是它起手时的编号：这一片是照着 27 片树（`d3-s6-ifunc-irelative` 之后）写的，
+施工期间 `d3-s6b` 落库，按 §1 的"追加在末尾"规则它现在排在 S6b 之后。两种顺序合出来的树
+逐字节相同，补丁本体的上下文是 S6b 之后的那版。
+
+#### 墙在哪
+
+§9f.6 收尾时留下的两行是解码器的缺口，不是 IFUNC 的边界：
+
+```
+x64lang: /home/winger/.local/bin/uya-agent: unsupported opcode at
+  0x000000000089899d [c5] in __memcmp_avx2_movbe
+```
+
+`c5` 是两字节 VEX。紧接着（把 `c5` 认下来之后）是 `0x8964d5` 的 `e3 a9`
+（`jrcxz`），然后是 `__mempcpy_avx_unaligned` 里一句跳进被跳过函数中间的
+`jmp 0x898993`，最后停在
+
+```
+x64lang: /home/winger/.local/bin/uya-agent: 0x000000000089b62b [0f ae f8] sfence
+  unsupported by the direct backend
+```
+
+`sfence` 不是解码缺口（`0f ae f8` 早就解码），是 direct 后端没有 `M_SFENCE` 的体——
+真正的下一片。
+
+#### VEX 的编码事实（都写进 `vex.c6` 的头注释）
+
+- `c5` 两字节：`[R̄ vvvv L pp]`，map 固定 0F，没有 X/B 扩展，所以只能通过 `R` 命名
+  xmm8–15。
+- `c4` 三字节：`[R̄ X̄ B̄ mmmmm] [W vvvv L pp]`，`mmmmm` 1=0F、2=0F38、3=0F3A。
+- `R̄`/`X̄`/`B̄`/`vvvv` 全是**反码**：`R̄=1` 表示不扩展（`R` 位恰好与 REX 的 `R` 相反）。
+  `vvvv` 存的是解码后的寄存器号，所以"这条形没有第三源"在编码里写成 `vvvv=1111b`，
+  解码出来就是 xmm0——两者不可区分，硬件因此规定非 1111b 即 #UD。这一条在结构体字段
+  上写了注释，也是单测里专门钉的一组（`c5 f9 6f` 与 `c5 fc 77`）。
+- `pp` 是强制前缀位（0 无、1 `66`、2 `F3`、3 `F2`），交给 `sse_form` 时按字节前缀同形
+  传入，`Insn.rep` 随后清零——不然每个 VEX 形都会被后来的消费者当成字符串形。
+- VEX 之前的 `66`/`F2`/`F3`/`F0`/REX 是 #UD（`PREFIX` 错误）；`0x67` 与 FS/GS 覆盖合法，
+  照旧走前缀机。`0x62`（EVEX）是具名拒绝，不是"另一个 VEX"。
+
+#### 认领表：只认语料里出现的、且这条链本来就会 lower 的形
+
+uya-agent 1,148,438 条指令里 **VEX 4,246 条、EVEX 1,637 条**（`objdump -d` 全量清点，
+按 map/pp/W/L/opcode 分组）。map/L 分布：map 1 L=0 1,242 / L=1 2,879；map 2 L=0 97 /
+L=1 28；map 3 0。
+
+认领的全部是 L=0 形，语料里实际出现 **935 条**（占 1,339 条 L=0 的 69.9%、占 VEX 的
+22.0%）：
+
+| map | pp | opcode | 助记符 | 语料 L=0 条数 |
+|---|---|---|---|---|
+| 1 | 66 | 6e / 7e | `vmovd`（XMM ↔ GPR/m32） | 65 / 13 |
+| 1 | 66 | 6f / 7f | `vmovdqa` | 10 / 62 |
+| 1 | 66 | d6 | `vmovq`（m64 ← XMM） | 10 |
+| 1 | 66 | d7 | `vpmovmskb` | 24 |
+| 1 | 66 | e7 | `vmovntdq` | 0（语料只有 L=1 的 56 条） |
+| 1 | 66 | 64 / 74 / 76 | `vpcmpgtb` / `vpcmpeqb` / `vpcmpeqd` | 48 / 120 / 0（76 只有 L=1 的 85 条） |
+| 1 | 66 | da / db / df / eb / ef | `vpminub` / `vpand` / `vpandn` / `vpor` / `vpxor` | 0 / 0 / 96 / 0 / 27（da 100、db 66、eb 44 都只有 L=1） |
+| 1 | 66 | fc | `vpaddb` | 96 |
+| 1 | F3 | 6f / 7e / 7f | `vmovdqu` / `vmovq`（XMM ← GPR/m64） / `vmovdqu` | 52 / 48 / 26 |
+| 1 | — | 77 | `vzeroupper`（L=0） | 237 |
+| 2 | 66 | 00 | `vpshufb` | 1 |
+
+"语料里 0 条"的四个形（`vmovntdq`、`vpcmpeqd`、`vpminub`、`vpand`、`vpor`）照样认领，
+理由和"不认领没有语料的形"不矛盾：它们与同 map/pp 下已认领的形**走同一段
+`sse_form`、同一个 `SseOp`**，认领它们不需要新代码；而 `movups`/`movaps`（map 1 的
+10/11/28/29）虽然也能复用，却不在语料里、也不在 broken 的测试面里，所以不认领——
+认领一个这条链测不到的编码只是给自己加一条没走过的路。`vzeroall`（L=1 的 `0f 77`）是
+**具名拒绝**：模型没有 256 位存储，把它写成 `vzeroupper` 就是把一条指令静默降级。
+
+拒绝的族（全部按名字拒绝，绝不猜；按 L=0/L=1 分开数，合计 4,246 − 935 = 3,311）：
+
+| 族 | 理由 | 语料条数 |
+|---|---|---|
+| 任意 `L=1`（256 位） | 模型每个 XMM 只有 `[16 x i128]`，没有 YMM 的存储，也没有 `vpOP ymm` 的语义 | 2,907 |
+| mask 寄存器（`kmov*` 261+19、`kortest*` 21+5、`ktestd` 2） | 没有 k 寄存器文件 | 308（L=0 部分） |
+| BMI（`blsmsk`/`blsr`/`bzhi`/`shlx`/`sarx`/`shrx`） | VEX 编码但不是 SSE 形，direct 后端没有这些体的语义 | 92 |
+| 广播（`vpbroadcastb`/`vpbroadcastd`） | 同上 | 4 |
+| map 3（0F3A）、保留 map、其余未认领的 (map, pp, opcode) | 没有语料、也没有 lower 路径 | 0（map 3 全语料 0 条） |
+| `0x62`（EVEX） | 完全不同的前缀（`R'X'B'R vvvv aaa z L'L b V' aaa`），1,637 条 | 1,637 |
+
+（mask/BMI/广播的条数是 L=0 部分；它们在 L=1 下的站点已经算进上面那 2,907 行，两条
+拒绝理由不会重复计数。）
+
+#### 三操作数：`vvvv` 是第一源，不是目的
+
+legacy 形 `pxor %xmm1,%xmm0` 读目的寄存器；VEX 形 `vpxor %xmm1,%xmm2,%xmm0` 的第一源
+是 `vvvv`（这里是 xmm2），目的只在最后写。`dst == r/m` 时这两种读法给出不同答案
+（`xmm2^xmm1` vs `xmm1^xmm1=0`），所以口径写在两个后端的同一处：
+
+- IR 链：`src/x64/lower/sse.c6` 的 `sse_first(Lifter*, Insn*)`，替换五处
+  `load_xmm(ins->dst.reg)`（`sse_lane_bin`/`sse_lane_cmp`/`sse_lane_minmax` 与 bitwise
+  的 PXOR/PAND/POR/PANDN）；
+- direct 后端：`src/x64/wasm/lower.c6` 的 `wl_sse_first()`，走 `WInsn.vex`/`.vsrc`，
+  覆盖 `wl_packed_bin`/`wl_packed_shuffle`/`wl_park_vectors` 与 PANDN/ANDNPS/SHUFPD/
+  SHUFPS/PSHUFB/PSLLDQ 的首源读取。没有 VEX 前缀时它就是原来那次 `wl_xmm_get(dst.reg)`
+  ——一行不多、一行不少。
+
+`emit_sse` 另加一条硬错误：`vex && vex_l` 一律 CFG 拒绝（不到这里就已经被解码器拒了，
+这条是防止将来有人放宽解码器而忘了状态模型）。
+
+#### `e3`：`jrcxz`/`jecxz` 的命名规则
+
+`e3 rel8` 的寄存器由**地址长度**前缀选：默认 `rcx`，`0x67` 时是 `ecx`（零扩展读，
+所以 `rcx = 0x1_0000_0000` 时 `jecxz` **跳**、`jrcxz` **不跳**）。条件既不是标志也不是
+比较：它只读那个计数器，**不读也不写任何标志**——因此不能复用 `Jcc` 的条件求值
+（那会把 ZF 之类写出来）。
+
+`M_JRCXZ` 在 27 片树里已经存在（`decode`/`x87.c6` 的 IR 降级、`fixtures/jcc.c` 都有），
+缺的是 direct 后端：`WM_JRCXZ` 是块模型的**条件**块（`wb_cond_flow`），表达式由
+`wl_cond_rcx()` 给出——`wl_local(1)`（rcx）在 `0x67` 下先 `wl_mask_top(m,4)`，再与 0
+做 `WOP_I64_EQ`，结果进条件槽；不碰 `WG_FLAGS`，也不清 pending flags。目标命名沿用
+条件跳转那一套（`wb_cond` 之后的共享落地），不新造目标规则。
+
+一个附带的坑：`--lift-all` 下 `__mempcpy_avx_unaligned` 末尾 `jmp 0x898993` 落在被跳过
+的 `__memcpy_avx_unaligned+3` 里。计划已经决定那个函数没有体，所以这条尾跳不是
+"目标既不是本函数的块也不是可 lift 的函数"硬错误，而是**运行期 reason-4 的 trap**：
+`WSkip` 表（`{addr,size}`，由计划的 skip 行生成）加 `wl_in_skipped()` 前驱查找。
+这和 IFUNC 候选的 `hint` 是同一条原则——计划说"这里没有体"，就往 trap 落，不猜。
+
+#### 数字（全部 `--backend=direct --soft-mmu`）
+
+| 项 | 之前（27 片 + S6） | 之后 |
+|---|---|---|
+| `decode` 单测 | 129 test(s) | **139 test(s)**，0 failure |
+| `vex128` fixture（direct） | 不能 lift（`c5`） | **11 条记录全 ok、exit 0**、`unsupported_insns=0`、23,478 B |
+| uya-agent `--lift-all` | `unsupported opcode ... 0x89899d [c5]` | `sfence unsupported by the direct backend at 0x89b62b [0f ae f8]` |
+| uya-agent `--survey` | `refused=31` | `refused=21`（`sfence=9 xend=1 x87=1 rdtsc=1 xabort=1 tzcnt=1 incssp=1`） |
+
+静态 busybox 产物**四组旗标逐字节不变**（与 27 片树 `/tmp/ch28/build/x64lang` 对照）：
+plain 38,923,672 B / `ed80f540…`、`--soft-mmu` 42,215,450 B / `d1f614f7…`、
+`--lift-all` 38,992,934 B / `b189a9c4…`、`--lift-all --soft-mmu` 42,291,921 B /
+`08bb94bc…`，**四条两边完全一样**。§3 钉的那一行（`42,215,441` B / `43f6c48a…`）带 `--argv
+busybox,--list`，照原样跑也复现：新树与 27 片树都是 `42,215,441` B /
+`43f6c48a6fed283f89768528181c0bc7e06fd46bf43978cf114a86f66e94f631`；上表四条是同一镜像
+不带 `--argv` 的对照，差 9 B 只说明 argv 进了初始栈，与代码发射无关。
+
+真实对（alpine:3.22 的 busybox + musl，`--lift-all`）：`echo hello` 6 B、`--list`
+2,031 B、产物 `33,377,167` B / `ffd99df0…`，与 27 片树的产物**逐字节相同**。
+405 applet 语料 `405/405`、`mismatched 0`（25.9 s，jobs=8）。十项单测：`decode 139`、
+`lift 512`、`link 52`、`elf 20`、`wasm/module 196`、`wasm/lower 4`、`wasm/blocks 13`、
+`wasm/encode 4`、`wasm/flags 9`、`wasm/alu 23`，全 0 failure（`hash` 模块在树里不存在）。
+
+`x87gap` 的两条跳过行一位不动：`gap_unmodelled … x87 FP (unmodelled) at 0x40106a [db e0 …]`
+与 `gap_fpmin … VEX2/AVX at 0x40108a [c5 f8 58 c1 …]`，`skipped=2`。后者是 `vaddps`
+（map 1、pp=0、opcode 58）——**没被认领**，所以 `--lift-all` 仍然按 CPU 特性跳过它；
+认领了的 VEX 形则直接 lift。这条正是"认领表只有语料里出现过的形"的可观测后果。
+
+#### fixture（`M2 L18` 之后追加的 `d6_case vex128`）
+
+`tests/fixtures/vex128.c` 用 `-mavx` 编译，把助记符写在行内汇编里（所以字节是本 fixture
+选的，不是 gcc 挑的），11 条记录：`vpxor`（**目的 == r/m、`vvvv` 在别处**，legacy 读法会
+得 0）、`vpandn`（`~v1 & r/m`，两个源都不对称）、`vpcmpeqb`+`vpmovmskb`（唯一的非 XMM
+目的）、`vpaddb`（逐字节回绕）、`vpshufb`（0F38 三字节 map + `0x80` 清零规则）、
+`jrcxz` 两条、`jecxz`（高半非零）、`jrcxz` 高半、以及"`jrcxz` 不碰标志"的两条
+（比较 → `jrcxz` → `jne`）。全部记录与 native 运行逐字节相同、exit 0，所以任何一个源的
+读法错了都会打印 BAD 并以 1 退出。
+
+#### 剩下的
+
+- **`sfence`**（9 处，`0f ae f8`）与同族的 `lfence`/`mfence`：direct 后端没有 `M_SFENCE`
+  的体。单线程 guest 模型里它就是一条 no-op（IR 链的 `fences` fixture 已经这么建模），
+  这是下一片最直接的一笔。
+- **`L=1`（2,907 条）**要的是状态模型的改动（第二个 i128 或一个 256 位槽），不是解码器；
+  在那之前认领任何 `ymm` 形都是错的，所以它们一律具名拒绝。
+- mask 寄存器与 BMI 是两条独立的指令族（`k` 文件、`blsmsk`/`bzhi` 那套位语义），语料里
+  各 315 / 92 条，值得各开一片。
+- `vzeroall` 跟着 `L=1` 一起解禁：它要清的是 ymm 的上半。
+
+### 9f.8 模块/窗口几何随闭包走（`d3-s6b-unbounded-modules`，S6b）
+
+补丁是 `tools/x64lang/patches/d3-s6b-unbounded-modules.patch`，接在
+`d3-s6-ifunc-irelative` 之后（本链第 28 片，零 offset、零 fuzz，12 个文件）：
+`src/x64/link.c6`（+39 −8，`MODULE_MAX` 16 → 64、`Linker.tls_window`）、
+`src/x64/link/deps.c6`（+52 −24，光标按镜像跨度走、TLS 窗口上移）、
+`src/x64/link/tls.c6`（+17 −2，`link_tls_window()` 是唯一的窗口基址）、
+`src/x64/link/tests.c6`（+55 −10，65 模块的钉子、TLS 上移的用例）、
+`src/x64/lift/addr.c6`、`src/x64/lift/relocs.c6`（各 +1 −1，TLS 行/重定位读窗口）、
+`src/x64/elf.c6`（+11 −7，`IMAGE_MAX` 16 → 256 MiB、`FILE_MAX` 64 → 256 MiB）、
+`src/x64/machine.c6`（+6 −3，`MAX_BLOB` 16 → 256 MiB）、
+`src/x64/wasm/module.c6`（+40 −10，`W_WIN_MAX`/`W_WIN_MAX_ROWS`/`W_MAX_MODULES` =
+70/70/64，`wm_layout` 的两道几何闸）、
+`src/x64/wasm/lower.c6`（+23 −3，`WX_MAX_ROWS` = `WX_MAX_MODULES + WX_MAX_PROC_ROWS + 1`，
+`wl_max_rows()` 供 `wm_layout` 对表）、
+`src/main.c6`（+22 −3，不再截断：几何漂移或模块溢出都具名拒绝）、
+`tests/run.sh`（`M2 L18`，+171）。web 适配器、goal 闸与既有补丁都没碰。
+
+同一片的另一半在 c6os 树里（lifter 树没有 `src/`，补丁不含它们）：
+`tools/x64-docker-dynamic.mjs`（`MODULE_LIMIT` 64、`MODULE_BYTES_LIMIT` 256 MiB、
+新的 `CLOSURE_BYTES_LIMIT` 2 GiB 与 `ClosureTooLargeError`）、
+`tools/x64-docker-dynamic.test.mjs`（26 → 29 个用例）、
+`tools/x64-docker-guest.mjs`（`SHARED_TABLE_SLOTS = 4096 × 65`、`SHARED_MEMORY_BYTES` 1 GiB、
+闭包字节超预算的 `EDYNAMICPLAN`）、
+`tools/x64lang-install.mjs`（同一组几何 + `ETABLEFULL` 的表位检查）、
+`web/x64-alpine/web/adapter.mjs`（`DIRECT_WINDOW_ROWS = 70`，取代 `count > 64`）。
+
+#### 墙在哪
+
+两个上限都不是策略，是**几何**：ET_DYN 模块 i 落在 `MODULE_BASE + i*MODULE_SLOT`
+（`MODULE_BASE = 0x10000000`、`MODULE_SLOT = 16 MiB`），16 个槽正好是 TLS 窗口
+`0x20000000` 之前的 256 MiB；`IMAGE_MAX = 16 MiB` 就是"一个镜像必须塞进一个槽"。
+两个数字都诚实，但对真实闭包太小：node 自己的 ELF 就是 55,702,976 B。旧树上的两条：
+
+```
+x64lang: --lib: the program is limited to 16 modules (MODULE_MAX)
+x64lang: /usr/bin/node: guest image span too large for M2 at 0x000000000354e000
+```
+
+#### 改了什么
+
+- **光标按镜像跨度走**（`link_assign_bases`）：`span = page_up(image_size)`，
+  `span < MODULE_SLOT` 时取 `MODULE_SLOT`，`base = cursor; cursor += span`。所以
+  所有镜像 ≤16 MiB 的闭包（也就是 S6b 之前的每一个程序）落在**和原来逐字节相同的基址**上
+  ——静态产物与 alpine 真实对因此一位不动；大镜像只是占更大的跨度，下一个模块跟在它后面，
+  而不是被它压住。
+- **TLS 窗口跟着上移**：`cursor <= TLS_BASE` 时仍是 `TLS_BASE`（历史值），否则取
+  `cursor`，并与 heap/mmap/rt/stack 四个固定窗口做重叠检查（拒绝时打印两个地址和
+  "模块镜像结束于 0x…"）。所有读窗口的地方都走**同一个函数** `link_tls_window()`
+  （`tls.c6` 的块布局/`link_tls_offset`、`lift/addr.c6` 的 IR 窗口行、
+  `lift/relocs.c6` 的 TLS 重定位、`main.c6` 的 direct TLS 行），所以"搬了窗口却有一个
+  读者还指着 0x20000000"这件事在结构上不可能发生。
+- **四处必须一致的几何**：`x64.link` 的 `MODULE_MAX`（64，模块数组）、
+  `x64.wasm.module` 的 `W_MAX_MODULES`（64，模块表）与 `W_WIN_MAX_ROWS`（70，行容量）、
+  `x64.wasm.lower` 的 `WX_MAX_ROWS`（70，发射器的行上限）。一致是**构造出来的**：
+  `WX_MAX_ROWS` 是同一行里的和（`WX_MAX_MODULES + WX_MAX_PROC_ROWS + 1`），
+  `wm_layout` 第一句就比较 `W_WIN_MAX_ROWS != wl_max_rows()`（跨模块在运行期取数，
+  改一边就是具名 `SHAPE` 错，不是截断），`main.c6` 在填 `WImage` 之前比较
+  `W_MAX_MODULES != MODULE_MAX`，而 `wl_emit_xlate` 保留自己的
+  `win_count == 0 || win_count > WX_MAX_ROWS` 检查（发射器那一半仍然拒绝它寻址不了的表）。
+- **两处静默截断删掉**：`main.c6` 的拷贝循环原来 `mi < W_MAX_MODULES` 就停（剩下的模块
+  无声地不在镜像里），`wm_mod_elf` 原来只查 `mod >= img->nmod` 就索引 `img->mod[mod]`；
+  现在前者按名字拒绝、后者加了 `W_MAX_MODULES` 的边界。
+- 顺带把 `--help` 的 "16 modules total" 改成 64。
+
+#### 代价（都是可数的）
+
+| 项 | 旧 | 新 |
+|---|---|---|
+| 窗口表行数（24 B/行） | 22 行 = 528 B | 70 行 = 1,680 B |
+| 每模块 funcref 窗口 | 4,096 槽 | 4,096 槽（不变） |
+| 共享 funcref 表 | 16,384 槽（其实只放得下 3 个模块 + 进程窗口） | 266,240 槽 = 4,096 × (64 + 1) |
+| 共享 Memory（IR/安装器） | 64 MiB | 1 GiB |
+| 固定数组 | 16 | 64（`Linker`/`WMem.mod_host[]`/`WImage`/direct 的每模块数组） |
+
+静态单模块路径一个新条目都不碰：`--stats` 仍是 `windows=7 mem_pages=484 modules=1`。
+
+#### 还拒绝什么（都具名、都带数字、都在写产物之前）
+
+- **>64 个模块**：`x64.link` 的 `link_add_input`（"more than %u modules (MODULE_MAX)"）；
+  实测把 91 个 `--lib` 递上去得到
+  `x64lang: --lib: the program is limited to 64 modules (MODULE_MAX)`。
+- **单镜像 >256 MiB**：`x64.elf` 的 `guest image span exceeds IMAGE_MAX`（`TOO_BIG`）。
+- **闭包模块字节合计 >2 GiB**：resolver 的 `E_DYN_CLOSURE_TOO_LARGE`（带模块数/字节/上限），
+  因为所有镜像共享同一个 wasm32 线性内存。
+- **IR/安装器闭包 >1 GiB**：`x64-docker-guest.mjs` 的 `EDYNAMICPLAN`（带模块数/字节/Memory）。
+- **镜像装不进 wasm32 内存**：`x64.wasm.module` 的 "does not fit wasm32 memory" 与
+  soft-MMU host offset 范围检查，都打印数字。
+- **表行数 >70**：`wl_emit_xlate` 的 "the soft-MMU window table has no usable geometry"。
+
+#### 验证
+
+- **静态钉值一位不动**：`/tmp/bb_static --argv busybox,--list --soft-mmu` →
+  `42,215,441` B、sha256 `43f6c48a6fed283f89768528181c0bc7e06fd46bf43978cf114a86f66e94f631`，
+  `funcs=3921 blocks=75178 … modules=1`、`soft_mmu=1 windows=7 mem_pages=484`。
+  在"27 片树 + 本补丁"的全新副本上重建也得到同一串数字。
+- **真实对**（alpine:3.22 busybox + musl，direct）：`--list` 2,031 B、`echo hello` 6 B，
+  都 exit 0、逐字节不变。
+- **405/405**：`node tools/x64lang-parity.mjs suite --all-applets --backend direct --jobs 8`
+  → `405/405`、`mismatched 0`。
+- **单测**：`wasm/module 186`、`wasm/lower 4`、`wasm/blocks 13`、`wasm/encode 4`、
+  `wasm/flags 9`、`wasm/alu 23`、`lift 512`、`link 53`（+1，TLS 上移用例）、`decode 129`、
+  `elf 20`，全 0 failure。
+- **`M2 L18`**（新）：17 个 DSO 首尾相连（每个只声明 1 个 `DT_NEEDED`，所以闭包是 18 个
+  模块而不是"一个模块 17 个 NEEDED"），`fn0()` 累加 17 个模块的返回值，退出码 42；
+  `--stats` 的 `modules=18`、`windows=24`（5 进程 + 1 scratch + 18 模块行），
+  direct 产物 52,903 B 跑出 exit 42。另一条腿是一个 `.bss` 20 MiB 的 DSO：
+  `mem_bytes=51,576,832 > 20,971,520`，`touch_big()` 写 `+19 MiB` 那一字节后 exit 42
+  ——旧的 `IMAGE_MAX` 在解析这一步就会拒。
+- **真实 alpine:3.22 根里的 >16 模块闭包**（这一项要证明几何不是只在合成件上成立）：
+  `apk add --no-cache ncurses-libs oniguruma libmd libbsd libedit jq libtasn1 acl attr
+  libcap libcap-ng libseccomp popt libgpg-error libksba npth libeconf libsmartcols
+  libuuid libblkid libmount libfdisk libbz2` 之后，`/bin/busybox` 加 17 个真实 DSO
+  （`libacl`、`libattr`、`libbz2`、`libcap`、`libeconf`、`libgpg-error`、`libmd`、
+  `libncursesw`、`libnpth`、`libonig`、`libpopt`、`libpsx`、`libseccomp`、`libsmartcols`、
+  `libtasn1`、`libz` + musl）→ `modules=18 windows=24`、`unsupported_insns=0`、
+  产物 **56,877,401 B**，`busybox --list` 仍是 **2,031 B**、exit 0（与原生逐字节相同）。
+- **node 的真实闭包**：resolver 对 `/usr/bin/node` 给出 **20 个模块 / 74,911,232 B**
+  （旧 resolver 会在第 17 个模块上 `E_DYN_TOO_MANY_MODULES`；旧 lifter 在 `--lib` 第 17 个
+  上就拒绝）。lift 本身停在**与本片无关的既有拒绝**上，不是几何：
+  `bad symbol name offset at 0x000000000025832b`——node 有一个 520 字符的 C++ mangled 名，
+  超过 `x64.elf` 的 `NAME_MAX = 512`（先把 `IMAGE_MAX` 抬到 256 MiB 才看得见它，旧树更早
+  死在 16 MiB）；即使抬了 `NAME_MAX`，它的 `libcrypto`/`libicu*` 还带 `DT_SYMBOLIC`
+  （既有拒绝），所以 node 的 boot 不在本片的判据里。
+
+#### 已知的、与本片无关的既有缺口（现场记录，不在这里修）
+
+- `0f c4`/`0f c5`（`pinsrw`/`pextrw`）、`0f 65`/`0f 69`/`0f d3`、AVX 的 `c4`/`c5`
+  仍是解码缺口：`libgcc_s`、`libpcre2`、`libstdc++`、`libzstd`、`liblz4`、`liblzma`、
+  `libsimdjson`、`libsimdutf`、`libnettle`、`libgmp`、`libwebp`、`libharfbuzz` 因此 lift 不了。
+- **带 `PT_TLS` 的 DSO** 会让整个程序跑成 exit 0 且无输出：加 `libuuid` 或 `libcap-ng`
+  的 9 模块闭包 `busybox --list` 输出 0 B（2..7 模块都正常，`libeconf`/`libpopt` 也正常）。
+  这是多模块 TLS 布局的既有问题，与模块数无关；所以上面那条 18 模块真实 lift 只挑了
+  无 `PT_TLS` 的 DSO。IR 侧的 `X64_RTLD` 与 direct 侧都需要单独一片来修。
+- 版本化符号（`MD5Update@@LIBMD_0.0`、`SP`/`tgetnum` 等）在"未带版本引用 → 带版本定义"
+  时仍报 "which no module defines"，`libbsd`/`libedit`/`libreadline`/`libjq` 因此进不来。
 
 ## 10. D5 step 0 实测（`tools/x64lang/patches/d5-s0-data-carve.patch`，基线 `51efc9f` + S1 + S2 + S3 + S4 + S4a）
 

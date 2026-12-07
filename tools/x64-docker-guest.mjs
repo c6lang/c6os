@@ -55,9 +55,9 @@
  *   tools/x64-docker-dynamic.mjs (stage D2): the interpreter, every DT_NEEDED
  *   depth-first, deduplicated by real guest path (alpine's
  *   /lib/ld-musl-x86_64.so.1 -> libc.musl-x86_64.so.1 is ONE module with
- *   roles ['interp','needed']).  Limits are the loader's own: 16 modules, 16
- *   MiB per module window, and no glibc loader.  `describePlan()`'s table is
- *   printed before anything is lifted.
+ *   roles ['interp','needed']).  Limits are the loader's own: 64 modules, 256
+ *   MiB per module and 1 GiB of module bytes in total, and no glibc loader.
+ *   `describePlan()`'s table is printed before anything is lifted.
  *
  *   A refused plan (missing NEEDED, over a limit, glibc) prints that table,
  *   exits 1 and spawns no compiler: plans are refused-not-partial, so this
@@ -87,9 +87,10 @@
  *     each DSO      x64lang <elf> --backend=ir -o <i>.ll --module --rtld
  *                   --table-base <n>
  *   and links with clang+wasm-ld against the runtime loader
- *   (x64_runtime.c + x64_rtld.c), one 64 MiB imported Memory and one imported
- *   16384-slot funcref Table shared by the whole guest, one 4096-slot window
- *   per module (the first at 4096).  That is exactly the module contract
+ *   (x64_runtime.c + x64_rtld.c), one imported 1 GiB Memory and one imported
+ *   funcref Table shared by the whole guest, one 4096-slot window per module
+ *   (the first at 4096; the table is sized for all 64 modules).  That is the
+ *   module contract
  *   tools/x64lang-install.mjs builds against, so the two tools' guests are
  *   interchangeable.
  *
@@ -208,6 +209,7 @@ import {
 	serializeFirmwareContainerV2,
 } from '../web/x64-alpine/web/image-firmware.mjs';
 import {
+	MODULE_LIMIT,
 	readElfInfo as readElfBuffer,
 	resolveDynamicModules,
 	describePlan,
@@ -231,15 +233,23 @@ const FIRMWARE_GZIP_LEVEL = 6;
  * (the main program and each DSO) is lifted + linked as its own `.c6wasm`.
  * The constants below are the loader contract tools/x64lang-install.mjs also
  * implements (docs/x64-installer.md, docs/x64lang-runtime-loader.md §2–§3):
- * one imported 64 MiB Memory and one imported 16384-slot funcref Table per
- * guest, and one 4096-slot table window per module, the first one at 4096
- * (slots 0..4095 are the process main window).  Keep them in sync with
- * x64lang-install.mjs's SHARED_MEMORY_BYTES / SHARED_TABLE_SLOTS /
- * TABLE_BASE_STRIDE — a module built with another pair cannot be instantiated
- * by the adapter that builds the guest. */
-export const SHARED_MEMORY_BYTES = 64 * 1024 * 1024;
-export const SHARED_TABLE_SLOTS = 16384;
+ * one imported Memory and one imported funcref Table per guest, and one
+ * 4096-slot table window per module, the first one at 4096 (slots 0..4095 are
+ * the process main window).
+ *
+ * S6b made the geometry FOLLOW THE COUNT instead of pinning 4 module windows:
+ * the table is TABLE_BASE_STRIDE * (MODULE_LIMIT + 1) slots — one window per
+ * module the resolver can plan plus the process window — so a planned closure
+ * of 64 modules cannot run out of table.  Memory follows the same budget as the
+ * resolver's closure limit: 1 GiB, enough for the practical closures that also
+ * fit the engine; a closure whose module bytes exceed it is refused here with
+ * its numbers (see the EDYNAMICPLAN check), never instantiated half-way.
+ * Keep both in sync with x64lang-install.mjs's SHARED_MEMORY_BYTES /
+ * SHARED_TABLE_SLOTS / TABLE_BASE_STRIDE — a module built with another pair
+ * cannot be instantiated by the adapter that builds the guest. */
 export const TABLE_BASE_STRIDE = 4096;
+export const SHARED_TABLE_SLOTS = TABLE_BASE_STRIDE * (MODULE_LIMIT + 1);
+export const SHARED_MEMORY_BYTES = 1024 * 1024 * 1024;
 
 /** Exports a module link asks wasm-ld for (`--export-if-defined`): the same
  * list tools/x64lang-install.mjs links with.  Kept local instead of imported
@@ -303,10 +313,11 @@ dynamic images
   rootfs: the interpreter plus every DT_NEEDED, deduplicated by real guest path
   (alpine's /lib/ld-musl-x86_64.so.1 -> libc.musl-x86_64.so.1 is ONE module
   with roles interp+needed).  describePlan()'s table is printed before anything
-  is lifted.  Limits: 16 modules, 16 MiB per module window, no glibc loader.
-  A refused plan (missing NEEDED / too many modules / a module over 16 MiB /
-  glibc) exits 1 with that table and spawns NO compiler: plans are
-  refused-not-partial, so half a closure is never lifted.
+  is lifted.  Limits: 64 modules, 256 MiB per module, 1 GiB of module bytes in
+  total, no glibc loader.  A refused plan (missing NEEDED / too many modules /
+  a module over 256 MiB / a closure over 1 GiB / glibc) exits 1 with that table
+  and spawns NO compiler: plans are refused-not-partial, so half a closure is
+  never lifted.
 
   two ways to lift it, chosen by --backend:
     direct (D3 S1-S3; explicit --backend=direct) writes ONE self-contained
@@ -332,14 +343,15 @@ dynamic images
       each DSO      x64lang <fixed.elf> --backend=ir -o module-N.ll \
                       --module --rtld --table-base <4096*(N+1)>
       link          clang --target=wasm32 -Oz ... --import-memory --import-table
-                      --initial-memory=67108864 --max-memory=67108864
+                      --initial-memory=1073741824 --max-memory=1073741824
                       --global-base=1048576 --table-base=<n> --allow-undefined
                       -DX64_RTLD=1 -DX64_LINUX_ABI=1 module-N.ll \
                       x64_runtime.c x64_rtld.c -o module-N.c6wasm
-  one imported 64 MiB Memory and one imported 16384-slot Table are shared by the
-  guest; each module owns a 4096-slot window (the first at 4096).  This is the
-  same contract tools/x64lang-install.mjs builds, so both tools' modules load
-  in the same adapter.
+  one imported 1 GiB Memory and one imported Table (4096 slots per module the
+  loader can plan, plus the process window) are shared by the guest; each
+  module owns a 4096-slot window (the first at 4096).  This is the same
+  contract tools/x64lang-install.mjs builds, so both tools' modules load in the
+  same adapter.
   --out is the main program's module (the entry the page loads).  --firmware
   writes a c6os-x64-alpine-image/2 container whose modules[] rows the adapter's
   createModuleStore()/resolveInstalledModule() resolves by SONAME or path:
@@ -591,7 +603,7 @@ export function x64langModuleArgs({ elf, out, tableBase, kind = 'dso' }) {
  * loader (`x64_runtime.c` + `x64_rtld.c`) into a `.c6wasm` the adapter can
  * instantiate against the shared Memory + Table.  Mirrors
  * tools/x64lang-install.mjs's module link exactly: imported memory and table,
- * one 64 MiB memory, the module's table window, the rtld export set and the
+ * one 1 GiB memory, the module's table window, the rtld export set and the
  * `-DX64_RTLD=1 -DX64_LINUX_ABI=1` defines.
  */
 export function clangModuleLinkArgs({ ll, out, tableBase, runtimeDir }) {
@@ -2351,8 +2363,27 @@ export async function buildGuest(inputOpts) {
 					`the dynamic module plan for ${choice.guestPath} was refused, so no module is lifted:`,
 					[
 						'every DT_NEEDED must have a provider inside the image rootfs (matched by SONAME)',
-						'the shared table holds 16 modules of 16 MiB each; a bigger closure cannot be loaded',
+						`the shared loader holds ${MODULE_LIMIT} modules and ${SHARED_MEMORY_BYTES / (1024 * 1024)} MiB of image bytes; a bigger closure cannot be loaded`,
 						'a glibc interpreter/libc is refused: the wasm runtime has no glibc loader',
+					]
+				);
+				refused.plan = planSummary(dynamicPlan, []);
+				throw refused;
+			}
+			/* The one bound the resolver cannot see: every module of the closure
+			 * is imported into ONE Memory, so the sum has to fit it.  The direct
+			 * backend carries its own geometry inside the artifact; the IR path
+			 * compiles against SHARED_MEMORY_BYTES, so a closure over it is refused
+			 * with the numbers instead of failing later inside wasm-ld. */
+			const closureBytes = dynamicPlan.closureBytes ?? dynamicPlan.modules.reduce((n, m) => n + m.sizeBytes, 0);
+			if (closureBytes > SHARED_MEMORY_BYTES) {
+				const refused = fail(
+					'EDYNAMICPLAN',
+					`the dynamic module closure for ${choice.guestPath} holds ${dynamicPlan.modules.length} modules / ${closureBytes} bytes, which cannot share the guest's ${SHARED_MEMORY_BYTES}-byte Memory:`,
+					[
+						`modules: ${dynamicPlan.modules.length} (the loader holds ${MODULE_LIMIT})`,
+						`module bytes: ${closureBytes} (the shared Memory is ${SHARED_MEMORY_BYTES})`,
+						'a smaller closure or a larger SHARED_MEMORY_BYTES is required; half a closure is never lifted',
 					]
 				);
 				refused.plan = planSummary(dynamicPlan, []);

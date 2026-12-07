@@ -334,8 +334,8 @@ function jsonOf(result) {
 
 check('moduleTableBase(0) is the first window (4096)', moduleTableBase(0) === 4096, String(moduleTableBase(0)));
 check('moduleTableBase steps by TABLE_BASE_STRIDE', moduleTableBase(2) - moduleTableBase(1) === TABLE_BASE_STRIDE, `${moduleTableBase(1)} -> ${moduleTableBase(2)}`);
-check('TABLE_BASE_STRIDE is 4096 (installs.mjs contract)', TABLE_BASE_STRIDE === 4096 && SHARED_TABLE_SLOTS === 16384);
-check('SHARED_MEMORY_BYTES is 64 MiB (installs.mjs contract)', SHARED_MEMORY_BYTES === 67108864, String(SHARED_MEMORY_BYTES));
+check('TABLE_BASE_STRIDE is 4096 (installs.mjs contract)', TABLE_BASE_STRIDE === 4096 && SHARED_TABLE_SLOTS === TABLE_BASE_STRIDE * 65, String(SHARED_TABLE_SLOTS));
+check('SHARED_MEMORY_BYTES is 1 GiB (installs.mjs contract)', SHARED_MEMORY_BYTES === 1073741824, String(SHARED_MEMORY_BYTES));
 
 check(
 	'x64langModuleArgs: the main program is a --program-module with its table window',
@@ -352,7 +352,7 @@ check(
 const linkArgs = clangModuleLinkArgs({ ll: '/w/1.ll', out: '/w/1.c6wasm', tableBase: 8192, runtimeDir: RUNTIME });
 check('clangModuleLinkArgs imports memory and table', linkArgs.includes('-Wl,--import-memory') && linkArgs.includes('-Wl,--import-table'));
 check('clangModuleLinkArgs pins the module table window', linkArgs.includes('-Wl,--table-base=8192'), JSON.stringify(linkArgs.filter((a) => a.startsWith('-Wl,--table-base'))));
-check('clangModuleLinkArgs pins the shared memory size', linkArgs.includes('-Wl,--initial-memory=67108864') && linkArgs.includes('-Wl,--max-memory=67108864'));
+check('clangModuleLinkArgs pins the shared memory size', linkArgs.includes('-Wl,--initial-memory=1073741824') && linkArgs.includes('-Wl,--max-memory=1073741824'));
 check('clangModuleLinkArgs defines X64_RTLD/X64_LINUX_ABI', linkArgs.includes('-DX64_RTLD=1') && linkArgs.includes('-DX64_LINUX_ABI=1'));
 check(
 	'clangModuleLinkArgs exports the runtime symbol set',
@@ -585,7 +585,7 @@ check('missing-needed: stderr prints the REFUSED plan table', /REFUSED/.test(mis
 
 const tooManyFiles = {};
 const tooManyNeeded = [];
-for (let i = 0; i < 20; i += 1) {
+for (let i = 0; i < 65; i += 1) {
 	const soname = `libm${i}.so`;
 	tooManyNeeded.push(soname);
 	tooManyFiles[`/lib/${soname}`] = buildElf({ type: ET_DYN, soname });
@@ -594,8 +594,8 @@ const tooManyImage = makeImage('too-many-img', {
 	'/bin/app': buildElf({ type: ET_DYN, needed: tooManyNeeded }),
 	...tooManyFiles,
 });
-const tooManyText = refusedCase('too-many-modules', tooManyImage, /too many|16/i);
-check('too-many-modules: says the 16-module limit', /16/.test(tooManyText), tooManyText.slice(0, 200));
+const tooManyText = refusedCase('too-many-modules', tooManyImage, /too many|64/i);
+check('too-many-modules: says the 64-module limit', /64/.test(tooManyText), tooManyText.slice(0, 200));
 
 const glibcImage = makeImage(
 	'glibc-img',

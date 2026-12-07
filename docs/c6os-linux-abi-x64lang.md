@@ -25,7 +25,7 @@ x64lang 当前是“小二进制”设计，uya-agent 的静态 x64 二进制超
 
 | 限制 | 当前值 | uya-agent 实际 | 后果 |
 |---|---:|---:|---|
-| `IMAGE_MAX` | 8 MiB | ≈8.75 MiB | 已确认 `guest image span too large`；已改为 16 MiB |
+| `IMAGE_MAX` | 8 MiB | ≈8.75 MiB | 已确认 `guest image span too large`；已改为 16 MiB，S6b 之后是 256 MiB |
 | `SYM_MAX` | 8192 | ≈18k 符号 | `more symbols than SYM_MAX` |
 | `MAX_FUNCS` / module | 128 | 数千 | 需要动态函数表 |
 | `LF_MAX_FUNCS_TOTAL` | 512 | 18k+ | 需要动态函数表 |

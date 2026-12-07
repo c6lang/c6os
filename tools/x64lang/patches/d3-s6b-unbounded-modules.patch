@@ -1,0 +1,869 @@
+# x64lang S6b: the module/table geometry follows the closure
+# (docs/x64lang-direct-d3-plan.md 9f.8)
+#
+# Apply with -p1 after d3-s6-ifunc-irelative (chain piece 28), zero offset and
+# zero fuzz on the 27-slice tree. Files: 12, all of them lifter files; the other
+# half of this slice -- tools/x64-docker-dynamic.mjs, tools/x64-docker-guest.mjs,
+# tools/x64lang-install.mjs, web/x64-alpine/web/adapter.mjs and the docs -- lives
+# in the c6os tree, which has no src/ and is not what this patch applies to.
+#   src/x64/link.c6              MODULE_MAX 16 -> 64, Linker.tls_window, +39 -8
+#   src/x64/link/deps.c6         the cursor is the image span, TLS moves up, +52 -24
+#   src/x64/link/tls.c6          link_tls_window() is the one window base, +17 -2
+#   src/x64/link/tests.c6        the 65th-module pin, the moved-window test, +55 -10
+#   src/x64/lift/addr.c6         the TLS row reads the window, +1 -1
+#   src/x64/lift/relocs.c6       TLS relocations read the window, +1 -1
+#   src/x64/elf.c6               IMAGE_MAX 16 -> 256 MiB, FILE_MAX 64 -> 256 MiB, +11 -7
+#   src/x64/machine.c6           MAX_BLOB 16 -> 256 MiB, +6 -3
+#   src/x64/wasm/module.c6       W_WIN_MAX/W_WIN_MAX_ROWS/W_MAX_MODULES = 70/70/64,
+#                                wm_layout's two geometry gates, +40 -10
+#   src/x64/wasm/lower.c6        WX_MAX_ROWS = 64 modules + 5 process + 1 scratch,
+#                                wl_max_rows() for wm_layout, +23 -3
+#   src/main.c6                  no truncating copy: a drift or an overflow is named, +22 -3
+#   tests/run.sh                 M2 L18: the 18-module chain and the 20 MiB module, +171
+#
+# WHY (the caps were geometry, not policy)
+#   MODULE_MAX was 16 because ET_DYN module i was placed at
+#   MODULE_BASE + i*MODULE_SLOT with MODULE_SLOT = 16 MiB, so 16 modules was the
+#   256 MiB between MODULE_BASE (0x10000000) and the static TLS window at
+#   TLS_BASE (0x20000000). IMAGE_MAX was 16 MiB because that was the slot an
+#   image had to fit. Both numbers were honest about that layout and both were
+#   too small for a real closure: node's own ELF is 54 MB, and a package's
+#   DT_NEEDED closure passes 16 modules long before its address space matters.
+#
+# WHAT MOVED (and why the four agreeing places still agree by construction)
+#   link_assign_bases now walks a cursor: for each ET_DYN module
+#   `span = page_up(image_size); if (span < MODULE_SLOT) span = MODULE_SLOT;
+#   base = cursor; cursor += span;`. A closure whose images are all <= 16 MiB
+#   therefore lands on exactly the old bases (module i at MODULE_BASE +
+#   i*MODULE_SLOT), which is why the pinned static and alpine artifacts do not
+#   move; a bigger image simply takes a bigger span and the next module follows
+#   it instead of overlapping it. The TLS window is TLS_BASE while the cursor is
+#   at or below it (every pre-S6b program) and the cursor otherwise, and every
+#   reader goes through one function, link_tls_window() (tls.c6): the block
+#   layout that publishes TP, link_tls_offset, the IR window row
+#   (lift/addr.c6), the TLS relocation writer (lift/relocs.c6) and the direct
+#   backend's TLS row (main.c6). A moved window can no longer leave one of them
+#   pointing at 0x20000000.
+#
+#   The window table has four places that must agree: x64.link's MODULE_MAX (64)
+#   is the module array; x64.wasm.module's W_MAX_MODULES (64) is the module
+#   table; its W_WIN_MAX_ROWS and x64.wasm.lower's WX_MAX_ROWS (70) are the row
+#   capacity the emitter writes. They agree by construction in three ways:
+#   WX_MAX_ROWS is a sum of the other numbers (WX_MAX_MODULES + WX_MAX_PROC_ROWS
+#   + 1) with WX_MAX_MODULES = MODULE_MAX written next to it; wm_layout refuses
+#   at its first line when W_WIN_MAX_ROWS != wl_max_rows() (the number crosses
+#   the module boundary at run time, so an edit to one side is a named SHAPE
+#   error, not a truncated table); main.c6 refuses when W_MAX_MODULES !=
+#   MODULE_MAX, before it fills WImage; and wl_emit_xlate keeps its own
+#   `win_count == 0 || win_count > WX_MAX_ROWS` check, so the emitter still
+#   refuses a table it cannot address even if a future caller bypasses the
+#   layout gate. The two silent clamps are gone: main.c6's copy loop used to
+#   stop at W_MAX_MODULES and keep the rest of the program out of the image, and
+#   wm_mod_elf indexed img->mod[mod] with only an nmod check; both now refuse or
+#   bounds-check by name.
+#
+# WHAT IT COSTS
+#   - window table: 24 B per row; a 64-module closure's table is 70 rows (1680 B)
+#     where the 16-module one was 22 rows (528 B). The table lives in linear
+#     memory, so the cost is bytes, not slots.
+#   - funcref table: the guest/installer contract is one 4096-slot window per
+#     module; the table is now 4096 * (64 + 1) = 266240 slots (was 16384, which
+#     in fact only held 3 modules + the process window).
+#   - wasm memory: every module image shares one linear memory; the resolver
+#     refuses a closure over 2 GiB of image bytes (E_DYN_CLOSURE_TOO_LARGE) and
+#     the guest builder refuses one over its 1 GiB Memory with the numbers.
+#   - fixed arrays: Linker/Module, WMem.mod_host[], WImage and the direct
+#     backend's per-module arrays grow 4x; the static single-module path touches
+#     none of the new entries and its artifact is byte-identical (42,215,441 B /
+#     43f6c48a6fed283f89768528181c0bc7e06fd46bf43978cf114a86f66e94f631).
+#
+# WHAT STILL REFUSES, BY NAME
+#   * > 64 modules            x64.link link_add_input: "more than %u modules (MODULE_MAX)"
+#                             (the resolver says E_DYN_TOO_MANY_MODULES first)
+#   * one image > 256 MiB     x64.elf: "guest image span exceeds IMAGE_MAX" (TOO_BIG)
+#   * closure > 2 GiB         resolver: E_DYN_CLOSURE_TOO_LARGE with modules/bytes/limit
+#   * closure > 1 GiB (IR)    x64-docker-guest.mjs: EDYNAMICPLAN with modules/bytes/Memory
+#   * an image that does not  x64.wasm.module's "does not fit wasm32 memory" / the
+#     fit wasm32 memory      soft-MMU host-offset range check, with the numbers
+#   * table count > 70        x64.wasm.lower wl_emit_xlate: "the soft-MMU window
+#                             table has no usable geometry"
+#   Nothing here degrades to "silently broken module": every bound above is a
+#   named error raised before an artifact is written.
+#
+# VERIFIED (this tree)
+#   static:  /tmp/bb_static --argv busybox,--list --soft-mmu -> 42,215,441 B,
+#            sha256 43f6c48a6fed283f89768528181c0bc7e06fd46bf43978cf114a86f66e94f631,
+#            windows=7 mem_pages=484 modules=1 -- byte-identical to the 27-slice tree.
+#   tests:   c6c -test module/lower/blocks/encode/flags/alu/lift/link/decode/elf = 0 failures;
+#            M2 L18 (new): 18-module chain modules=18 windows=24 exits 42,
+#            20 MiB module mem_bytes=51576832 exits 42.
+#   pinned:  alpine pair echo hello 6 B / --list 2031 B; parity 405/405 mismatched 0.
+#
+--- base/src/main.c6
++++ fixed/src/main.c6
+@@ -116,7 +116,7 @@
+     printf("options:\n");
+     printf("  -o <path>        write the artifact: the .wasm by default, the LLVM IR\n");
+     printf("                   with --backend=ir (optional with --dump-ir)\n");
+-    printf("  --lib <path>     add a DSO to the program model (repeatable, 16 modules total)\n");
++    printf("  --lib <path>     add a DSO to the program model (repeatable, 64 modules total)\n");
+     printf("  --lib-path <dir> add a DT_NEEDED search directory (repeatable, in order)\n");
+     printf("  --lift-all       lift every symbol-table function, not only the reachable ones\n");
+     printf("  --module         lift <exe> as one self-contained DSO instead of a whole\n");
+@@ -1380,7 +1380,7 @@
+     soft->rows[n].kind = (u32)W_WIN_KIND_RAM;
+     n++;
+     if (lk != 0 && lk->tls_any) {
+-        soft->rows[n].base = (u64)TLS_BASE;
++        soft->rows[n].base = x64.link.link_tls_window(lk);
+         soft->rows[n].size = (u64)TLS_SIZE;
+         soft->rows[n].host = 0;
+         soft->rows[n].kind = (u32)W_WIN_KIND_RAM;
+@@ -1683,9 +1683,28 @@
+      * read exactly what they read before. */
+     WImage img = {0};
+     img.e = e;
++    /* S6b: the module table no longer truncates. The linker already refuses a
++     * program with more modules than MODULE_MAX (link_add_input), and
++     * x64.wasm.module's W_MAX_MODULES must therefore be at least that number;
++     * a drift between the two is a named refusal here instead of the silent
++     * "lift the first N and forget the rest" this loop used to do. */
++    if ((u32)W_MAX_MODULES != (u32)MODULE_MAX) {
++        fprintf(stderr,
++                "x64lang: d3: module geometry disagrees: x64.wasm.module's "
++                "W_MAX_MODULES is %u but x64.link's MODULE_MAX is %u\n",
++                (unsigned)(u32)W_MAX_MODULES, (unsigned)(u32)MODULE_MAX);
++        return 1;
++    }
++    if (lk->nmod > (u32)W_MAX_MODULES) {
++        fprintf(stderr,
++                "x64lang: d3: the program has %u modules but the direct "
++                "backend's window/module table holds %u\n",
++                (unsigned)lk->nmod, (unsigned)(u32)W_MAX_MODULES);
++        return 1;
++    }
+     {
+         u32 mi = 0;
+-        while (mi < lk->nmod && mi < (u32)W_MAX_MODULES) {
++        while (mi < lk->nmod) {
+             img.mod[mi] = lk->mods[mi].elf;
+             img.modbase[mi] = lk->mods[mi].base;
+             mi++;
+--- base/src/x64/elf.c6
++++ fixed/src/x64/elf.c6
+@@ -91,12 +91,16 @@
+     /* R_X86_64_IRELATIVE: the one relocation a static executable's own
+      * startup applies (see parse_static_irelocs below). */
+     IRELATIVE = 37,
+-    FILE_MAX = 64 * 1024 * 1024,
+-    /* One image must fit one module slot (MODULE_SLOT = 16 MiB in x64.link):
+-     * the slot is the unit of non-overlap, so 16 MiB is the largest value
+-     * that keeps an ET_DYN image from running into the next slot. ET_EXEC
+-     * main images are not slot-based but share the same parse bound. */
+-    IMAGE_MAX = 16 * 1024 * 1024,
++    FILE_MAX = 256 * 1024 * 1024,
++    /* One image's loadable span. S6b replaced the old 16 MiB bound (which was
++     * exactly one MODULE_SLOT) with a bound that covers real DSOs: node's ELF
++     * is 54 MB by itself. 256 MiB is a quarter of one wasm32 address space, so
++     * a single image can never be the thing that exhausts linear memory; the
++     * *sum* of a closure's images is what the resolver's closure budget and
++     * x64.wasm.module's `does not fit wasm32 memory` check bound. An image
++     * larger than this is a named TOO_BIG at parse time, before a module is
++     * placed. ET_EXEC main images share the bound. */
++    IMAGE_MAX = 256 * 1024 * 1024,
+     PHDR_MAX = 32,
+     SHDR_MAX = 256,
+     /* Documented hard bound on .symtab/.dynsym entries, not an allocation:
+@@ -727,7 +731,7 @@
+     e->image_base = base;
+     e->image_size = end - base;
+     if (e->image_size > IMAGE_MAX)
+-        return err(TOO_BIG, diag.at_addr("guest image span too large for M2", e->image_size));
++        return err(TOO_BIG, diag.at_addr("guest image span exceeds IMAGE_MAX", e->image_size));
+     /* Optional metadata, so this never turns into a parse error. */
+     parse_build_id(e);
+ }
+--- base/src/x64/lift/addr.c6
++++ fixed/src/x64/lift/addr.c6
+@@ -78,7 +78,7 @@
+          * always the last lf_window_row() index (the emitter sorts by base).
+          * A TLS-free lift has no such row at all (docs/m2-design.md §13). */
+         snprintf(glob, cap, "x64_tls");
+-        *base = (u64)x64.link.TLS_BASE;
++        *base = x64.link.link_tls_window(p->lk);
+         *size = (u64)x64.link.TLS_SIZE;
+     }
+ }
+--- base/src/x64/lift/relocs.c6
++++ fixed/src/x64/lift/relocs.c6
+@@ -74,7 +74,7 @@
+              * path that reaches the arena the guest actually sees. The source
+              * is the module's own window, because a PT_TLS template always sits
+              * inside the PT_LOAD @x64_load_image just copied. */
+-            u64 dst = (u64)x64.link.TLS_BASE + mm->tls_off;
++            u64 dst = x64.link.link_tls_window(p->lk) + mm->tls_off;
+             u64 src = mm->base + mm->tls_init;
+             u32 dp = x64.machine.tnew(l);
+             try x64.machine.line(l, f"  {ir.ref_tmp(dp)} = call ptr @x64_addr(i64 {ir.ref_u64(dst)}, i64 {ir.ref_u64(mm->tls_filesz)})");
+--- base/src/x64/link/deps.c6
++++ fixed/src/x64/link/deps.c6
+@@ -323,35 +323,32 @@
+ 
+ void!error link_assign_bases(Linker *lk)
+ {
+-    /* The TLS window is the fifth row: it holds no module image, but an
+-     * ET_EXEC main linked into it would be overwritten by the static TLS
+-     * layout, so a module may never be placed there. */
+-    static const char *const WIN_NAME[5] = {"heap", "mmap", "rt", "stack", "tls"};
+-    static const u64 WIN_BASE[5] = {
+-        (u64)HEAP_BASE, (u64)MMAP_BASE, (u64)RT_BASE, 140737471643648ull,
+-        (u64)TLS_BASE
++    /* The four fixed windows a module may never intersect. The TLS window is
++     * not in this list on purpose: it is placed *after* the modules (below),
++     * so by construction it cannot overlap one, and putting its preferred
++     * place here would refuse exactly the closures this slice makes room for
++     * (a module cursor that has advanced past 0x20000000 moves TLS, it does
++     * not fail the placement). */
++    static const char *const WIN_NAME[4] = {"heap", "mmap", "rt", "stack"};
++    static const u64 WIN_BASE[4] = {
++        (u64)HEAP_BASE, (u64)MMAP_BASE, (u64)RT_BASE, 140737471643648ull
+     };
+-    static const u64 WIN_SIZE[5] = {
+-        (u64)HEAP_SIZE, (u64)MMAP_SIZE, (u64)RT_SIZE, (u64)STACK_SIZE,
+-        (u64)TLS_SIZE
++    static const u64 WIN_SIZE[4] = {
++        (u64)HEAP_SIZE, (u64)MMAP_SIZE, (u64)RT_SIZE, (u64)STACK_SIZE
+     };
++    /* The ET_DYN cursor: module i's base is where the previous module's own
++     * span ended, rounded to a page, with MODULE_SLOT as the *minimum* stride
++     * so a small module leaves exactly the 16 MiB window it always did. That
++     * reproduces `MODULE_BASE + id * MODULE_SLOT` byte for byte whenever every
++     * image fits a slot (all existing programs), and grows instead of
++     * refusing when one does not (S6b: node's 54 MB ELF is one module). */
++    u64 cursor = (u64)MODULE_BASE;
+     u32 i = 0;
+     while (i < lk->nmod) {
+         Module *m = &lk->mods[i];
+         u64 base = 0;
+         u64 size = m->elf->image_size;
+-        /* Every ET_DYN image is placed in its own MODULE_SLOT-wide window.
+-         * IMAGE_MAX == MODULE_SLOT today, but keep the invariant explicit:
+-         * a larger image would silently occupy the next module's slot when
+-         * no second module happens to be present to trigger the overlap
+-         * check below. ET_EXEC keeps its link-time base and is checked
+-         * against the other modules/windows instead. */
+-        if (m->elf->type != (u16)ET_EXEC && size > (u64)MODULE_SLOT) {
+-            snprintf(g_msg, sizeof(g_msg),
+-                     "%s: image span 0x%llx exceeds MODULE_SLOT 0x%llx",
+-                     m->name, (unsigned long long)size, (unsigned long long)MODULE_SLOT);
+-            return err(OVERLAP, g_msg);
+-        }
++        u64 span = (size + (u64)PAGE_SIZE - 1ull) & ~((u64)PAGE_SIZE - 1ull);
+         if (m->elf->type == (u16)ET_EXEC) {
+             base = m->elf->image_base;
+             if ((base & (u64)((u32)PAGE_SIZE - 1)) != 0) {
+@@ -361,7 +358,7 @@
+                 return err(RELOC, g_msg);
+             }
+         } else {
+-            base = (u64)MODULE_BASE + (u64)m->id * (u64)MODULE_SLOT;
++            base = cursor;
+         }
+         u32 j = 0;
+         while (j < i) {
+@@ -375,7 +372,7 @@
+             j++;
+         }
+         u32 w = 0;
+-        while (w < 5) {
++        while (w < 4) {
+             if (lk_overlap(base, size, WIN_BASE[w], WIN_SIZE[w])) {
+                 snprintf(g_msg, sizeof(g_msg),
+                          "module '%s' at 0x%016llx overlaps the %s window at 0x%016llx",
+@@ -386,8 +383,39 @@
+         }
+         m->base = base;
+         m->image_size = size;
++        /* Advance the cursor by the module's own span, or by one slot if the
++         * image is smaller, so a module id keeps addressing the same slot it
++         * always did. ET_EXEC consumes its slot too: the old formula used
++         * `id`, not "how many ET_DYN came before", so a static main plus a
++         * --lib still puts the DSO at 0x11000000. */
++        if (span < (u64)MODULE_SLOT)
++            span = (u64)MODULE_SLOT;
++        cursor = cursor + span;
+         i++;
+     }
++    /* The static TLS window: keep the historic 0x20000000 whenever the module
++     * images did not reach it (every program that fit the old 16 slots, so
++     * every pinned artifact and its TLS immediates keep their bytes), and move
++     * it to the first page above the last module otherwise. The moved window
++     * is checked against the four fixed windows, so a monstrous closure still
++     * fails with a named overlap instead of wrapping into the stack. */
++    if (cursor <= (u64)TLS_BASE) {
++        lk->tls_window = (u64)TLS_BASE;
++    } else {
++        lk->tls_window = cursor;
++    }
++    u32 w2 = 0;
++    while (w2 < 4) {
++        if (lk_overlap(lk->tls_window, (u64)TLS_SIZE, WIN_BASE[w2], WIN_SIZE[w2])) {
++            snprintf(g_msg, sizeof(g_msg),
++                     "the static TLS window at 0x%016llx overlaps the %s window "
++                     "at 0x%016llx (the module images end at 0x%016llx)",
++                     (unsigned long long)lk->tls_window, WIN_NAME[w2],
++                     (unsigned long long)WIN_BASE[w2], (unsigned long long)cursor);
++            return err(OVERLAP, g_msg);
++        }
++        w2++;
++    }
+ }
+ 
+ /* ---- global scope (4.1/4.3) ---------------------------------------------- */
+--- base/src/x64/link/tests.c6
++++ fixed/src/x64/link/tests.c6
+@@ -202,7 +202,7 @@
+ /* ---- fabricated-input tests ---------------------------------------------- */
+ 
+ test "link 常量与错误码段" {
+-    if ((u32)MODULE_MAX != 16)
++    if ((u32)MODULE_MAX != 64)
+         return err(1, "MODULE_MAX");
+     if ((u32)LINK_NAME_MAX != 96)
+         return err(2, "LINK_NAME_MAX");
+@@ -284,7 +284,7 @@
+     t_elf(&elfs[MODULE_MAX], (u16)ET_DYN, 0x1000, 0x1000);
+     if (!t_fail_add(&lk, &elfs[MODULE_MAX], paths[MODULE_MAX], (int)TOO_MANY,
+                     "MODULE_MAX", 0))
+-        return err(2, "a 17th module is TOO_MANY");
++        return err(2, "a 65th module is TOO_MANY");
+     if (lk.nmod != (u32)MODULE_MAX)
+         return err(3, "the rejected module is not appended");
+ }
+@@ -354,6 +354,11 @@
+     if (pie.mods[1].base != 0x11000000)
+         return err(6, "a DSO after a PIE main takes slot 1");
+ 
++    /* S6b: the cursor advances by the previous module's *span*, so an ET_EXEC
++     * main that reaches into slot 1 pushes the DSO past it (0x12000000) rather
++     * than letting the DSO's own slot overlap it. Module-module overlap is
++     * therefore prevented by construction; the fixed-window checks below are
++     * what still refuse a placement. */
+     Linker ov = {0};
+     Elf oe[2] = {0};
+     link_init(&ov);
+@@ -361,9 +366,9 @@
+     t_elf(&oe[1], (u16)ET_DYN, 0x1000, 0x1000);
+     try t_add(&ov, &oe[0], "/x/main_ov", 0);
+     try t_add(&ov, &oe[1], "/x/libov.so", 1);
+-    if (!t_fail_bases(&ov, (int)OVERLAP, "module 'libov.so' at 0x0000000011000000",
+-                      "overlaps module 'main_ov' at 0x0000000010000000"))
+-        return err(7, "overlapping modules are OVERLAP");
++    try link_assign_bases(&ov);
++    if (ov.mods[1].base != 0x12000000)
++        return err(7, "the DSO follows the 32 MiB ET_EXEC main");
+ 
+     Linker hw = {0};
+     Elf he = {0};
+@@ -382,16 +387,56 @@
+     if (!t_fail_bases(&al, (int)RELOC, "is not page aligned", "main_odd"))
+         return err(9, "an unaligned ET_EXEC image base is rejected");
+ 
+-    /* An ET_DYN image larger than one module slot must be refused even when
+-     * it is the only module: otherwise it would silently cover the next
+-     * slot instead of failing the pairwise overlap check. */
++    /* S6b: an ET_DYN image larger than one MODULE_SLOT is placed in a span of
++     * its own instead of being refused. The next module must start after that
++     * span, and a closure that still ends below TLS_BASE must keep the
++     * historic TLS window (every pre-S6b artifact's immediates depend on it). */
+     Linker bs = {0};
+     Elf be = {0};
++    Elf be2 = {0};
+     link_init(&bs);
+     t_elf(&be, (u16)ET_DYN, 0x1000, (u64)MODULE_SLOT + 0x1000);
++    t_elf(&be2, (u16)ET_DYN, 0x1000, 0x1000);
+     try t_add(&bs, &be, "/x/libbig.so", 0);
+-    if (!t_fail_bases(&bs, (int)OVERLAP, "exceeds MODULE_SLOT", "libbig.so"))
+-        return err(10, "an image larger than MODULE_SLOT is rejected");
++    try t_add(&bs, &be2, "/x/libsmall.so.1", 0);
++    try link_assign_bases(&bs);
++    if (bs.mods[0].base != (u64)MODULE_BASE)
++        return err(10, "a big ET_DYN starts at MODULE_BASE");
++    if (bs.mods[1].base < bs.mods[0].base + bs.mods[0].image_size)
++        return err(11, "the next module starts after the big image's span");
++    if (bs.tls_window != (u64)TLS_BASE)
++        return err(12, "a two-module closure keeps TLS at TLS_BASE");
++}
++
++test "link 超过 TLS 的模块把 TLS 窗口上移" {
++    /* 20 modules x one MODULE_SLOT each advance the cursor past TLS_BASE, so
++     * the static TLS window has to move above the last module instead of
++     * overlapping it. The moved window must still clear the fixed windows. */
++    Linker lk = {0};
++    Elf elfs[20] = {0};
++    char paths[20][24] = {0};
++    link_init(&lk);
++    u32 i = 0;
++    while (i < 20) {
++        t_elf(&elfs[i], (u16)ET_DYN, 0x1000, (u64)MODULE_SLOT);
++        snprintf(paths[i], 24, "/x/lib%u.so", (unsigned)i);
++        try t_add(&lk, &elfs[i], paths[i], 0);
++        i++;
++    }
++    try link_assign_bases(&lk);
++    if (lk.mods[19].base <= (u64)TLS_BASE)
++        return err(1, "20 slots must pass TLS_BASE");
++    if (lk.tls_window <= lk.mods[19].base)
++        return err(2, "the TLS window moves above the last module");
++    if (lk.tls_window < (u64)TLS_BASE)
++        return err(3, "the TLS window never moves below its historic place");
++    /* A TCB-only layout (the direct backend sets force_tcb for a multi-module
++     * program) starts TP at the moved window's base. */
++    set_force_tcb(1);
++    try link_assign_tls(&lk);
++    set_force_tcb(0);
++    if (lk.tls_tp != lk.tls_window)
++        return err(4, "TP starts at the moved window");
+ }
+ 
+ test "link 全局作用域与强弱符号" {
+--- base/src/x64/link/tls.c6
++++ fixed/src/x64/link/tls.c6
+@@ -53,6 +53,20 @@
+     return (v + align - 1) & ~(align - 1);
+ }
+ 
++/* The guest base of the static TLS window (S6b): the place link_assign_bases
++ * chose, or the historic TLS_BASE when no bases were assigned (the synthetic
++ * unit tests call link_assign_tls on a zeroed Linker). Every reader of the
++ * window -- the block layout above, link_tls_base/link_tls_offset, the IR
++ * window row and the direct backend's TLS row -- goes through this one
++ * function, so a moved window cannot leave one of them pointing at
++ * 0x20000000. */
++u64 link_tls_window(Linker *lk)
++{
++    if (lk == 0 || lk->tls_window == 0)
++        return (u64)TLS_BASE;
++    return lk->tls_window;
++}
++
+ /* Lay out every module's TLS block and the TCB, and publish TP.
+  *
+  * Called once, after link_assign_bases: the blocks do not depend on the
+@@ -143,17 +157,18 @@
+         return err(TOO_BIG, g_msg);
+     }
+     lk->tls_used = at + (u64)TLS_TCB_SIZE;
+-    lk->tls_tp = (u64)TLS_BASE + at;
++    lk->tls_tp = link_tls_window(lk) + at;
+     return 0;
+ }
+ 
++
+ /* The absolute guest address of module `mid`'s TLS block, or 0 when the module
+  * has none. */
+ u64 link_tls_base(Linker *lk, u32 mid)
+ {
+     if (mid >= lk->nmod || lk->mods[mid].tls_size == 0)
+         return 0;
+-    return (u64)TLS_BASE + lk->mods[mid].tls_off;
++    return link_tls_window(lk) + lk->mods[mid].tls_off;
+ }
+ 
+ /* S_tls + A - TP for a symbol at block offset `v` of module `def`, as the
+--- base/src/x64/link.c6
++++ fixed/src/x64/link.c6
+@@ -61,8 +61,24 @@
+ enum LinkConst {
+     LINK_NAME_MAX = 96,
+     LINK_PATH_MAX = 512,
+-    MODULE_MAX = 16,
++    /* The module table's capacity: one row per ELF in the program (the main
++     * program plus every --lib/DT_NEEDED DSO). It is the one number the rest
++     * of the geometry follows: x64.wasm.lower's WX_MAX_ROWS and
++     * x64.wasm.module's W_MAX_MODULES/W_WIN_MAX_ROWS are sized from the same
++     * formula (see the comment on WX_MAX_ROWS), and wl_max_rows() is the
++     * run-time gate that refuses a drift instead of truncating. 16 was the
++     * D3 S2 size; a real dynamic program (a nodejs closure) is larger, so the
++     * ceiling is 64 -- a bound, not "unlimited", because the module table is
++     * a fixed array in a freestanding binary and every row is one soft-MMU
++     * window. */
++    MODULE_MAX = 64,
+     MODULE_BASE = 268435456,        /* 0x10000000, slot 0 */
++    /* The *minimum* stride between two ET_DYN module bases. A module whose
++     * image span is larger than this gets a larger stride (link_assign_bases
++     * rounds the image up to a page and advances the cursor by that), so the
++     * 16 MiB value is no longer a per-module size cap -- only the spacing a
++     * small module leaves for the next one. It stays 16 MiB so every existing
++     * program keeps the bases it had. */
+     MODULE_SLOT = 16777216,         /* 0x01000000, 16 MiB */
+     LIB_PATH_MAX = 32,
+     PAGE_SIZE = 4096,
+@@ -78,14 +94,22 @@
+     STACK_SIZE = 8388608,
+     /* The static TLS window: one guest window holding every module's TLS
+      * block plus the thread control block (TLS variant II, docs/m2-design.md
+-     * 12). It starts exactly where the last module slot ends and is the only
+-     * window above the modules, which is what makes every block offset from
+-     * the thread pointer negative -- the x86-64 psABI's `%fs:-N` form.
++     * 12). It is the only window above the modules, which is what makes every
++     * block offset from the thread pointer negative -- the x86-64 psABI's
++     * `%fs:-N` form.
+      *
+-     * TP sits at TLS_BASE + (aligned sum of the blocks); the blocks themselves
+-     * fill [TLS_BASE, TP) in module-id order and the TCB is [TP, TP + 256).
+-     * 1 MiB is the whole budget: a program whose blocks or TCB do not fit is a
+-     * hard TOO_BIG error instead of a silently overlapping layout. */
++     * TP sits at tls_window + (aligned sum of the blocks); the blocks
++     * themselves fill [tls_window, TP) in module-id order and the TCB is
++     * [TP, TP + 256).
++     *
++     * TLS_BASE is the *preferred* place: link_assign_bases keeps the window
++     * here whenever the module images end at or below it (every program with
++     * <= 16 slots of small modules, i.e. every artifact built before S6b), so
++     * those artifacts keep their bytes. A larger closure would run into it, so
++     * the linker publishes the effective base in Linker.tls_window and moves
++     * the window above the last module instead (see link_tls_window). 1 MiB is
++     * the whole budget: a program whose blocks or TCB do not fit is a hard
++     * TOO_BIG error instead of a silently overlapping layout. */
+     TLS_BASE = 536870912,           /* 0x20000000, MODULE_BASE + 16 slots */
+     TLS_SIZE = 1048576,             /* 1 MiB of blocks + TCB */
+     TLS_TCB_SIZE = 256,
+@@ -275,6 +299,13 @@
+     bool tls_any;
+     u64 tls_used;
+     u64 tls_tp;
++    /* The guest base of the static TLS window. link_assign_bases sets it:
++     * TLS_BASE when the module images end at or below it (the historic place,
++     * and the one a one-module or two-module program keeps), otherwise the
++     * first page above the last module. 0 means "not assigned yet" (a caller
++     * that never assigned bases: link_assign_tls then falls back to TLS_BASE,
++     * which is what the unit tests and every existing program expect). */
++    u64 tls_window;
+ };
+ 
+ /* --module is a process-wide mode, like x64.lift's --soft-mmu: the CLI sets it
+--- base/src/x64/machine.c6
++++ fixed/src/x64/machine.c6
+@@ -46,9 +46,12 @@
+     MAX_INSNS = 65536,
+     MAX_NAME = 96,
+     /* The IR embeds each module's PT_LOAD bytes verbatim, so the per-module
+-     * blob bound is the same as IMAGE_MAX (x64.elf): one image's loadable
+-     * file extents are a subset of its 16 MiB module-slot span. */
+-    MAX_BLOB = 16 * 1024 * 1024,
++     * blob bound follows IMAGE_MAX (x64.elf): one image's loadable file
++     * extents are a subset of its image span, and S6b raised that span from
++     * 16 MiB to 256 MiB. Kept equal to IMAGE_MAX so the two paths describe the
++     * same module; a program over it is a named TOO_BIG, never a truncated
++     * blob. */
++    MAX_BLOB = 256 * 1024 * 1024,
+     /* Guest address windows appended by M1-2. Existing values never move:
+      * tests/run.sh pins the error-code segment, and these limits are part of
+      * the emitted layout constants. c6c enums are 32-bit, so the stack base
+--- base/src/x64/wasm/lower.c6
++++ fixed/src/x64/wasm/lower.c6
+@@ -891,9 +891,28 @@
+     WX_ROW = 24,
+     WX_SIZE = 8,
+     WX_HOST = 16,
+-    WX_MAX_ROWS = 16,
++    /* The largest window table the emitter writes. ONE row per module
++     * (x64.link's MODULE_MAX, 64) + the CLI's process rows (stack, heap/brk,
++     * mmap, rt and TLS) + the backend's own scratch row. module.c6 declares
++     * the same formula as W_WIN_MAX_ROWS/W_WIN_MAX and refuses at the first
++     * layout step when the two numbers disagree (wl_max_rows() below), so the
++     * table cannot be silently truncated. The sum below *is* the number (70 =
++     * 64 + 5 + 1): a change to either part moves the ceiling with it, so the
++     * emitter's row limit cannot drift from the module geometry it serves. */
++    WX_MAX_MODULES = 64,
++    WX_MAX_PROC_ROWS = 5,
++    WX_MAX_ROWS = WX_MAX_MODULES + WX_MAX_PROC_ROWS + 1,
+ };
+ 
++/* The emitter's row ceiling, for x64.wasm.module's geometry gate. It is a
++ * function rather than a bare enum read because the number has to cross the
++ * module boundary at run time: wm_layout compares W_WIN_MAX_ROWS with this
++ * value before it places a single row. */
++u32 wl_max_rows(void)
++{
++    return (u32)WX_MAX_ROWS;
++}
++
+ /* One row of the table, as module.c6 resolves it at lift time and as it is
+  * written into linear memory: the guest window [base, base + size), the
+  * linear-memory offset `host` it maps to, and the kind the host reads (0
+@@ -1188,8 +1207,9 @@
+  * caller's next access to the same window takes the fast path.
+  *
+  * The search is linear instead of the IR path's binary search: the table holds
+- * at most WX_MAX_ROWS rows, one code copy per module, and a linear scan keeps
+- * the helper small. The candidate rule is what keeps it equivalent -- not the
++ * at most WX_MAX_ROWS rows (one per module plus the process/scratch rows --
++ * 70 since S6b, not a fixed 16), one code copy per module, and a linear scan
++ * keeps the helper small. The candidate rule is what keeps it equivalent -- not the
+  * scan order. */
+ void!error wl_emit_xlate(WModule *m, WLower *l)
+ {
+--- base/src/x64/wasm/module.c6
++++ fixed/src/x64/wasm/module.c6
+@@ -164,7 +164,12 @@
+  * the guest's windows instead of being the guest address space.
+  */
+ enum WSoftC {
+-    W_WIN_MAX = 16,
++    /* The capacity of WSoft.rows (the CLI's process rows: at most stack, heap/
++     * brk, mmap, rt and TLS) and of WMem.win (one scratch row + one image row
++     * per module + those process rows). S6b sizes it from the module ceiling:
++     * 64 modules + 5 process rows + 1 scratch = 70, the same formula as
++     * x64.wasm.lower's WX_MAX_ROWS. */
++    W_WIN_MAX = 70,
+     W_WIN_SCRATCH_BASE = 0x100,
+     W_WIN_SCRATCH_SIZE = 0xF00,
+     W_WIN_TABLE_HOST = 0x2000,      /* the table itself: no guest row names it */
+@@ -174,16 +179,21 @@
+     W_WIN_KIND_RAM = 2,      /* stack, rt, tls: plain backed memory */
+     W_WIN_KIND_MMAP = 3,
+     W_WIN_KIND_BRK = 4,      /* the heap window sys_brk grows into */
+-    /* The largest row count the emitted table can hold (x64.wasm.lower's
+-     * WX_MAX_ROWS; the two must agree or wl_emit_xlate refuses). */
+-    W_WIN_MAX_ROWS = 16,
++    /* The largest row count the emitted table can hold: one per module
++     * (W_MAX_MODULES, 64) + the CLI's process rows (5) + the scratch row.
++     * x64.wasm.lower's WX_MAX_ROWS is the same 70; wm_layout compares the two
++     * at run time (wl_max_rows) before placing a row, so a drift is a named
++     * refusal, and wl_emit_xlate keeps its own `win_count > WX_MAX_ROWS`
++     * check as the emitter's half of the same agreement. */
++    W_WIN_MAX_ROWS = 70,
+     /* The module table's capacity: one row per ELF of the program, i.e.
+-     * x64.link's MODULE_MAX (src/x64/link.c6:64). This module deliberately
++     * x64.link's MODULE_MAX (src/x64/link.c6). This module deliberately
+      * imports no linker type -- it is unit-testable on its own -- so the two
+-     * numbers agree by convention, exactly like W_WIN_MAX_ROWS above; a
+-     * program with more modules than this is refused by name in
+-     * wm_program_into instead of being truncated. */
+-    W_MAX_MODULES = 16,
++     * numbers agree by the same formula documented here and in
++     * x64.wasm.lower, and main.c6 refuses a drift by name before it fills
++     * WImage (a program with more modules than this is a named refusal in
++     * wm_layout, never a truncation). */
++    W_MAX_MODULES = 64,
+ };
+ 
+ /* The caller's build options: --soft-mmu, --lift-all, and the process windows
+@@ -486,7 +496,7 @@
+ {
+     if (img->nmod == 0)
+         return img->e != 0 && mod == 0 ? img->e : 0;
+-    if (mod >= img->nmod)
++    if (mod >= img->nmod || mod >= (u32)W_MAX_MODULES)
+         return 0;
+     return img->mod[mod];
+ }
+@@ -570,6 +580,26 @@
+  * overlap is a refused build, never a silently shadowed row. */
+ static void!error wm_layout(WImage *img, WSoft *soft, WMem *mem)
+ {
++    /* S6b: the two numbers this file and x64.wasm.lower declare for the same
++     * table are checked here, before a row is placed, so an edit that raises
++     * one and not the other fails loudly instead of emitting a table the
++     * lowering's linear search cannot address. wl_emit_xlate keeps the
++     * matching check on its own side (win_count > WX_MAX_ROWS). */
++    static char geom_msg[192];
++    if ((u32)W_WIN_MAX_ROWS != wl_max_rows()) {
++        snprintf(geom_msg, sizeof(geom_msg),
++                 "window-table geometry disagrees: x64.wasm.module W_WIN_MAX_ROWS=%u, "
++                 "x64.wasm.lower WX_MAX_ROWS=%u",
++                 (unsigned)(u32)W_WIN_MAX_ROWS, (unsigned)wl_max_rows());
++        return err(SHAPE, geom_msg);
++    }
++    if (wm_nmod(img) > (u32)W_MAX_MODULES) {
++        snprintf(geom_msg, sizeof(geom_msg),
++                 "the program has %u modules but the direct backend's module "
++                 "table holds %u (x64.link MODULE_MAX)",
++                 (unsigned)wm_nmod(img), (unsigned)(u32)W_MAX_MODULES);
++        return err(RANGE, geom_msg);
++    }
+     mem->soft = soft->on;
+     mem->nwin = 0;
+     mem->bytes = (u64)W_GUEST_PAGES * 65536ull;
+--- base/tests/run.sh
++++ fixed/tests/run.sh
+@@ -6405,6 +6405,177 @@
+     fi
+ done
+ 
++# --- M2 L18 (S6b): the 16-module / 16 MiB-module ceilings are gone ----------
++# docs/x64lang-direct-d3-plan.md 9f.8. Two ceilings used to live in the geometry
++# and not in the lift: MODULE_MAX was 16 because ET_DYN module i sat at
++# MODULE_BASE + i*MODULE_SLOT and 16 slots was the 256 MiB window before the
++# static TLS window at 0x20000000, and IMAGE_MAX was 16 MiB because that was the
++# slot an image had to fit. S6b makes the linker's cursor follow each image's
++# own span (TLS moves above the modules when they pass it) and raises the bounds
++# to the fixed arrays (64 modules) and one image span (256 MiB).
++#
++# What this leg proves, with the smallest fixtures that can prove it:
++#   * an 18-module closure. 17 DSOs are chained one DT_NEEDED deep (lib16 is the
++#     leaf, so every module declares exactly ONE DT_NEEDED and the per-module
++#     NEEDED_MAX bound is not what is being tested); the closure is
++#     18 modules > 16.  fn0() is 17, so the program's own answer (exit 42) checks
++#     that all 18 images are really linked and reachable, not just listed: a
++#     closure that dropped a module would exit 1.
++#   * a module whose image span is 20 MiB > the old 16 MiB bound.  The DSO's
++#     .bss is 20 MiB, so its PT_LOAD memsz (image_size) is over the old bound and
++#     the --stats mem_bytes has to grow past it; touch_big() writes one byte at
++#     the end of the .bss, so the window has to be real, not rounded away.
++# The `windows=` stat is the row count the emitter wrote: 5 process rows + 1
++# scratch + one row per module, which is the number wl_emit_xlate checks.
++say "M2 L18: an 18-module closure and a 20 MiB module lift and run (S6b)"
++S6BFIX="$FIXTURES/s6b"
++lock rm -rf "$S6BFIX"
++lock mkdir -p "$S6BFIX"
++
++# The DSO chain, built from the leaf up: lib16 -> nothing, lib15 -> lib16, ...
++# Each module has one DT_NEEDED, so this is a *closure* of depth 17, not one
++# module with 17 NEEDED entries.
++s6b_chain_ok=1
++s6b_leaf=16
++printf 'long fn16(void){ return 1; }\n' > "$S6BFIX/lib16.c"
++lock "$GCC" -shared -fPIC -O1 -nostdlib -Wl,-z,nopack-relative-relocs \
++    -Wl,-soname,libs6b16.so "$S6BFIX/lib16.c" -o "$S6BFIX/libs6b16.so" \
++    || { s6b_chain_ok=0; bad "s6b: cannot build the chain leaf"; }
++s6b_i=$((s6b_leaf - 1))
++while [ "$s6b_i" -ge 0 ] && [ "$s6b_chain_ok" -eq 1 ]; do
++    s6b_j=$((s6b_i + 1))
++    {
++        printf 'long fn%s(void);\n' "$s6b_j"
++        printf 'long fn%s(void){ return fn%s() + 1; }\n' "$s6b_i" "$s6b_j"
++    } > "$S6BFIX/lib$s6b_i.c"
++    lock "$GCC" -shared -fPIC -O1 -nostdlib -Wl,-z,nopack-relative-relocs \
++        -Wl,-soname,libs6b$s6b_i.so -Wl,-rpath,\$ORIGIN -L"$S6BFIX" \
++        "$S6BFIX/lib$s6b_i.c" -ls6b$s6b_j -o "$S6BFIX/libs6b$s6b_i.so" \
++        || { s6b_chain_ok=0; bad "s6b: cannot build chain module libs6b$s6b_i.so"; }
++    s6b_i=$((s6b_i - 1))
++done
++if [ "$s6b_chain_ok" -eq 1 ]; then
++    ok "s6b: built a 17-DSO chain (libs6b0.so -> ... -> libs6b16.so)"
++fi
++
++if [ "$s6b_chain_ok" -eq 1 ]; then
++    printf 'long fn0(void);\nvoid _start(void){ long r = fn0();\n    __asm__ volatile("syscall" : : "a"(60), "D"(r == 17 ? 42 : 1)); }\n' \
++        > "$S6BFIX/s6b_chain.c"
++    if lock "$GCC" -pie -O1 -nostdlib -Wl,-e,_start -Wl,-z,nopack-relative-relocs \
++            -Wl,--unresolved-symbols=ignore-all -Wl,-rpath,\$ORIGIN -L"$S6BFIX" \
++            "$S6BFIX/s6b_chain.c" -o "$S6BFIX/s6b_chain" -Wl,--emit-relocs \
++            -ls6b0; then
++        ok "s6b: built the 18-module program s6b_chain"
++    else
++        s6b_chain_ok=0
++        bad "s6b: cannot link the 18-module program"
++    fi
++fi
++
++if [ "$s6b_chain_ok" -eq 1 ]; then
++    if lock env LD_LIBRARY_PATH="$S6BFIX" "$S6BFIX/s6b_chain" >/dev/null 2>&1; then
++        s6b_native=0
++    else
++        s6b_native=$?
++    fi
++    if [ "$s6b_native" -eq 42 ]; then
++        ok "s6b: the native 18-module program exits 42"
++    else
++        bad "s6b: the native 18-module program exits $s6b_native, want 42"
++    fi
++    s6b_libs=""
++    for s6b_i in $(seq 0 16); do
++        s6b_libs="$s6b_libs --lib $S6BFIX/libs6b$s6b_i.so"
++    done
++    s6b_out="$D2OUT/s6b.chain"
++    # shellcheck disable=SC2086 # the --lib list is intentionally word-split
++    if lock ./"$BUILD/x64lang" "$S6BFIX/s6b_chain" $s6b_libs --soft-mmu \
++            --backend=direct -o "$s6b_out.wasm" --stats \
++            >"$s6b_out.emit.out" 2>"$s6b_out.emit.err"; then
++        if grep -qE "$d2_stats_re" "$s6b_out.emit.err"; then
++            s6b_mods=$(sed -n 's/.* modules=\([0-9][0-9]*\) .*/\1/p' \
++                "$s6b_out.emit.err" | tail -1)
++            s6b_wins=$(sed -n 's/.* windows=\([0-9][0-9]*\) .*/\1/p' \
++                "$s6b_out.emit.err" | tail -1)
++            if [ "$s6b_mods" = 18 ] && [ "$s6b_wins" = 24 ]; then
++                ok "s6b chain: modules=$s6b_mods (>16) windows=$s6b_wins" \
++                    "(5 process + 1 scratch + 18 module rows), $(wc -c <"$s6b_out.wasm") bytes"
++            else
++                bad "s6b chain: modules=$s6b_mods windows=$s6b_wins, want 18/24"
++            fi
++        else
++            cat "$s6b_out.emit.err"
++            bad "s6b chain: no unsupported_insns=0 stats line"
++        fi
++        if lock "$NODE" tests/direct_host.mjs "$s6b_out.wasm" --expect-exit 42 \
++                --save-out "$s6b_out.direct.out" >"$s6b_out.host.log" 2>&1; then
++            ok "s6b chain: the 18-module direct image ran fn0() across all 17 DSOs and exited 42"
++        else
++            cat "$s6b_out.host.log"
++            bad "s6b chain: the 18-module direct image did not exit 42"
++        fi
++    else
++        cat "$s6b_out.emit.err"
++        bad "s6b chain: --backend=direct refused the 18-module closure"
++    fi
++fi
++
++# The >16 MiB module. .bss is 20 MiB, so the image span is over the old bound;
++# touch_big() writes the byte at +19 MiB, so a window that stopped at 16 MiB
++# would fault instead of returning 10.
++{
++    printf 'char big[20 * 1024 * 1024];\n'
++    printf 'long touch_big(void){ big[19 * 1024 * 1024] = 7; big[0] = 3;\n'
++    printf '    return big[0] + big[19 * 1024 * 1024]; }\n'
++} > "$S6BFIX/libbig6b.c"
++printf 'long touch_big(void);\nvoid _start(void){ long r = touch_big();\n    __asm__ volatile("syscall" : : "a"(60), "D"(r == 10 ? 42 : 1)); }\n' \
++    > "$S6BFIX/s6b_big.c"
++if lock "$GCC" -shared -fPIC -O1 -nostdlib -Wl,-z,nopack-relative-relocs \
++        -Wl,-soname,libbig6b.so "$S6BFIX/libbig6b.c" -o "$S6BFIX/libbig6b.so" \
++        && lock "$GCC" -pie -O1 -nostdlib -Wl,-e,_start -Wl,-z,nopack-relative-relocs \
++            -Wl,--unresolved-symbols=ignore-all -Wl,-rpath,\$ORIGIN -L"$S6BFIX" \
++            "$S6BFIX/s6b_big.c" -o "$S6BFIX/s6b_big" -Wl,--emit-relocs -lbig6b; then
++    s6b_big_native=0
++    lock env LD_LIBRARY_PATH="$S6BFIX" "$S6BFIX/s6b_big" >/dev/null 2>&1 \
++        || s6b_big_native=$?
++    if [ "$s6b_big_native" -eq 42 ]; then
++        ok "s6b big: the native 20 MiB-module program exits 42"
++    else
++        bad "s6b big: the native 20 MiB-module program exits $s6b_big_native, want 42"
++    fi
++    s6b_bout="$D2OUT/s6b.big"
++    if lock ./"$BUILD/x64lang" "$S6BFIX/s6b_big" --lib "$S6BFIX/libbig6b.so" \
++            --soft-mmu --backend=direct -o "$s6b_bout.wasm" --stats \
++            >"$s6b_bout.emit.out" 2>"$s6b_bout.emit.err"; then
++        if grep -qE "$d2_stats_re" "$s6b_bout.emit.err"; then
++            s6b_mem=$(sed -n 's/.* mem_bytes=\([0-9][0-9]*\).*/\1/p' \
++                "$s6b_bout.emit.err" | tail -1)
++            # 20 MiB of .bss must show up in the memory the image asks for; the
++            # old 16 MiB IMAGE_MAX would have refused the module before this.
++            if [ -n "$s6b_mem" ] && [ "$s6b_mem" -gt 20971520 ]; then
++                ok "s6b big: a 20 MiB module lifted, mem_bytes=$s6b_mem > 20971520"
++            else
++                bad "s6b big: mem_bytes=${s6b_mem:-none}, want > 20971520"
++            fi
++        else
++            cat "$s6b_bout.emit.err"
++            bad "s6b big: no unsupported_insns=0 stats line"
++        fi
++        if lock "$NODE" tests/direct_host.mjs "$s6b_bout.wasm" --expect-exit 42 \
++                --save-out "$s6b_bout.direct.out" >"$s6b_bout.host.log" 2>&1; then
++            ok "s6b big: the 20 MiB module ran and its .bss byte at +19 MiB was addressable"
++        else
++            cat "$s6b_bout.host.log"
++            bad "s6b big: the 20 MiB direct image did not exit 42"
++        fi
++    else
++        cat "$s6b_bout.emit.err"
++        bad "s6b big: --backend=direct refused the 20 MiB module"
++    fi
++else
++    bad "s6b big: cannot build the 20 MiB fixtures"
++fi
++
+ # M3 legs (docs/m3-design.md §8.1-§8.6, §10 M3-A). The M1 legs above are
+ # unchanged and the M2 legs above are unchanged: every new failure also sets
+ # FAILED=1, so M3 cannot pass while M1 or M2 is red.

@@ -61,15 +61,30 @@
  *      each role / SONAME / size, the total, and the hard limits).
  *
  * HARD LIMITS (the reason a plan can be refused, not truncated)
- *   - at most 16 modules          -> TooManyModulesError   (E_DYN_TOO_MANY_MODULES)
- *   - at most 16 MiB per module   -> ModuleTooLargeError   (E_DYN_MODULE_TOO_LARGE)
- *                                  (the soft-MMU window one module can occupy)
+ *   - at most 64 modules          -> TooManyModulesError   (E_DYN_TOO_MANY_MODULES)
+ *   - at most 256 MiB per module  -> ModuleTooLargeError   (E_DYN_MODULE_TOO_LARGE)
+ *                                  (one image span; the lifter's IMAGE_MAX)
+ *   - at most 2 GiB of module bytes
+ *                                 -> ClosureTooLargeError  (E_DYN_CLOSURE_TOO_LARGE)
+ *                                  (every image shares one wasm32 memory)
  *   - every DT_NEEDED resolvable  -> MissingModuleError    (E_DYN_MISSING)
  *   - no glibc loader unless allowed
  *                                 -> GlibcRefusedError     (E_DYN_GLIBC)
  *   A refused plan keeps the full diagnosis (the missing / overLimit / glibc
  *   rows and one typed error per offender) but `modules` is EMPTY: there is no
  *   partial plan a caller could lift by accident.  Check `plan.ok`.
+ *
+ * WHY 64 MODULES AND 256 MiB (S6b, "remove the caps")
+ *   The old 16/16 MiB pair was not arbitrary: the linker placed ET_DYN module i
+ *   at MODULE_BASE + i*MODULE_SLOT with MODULE_SLOT = 16 MiB, so 16 modules was
+ *   the 256 MiB window between MODULE_BASE and the static TLS window at
+ *   0x20000000, and 16 MiB was the slot an image had to fit.  S6b makes the
+ *   linker's cursor follow each image's own span (and moves TLS above the
+ *   modules when they pass it), so the geometry follows the count; 64 and
+ *   256 MiB are then the bounds of the lifter's fixed arrays and of one image
+ *   span, not of the layout.  What still refuses: a closure over 64 modules,
+ *   one image over 256 MiB, a closure whose module bytes exceed 2 GiB, a
+ *   missing DT_NEEDED and glibc.
  *
  * USAGE
  *   import {
@@ -78,7 +93,8 @@
  *
  *   const plan = resolveDynamicModules(fsLike, '/bin/busybox', {
  *     extraLibDirs: ['/usr/local/lib'],   // LD_LIBRARY_PATH-style, searched first
- *     maxModules: 16,                     // default
+ *     maxModules: 64,                     // default
+ *     maxModuleBytes: 256 * 1024 * 1024,  // default
  *     allowGlibc: false,                  // default: refuse ld-linux / libc.so.6
  *   });
  *   if (!plan.ok) for (const err of plan.errors) console.error(err.code + ': ' + err.message);
@@ -134,9 +150,27 @@ export const DEFAULT_LIB_DIRS = Object.freeze(['/lib', '/usr/lib', '/lib64', '/u
  * rootfs has one its dirs are searchable too (after the standard dirs). */
 export const MUSL_PATH_FILES = Object.freeze(['/etc/ld-musl-x86_64.path']);
 
-/** The lifter's hard limits: one soft-MMU window per module, 16 modules. */
-export const MODULE_LIMIT = 16;
-export const MODULE_BYTES_LIMIT = 16 * 1024 * 1024;
+/*
+ * The lifter's hard limits, each one a fact the lifter enforces too, never a
+ * policy of the resolver's own:
+ *
+ *   MODULE_LIMIT         x64.link's MODULE_MAX (src/x64/link.c6): the fixed
+ *                        module table. 64 since S6b (was 16).
+ *   MODULE_BYTES_LIMIT   x64.elf's IMAGE_MAX (src/x64/elf.c6): the largest one
+ *                        image span the parser accepts. 256 MiB since S6b
+ *                        (was the 16 MiB MODULE_SLOT an image had to fit).
+ *                        node's 54 MB ELF is the case that forced it.
+ *   CLOSURE_BYTES_LIMIT  the direct backend backs every module image in ONE
+ *                        wasm32 linear memory. The fixed process windows cost
+ *                        ~30 MiB, so 2 GiB of module images leaves half of the
+ *                        4 GiB address space for those, the host's own
+ *                        allocations and an engine's memory limit. A closure
+ *                        whose SUM exceeds it is refused with its numbers,
+ *                        because no per-module bound can see the sum.
+ */
+export const MODULE_LIMIT = 64;
+export const MODULE_BYTES_LIMIT = 256 * 1024 * 1024;
+export const CLOSURE_BYTES_LIMIT = 2 * 1024 * 1024 * 1024;
 
 const MAX_WALK_DEPTH = 8;
 const MAX_INDEX_FILES = 4096;
@@ -195,6 +229,14 @@ export class ModuleTooLargeError extends DynamicResolveError {
 	constructor(row, message) {
 		super('E_DYN_MODULE_TOO_LARGE', message, { guestPath: row.guestPath, soname: row.soname, sizeBytes: row.sizeBytes, limitBytes: row.limitBytes });
 		this.name = 'ModuleTooLargeError';
+	}
+}
+
+/** The closure's total module bytes do not fit the memory the images share. */
+export class ClosureTooLargeError extends DynamicResolveError {
+	constructor(totalBytes, message) {
+		super('E_DYN_CLOSURE_TOO_LARGE', message, { totalBytes, limitBytes: CLOSURE_BYTES_LIMIT });
+		this.name = 'ClosureTooLargeError';
 	}
 }
 
@@ -764,8 +806,9 @@ export function indexRootfs(fsLike, options = {}) {
  *          readlink?: Function, realpath?: Function}} fsLike
  * @param {string} exePath  absolute guest path of the main program, e.g. /bin/busybox
  * @param {{
- *   maxModules?: number,       // default 16 (counts deduplicated modules)
- *   maxModuleBytes?: number,   // default 16 MiB
+ *   maxModules?: number,       // default 64 (counts deduplicated modules)
+ *   maxModuleBytes?: number,   // default 256 MiB (one image span)
+ *   maxClosureBytes?: number,  // default 2 GiB (the sum of all module bytes)
  *   extraLibDirs?: string[],   // LD_LIBRARY_PATH-style, searched before /lib ...
  *   allowGlibc?: boolean,      // default false: refuse ld-linux / libc.so.6
  * }} [options]
@@ -776,7 +819,8 @@ export function indexRootfs(fsLike, options = {}) {
  *                   needed:string[], sizeBytes:number}>,
  *   missing: Array<{from:string, soname:string, nameMatch:string|null}>,
  *   overLimit: Array<object>, glibc: Array<object>, notes: string[],
- *   errors: DynamicResolveError[], limits: {maxModules:number, maxModuleBytes:number},
+ *   errors: DynamicResolveError[],
+ *   limits: {maxModules:number, maxModuleBytes:number, maxClosureBytes:number},
  *   searchedDirs: string[],
  * }}
  *   `guestPath` is the canonical (symlink-free) file, `paths[0]` is that same
@@ -797,6 +841,7 @@ export function resolveDynamicModules(fsLike, exePath, options = {}) {
 
 	const maxModules = Number.isInteger(options.maxModules) && options.maxModules > 0 ? options.maxModules : MODULE_LIMIT;
 	const maxModuleBytes = Number.isFinite(options.maxModuleBytes) && options.maxModuleBytes > 0 ? options.maxModuleBytes : MODULE_BYTES_LIMIT;
+	const maxClosureBytes = Number.isFinite(options.maxClosureBytes) && options.maxClosureBytes > 0 ? options.maxClosureBytes : CLOSURE_BYTES_LIMIT;
 	const allowGlibc = options.allowGlibc === true;
 	const extraLibDirs = uniqueDirs(options.extraLibDirs ?? []);
 	const hasRealpath = typeof fsLike.realpath === 'function';
@@ -1051,6 +1096,22 @@ export function resolveDynamicModules(fsLike, exePath, options = {}) {
 		}
 	}
 
+	/* The sum check: no per-module bound can see a closure of 64 x 200 MiB.
+	 * It is reported as one overLimit row plus one typed error so a caller that
+	 * renders overLimit still shows it. */
+	const closureBytes = modules.reduce((n, m) => n + m.sizeBytes, 0);
+	if (closureBytes > maxClosureBytes) {
+		overLimit.push({
+			guestPath: normalizedExe,
+			soname: null,
+			role: 'closure',
+			reason: 'closure-too-large',
+			sizeBytes: closureBytes,
+			limitBytes: maxClosureBytes,
+			moduleCount: modules.length,
+		});
+	}
+
 	/* Diagnostics first, then the typed refusals. */
 	for (const row of missing) {
 		const hint = row.nameMatch
@@ -1067,6 +1128,11 @@ export function resolveDynamicModules(fsLike, exePath, options = {}) {
 		if (row.reason !== 'module-too-large') continue;
 		errors.push(new ModuleTooLargeError(row,
 			`module too large: ${row.guestPath} is ${formatBytes(row.sizeBytes)} but one module window is ${formatLimitBytes(row.limitBytes)} (${row.limitBytes} bytes)`));
+	}
+	for (const row of overLimit) {
+		if (row.reason !== 'closure-too-large') continue;
+		errors.push(new ClosureTooLargeError(row.sizeBytes,
+			`closure too large: ${row.moduleCount} modules hold ${formatBytes(row.sizeBytes)} of image bytes but one wasm32 memory can back ${formatLimitBytes(row.limitBytes)} (${row.limitBytes} bytes); every module image shares it`));
 	}
 	for (const row of glibc) {
 		if (allowGlibc) continue;
@@ -1089,7 +1155,8 @@ export function resolveDynamicModules(fsLike, exePath, options = {}) {
 		glibc,
 		notes,
 		errors,
-		limits: { maxModules, maxModuleBytes },
+		closureBytes,
+		limits: { maxModules, maxModuleBytes, maxClosureBytes },
 		searchedDirs: index.dirs,
 	};
 }
@@ -1107,9 +1174,14 @@ export function describePlan(plan) {
 	}
 	const maxModules = plan.limits?.maxModules ?? MODULE_LIMIT;
 	const maxModuleBytes = plan.limits?.maxModuleBytes ?? MODULE_BYTES_LIMIT;
+	const maxClosureBytes = plan.limits?.maxClosureBytes ?? CLOSURE_BYTES_LIMIT;
 	const lines = [];
+	/* Both numbers, always: a reader has to be able to tell a refusal caused by
+	 * ONE image from a refusal caused by the SUM, and the second is the bound
+	 * that actually limits a large closure now that modules are cheap. */
 	const limitLine = 'hard limits: ' + maxModules + ' modules x ' + formatLimitBytes(maxModuleBytes) +
-		' per module window (one module must share the single soft-MMU window table)';
+		' per module (one image span), ' + formatLimitBytes(maxClosureBytes) +
+		' of module bytes in total (every image shares one wasm32 memory)';
 
 	if (plan.ok) {
 		lines.push('dynamic plan: ' + plan.exePath +
@@ -1124,7 +1196,8 @@ export function describePlan(plan) {
 			lines.push('  [' + i + '] ' + roles.padEnd(16) + ' ' + m.guestPath.padEnd(32) +
 				' soname=' + String(m.soname ?? '-').padEnd(24) + ' ' + formatBytes(m.sizeBytes).padStart(9) + aliases);
 		}
-		lines.push('  total: ' + formatBytes(total) + ' in ' + plan.modules.length + ' module(s)');
+		lines.push('  total: ' + formatBytes(total) + ' in ' + plan.modules.length + ' module(s)' +
+			(total > maxClosureBytes ? '  OVER ' + formatLimitBytes(maxClosureBytes) : ''));
 		lines.push(limitLine);
 	} else {
 		lines.push('dynamic plan: ' + plan.exePath + '  REFUSED' + (plan.interp ? '  interp=' + plan.interp : ''));
