@@ -205,6 +205,29 @@ direct 后端跑一个客户 CPU、LOCK 在这里是惰性的（`wl_xadd`/`wl_cm
 → `-ENOENT`、`setrlimit` → `0`（两条都不是客户机 trap，是宿主的能力面）。
 405/405、docker 29/29 与 guest 130 checks 全不动。
 
+第 34 片是 `d3-s6g-long-names`（S6g：超过 512 字节的符号名，见
+`docs/x64lang-direct-d3-plan.md` 9f.13），零 offset、零 fuzz 接在
+`d3-s6f-block-boundaries` 之后，碰 8 个文件：`src/x64/elf.c6`、
+`src/x64/link.c6`、`src/x64/link/model.c6`、`src/x64/link/relocs.c6`、
+`src/x64/link/tests.c6`、`tests/run.sh`，新增 `tests/fixtures/longname.c` 与
+`tests/fixtures/longname_dso.c`。
+它与前 33 片的分界：**没有动解码器、没有动下降表、没有动块模型，也没有让任何结构体变大**
+——它只回答"一个符号名能有多长"。两个不同性质的点：`x64.elf` 的 `NAME_MAX = 512` 是
+**扫描上限而不是缓冲区**（`str_at`/`dynstr_at` 返回指向 `Elf.raw` 的指针，不拷贝不截断），
+所以它只是从 512 抬到 4096，仍是上限，而且超限时按**名字的实际长度**拒绝（`name of N
+bytes at 0x… is longer than NAME_MAX (4096)`，`parse_syms` 也不再把这个理由改写成通用的
+`bad symbol name offset`）；`x64.link` 的 `ImportRef.name[96]`/`Copy.name[96]` 才是真的定长
+字段，而它们是**数据**——前者原样发成 `@x64_import_name_<i>`，是运行期解析的键，旧
+`lk_copy()` 在 95 B 处静默截断等于**改名字**。办法是把定长数组换成精确长度的堆字符串
+（前者 owned、`link_release` 释放，后者借 `Symbol` 自己的拼写），行反而小了
+（128 → 40、136 → 48 B），所以静态四组旗标、真实对两件与 uya-agent 的 `95,687,817` B
+**全部逐字节不动**。node 的 `bad symbol name offset at 0x000000000025832b` 消失，露出来的
+第一道墙不是 §9f.8 猜的 `DT_SYMBOLIC` 而是 **`NEEDED_MAX`**（node 自己要 17 个
+`DT_NEEDED`，上限 16，`0x34fa2b0`），`DT_SYMBOLIC`（5/20 个模块）、`PT_TLS` 的多模块布局与
+版本化符号排在它后面——都留给出片。单元测试 elf 20 → 21、link 53 → 55、`wasm/module`
+205 → 206（后两者是同一个导入闭包效应），decode 143 与 lift 512 不变；405/405、
+docker 29/29 与 guest 130 checks 全不动。
+
 ## 2. 构建
 
 ```sh
@@ -254,6 +277,13 @@ C6C=/tmp/c6v/superc/c6c/build/c6c-v2 PATH=/usr/bin:/bin sh build.sh
   `sh -c 'echo hi'` 仍 exit 0 + `hi`），405/405 与十项单测都不动。动态真实对同理：
   `+327,650 B`（+1.0%），换到的是 `--lift-all` 下 `sh -c 'echo hi'` 从
   `0x10047ed9` reason 4 变成 exit 0 + `hi\n`（与原生逐字节相同）。
+- **S6g 长符号名**（`d3-s6g-long-names`）**静态侧照旧一个字都不该变**：`x64.elf` 的
+  `NAME_MAX` 是扫描上限（`str_at`/`dynstr_at` 返回指向 `Elf.raw` 的指针，不拷贝不截断），
+  而 `ImportRef`/`Copy` 的定长名字段换成精确长度的堆字符串之后行反而更小
+  （128 → 40、136 → 48 B），所以结构体只减不增。实测静态 `42,215,441` B / `43f6c48a…`、
+  真实对 `33,377,167` / `ffd99df0…` 与 `33,377,179` / `74047c88…`、uya-agent
+  `95,687,817` B / `be1007db…` 全部逐字节相同；这一片若让静态 sha 动了，说明名字的存储
+  方式漏到了数据路径上，是真回归。
 
 产物大小只在**同一个 argv** 下可比：同一棵 25 片树，探针 argv 换成
 `busybox,echo,hello` 时是 `32,739,610` B，与上表的 `32,640,342` B 差约 99 KB，两个数

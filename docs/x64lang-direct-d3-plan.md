@@ -1783,6 +1783,9 @@ x64lang: /usr/bin/node: guest image span too large for M2 at 0x000000000354e000
   超过 `x64.elf` 的 `NAME_MAX = 512`（先把 `IMAGE_MAX` 抬到 256 MiB 才看得见它，旧树更早
   死在 16 MiB）；即使抬了 `NAME_MAX`，它的 `libcrypto`/`libicu*` 还带 `DT_SYMBOLIC`
   （既有拒绝），所以 node 的 boot 不在本片的判据里。
+  **§9f.13 把这堵墙清掉了**，并量准了三处：`0x25832b` 是 `st_name`（`.dynstr` 内偏移，
+  不是文件偏移）、那个名字 520 B、整个闭包最长 691 B。清掉之后露出来的第一道墙是
+  `NEEDED_MAX`（node 自己要 17 个 `DT_NEEDED`，上限 16），上面猜的 `DT_SYMBOLIC` 排在它后面。
 
 #### 已知的、与本片无关的既有缺口（现场记录，不在这里修）
 
@@ -2314,6 +2317,134 @@ inside: 0x8ecbc4 len=7 mnem=inc off=1 raw=f0 ff 05 55 48 42 00
 `tools/x64lang/patches/d3-s6f-block-boundaries.patch`：在全新 `/tmp/v6e` 副本上
 `patch -p1 -F0` 干净（无 reject、零 offset、零 fuzz），`diff -r src tests docs`
 与施工树完全相同，`sh build.sh` 通过。
+
+### 9f.13 超过 512 字节的符号名（`d3-s6g-long-names`，S6g）
+
+补丁是 `tools/x64lang/patches/d3-s6g-long-names.patch`，接在
+`d3-s6f-block-boundaries` 之后（本链第 34 片，零 offset、零 fuzz，8 个文件：6 改 2 新）。
+
+#### 墙在哪
+
+§9f.8 把 node 的拒绝抄成 `bad symbol name offset at 0x000000000025832b`，注明"node 有一个
+520 字符的 C++ mangled 名，超过 `x64.elf` 的 `NAME_MAX = 512`"，并猜"即使抬了 `NAME_MAX`，
+它的 `libcrypto`/`libicu*` 还带 `DT_SYMBOLIC`"。三个细节这一轮才量准：
+
+1. **node 是 strip 过的**：没有 `.symtab`，只有 `.dynsym`（48,982 条，`sh_link = 6`）和
+   `.dynstr`（4,104,115 B，文件偏移 `0x1618b8`）。`parse_syms` 的 `full` 路径找不到
+   `.symtab` 时退回 `.dynsym`，所以报文写的是 "bad symbol name offset"，而表其实是 dynsym。
+2. **`0x25832b` 是 `st_name`**（`.dynstr` 内偏移），不是文件偏移——这正是它难找的原因：
+   照着文件偏移去 `xxd 0x25832b` 只会看到另一个名字的尾巴，30 B 就 NUL 了，看上去完全
+   无辜。`0x1618b8 + 0x25832b = 0x3b9be3` 才是那个名字，内容是
+   `_ZN2v88internal8compiler10turboshaft26DeadCodeEliminationReducerINS2_1…ementsKindContinuationEEENS2_7OpIndexESN_RKT_`，
+   **520 B**，全表只有 `dynsym[2576]` 一处引用它。
+3. **整个 20 模块闭包最长的符号名是 691 B**，也是 node 自己的
+   （`_ZN2v88internal8compiler10turboshaft13SnapshotTableINS2_7OpI…`）；其余 19 个模块最长
+   只有 278 B（`libstdc++`）。所以 512 卡住的**不是"极长名字"而是 C++ 模板展开的常规长度**，
+   这批模块里只有 node 越线。
+
+#### 审计：三处定长名、一处静默截断、五处看着像但不是
+
+照"每一个定长 512/`NAME_MAX` 都要分类"的要求把 lifter 里所有名字相关的上限过了一遍：
+
+| 位置 | 它其实是什么 | 分类 | 处理 |
+|---|---|---|---|
+| `src/x64/elf.c6` `NAME_MAX = 512` | **扫描上限**，不是缓冲区：`str_at`/`dynstr_at` 返回指向 `Elf.raw` 的指针，既不拷贝也不截断（"缓冲区"根本不存在） | (b) 上限，随缓冲区长大 | 512 → **4096**；仍是上限（256 MiB 字符串表里没有 NUL 是文件里唯一一处无界读） |
+| 同上，超限分支 | 拒绝对了，但报文只有 "bad symbol name offset"，不说是哪一个、多长 | (c) 应按名字+长度拒绝 | `name_too_long()`：`name of 5000 bytes at 0x… is longer than NAME_MAX (4096)`；`parse_syms` 不再把内层理由改写成通用报文 |
+| `src/x64/link.c6` `ImportRef.name[LINK_NAME_MAX = 96]` | **真·定长字段**，而且内容是**数据**：`x64.lift` 把它原样发成 `@x64_import_name_<i>`，那是运行期解析的键 | (a) 必须长大 | 改成 owned `char *`（`lk_strdup`，长度精确，`link_release` 释放）；行 128 → 40 B |
+| `src/x64/link.c6` `Copy.name[96]` | 同上，但只用来说明"谁拷给谁" | (a) 必须长大 | 改成 borrowed `const char *`（借 `Symbol` 自己的拼写，与 `ExportSym.name` 同构）；行 136 → 48 B |
+| `src/x64/link.c6` `lk_copy()` 截断 | 满 `cap - 1` 就静默截断——对**名字**来说这是**改名字**，不是拒绝 | 语义问题 | 符号名路径不再走 `lk_copy`；`lk_strdup` 精确拷贝，OOM 才报错 |
+| `src/x64/machine.c6` `MAX_NAME = 96` | **IR 标识符**上限（`Func`/`Fixup`/`DispCase`/`PltHit`/`SkipFunc`/`PlanFunc.name`）；`func_ir_name()` 按 `(module, addr)` 前缀缩短并保证唯一 | 不是数据路径 | **不动**。长大到 4096 是每函数 4 KB，而 node 闭包有六位数个函数，换不来任何可观察差异 |
+| `src/x64/link.c6` `Module.name`/`soname`/`needed_names[96]` | 库**文件**名（`libcrypto.so.3`），不是符号名 | 不是本片的对象 | **不动**，`LINK_NAME_MAX` 仍是 96（`x64/link/tests.c6:207` 钉着）。>95 B 的 `DT_NEEDED` 是已登记的剩余缺口 |
+| `src/x64/link.c6` `LINK_PATH_MAX = 512` | 路径 | 不是名字 | **不动** |
+| `src/x64/wasm/encode.c6` `W_NAME_CAP = 128` | 运行时自己的 helper 名（`_start`、`__w_syscall`、…） | 不是客户符号 | **不动** |
+| `src/main.c6` `CACHE_PATH_MAX`/`LICENSE_PATH_MAX` | 路径，本来就是 1024/4096 | 不是名字 | **不动** |
+
+结论：**没有一处缓冲区需要长大**——真正要长大的是两处 `char name[96]` 字段，而它们长大
+的办法是把定长数组换成精确长度的堆字符串，于是行还**变小**了；`NAME_MAX` 是唯一需要长大
+的**数字**，而它是比较对象、不是容器。
+
+#### 改了什么
+
+- `src/x64/elf.c6`：`NAME_MAX` 512 → 4096（注释写清它是扫描上限、4096 是闭包最长名 691 的
+  5.9 倍、最坏情况 `SYM_MAX × 4096 = 256 MiB` 的扫描）；新增 `name_too_long()`（静态
+  `char g_name_msg[192]`——`err()` 保存的是指针，不能用栈上的）；`str_at`/`dynstr_at` 的
+  超限分支改为按名字+长度拒绝；`parse_syms` 的 catch 保留内层理由。
+- `src/x64/link.c6`：`ImportRef.name` → `char *`（owned），`Copy.name` → `const char *`
+  （borrowed）。
+- `src/x64/link/model.c6`：新增 `lk_strdup()`（精确 `strlen + 1`，`NULL` → `""`，只有 OOM
+  才返回 `NULL`），`lk_import_add()` 用它，`link_release()` 逐行释放。
+- `src/x64/link/relocs.c6`：`link_copy_plan()` 的 `lk_copy(c->name, …)` → `c->name = name`。
+
+#### 数字（全部 `--backend=direct`）
+
+- **没有一处结构体变大，所以钉值一位不动**：`ImportRef` 128 → 40 B、`Copy` 136 → 48 B，
+  `Elf`/`Symbol`/`Section`/`Linker` 逐字节同尺寸。
+- **静态钉值**：`/tmp/bb_static --argv busybox,--list --soft-mmu` → `42,215,441` B、sha256
+  `43f6c48a6fed283f89768528181c0bc7e06fd46bf43978cf114a86f66e94f631`，与基线构建 `cmp`
+  相同；四组（plain `38,923,663` / soft `42,215,441` / `--lift-all` `38,992,925` / 两者
+  `42,291,912`）全部逐字节相同。
+- **真实对**（alpine:3.22 busybox + 镜像自带 musl，`--lift-all --soft-mmu`）：`echo hello`
+  6 B、`--list` 2,031 B；`33,377,179` B / `74047c88…` 与 `33,377,167` B / `ffd99df0…`，
+  与基线逐字节相同（`modules=2 relocs=1540 copies=7 plts=7`）。
+- **uya-agent**：`95,687,817` B / `be1007db28535bf6fd181fae1e4260a81a897e8870a242a028d1de9987b5eece`，
+  与基线逐字节相同；`node tests/direct_host.mjs … --expect-exit 0` → exit 0、stdout
+  `uya-agent 1.1.0`（16 B），与原生 `uya-agent --version` 相同。
+- **405/405**：`node tools/x64lang-parity.mjs suite --all-applets --backend direct --jobs 8`
+  → 405 个 applet、`mismatched 0`、`excluded 184`、24.7 s。
+- **几何两套**：`node tools/x64-docker-dynamic.test.mjs` 29/29；
+  `node tools/x64-docker-guest-dynamic.test.mjs` → `PASS 130 checks`。
+- **单元测试 0 失败**：elf **20 → 21**、link **53 → 55**（`+2` = 本片两条新用例，`link`
+  的 `-test` 会把 `elf` 的那条也注册进来）、`wasm/module` **205 → 206**（同一个导入闭包效应）、
+  decode 143、lift 512、`wasm/lower` 4、`wasm/blocks` 13、`wasm/encode` 4、`wasm/flags` 9、
+  `wasm/alu` 23、`machine` 192、`lower` 454、`ir` 12、`types` 3、`diag` 6、`hash` 5。
+
+#### fixture
+
+- **`tests/fixtures/longname.c`**（新）：四个 `noinline` 函数，名字 511 / 520 / 600 / 691 B
+  整（Itanium 形状，`_ZN5c6os8longname{A,B,C,D}12TemplateArgs…E`）。511 是**不回归腿**
+  （旧上限装得下它），520 是 node 那个 `.dynstr` 名的长度，600 是"明显越线"，691 是闭包最长。
+  每个函数返回参数的**不同**函数（`x+11`/`x+29`/`x+53`/`x+97`），`_start` 四条逐个比对并
+  按 `longname_511 ok|BAD` 记账，只有四条全过才 exit 0——**调用落错函数就会打印 `BAD`**，
+  所以这条 fixture 证的是"按名字解析到了正确的那一个"，不只是"没报错"。
+- **旧构建在它上面根本提不起来**：`/tmp/v6f/build/x64lang longname` →
+  `bad symbol name offset at 0x0000000000000019`。这就是它是真回归测试的证据。
+- **direct 后端**：`--soft-mmu --stats` → `modules=1 relocs=0 copies=0 plts=0`、
+  `data_bytes=499`、`windows=6`；`node tests/direct_host.mjs … --expect-exit 0` → exit 0，
+  stdout 与原生**逐字节相同**（四行 `ok`）。
+- **`--dump-symbols` 逐字节回读腿**（`tests/run.sh`）：把四个长度逐个拿 lifter 读出的符号名
+  与 fixture 自己的拼写比对。截断或退化的读者能过 `d6_case`，过不了这条。
+- **`tests/fixtures/longname_dso.c`**（新）：一个 DSO 调用它**没有定义**的 600 B 名字，于是
+  `--module` 模式必须发出一条 `@x64_import_name_0`。旧构建在这里的拒绝是
+  `bad dynsym name offset at 0x0000000000000014`（同一堵墙的另一侧）；旧 `lk_copy` 即使
+  被绕过去也只会留 95 B。现在的 IR 是
+  `@x64_import_name_0 = private unnamed_addr constant [601 x i8] c"\5f\5a\4e…\45\00"`，
+  `tests/run.sh` 把 `\xx` 转义解回去与 600 B 名字逐字节比（`od -An -v -tx1` 造期望值，
+  不靠正则）。
+
+#### 还拒绝什么、下一道墙
+
+node 的 `bad symbol name offset` **消失了**，露出来的下一道墙不是 §9f.8 猜的那条，而是：
+
+1. **`NEEDED_MAX = 16` 但 node 自己要 17 个 `DT_NEEDED`**：`more DT_NEEDED entries than
+   NEEDED_MAX at 0x00000000034fa2b0`。`0x34fa2b0` 是 `PT_DYNAMIC` 的 `p_vaddr`
+   （`0x34fa1b0`）`+ 0x100`，正好是第 17 项。顺序上主模块先解析，所以它先撞在这里——
+   §9f.8 猜的 `DT_SYMBOLIC` 在**库**上，还没轮到。抬这个上限的代价是
+   `Module.needed_names[NEEDED_MAX][96]`：16 → 32 是每模块 +1,536 B、`MODULE_MAX = 64`
+   总共 +98 KB（`needed[]` 再 +512 B）。**与本片无关，不在这里修。**
+2. 翻过 `NEEDED_MAX` 之后才是 **`DT_SYMBOLIC`**：闭包里 5/20 个模块带它
+   （`libcrypto`、`libssl`、`libicu{i18n,uc,data}`）——§9f.8 的猜测在这里兑现，只是排第二。
+3. **`PT_TLS` 的多模块布局**：node 自己、`libstdc++`、`libgcc_s` 带 `PT_TLS`（§9f.8 记的
+   那个"整程序 exit 0 且无输出"的既有缺口）。
+4. **版本化符号**：闭包里 16 个模块带 `DT_VERSYM`（只有 musl 与三个 brotli、libcares、
+   libnghttp2、libsqlite3、libzstd 不带），"未带版本引用 → 带版本定义"仍报
+   `which no module defines`。
+
+#### 补丁本身
+
+`tools/x64lang/patches/d3-s6g-long-names.patch`：在全新 `/tmp/v6f` 副本上
+`patch -p1 -F0` 干净（8 个文件全 `patching file`，无 reject、零 offset、零 fuzz），
+`sh build.sh` 通过（24,283,874 B / 67,277 符号，与本片施工树的二进制**逐字节相同**），
+用它重出静态四组、真实对两件与 uya-agent 全部与基线 `cmp` 相同。
 
 ## 10. D5 step 0 实测（`tools/x64lang/patches/d5-s0-data-carve.patch`，基线 `51efc9f` + S1 + S2 + S3 + S4 + S4a）
 

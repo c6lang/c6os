@@ -1,0 +1,730 @@
+# x64lang S6g: a symbol name longer than 512 bytes, from the ELF string table
+# to the emitted module (docs/x64lang-direct-d3-plan.md 9f.13)
+#
+# Apply with -p1 after d3-s6f-block-boundaries (chain piece 33), zero offset and
+# zero fuzz. Files: 6 changed + 2 new; the plan/patch-chain half of this slice
+# lives in the c6os tree, which has no src/ and is not what this patch applies
+# to.
+#
+# WHY. The alpine:3.22 `node` closure (20 modules, 74,911,232 B) stopped the
+# lifter at parse time with
+#
+#     x64lang: /usr/bin/node: bad symbol name offset at 0x000000000025832b
+#
+# 0x25832b is a 520-byte Itanium mangled name in node's .strtab, and x64.elf's
+# NAME_MAX was 512. Two things were wrong with that, and neither is a buffer:
+#
+#   src/x64/elf.c6            NAME_MAX 512 -> 4096. str_at() and dynstr_at()
+#                             return a pointer *into* the mapped file -- no
+#                             copy, no truncation -- so the number is a scan
+#                             ceiling, not a width anything has to fit in. It is
+#                             still needed (a 256 MiB string table with no NUL
+#                             in it, named by up to SYM_MAX entries, is the one
+#                             unbounded read in the file), so it stays a bound;
+#                             4096 is 5.9x the longest name in node's whole
+#                             closure (691 B) and keeps the worst case at
+#                             SYM_MAX * 4096 = 256 MiB of scanning. The refusal
+#                             now names the actual length and the limit
+#                             (name_too_long), and parse_syms stops rewriting
+#                             every reason into "bad symbol name offset".
+#   src/x64/link.c6           ImportRef.name was a char[LINK_NAME_MAX = 96]
+#   src/x64/link/model.c6     filled by lk_copy(), which truncates at 95 -- and
+#   src/x64/link/relocs.c6    that string is *data*: x64.lift emits it verbatim
+#                             as @x64_import_name_<i> and it is the key a
+#                             runtime loader resolves by, so truncating it
+#                             renames the import. It is an owned exact-length
+#                             copy now (lk_strdup, freed in link_release), and
+#                             the row gets smaller: 128 -> 40 bytes on x86-64.
+#                             Copy.name stops being a copy at all and borrows
+#                             the Symbol's own spelling, exactly like
+#                             ExportSym.name already does.
+#
+# NOT CHANGED, deliberately: x64.machine's MAX_NAME = 96 is an *identifier*
+# bound (Func/Fixup/DispCase/PltHit/SkipFunc/PlanFunc.name), not a data path --
+# func_ir_name() shortens the IR identifier and the (module, address) prefix
+# keeps it unique, so growing it would cost 4 KB per function (node's closure
+# has six figures of them) to change nothing. x64.link's Module.name/soname/
+# needed_names stay 96 too: those are library *file* names, not symbol names,
+# and a DT_NEEDED longer than 95 bytes is a documented remaining gap, not part
+# of this slice. W_NAME_CAP names the runtime's own helpers (_start,
+# __w_syscall, ...), never a guest symbol.
+#
+# COST. No struct grew. ImportRef shrank (128 -> 40 bytes/row), Copy shrank
+# (136 -> 48 bytes/row), NAME_MAX is a comparison against a scan length, and
+# Elf/Symbol/Section/Linker are all byte-for-byte the same size. That is why the
+# pinned artifacts do not move: static busybox all four flag combos, the
+# alpine:3.22 pair and uya-agent's 95,687,817-byte module are byte-identical to
+# piece 33's.
+#
+# OBSERVABLE. node's refusal is gone; the next wall is NEEDED_MAX -- node is
+# parsed first and declares 17 DT_NEEDED against NEEDED_MAX = 16, refused at
+# 0x00000000034fa2b0 (its p_vaddr, = .dynamic + 0x100, the 17th entry). That,
+# not this slice, is what the node closure dies on now (see 9f.13).
+#   tests/fixtures/longname.c     new: four functions named 511/520/600/691
+#                                 bytes, each called by the guest -- the 511 leg
+#                                 is the no-regression case, 520 is node's
+#                                 .dynstr length and 691 its longest .dynstr
+#                                 name. The file cannot be lifted at all before
+#                                 this slice, so the native-vs-direct
+#                                 differential is the acceptance.
+#   tests/fixtures/longname_dso.c new: a DSO calling a 600-byte-named symbol it
+#                                 does not define, i.e. the @x64_import_name_0
+#                                 path that used to truncate.
+#   tests/run.sh                  build_fixture longname, d6_case longname, a
+#                                 --dump-symbols leg that compares each of the
+#                                 four names with the fixture's own spelling
+#                                 (byte-exact round trip, not just "long enough
+#                                 to lift"), and a --module leg that decodes
+#                                 @x64_import_name_0 back to the 600-byte name.
+#   src/x64/elf.c6                +1 test (20 -> 21): a 520-byte .dynstr name
+#                                 reads back byte-exactly and a 5000-byte one is
+#                                 refused with both numbers in the message.
+#   src/x64/link/tests.c6         +1 test (53 -> 55 with the elf test in the
+#                                 import closure): an import row keeps a 600-byte
+#                                 name byte-exactly, owns its copy, keeps the
+#                                 (module, offset, type) de-duplication key and
+#                                 survives link_release.
+#
+diff -ruN base_tree/src/x64/elf.c6 fixed_tree/src/x64/elf.c6
+--- base_tree/src/x64/elf.c6	2026-12-08 04:10:09.861152592 +0800
++++ fixed_tree/src/x64/elf.c6	2026-12-08 04:10:09.863152585 +0800
+@@ -109,7 +109,22 @@
+      * a hostile file from asking for unbounded memory. 65536 covers a 7.6 MiB
+      * statically linked glibc binary, whose .symtab holds 18,709 entries. */
+     SYM_MAX = 65536,
+-    NAME_MAX = 512,
++    /* The ceiling on one name read out of .strtab/.dynstr -- and the reason it
++     * is a ceiling at all: str_at()/dynstr_at() are a linear scan to the NUL,
++     * so a 256 MiB string table with no NUL in it, named by up to SYM_MAX
++     * symbol entries, is the one unbounded read in this file. It is *not* a
++     * buffer: both readers hand back a pointer into `raw` (no copy, no
++     * truncation), so nothing is sized from this number and nothing downstream
++     * has to fit in it.
++     *
++     * 512 was too small for real C++. node's .dynstr carries a 691-byte
++     * Itanium mangled name and its .symtab a 520-byte one; the old value
++     * refused the whole 20-module closure at parse time, and the diagnostic
++     * named neither the length nor the limit (see str_at). 4096 keeps the
++     * worst case at SYM_MAX * 4096 = 256 MiB of scanning while covering every
++     * real mangled name with 5.9x headroom over node's longest. A longer one
++     * is still refused -- by name, with its actual length. */
++    NAME_MAX = 4096,
+ };
+ 
+ /* GNU build-id notes (docs/m3-design.md 7.2). The parser stays inside
+@@ -392,6 +407,19 @@
+     return s->off <= e->raw_len && s->size <= e->raw_len - s->off;
+ }
+ 
++/* The over-NAME_MAX refusal, formatted: a caller that trips this has a real
++ * symbol in front of it, and "too long" without the two numbers is not
++ * actionable. Static because err() keeps the pointer it is given. */
++static char g_name_msg[192];
++
++static char *name_too_long(u64 len, u64 off)
++{
++    snprintf(g_name_msg, sizeof(g_name_msg),
++             "name of %llu bytes at 0x%016llx is longer than NAME_MAX (%u)",
++             (unsigned long long)len, (unsigned long long)off, (unsigned)NAME_MAX);
++    return g_name_msg;
++}
++
+ /* Resolve an offset inside a string table into a NUL-terminated string that
+  * points into the raw image: no copy, and the buffer outlives every view. */
+ static char!error *str_at(Elf *e, Section *tab, u64 off)
+@@ -402,8 +430,8 @@
+     u64 i = off;
+     while (i < b.len) {
+         if (b[i] == 0) {
+-            if (i - off > NAME_MAX)
+-                return err(STRTAB, diag.at_addr("string longer than NAME_MAX", off));
++            if (i - off > (u64)NAME_MAX)
++                return err(STRTAB, diag.plain(name_too_long(i - off, off)));
+             return (char *)(b.data + off);
+         }
+         i++;
+@@ -548,7 +576,7 @@
+     while (i < e->dyn.strsz) {
+         if (e->raw[base + i] == 0) {
+             if (i - off > (u64)NAME_MAX)
+-                return err(DYNSTR, diag.at_addr("string longer than NAME_MAX", off));
++                return err(DYNSTR, diag.plain(name_too_long(i - off, off)));
+             return (char *)(e->raw + base + off);
+         }
+         i++;
+@@ -870,7 +898,16 @@
+         if (name_off != 0 && shndx != 0) {
+             Symbol *s = &e->syms[kept];
+             s->name = str_at(e, strtab, name_off) catch ex {
+-                return err(SYMTAB, diag.at_addr("bad symbol name offset", name_off));
++                /* Keep the reason. The old text said only "bad symbol name
++                 * offset", which hid which of the three things went wrong: the
++                 * offset was past the table, the string was unterminated, or
++                 * the name was over NAME_MAX -- and in the last case it named
++                 * neither the length nor the limit, which is what made node's
++                 * 520-byte mangled name take a whole afternoon to find. The
++                 * inner message carries the offset already. */
++                if (ex.msg == 0)
++                    return err(SYMTAB, diag.at_addr("bad symbol name offset", name_off));
++                return err(SYMTAB, ex.msg);
+             };
+             s->type = (u8)(info & 0xf);
+             s->bind = (u8)(info >> 4);
+@@ -2896,3 +2933,87 @@
+         return err(4, "no PT_TLS means has_tls == 0");
+     release(&n);
+ }
++
++/* A name longer than the old NAME_MAX = 512 is a real C++ spelling, not a
++ * hostile file: node's .strtab carries a 520-byte Itanium mangled name and its
++ * .dynstr a 691-byte one, and 512 refused the whole 20-module closure with
++ * "bad symbol name offset". The bound is still needed -- str_at() and
++ * dynstr_at() are a linear scan to the NUL, so a string table with no NUL in it
++ * has to be stopped somewhere -- but it has to cover real mangled names, and it
++ * has to say what it refused.
++ *
++ * Both halves are pinned here on dynstr_at(), the public reader. str_at()
++ * shares the same formatter (name_too_long) and the same ceiling, and is covered
++ * end to end by tests/fixtures/longname.c, whose .strtab really carries
++ * 511/520/600/691-byte names that the guest then calls. */
++test "超过旧 NAME_MAX(512) 的符号名逐字节读出，超限则按名字与长度拒绝" {
++    /* .dynstr at vaddr 0x1000 == file 0, so a dynstr offset is a buffer offset
++     * and one PT_LOAD covering it is all dynstr_file() needs. */
++    static u8 ok[521];
++    u32 i = 0;
++    while (i < 520) {
++        ok[i] = (u8)('a' + (i % 26));
++        i++;
++    }
++    ok[520] = 0;
++    static u8 big[5001];
++    i = 0;
++    while (i < 5000) {
++        big[i] = 'q';
++        i++;
++    }
++    big[5000] = 0;
++    Segment segs[2] = {0};
++    segs[0].type = (u32)PT_LOAD;
++    segs[0].vaddr = 0x1000;
++    segs[0].filesz = 521;
++    segs[1].type = (u32)PT_LOAD;
++    segs[1].vaddr = 0x2000;
++    segs[1].filesz = 5001;
++    Elf e = {0};
++    e.raw = ok;
++    e.raw_len = 521;
++    e.segs = segs;
++    e.nseg = 2;
++    e.has_dyn = 1;
++    e.dyn.strtab = 0x1000;
++    e.dyn.strsz = 521;
++    char *got = dynstr_at(&e, 0) catch ex {
++        return err(1, "a 520-byte name must be read, not refused");
++    };
++    if (got != (char *)ok)
++        return err(2, "the name points into the raw image; it is never copied");
++    i = 0;
++    while (i < 520) {
++        if (got[i] != (char)('a' + (i % 26)))
++            return err(3, "every byte of the 520-byte name is the file's");
++        i++;
++    }
++    if (got[520] != 0)
++        return err(4, "the name is NUL-terminated in place");
++    /* A short name still works: the ceiling is a ceiling, not a width. */
++    if (dynstr_at(&e, 0) != got)
++        return err(5, "the same offset resolves to the same pointer");
++
++    /* Over the ceiling: refused, and the refusal carries both numbers -- the
++     * length it found and the limit it applied. "too long" alone is what made
++     * node's refusal unactionable. */
++    Elf b = {0};
++    b.raw = big;
++    b.raw_len = 5001;
++    b.segs = segs;
++    b.nseg = 2;
++    b.has_dyn = 1;
++    b.dyn.strtab = 0x2000;
++    b.dyn.strsz = 5001;
++    dynstr_at(&b, 0) catch ex {
++        if (ex.msg == 0)
++            return err(6, "the refusal must carry a message");
++        if (strstr(ex.msg, "5000") == 0)
++            return err(7, "the refusal names the actual length");
++        if (strstr(ex.msg, "NAME_MAX (4096)") == 0)
++            return err(8, "the refusal names the limit");
++        return 0;
++    };
++    return err(9, "a 5000-byte name must be refused");
++}
+diff -ruN base_tree/src/x64/link/model.c6 fixed_tree/src/x64/link/model.c6
+--- base_tree/src/x64/link/model.c6	2026-12-08 04:10:09.875152547 +0800
++++ fixed_tree/src/x64/link/model.c6	2026-12-08 04:10:09.877152541 +0800
+@@ -21,6 +21,29 @@
+     dst[i] = 0;
+ }
+ 
++/* Exact-length copy, for the one string in this module that must not be
++ * bounded: a symbol name (see ImportRef.name). Returns NULL only when the
++ * allocation fails; a NULL `src` is the empty string, never NULL, so every
++ * caller can treat the result as a C string. */
++static char *lk_strdup(const char *src)
++{
++    if (src == 0)
++        src = "";
++    u32 n = 0;
++    while (src[n] != 0)
++        n++;
++    char *out = malloc((usize)n + 1);
++    if (out == 0)
++        return 0;
++    u32 i = 0;
++    while (i < n) {
++        out[i] = src[i];
++        i++;
++    }
++    out[n] = 0;
++    return out;
++}
++
+ static const char *lk_base(const char *path)
+ {
+     const char *b = path;
+@@ -366,8 +389,17 @@
+     }
+     lk->nmod = 0;
+     lk->nscope = 0;
+-    if (lk->imports != 0)
++    if (lk->imports != 0) {
++        /* Every row owns its name (see ImportRef.name); the rows themselves are
++         * one allocation, so free the names first and then the array. */
++        u32 r = 0;
++        while (r < lk->nimports) {
++            free(lk->imports[r].name);
++            lk->imports[r].name = 0;
++            r++;
++        }
+         free(lk->imports);
++    }
+     lk->imports = 0;
+     lk->nimports = 0;
+     lk->capimports = 0;
+@@ -378,9 +410,11 @@
+ /* ---- --module mode import table ----------------------------------------- */
+ 
+ /* Add one import row, or return the existing row for the same relocation.
+- * `name` is the undefined symbol's own spelling, copied: the row outlives no
+- * ELF view of its own, so it must not point into .dynstr. Rows are bounded by
+- * the relocations the input carries; growth doubles from 16. */
++ * `name` is the undefined symbol's own spelling, copied at its exact length by
++ * lk_strdup: the row must not point into .dynstr, and it must not be truncated
++ * either -- @x64_import_name_<i> is emitted from it verbatim and it is the key
++ * a runtime loader resolves by. Rows are bounded by the relocations the input
++ * carries; growth doubles from 16. */
+ static u32!error lk_import_add(Linker *lk, u32 mod, u64 offset, u32 type,
+                                const char *name, u32 sym, i64 addend, u8 bind)
+ {
+@@ -399,10 +433,12 @@
+         lk->imports = grown;
+         lk->capimports = cap;
+     }
++    char *copy = lk_strdup(name);
++    if (copy == 0)
++        return err(OOM, "out of memory for an import name");
+     ImportRef *r = &lk->imports[lk->nimports];
+     memset(r, 0, sizeof(ImportRef));
+-    if (name != 0)
+-        lk_copy(r->name, LINK_NAME_MAX, name);
++    r->name = copy;
+     r->mod = mod;
+     r->sym = sym;
+     r->offset = offset;
+diff -ruN base_tree/src/x64/link/relocs.c6 fixed_tree/src/x64/link/relocs.c6
+--- base_tree/src/x64/link/relocs.c6	2026-12-08 04:10:09.882152525 +0800
++++ fixed_tree/src/x64/link/relocs.c6	2026-12-08 04:10:09.883152522 +0800
+@@ -607,7 +607,11 @@
+             c->src_mod = v.mod;
+             c->src = v.addr;
+             c->size = v.sym->size;
+-            lk_copy(c->name, LINK_NAME_MAX, name);
++            /* Borrowed, not copied: `name` points into the referencing module's
++             * ELF, which this Linker owns for longer than any Copy row. See
++             * struct Copy in x64/link.c6 for why the old char[LINK_NAME_MAX]
++             * was the wrong shape. */
++            c->name = name;
+             *n = *n + 1;
+         }
+         i++;
+diff -ruN base_tree/src/x64/link/tests.c6 fixed_tree/src/x64/link/tests.c6
+--- base_tree/src/x64/link/tests.c6	2026-12-08 04:10:09.889152503 +0800
++++ fixed_tree/src/x64/link/tests.c6	2026-12-08 04:10:09.891152496 +0800
+@@ -1110,3 +1110,94 @@
+         return err(3, "a TLS block larger than the window is TOO_BIG");
+     link_release(&big);
+ }
++
++/* --module mode's import table is the one place in the linker where a symbol
++ * name is *data*: x64.lift emits it verbatim as @x64_import_name_<i> and it is
++ * the key a runtime loader resolves by. It used to be a char[LINK_NAME_MAX = 96]
++ * filled by lk_copy(), which truncates at cap - 1 -- so a 520-byte Itanium
++ * mangled name (node's .symtab has one) silently became a different, 95-byte
++ * name, which is a wrong answer rather than a refusal. ImportRef.name is an
++ * owned exact-length copy now; this pins the round trip, the de-duplication key
++ * and the release path. */
++test "--module 导入表逐字节保留超长符号名（>512 字节）" {
++    /* 600 bytes: over the old NAME_MAX (512) and far over the old
++     * LINK_NAME_MAX (96). node's own longest are 520 (.symtab) and 691
++     * (.dynstr), so this is the middle of the real range. */
++    static char longname[601];
++    u32 i = 0;
++    while (i < 600) {
++        longname[i] = (char)('A' + (i % 26));
++        i++;
++    }
++    longname[600] = 0;
++    Linker lk = {0};
++    Elf me = {0};
++    Elf le = {0};
++    Symbol ms[2] = {0};
++    Symbol ls[2] = {0};
++    Segment segs[2] = {0};
++    Reloc rels[16] = {0};
++    try t_world(&lk, &me, &le, ms, ls, segs, rels, "obj", 8);
++    /* Module 0 names a symbol that no module defines. In --module mode that is
++     * an import row; in the whole-program lift it is still the hard UNDEF. */
++    ms[1].name = longname;
++    Reloc r = {0};
++    r.sym = 1;
++    r.type = (u32)LR_GLOB_DAT;
++    /* Inside main's read-write segment: an ET_EXEC module is placed by absolute
++     * vaddr, so 0x1000 (a DSO link-time offset) is out of range here. */
++    r.offset = 0x402000;
++    rels[0] = r;
++    me.nreloc = 1;
++    set_module_mode(1);
++    u64 v = 0;
++    u8 w = 0;
++    u8 k = 0;
++    reloc_value(&lk, 0, &r, &v, &w, &k, 0) catch ex {
++        set_module_mode(0);
++        return err(1, "an undefined symbol in --module mode is an import row");
++    };
++    set_module_mode(0);
++    if (v != 0 || w != 8 || k != (u8)RK_DATA)
++        return err(2, "the placeholder slot is a zeroed 8-byte GLOB_DAT word");
++    if (link_import_count(&lk) != 1)
++        return err(3, "exactly one import row");
++    ImportRef *row = link_import_at(&lk, 0);
++    if (row == 0 || row->name == 0)
++        return err(4, "the row carries a name");
++    if (row->name == longname)
++        return err(5, "the row owns its copy; it must not alias the ELF view");
++    u32 n = 0;
++    while (row->name[n] != 0)
++        n++;
++    if (n != 600)
++        return err(6, "the whole 600-byte name survives, not 95 bytes of it");
++    i = 0;
++    while (i < 600) {
++        if (row->name[i] != longname[i])
++            return err(7, "every byte of the name round-trips");
++        i++;
++    }
++    if (row->mod != 0 || row->offset != 0x402000 || row->sym != 1)
++        return err(8, "the row's other fields are unchanged");
++    if (row->type != (u32)LR_GLOB_DAT || row->bind != (u8)STB_GLOBAL)
++        return err(9, "the row keeps its type and binding");
++    /* The de-duplication key is (module, offset, type) and not the name, so a
++     * second pass over the same relocation reuses the row -- including its
++     * exact-length name, which must not be re-copied or dropped. Both passes
++     * run in --module mode: outside it the same undefined symbol is still the
++     * whole-program hard UNDEF, which is the boundary this test is not about. */
++    set_module_mode(1);
++    reloc_value(&lk, 0, &r, &v, &w, &k, 0) catch ex {
++        set_module_mode(0);
++        return err(10, "the second pass must resolve");
++    };
++    set_module_mode(0);
++    if (link_import_count(&lk) != 1)
++        return err(11, "the second pass reuses the row");
++    ImportRef *again = link_import_at(&lk, 0);
++    if (again == 0 || again->name != row->name)
++        return err(12, "the reused row is the same row");
++    /* Exercises the per-row free path in link_release. */
++    link_release(&lk);
++}
+diff -ruN base_tree/src/x64/link.c6 fixed_tree/src/x64/link.c6
+--- base_tree/src/x64/link.c6	2026-12-08 04:10:09.868152569 +0800
++++ fixed_tree/src/x64/link.c6	2026-12-08 04:10:09.870152563 +0800
+@@ -214,9 +214,18 @@
+  * same index). Rows are kept in discovery order and de-duplicated by
+  * (module, offset, type), because one relocation is resolved several times (the
+  * fixup pre-scan, the row count, the row collection, the PLT lookup) and every
+- * pass has to see the same index. */
++ * pass has to see the same index.
++ *
++ * `name` is the row's *own* copy, allocated at exactly strlen + 1 bytes and
++ * freed by link_release(). It used to be `char name[LINK_NAME_MAX]` filled by
++ * lk_copy(), which truncates at 95 bytes -- and this is the one string in the
++ * linker that ends up verbatim in the emitted module (@x64_import_name_<i> for
++ * the IR chain, and the loader's own resolution key), so truncating it silently
++ * renames the import. A 520-byte Itanium mangled name (node's .symtab has one)
++ * must survive byte-exactly; a pointer makes the bound disappear instead of
++ * moving it, and the row gets *smaller* (128 -> 40 bytes on x86-64). */
+ struct ImportRef {
+-    char name[LINK_NAME_MAX];
++    char *name;                     /* owned, strlen + 1 bytes */
+     u32 mod;                        /* referencing module id */
+     u32 sym;                        /* its .dynsym index */
+     u64 offset;                     /* relocation r_offset (guest vaddr) */
+@@ -260,14 +269,21 @@
+     u32 tls_id;
+ };
+ 
+-/* A resolved COPY relocation: copy `size` bytes from src_mod:src to dst_mod:dst. */
++/* A resolved COPY relocation: copy `size` bytes from src_mod:src to dst_mod:dst.
++ *
++ * `name` is the relocation's symbol spelling, and it is a *borrow*: it points
++ * at the Symbol's own name, i.e. into the Elf the Linker owns, exactly like
++ * ExportSym.name does. A COPY plan row never outlives its Linker, and the
++ * alternative -- a char[LINK_NAME_MAX] filled by lk_copy() -- truncated a
++ * >95-byte mangled name silently in the one field whose whole job is to say
++ * which symbol the copy is for. */
+ struct Copy {
+     u32 dst_mod;
+     u64 dst;
+     u32 src_mod;
+     u64 src;
+     u64 size;
+-    char name[LINK_NAME_MAX];
++    const char *name;
+ };
+ 
+ /* The link result. `lib_paths` are caller-owned strings; modules loaded from
+diff -ruN base_tree/tests/fixtures/longname.c fixed_tree/tests/fixtures/longname.c
+--- base_tree/tests/fixtures/longname.c	1970-01-01 08:00:00.000000000 +0800
++++ fixed_tree/tests/fixtures/longname.c	2026-12-08 04:10:09.901152465 +0800
+@@ -0,0 +1,109 @@
++/* longname: symbol names longer than the old x64.elf NAME_MAX = 512, from the
++ * ELF string table to a real call on the *direct* backend.
++ *
++ * This fixture is the regression for the one refusal that kept the alpine:3.22
++ * `node` closure out of the lifter entirely:
++ *
++ *     x64lang: /usr/bin/node: bad symbol name offset at 0x000000000025832b
++ *
++ * 0x25832b is a 520-byte Itanium mangled name in node's .strtab, and
++ * x64.elf's NAME_MAX was 512. The bound is not a buffer -- str_at() and
++ * dynstr_at() hand back a pointer into the mapped file, no copy -- so the fix
++ * is a larger ceiling plus a refusal that names the actual length, and nothing
++ * downstream has to fit in it. This fixture is what proves the *whole* path
++ * still works after that: the four names below are 511, 520, 600 and 691 bytes
++ * (the last two are node's own .symtab and .dynstr longest), they land in
++ * .strtab, x64.elf reads them byte-exactly, the linker keeps them, the direct
++ * backend seeds one lifted function per symbol-table entry, and the guest calls
++ * each of them.
++ *
++ * 511 is the case that must keep working exactly as before (it fit under the old
++ * bound); 520 is node's .symtab name; 600 is comfortably over; 691 is node's
++ * longest .dynstr name. Each function returns a different function of its
++ * argument, so a call that resolved to the *wrong* long-named function changes
++ * its record instead of passing.
++ *
++ * Every record is printed as "tag ok"/"tag BAD" and the exit status is 0 only
++ * when all of them pass, so the native run is the oracle: tests/run.sh's
++ * d6_case compares the direct module's stdout and exit status with it byte for
++ * byte. The identifier length is checked by tests/run.sh as well (the fixture is
++ * only useful while those names are really that long).
++ */
++#define SYS_write 1
++#define SYS_exit 60
++
++static long sys_write(const char *p, unsigned long n)
++{
++    long ret = 0;
++    __asm__ volatile ("syscall"
++                      : "=a"(ret)
++                      : "a"((long)SYS_write), "D"(1L), "S"(p), "d"(n)
++                      : "rcx", "r11", "memory");
++    return ret;
++}
++
++static unsigned long slen(const char *s)
++{
++    unsigned long n = 0;
++    while (s[n] != 0)
++        n++;
++    return n;
++}
++
++static int failures = 0;
++
++static void rec(const char *label, int ok)
++{
++    sys_write(label, slen(label));
++    if (ok) {
++        sys_write(" ok\n", 4);
++    } else {
++        sys_write(" BAD\n", 5);
++        failures++;
++    }
++}
++
++/* 511 bytes: one short of the old NAME_MAX, so this is the "did not regress"
++ * leg. */
++__attribute__((noinline)) unsigned int
++_ZN5c6os8longnameA12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgsXXE(unsigned int x)
++{
++    return x + 0x511u;
++}
++
++/* 520 bytes: node's .symtab name length, the one that was refused. */
++__attribute__((noinline)) unsigned int
++_ZN5c6os8longnameB12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgsXXXXXXXXXXXE(unsigned int x)
++{
++    return x ^ 0x520u;
++}
++
++/* 600 bytes. */
++__attribute__((noinline)) unsigned int
++_ZN5c6os8longnameC12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgsXXXXXXXE(unsigned int x)
++{
++    return x * 3u + 0x600u;
++}
++
++/* 691 bytes: node's longest .dynstr name. */
++__attribute__((noinline)) unsigned int
++_ZN5c6os8longnameD12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgsE(unsigned int x)
++{
++    return x - 0x691u;
++}
++
++void _start(void)
++{
++    unsigned int x = 0x1234u;
++    rec("longname_511", _ZN5c6os8longnameA12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgsXXE(x) == 0x1745u);
++    rec("longname_520", _ZN5c6os8longnameB12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgsXXXXXXXXXXXE(x) == 0x1714u);
++    rec("longname_600", _ZN5c6os8longnameC12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgsXXXXXXXE(x) == 0x3c9cu);
++    rec("longname_691", _ZN5c6os8longnameD12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgsE(x) == 0xba3u);
++
++    long status = failures == 0 ? 0 : 1;
++    __asm__ volatile ("syscall"
++                      :
++                      : "a"((long)SYS_exit), "D"(status)
++                      : "rcx", "r11", "memory");
++    __builtin_unreachable();
++}
+diff -ruN base_tree/tests/fixtures/longname_dso.c fixed_tree/tests/fixtures/longname_dso.c
+--- base_tree/tests/fixtures/longname_dso.c	1970-01-01 08:00:00.000000000 +0800
++++ fixed_tree/tests/fixtures/longname_dso.c	2026-12-08 04:10:09.901152465 +0800
+@@ -0,0 +1,21 @@
++/* longname_dso: a >512-byte *undefined* symbol name, the path that used to be
++ * truncated silently instead of refused.
++ *
++ * x64.elf's NAME_MAX was the refusal that stopped node; the other half of the
++ * same problem was x64.link's ImportRef.name, a char[LINK_NAME_MAX = 96]
++ * filled by lk_copy(), which truncates at 95 bytes. In --module mode that
++ * string is emitted verbatim as @x64_import_name_<i> and is the key a runtime
++ * loader resolves by, so truncating it renames the import -- a wrong answer, not
++ * a refusal. It is now an owned exact-length copy.
++ *
++ * The DSO below calls a 600-byte-named symbol it does not define, so --module
++ * mode records one import row for it. tests/run.sh lifts this file with
++ * --module --backend=ir and requires the emitted IR to carry the whole 600-byte
++ * name in @x64_import_name_0, byte for byte.
++ */
++extern void _ZN5c6os8longnameC12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgsXXXXXXXE(void);
++
++void longname_dso_entry(void)
++{
++    _ZN5c6os8longnameC12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgs12TemplateArgsXXXXXXXE();
++}
+diff -ruN base_tree/tests/run.sh fixed_tree/tests/run.sh
+--- base_tree/tests/run.sh	2026-12-08 04:10:09.896152480 +0800
++++ fixed_tree/tests/run.sh	2026-12-08 04:10:09.898152474 +0800
+@@ -505,6 +505,15 @@
+ # fixture pins that contract, not an architectural effect, because a silent nop
+ # would otherwise be indistinguishable from a correct model.
+ build_fixture miscdirect_cet.c miscdirect_cet
++# longname: symbol names longer than the old x64.elf NAME_MAX = 512. This is the
++# refusal that kept the whole alpine:3.22 `node` closure out of the lifter --
++# "bad symbol name offset at 0x000000000025832b", a 520-byte Itanium mangled name
++# in node's .strtab. The four names are 511, 520, 600 and 691 bytes: 511 is the
++# no-regression leg (it fit under the old bound), 520 is node's .symtab length,
++# 600 is comfortably over, and 691 is node's longest .dynstr name. Each function
++# returns a different function of its argument, so a call that resolved to the
++# wrong long-named function prints BAD instead of passing.
++build_fixture longname.c longname
+ # tzcnt, xbegin and rdtsclink are the IR chain's legs (tests/insns.sh) for the
+ # same instructions. They are lifted and run through the *direct* backend here
+ # so both backends are held to one contract: the count forms agree with the
+@@ -5821,6 +5830,68 @@
+ # backend's. The fixture's exit status is a checksum, not zero, so d6_case
+ # compares it with the native run like any other record.
+ d6_case tzcnt "$FIXTURES/tzcnt"
++# longname: the whole path a >512-byte symbol name travels, end to end. The
++# fixture cannot be lifted at all before this slice (x64.elf refused the file at
++# parse time), so d6_case's native-vs-direct comparison is the acceptance: the
++# guest really resolves and calls a function whose name is 511/520/600/691 bytes.
++d6_case longname "$FIXTURES/longname"
++# The name has to come back out byte-exactly, not merely "long enough to lift":
++# --dump-symbols prints the symbol table the lifter read, so each of the four
++# names is compared with the fixture's own spelling of the same length. A reader
++# that truncated the name would still pass d6_case and fail here.
++say "D6: a >512-byte symbol name round-trips byte-exactly (S6g)"
++if lock ./"$BUILD/x64lang" "$FIXTURES/longname" --backend=ir --dump-symbols \
++        -o "$D2OUT/longname.ll" >"$D2OUT/longname.syms" 2>"$D2OUT/longname.syms.err"; then
++    ok "longname: --dump-symbols read the fixture's symbol table"
++else
++    cat "$D2OUT/longname.syms.err"
++    bad "longname: --dump-symbols failed on the long-name fixture"
++fi
++for ln_len in 511 520 600 691; do
++    ln_got=$(awk -v n="$ln_len" '$1 == "symbol" && length($4) == n { print $4 }' \
++        "$D2OUT/longname.syms" | head -1)
++    ln_src=$(grep -oE '_ZN5c6os8longname[A-Z][A-Za-z0-9]*E' tests/fixtures/longname.c \
++        | awk -v n="$ln_len" 'length($0) == n' | head -1)
++    if [ -z "$ln_src" ]; then
++        bad "longname: the fixture carries no $ln_len-byte symbol name"
++    elif [ "$ln_got" = "$ln_src" ]; then
++        ok "longname: the $ln_len-byte symbol name round-trips byte-exactly"
++    else
++        bad "longname: the $ln_len-byte symbol name did not round-trip"
++    fi
++done
++# The other half of the same problem: in --module mode an undefined symbol name
++# becomes @x64_import_name_<i>, the key a runtime loader resolves by. That used
++# to be a char[LINK_NAME_MAX = 96] filled by lk_copy(), which truncates at 95 --
++# a wrong answer, not a refusal. The DSO below calls a 600-byte-named symbol it
++# does not define, so the emitted IR must carry all 600 bytes plus the NUL, and
++# the emitter writes one \xx escape per byte, so the expected text is the name's
++# own hex.
++if lock "$GCC" -shared -fPIC -O1 -nostdlib -Wl,-z,nopack-relative-relocs \
++        tests/fixtures/longname_dso.c -o "$D2OUT/liblng.so" -Wl,-soname,liblng.so; then
++    ok "longname_dso: built the >512-byte-import DSO"
++else
++    bad "longname_dso: cannot build the DSO fixture"
++fi
++if lock ./"$BUILD/x64lang" "$D2OUT/liblng.so" --module --backend=ir \
++        -o "$D2OUT/longname_dso.ll" >"$D2OUT/longname_dso.emit.out" \
++        2>"$D2OUT/longname_dso.emit.err"; then
++    ok "longname_dso: --module lifted the DSO"
++else
++    cat "$D2OUT/longname_dso.emit.err"
++    bad "longname_dso: --module refused the DSO"
++fi
++lng_name=$(grep -oE '_ZN5c6os8longname[A-Z][A-Za-z0-9]*E' tests/fixtures/longname_dso.c \
++    | head -1)
++lng_esc=$(printf '%s' "$lng_name" | od -An -v -tx1 | tr -d ' \n' | sed 's/../\\&/g')
++lng_want="@x64_import_name_0 = private unnamed_addr constant [$(( ${#lng_name} + 1 )) x i8] c\"${lng_esc}\\00\", align 1"
++if [ "${#lng_name}" -le 512 ]; then
++    bad "longname_dso: the fixture's import name is only ${#lng_name} bytes"
++elif grep -qF -- "$lng_want" "$D2OUT/longname_dso.ll"; then
++    ok "longname_dso: @x64_import_name_0 is the whole ${#lng_name}-byte symbol name"
++else
++    bad "longname_dso: @x64_import_name_0 is not the whole ${#lng_name}-byte symbol name"
++fi
+ 
+ say "D6: the model's answers for the RTM and CET forms neither host can run"
+ # xend/xtest: the direct backend's answer is the architecture's answer for a
