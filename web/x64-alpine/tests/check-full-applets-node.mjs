@@ -13,9 +13,20 @@
  *
  * Usage:
  *   node web/x64-alpine/tests/check-full-applets-node.mjs [--dist web/dist]
+ * Env:
+ *   GUEST      guest wasm to boot instead of the staged one (default:
+ *              <DIST>/build/busybox-sh-uya.wasm).  Same rule as
+ *              check-agent-argv.mjs, so the dynamic guest of
+ *              docs/x64lang-dynamic-linking.md §9 can be pointed at the moment
+ *              it boots:
+ *                GUEST=/tmp/busybox-dyn.wasm node web/x64-alpine/tests/check-full-applets-node.mjs --dist web/x64-alpine
+ *              Only the guest changes: the kernel and the image still come
+ *              from --dist, and the applet/FLAG_SURFACE tables stay the gate.
+ *   C6OS_LOG_DIR  log directory (default build/x64-alpine-tests)
  */
 import fs from 'node:fs';
 import path from 'node:path';
+import { createHash } from 'node:crypto';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -35,7 +46,21 @@ const { SabTty } = await load('tty-host.mjs');
 const { createTtySab, attachTtyViews, TTY_LAYOUT, TTY_INDEX: I } = await load('tty-layout.mjs');
 
 const c6osWasm = fs.readFileSync(path.join(DIST, 'c6os', 'build', 'wasm-load', 'c6os.wasm'));
-const guestWasm = fs.readFileSync(path.join(DIST, 'build', 'busybox-sh-uya.wasm'));
+/* `GUEST=` overrides the guest wasm exactly like check-agent-argv.mjs: the
+ * value is a path (resolved against the cwd), and the staged default is used
+ * when it is unset.  Nothing else about the boot changes, so the same gate
+ * works unchanged on the dynamic guest. */
+const GUEST = process.env.GUEST
+	? path.resolve(process.env.GUEST)
+	: path.join(DIST, 'build', 'busybox-sh-uya.wasm');
+if (!fs.existsSync(GUEST)) {
+	throw new Error('guest wasm not found: ' + GUEST +
+		(process.env.GUEST
+			? ' (from GUEST=; give a path to an existing .wasm module)'
+			: '\nrun: node tools/wasm-browser/build-x64-alpine.mjs --quiet'));
+}
+const guestWasm = fs.readFileSync(GUEST);
+const guestSha256 = createHash('sha256').update(guestWasm).digest('hex');
 const manifest = JSON.parse(fs.readFileSync(path.join(DIST, 'image', 'manifest.json'), 'utf8'));
 const blob = fs.readFileSync(path.join(DIST, 'image', manifest.blob || 'image.bin'));
 
@@ -86,7 +111,9 @@ async function run(argv) {
 
 const results = [];
 const failures = [];
-const logLines = ['dist=' + DIST, 'guest=' + path.join(DIST, 'build/busybox-sh-uya.wasm')];
+const logLines = ['dist=' + DIST, 'guest=' + GUEST,
+	'guestSha256=' + guestSha256,
+	'guestSource=' + (process.env.GUEST ? 'GUEST env' : 'staged build/busybox-sh-uya.wasm')];
 
 function record(result, note) {
 	results.push({ ...result, note });
@@ -105,6 +132,8 @@ try {
 	if (list.rc !== 0) failures.push('busybox --list rc=' + list.rc);
 	if (missing.length) failures.push('busybox --list missing applets: ' + missing.join(','));
 	if (applets.length < 40) failures.push('busybox --list only ' + applets.length + ' applets');
+	console.log('guest: ' + GUEST + ' (' + guestWasm.byteLength + ' B, sha256 ' +
+		guestSha256.slice(0, 12) + '…' + (process.env.GUEST ? ', from GUEST=)' : ')'));
 	console.log('busybox --list: ' + applets.length + ' applets, required present=' +
 		(REQUIRED.length - missing.length) + '/' + REQUIRED.length);
 

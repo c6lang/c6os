@@ -95,6 +95,91 @@ is written to the Origin Private File System (`web/image-cache.mjs`, directory
 Tests: `node --test web/x64-alpine/tests/image-cache.test.mjs` (in-memory fake
 OPFS, no browser, no guest wasm).
 
+## Boot your own guest wasm / firmware
+
+The page boots one bundled pair (`build/busybox-sh-uya.wasm` +
+`image/manifest.json` + `image/image.bin`).  You can point it at artifacts you
+supply instead — in particular at the **dynamic** guest of
+`docs/x64lang-dynamic-linking.md` §9, which resolves `/lib/c6os/*.c6wasm`
+modules out of the firmware image:
+
+```sh
+python3 -m http.server 8088 --directory web/x64-alpine
+# then, in the address bar:
+#   http://127.0.0.1:8088/?guest=...            (relative to the page, or an http(s) URL)
+#   http://127.0.0.1:8088/?firmware=fw/busybox-dyn.c6img.gz
+```
+
+Or pick/drop the file in the page: the HUD has a `guest wasm` box next to
+`upload image`, and dropping a `.wasm` / `.c6img(.gz)` anywhere on the page
+does the same (the name routes it; when the name says nothing the first four
+bytes do).
+
+**Priority order** (one implementation: `chooseBootSource()` in
+`web/load-progress.mjs`):
+
+1. `?guest=` / `?firmware=`;
+2. a file picked in the HUD or dropped on the page;
+3. the bundled guest / image.
+
+A URL parameter decides the *first* boot; picking or dropping a file in that
+same tab supersedes it for the rest of the tab (page.js clears `?guest=` then),
+and a reload goes back to the parameter / bundled default — a picked guest is
+memory-only and a `?firmware=` override is deliberately **not** written to the
+OPFS image cache.
+
+### What is validated, and what a rejection does
+
+Guest (`?guest=` and the `guest wasm` box; `validateGuestWasm()`):
+
+- the value must be a relative path, a protocol-relative `//host/path`, or an
+  `http(s)` URL.  An empty value, whitespace/control characters and any other
+  scheme (`javascript:`, `data:`, `file:`, `blob:`) are refused
+  (`EBADURL` / `EBADSCHEME`) before anything is fetched;
+- the bytes must carry the wasm magic `\0asm` and version 1
+  (`ETOOSHORT` / `EBADMAGIC` / `EBADVERSION` / `EEMPTY`) **and** pass
+  `WebAssembly.validate()` (`EINVALID`) — the same gate
+  `WebAssembly.compile()` would apply, run before the running guest is
+  touched, so a rejected file cannot kill the shell;
+- a file whose name is not `*.wasm` still boots if the bytes are a module, with
+  one advisory line (`guestWasmNameWarning`).
+
+Firmware (`?firmware=` and `upload image`): the gzip/raw container is inflated
+and parsed by `web/image-firmware.mjs` (the existing upload path, unchanged).
+Its `FirmwareError` codes (`EBADMAGIC`, `ETRUNCATED`, `EBADBLOBLEN`, …) reject
+the file while the current guest keeps running; a name that is not
+`.c6img`/`.c6img.gz` only warns (`firmwareNameWarning`).
+
+A rejection never stops the page: the active source stays what it was (bundled
+guest/image), and the reason is shown in the HUD next to the build id
+(`guest: bundled … · rejected my.wasm: EBADMAGIC …`) and returned as data by
+`window.__C6OS.bootSource()` / `status().guestSource`.
+
+### Handoff to the Worker (no second loader)
+
+- **guest**: the page fetches (or reads) and validates the bytes, then passes a
+  `blob:` URL as `startMessage.guestUrl`.  worker.js keeps its single
+  `fetchAsset('guest') -> WebAssembly.compile -> createRuntime({ guestWasm })`
+  path, and an 11 MB override crosses the network once, not twice;
+- **firmware**: the decompressed container goes in
+  `startMessage.imageFirmwareBytes`, exactly like a HUD upload.  worker.js
+  re-parses it (`loadUploadedFirmware`), so a `/2` container's `modules` table
+  becomes `createRuntime({ modules })` -> `createModuleStore` ->
+  `__x64_host_load_module` — the *existing* installed-module store.  A guest
+  that needs `/lib/c6os/*.c6wasm` finds them there, and a missing one stays a
+  typed `ModuleStoreError` rather than a silent ENOENT.
+
+### What the HUD says
+
+`#guest-source` sits next to the build id (the boot overlay repeats it):
+`guest: bundled busybox-sh-uya.wasm`, `guest: ?guest=/tmp/busybox-dyn.wasm ·
+11346841 B · sha256 a1b2c3d4…` or `guest: uploaded my-guest.wasm …`, in the
+warning colour while the last override was rejected.  The full text (including
+the Worker's `guestUrl`) is in the element's tooltip, and
+`window.__C6OS.bootSource()` returns the same facts as data — `guest.sha256` is
+the digest of exactly the bytes that were booted, which is how a reader proves
+an override really replaced the bundled guest.
+
 ## uya-agent asset cache (OPFS)
 
 `build/uya-agent-tui.wasm.gz` is 15.7 MB on the wire and 172.9 MB inflated, and
@@ -260,6 +345,16 @@ node web/x64-alpine/tests/smoke-shell-agent-node.mjs
 # Node check: the shipped guest is the full 48-applet BusyBox; --list contains
 # ps/top/wget/ifconfig/ping.
 node web/x64-alpine/tests/check-full-applets-node.mjs
+
+# The same gate on ANY guest wasm (the dynamic guest included):
+GUEST=/tmp/busybox-dyn.wasm node web/x64-alpine/tests/check-full-applets-node.mjs --dist web/x64-alpine
+# GUEST= works like check-agent-argv.mjs (resolved path, staged default when
+# unset); the kernel and the image still come from --dist.
+
+# Node check: ?guest= / ?firmware= override (a byte-different guest really
+# boots, an invalid wasm falls back with a message, /2 firmware modules resolve
+# through the existing module store).
+node web/x64-alpine/tests/check-guest-override-node.mjs
 
 # Adapter-level check for ifconfig/top and fork+exec cwd inheritance (real
 # guest output: lo 127.0.0.1, top batch/interactive, wc/touch/mkdir).
