@@ -103,6 +103,12 @@ const S_SIGACT = SCRATCH + 0x2c00;
  * only this pump touches cannot clobber it. */
 const S_STDIN = SCRATCH + 0x2c80;       // stdin pipe staging (512 B)
 const S_STDIN_CAP = 512;
+/* Console pty pump staging (the 384 B left before S_LINK).  The master and
+ * slave of the default boot's terminal are host-owned VFS descriptors, so
+ * every byte crosses between them through kernel memory: raw keyboard bytes
+ * on the way in, slave output (OPOST applied, echo included) on the way out. */
+const S_PTY = SCRATCH + 0x2e80;
+const S_PTY_CAP = 384;
 
 /* x86-64 signal numbers the adapter itself raises (tty ^C). */
 const SIGINT = 2;
@@ -214,6 +220,14 @@ function initialEnvp(envp) {
 export const DIRECT_ARGV_BASE = 0x200;   /* W_ARGV_BASE: strings, scratch row */
 export const DIRECT_STACK_BIAS = 0x100;  /* W_STACK_TOP_BIAS: room above rsp */
 export const DIRECT_XMM_BASE = 0x800;    /* W_XMM_BASE: the strings stop here */
+/* The largest soft-MMU window table a direct module can export, from the
+ * emitter's own formula (src/x64/wasm/module.c6 W_WIN_MAX_ROWS /
+ * src/x64/wasm/lower.c6 WX_MAX_ROWS): one row per module (x64.link MODULE_MAX =
+ * 64) + the process rows (stack, brk, mmap, rt, TLS = 5) + the backend's scratch
+ * row = 70.  This is a sanity bound on a value read out of guest memory, not a
+ * policy: a table with more rows than this is corrupt, and the two readers
+ * below say so with the number instead of pretending the module has no table. */
+export const DIRECT_WINDOW_ROWS = 70;
 export const DIRECT_AT_RANDOM = 0x9e3779b97f4a7c15n; /* W_AT_RANDOM_SEED */
 /* The syscall numbers whose buffer arguments x64lang's direct module
  * translates itself before `linux.syscall` (src/x64/wasm/module.c6,
@@ -278,12 +292,36 @@ const AT_EXECFN = 31n;
  * parent's own bytes (a struct stat, a winsize, a cwd) in the child's image
  * without recording every shape. */
 export const DIRECT_REPLAY_ANSWERED = new Set([
-	0, 1, 2, 9, 10, 11, 12, 17, 18, 19, 20, 22, 28, 32, 33, 35, 37, 39, 41,
+	0, 1, 2, 3, 7, 9, 10, 11, 12, 17, 18, 19, 20, 22, 28, 32, 33, 35, 37, 39, 41,
 	43, 53, 56, 57, 58, 61, 62, 74, 75, 76, 77, 78, 82, 83, 84, 85, 86, 87,
 	88, 90, 92, 93, 94, 102, 104, 107, 108, 110, 115, 121, 124, 133, 160,
 	186, 199, 213, 217, 230, 235, 254, 257, 258, 259, 260, 261, 263, 264,
 	265, 266, 268, 280, 288, 292, 293, 302, 316,
 ]);
+/**
+ * Descriptor numbers a recorded history closes at some point.
+ *
+ * A forked direct module does not rebuild its descriptor row from the history:
+ * the row is cloned from the parent's fork-time state (see sysForkDirect) and
+ * the allocating calls are answered from the record.  Those two facts disagree
+ * for a descriptor the parent opened and then closed *before* forking -- the
+ * history says "open returned 5", the cloned row has no 5.  Re-executing a
+ * later fcntl/ioctl/close on such a number answers -EBADF, the guest takes a
+ * branch its parent never took, and the replay diverges: BusyBox ash does
+ * exactly this in setjobctl() (open("/dev/tty"), fcntl(F_DUPFD), close) and
+ * loses job control, so every command it forks re-runs the startup path and
+ * produces no output.  Calls on these numbers are answered from the record
+ * instead -- the parent's answer is what the child must see.
+ */
+function replayClosedFds(log) {
+	const closed = new Set();
+	if (!Array.isArray(log)) return closed;
+	for (const rec of log) {
+		if (rec && rec.nr === 3 && rec.ret === 0 && rec.a0 !== undefined) closed.add(rec.a0 | 0);
+	}
+	return closed;
+}
+
 /* A process whose history is longer than this can no longer fork: the replay
  * would be unbounded work.  The refusal is -ENOSYS with a log line, never a
  * fabricated pid. */
@@ -1418,6 +1456,17 @@ export class Runtime {
 		 * docs/x64-proc-memory-accounting.md), so /proc and sysinfo(2) cannot
 		 * drift apart and no guest sees a hard-coded 2 GiB. */
 		this.procfs = null;
+		/* The default boot's terminal: a pty pair whose slave is pid 1's
+		 * 0/1/2 and whose master is bridged to the page's SAB (see
+		 * _installConsolePty).  null = fd 0/1/2 stay the console object. */
+		this.consolePty = null;
+		/* Descriptor numbers that carry the console pair without carrying its
+		 * VFS entry: BusyBox ash's setjobctl() opens /dev/tty, fcntl(F_DUPFD)s
+		 * it to a high number and closes the original, and the kernel's dup
+		 * clones the descriptor without telling the VFS.  Only numbers that
+		 * point at the *console* pair are recorded here (see _ptyAlias): a
+		 * guest that dup2()s a pane of its own keeps the plain VFS answer. */
+		this.ptyAliases = new Map();
 		this.bootMs = Date.now();
 		/* Guest software-MMU capability (see detectSoftMmu above).  `present`
 		 * is a capability claim from the guest exports; `stats` is a
@@ -2139,6 +2188,20 @@ export class Runtime {
 			if (this.options.trace) this.log(`[signal] tty sig=${s} -> host slot ${forced.kernelSlot} (pid ${forced.pid})`);
 			return { via: 'host-slot', slot: forced.kernelSlot, pid: forced.pid };
 		}
+		/* The default boot's terminal has a real ctty: the shell's own
+		 * tcsetpgrp(2) names the foreground group, so signal *that* before the
+		 * console's single-group fallback. */
+		if (this.consolePty && this.consolePty.pair) {
+			const pair = this.consolePty.pair;
+			if (this._ptyRaiseSignal(pair, s)) {
+				this.signalStats.groupSends += 1;
+				if (this.options.trace) {
+					this.log(`[signal] tty sig=${s} -> pty${pair.n} fg pgrp ` +
+						`${pair.ctty ? pair.ctty.fgPgrp : '-'}`);
+				}
+				return { via: 'pty', pair: pair.n, pgrp: pair.ctty ? pair.ctty.fgPgrp : 0 };
+			}
+		}
 		const fore = this.forePgrp | 0;
 		if (fore > 0) {
 			const n = this._signalGroupSend(fore, s);
@@ -2304,6 +2367,244 @@ export class Runtime {
 		return true;
 	}
 
+	/* ---- the default boot's terminal: a real pty slave -------------------
+	 * A Linux shell gets its job control from a *controlling terminal*: ash
+	 * calls tcgetpgrp(0), compares it with getpgrp() and puts itself in the
+	 * terminal's foreground group.  The console object behind fd 0/1/2 has
+	 * termios but no session and no foreground group, so that probe answers
+	 * -ENOTTY and ash prints
+	 *     sh: can't access tty; job control turned off
+	 * and then re-runs the probe before *every* simple command.
+	 *
+	 * The pty pair is the one terminal in this system that carries a ctty
+	 * (docs/x64lang-page-pty.md, Phase E), so the interactive default runs on
+	 * a slave and the page's SAB becomes the master side of the pair -- the
+	 * same division of labour a terminal emulator has with its pty.  Nothing
+	 * is faked: the slave is opened through the kernel's own open(2) (so the
+	 * descriptor row and the VFS agree), moved onto 0/1/2 with dup2(2), and
+	 * the pair's ctty is acquired by the existing tty_open() rule in
+	 * _ptyAutoCtty.  The master stays host-owned: pid 1 must not be able to
+	 * close the terminal out from under the page, and _pumpConsolePty is the
+	 * only bridge between the two rings.
+	 *
+	 * This is deliberately *not* done by the image's /sbin/init + inittab
+	 * route: that path would have to run getty -> login -> shell on a tty it
+	 * opened itself, and c6os's pid 1 is the shell (there is no service
+	 * manager to own a getty).  Handing the *runtime's* first process a
+	 * controlling terminal is the layer that matches Linux's own answer --
+	 * whoever starts the session allocates the tty. */
+	_installConsolePty(proc) {
+		if (!this.options.consolePty) return false;
+		if (this.consolePty) return false;
+		/* A caller-supplied stdin is not a terminal; it wins. */
+		if (this.stdinBytes !== null) return false;
+		const fs = this.fs;
+		const tty = this.tty;
+		if (!fs || !tty || typeof fs.openPtyMaster !== 'function' ||
+			typeof tty.takeRawInput !== 'function' ||
+			typeof tty.waitRawInput !== 'function') {
+			this.log('[console-pty] host tty has no raw input ring; keeping the console');
+			return false;
+		}
+		const slot = this._procSlot(proc);
+		if (!(slot >= 0)) return false;
+		const mfd = fs.openPtyMaster();
+		if (!(mfd >= 0)) {
+			this.log(`[console-pty] open("/dev/ptmx") = ${mfd}; keeping the console`);
+			return false;
+		}
+		const master = fs.ptyFor(mfd);
+		const pair = master.pair;
+		fs.ptySetLocked(pair, true);
+		const ws = this._winSize();
+		if (ws.rows > 0 && ws.cols > 0) fs.ptySetWinsize(pair, ws.rows, ws.cols);
+		const mem = this._kernelBytes();
+		const path = `/dev/pts/${pair.n}`;
+		mem.set(new TextEncoder().encode(path + '\0'), S_PATH);
+		const sfd = this._kernSyscallIn(slot, 2 /* open */, S_PATH, 2 /* O_RDWR */, 0);
+		if (!(sfd >= 0)) {
+			this.log(`[console-pty] open("${path}") = ${sfd}; keeping the console`);
+			fs.close(mfd);
+			return false;
+		}
+		const slave = fs.ptyFor(sfd);
+		let ok = true;
+		for (const target of [0, 1, 2]) {
+			const rc = this._kernSyscallIn(slot, 33 /* dup2 */, sfd, target);
+			if (rc !== target) {
+				this.log(`[console-pty] dup2(${sfd}, ${target}) = ${rc}; keeping the console`);
+				ok = false;
+				break;
+			}
+			/* The VFS is keyed by descriptor number: give 0/1/2 the same
+			 * entry, or the adapter's own ioctl/poll path would not find the
+			 * pair behind the number the guest actually uses. */
+			if (typeof fs.dupAssign === 'function') fs.dupAssign(sfd, target);
+		}
+		if (!ok) {
+			fs.close(mfd);
+			return false;
+		}
+		this.consolePty = { mfd, sfd, pair, slave, master };
+		/* /dev/tty is this same terminal, not a second one. */
+		this._consolePtyRetarget(fs, slave, pair);
+		/* Output must reach the page as it is produced: the slave->master
+		 * ring is bounded, and a command's listing must not be dropped just
+		 * because the shell has not read yet. */
+		fs.onPtySlaveWrite = (p) => {
+			if (this.consolePty && p === this.consolePty.pair) this._pumpConsolePty();
+		};
+		this.log(`[console-pty] pid=${proc.pid} stdin/stdout/stderr -> ${path} ` +
+			`(master fd ${mfd}, ctty sid=${pair.ctty ? pair.ctty.sid : '-'}, ` +
+			`${ws.cols || 80}x${ws.rows || 24}); the SAB is the master side`);
+		return true;
+	}
+
+	/* /dev/tty must reach the same terminal the shell's 0/1/2 point at.  It
+	 * used to be wired straight to the SabTty, i.e. to the *master* side; with
+	 * a real pair in place that would be a second, parallel discipline. */
+	_consolePtyRetarget(fs, slave, pair) {
+		const self = this;
+		const fd = this.consolePty.sfd;
+		const pump = () => self._pumpConsolePty();
+		fs.consoleTty = {
+			readInto: (mem, ptr, len) => self._consolePtyRead(fd, mem, ptr, len),
+			writeGuest: (bytes) => {
+				if (!bytes || !bytes.length) return 0;
+				try { pair.disc.writeGuest(bytes); } catch { return 0; }
+				pump();
+				return bytes.length;
+			},
+			write: (bytes) => {
+				if (!bytes || !bytes.length) return 0;
+				try { pair.disc.writeGuest(bytes); } catch { return 0; }
+				pump();
+				return bytes.length;
+			},
+			windowSize: () => (typeof fs.ptyWinsize === 'function' ? fs.ptyWinsize(pair) : { rows: 0, cols: 0 }),
+			setTermios: (bytes) => (typeof fs.ptySetTermios === 'function' ? fs.ptySetTermios(pair, bytes) : 0),
+			getTermios: () => (typeof fs.ptyGetTermios === 'function' ? fs.ptyGetTermios(pair) : null),
+			beat: () => self._beat(),
+		};
+	}
+
+	/* The whole bridge: SAB keyboard ring -> master (the pair's own line
+	 * discipline applies ICRNL/ECHO/ISIG), slave output -> page (OPOST was
+	 * applied by that same discipline).  Input first so the echo a byte
+	 * produces leaves in the same pass. */
+	_pumpConsolePty() {
+		const cp = this.consolePty;
+		if (!cp) return 0;
+		const fs = this.fs;
+		const tty = this.tty;
+		const mem = this._kernelBytes();
+		let moved = 0;
+		if (tty && typeof tty.takeRawInput === 'function') {
+			for (let i = 0; i < 64; i += 1) {
+				const n = tty.takeRawInput(mem, S_PTY, S_PTY_CAP);
+				if (!(n > 0)) break;
+				const wrote = fs.write(mem, cp.mfd, S_PTY, n);
+				if (!(wrote > 0)) break;
+				moved += n;
+			}
+		}
+		for (let i = 0; i < 64; i += 1) {
+			const n = fs.read(mem, cp.mfd, S_PTY, S_PTY_CAP);
+			if (!(n > 0)) break;
+			moved += n;
+			if (!tty) continue;
+			const bytes = mem.slice(S_PTY, S_PTY + n);
+			try {
+				if (typeof tty.write === 'function') tty.write(bytes);
+				else if (typeof tty.writeGuest === 'function') tty.writeGuest(bytes);
+			} catch (err) {
+				this.log(`[console-pty] tty write failed: ${err && err.message}`);
+				break;
+			}
+		}
+		return moved;
+	}
+
+	/* Wait for the page to type something.  A Worker page supplies an idle
+	 * hook (tty.onIdle) rather than a SabTty reader, so the wait blocks on the
+	 * IN ring itself and calls that hook on every turn: the page keeps its
+	 * frame slot, ^C keeps being polled, and no line discipline but the
+	 * pair's own ever sees the bytes. */
+	_consolePtyWait(ms) {
+		const tty = this.tty;
+		this._beat();
+		if (tty && typeof tty.waitRawInput === 'function') {
+			try {
+				return tty.waitRawInput(ms);
+			} catch (err) {
+				this.log(`[console-pty] wait failed: ${err && err.message}`);
+			}
+		}
+		if (typeof this.idleHook === 'function') {
+			try { this.idleHook(); } catch { /* a hook failure must not break the wait */ }
+			return false;
+		}
+		this._idleOnce();
+		return false;
+	}
+
+	/* A blocking read of the controlling terminal (/dev/tty): same contract as
+	 * SabTty.read -- park until the page types, the master hangs up, or a
+	 * signal interrupts. */
+	_consolePtyRead(fd, mem, ptr, len) {
+		const fs = this.fs;
+		if (!fs || typeof fs.read !== 'function') return E.ENXIO;
+		const deadline = Date.now() + PTY_BLOCK_MS;
+		for (;;) {
+			const ret = fs.read(mem, fd, ptr, len);
+			if (ret !== E.EAGAIN) return ret;
+			this._pumpConsolePty();
+			const again = fs.read(mem, fd, ptr, len);
+			if (again !== E.EAGAIN) return again;
+			if (this._signalWantsEintr()) return E.EINTR;
+			if (Date.now() > deadline) return E.EAGAIN;
+			this._consolePtyWait(200);
+		}
+	}
+
+	/* The VFS entry behind a descriptor number.  Three descriptors resolve here
+	 * that the VFS alone cannot answer (see _installConsolePty): /dev/tty, a
+	 * dup'd number that still carries the console pair, and the console pair's
+	 * slave itself. */
+	_ptyAt(fd) {
+		if (!this.fs || typeof this.fs.ptyFor !== 'function') return null;
+		const direct = this.fs.ptyFor(fd);
+		if (direct) return direct;
+		if (this.ptyAliases && this.ptyAliases.size) {
+			const alias = this.ptyAliases.get(fd | 0);
+			if (alias) return alias;
+		}
+		/* /dev/tty *is* the controlling terminal, i.e. the same slave fd 0/1/2
+		 * point at.  Without this the node is just a char device: TCGETS and
+		 * tcgetpgrp() answer -ENOTTY, which is exactly how BusyBox ash decides
+		 * the shell has no tty. */
+		if (this.consolePty && this.consolePty.slave &&
+			this.fs.fds && typeof this.fs.fds.get === 'function') {
+			const e = this.fs.fds.get(fd | 0);
+			if (e && e.kind === 'chr' && e.dev === 'tty') return this.consolePty.slave;
+		}
+		return null;
+	}
+
+	/* Remember that `dstFd` now carries the same terminal as `srcFd`.
+	 *
+	 * Only the console pair is recorded.  A guest that dup2()s a pty of its own
+	 * over another number gets the plain VFS answer, exactly as before this
+	 * terminal existed: the pane harnesses pin that (tests/check-pty-shell-node.mjs
+	 * runs `exec 0<>/dev/pts/0`, and its shell must keep reading fd 0 directly
+	 * instead of taking the job-control poll path a "real" ctty would). */
+	_ptyAlias(srcFd, dstFd) {
+		if (!this.consolePty || !(dstFd >= 0) || dstFd === (srcFd | 0)) return;
+		const entry = this._ptyAt(srcFd);
+		if (!entry || entry.pair !== this.consolePty.pair) return;
+		this.ptyAliases.set(dstFd | 0, entry);
+	}
+
 	/* ---- Phase C/D2: blocking reads on a pty slave ----------------------
 	 * An empty slave read returns -EAGAIN from the VFS.  When the reader is a
 	 * child being stepped by its parent's wait4(), -EAGAIN must not become a
@@ -2318,9 +2619,16 @@ export class Runtime {
 	 * report -EAGAIN (top-level process, non-asyncify module, or after having
 	 * requested the unwind). */
 	_ptySlaveWait(fd) {
-		const entry = this.fs && typeof this.fs.ptyFor === 'function'
-			? this.fs.ptyFor(fd) : null;
+		const entry = this._ptyAt(fd);
 		if (!entry || entry.role !== 'slave') return 'skip';
+		/* The default boot's terminal: the page's SAB *is* the keyboard, so a
+		 * read blocks on its IN ring instead of on an idle hook (a Worker page
+		 * does not install one -- see _consolePtyWait). */
+		if (this.consolePty && entry.pair === this.consolePty.pair) {
+			this.schedStats.blocked = (this.schedStats.blocked || 0) + 1;
+			if (this._signalWantsEintr()) return 'intr';
+			return 'console';
+		}
 		/* A terminal read that has nothing to return must *block*, exactly like
 		 * the console's SabTty.read: the host keeps the page's frame slot
 		 * through the idle hook and retries until input arrives, the master
@@ -2810,6 +3118,24 @@ export class Runtime {
 		if (seq === this._resizeSeq) return false;
 		this._resizeSeq = seq;
 		this.signalStats.winch += 1;
+		/* The default boot's terminal is a pair: TIOCGWINSZ has to answer the
+		 * new size and its foreground group gets the SIGWINCH, not pid 1. */
+		if (this.consolePty && this.consolePty.pair) {
+			const cp = this.consolePty;
+			const size = this._winSize();
+			if (size.rows > 0 && size.cols > 0 &&
+				typeof this.fs.ptySetWinsize === 'function' &&
+				this.fs.ptySetWinsize(cp.pair, size.rows, size.cols)) {
+				if (typeof this.fs.ptyRaise === 'function') {
+					this.fs.ptyRaise(cp.pair, 28 /* SIGWINCH */);
+				}
+				if (this.options.trace) {
+					this.log(`[signal] SIGWINCH at ${where || 'host point'} -> pty${cp.pair.n} ` +
+						`(${size.cols}x${size.rows}, resize seq ${seq})`);
+				}
+				return true;
+			}
+		}
 		const slot = this._procSlot();
 		if (slot >= 0 && this._signalSend(slot, 28 /* SIGWINCH */)) {
 			this.signalStats.slotSends += 1;
@@ -2968,6 +3294,23 @@ export class Runtime {
 			c6_wasm_poll_get: (fd) => {
 				const f = asU32(fd);
 				if (f === 0) {
+					if (self.consolePty) {
+						/* fd 0 is the pty slave now: readiness is the pair's,
+						 * after the page's raw bytes have been moved across. */
+						self._pumpConsolePty();
+						const mask = self.fs.ptyPoll(0);
+						if (mask !== null && (mask & 0x1)) return mask;
+						const pctx = self._pollCtx;
+						if (pctx && pctx.nfds === 1 && pctx.timeout !== 0) {
+							const waitMs = pctx.timeout < 0 ? 1000 : Math.min(pctx.timeout, 250);
+							if (self._consolePtyWait(waitMs)) {
+								self._pumpConsolePty();
+								return self.fs.ptyPoll(0) || 0x4;
+							}
+							return 0;
+						}
+						return mask === null ? 0x4 : mask;
+					}
 					if (!tty || typeof tty.poll !== 'function') return 0;
 					const ready = tty.poll(0);
 					if (ready) return ready;
@@ -2995,6 +3338,34 @@ export class Runtime {
 					return self.socketHost.poll(f, events, timeout);
 				}
 				if (f === 1 || f === 2) return 0x4; /* POLLOUT */
+				/* The default boot's terminal is a pair, so the guest's poll
+				 * on 0/1/2 arrives here with the slave's *host* descriptor
+				 * (abi/wasm-linux/wasm_syscall.c6 polls OBJ_FILE rows by host
+				 * fd).  Move the page's raw bytes into the master first, and
+				 * make an empty answer wait on the page's ring: returning
+				 * "nothing is ready" to a guest that asked for an infinite
+				 * wait is what makes an interactive shell decide its input is
+				 * at EOF and exit. */
+				if (self.consolePty && self.fs &&
+					typeof self.fs.ptyFor === 'function') {
+					const ce = self.fs.ptyFor(f);
+					if (ce && ce.pair === self.consolePty.pair) {
+						self._pumpConsolePty();
+						const cmask = self.fs.ptyPoll(f);
+						if (cmask !== null && (cmask & 0x1)) return cmask;
+						const cctx = self._pollCtx;
+						if (cctx && cctx.nfds === 1 && cctx.timeout !== 0) {
+							const waitMs = cctx.timeout < 0 ? 1000
+								: Math.min(cctx.timeout, 250);
+							if (self._consolePtyWait(waitMs)) {
+								self._pumpConsolePty();
+								return self.fs.ptyPoll(f) || 0x4;
+							}
+							return 0;
+						}
+						return cmask === null ? 0x4 : cmask;
+					}
+				}
 				/* Character devices and pty ends own their readiness: `null` means
 				 * "not a device this VFS answers for".  A pty master is POLLIN only
 				 * while the slave side has produced bytes (echo included), so the
@@ -3040,6 +3411,15 @@ export class Runtime {
 					const why = self._ptySlaveWait(fd);
 					if (why === 'retry') continue;
 					if (why === 'intr') return E.EINTR;
+					if (why === 'console') {
+						/* Slave of the console pair: move whatever the page
+						 * typed into the master, then wait on its ring. */
+						self._pumpConsolePty();
+						if (self._signalWantsEintr()) return E.EINTR;
+						if (Date.now() > deadline) return ret;
+						self._consolePtyWait(200);
+						continue;
+					}
 					if (why === 'skip' || why === 'unwind') return ret;
 					/* 'busy': blocked on a pty slave with a live frame source */
 					if (Date.now() > deadline) return ret;
@@ -4946,8 +5326,7 @@ export class Runtime {
 			 * BEFORE reading the number, and gives up if the unlock fails; child:
 			 * TIOCSCTTY=1 as the arg pointer is ignored) is exactly what the
 			 * assertions in tests/check-pty-node.mjs pin. */
-			const pty = self.fs && typeof self.fs.ptyFor === 'function'
-				? self.fs.ptyFor(fd) : null;
+			const pty = self._ptyAt(fd);
 			if (pty) {
 				const TIOCSPTLCK = 0x40045431;   /* _IOW('T', 0, int) */
 				const TIOCGPTN = 0x80045430;     /* _IOR('T', 0, unsigned int) */
@@ -5667,7 +6046,10 @@ export class Runtime {
 				return BigInt(E.EBADF);
 			}
 			if (cmd === F_DUPFD || cmd === F_DUPFD_CLOEXEC) {
-				return BigInt(kernelCall(32, fd));
+				const src = Number(BigInt.asIntN(32, BigInt(fd)));
+				const out = BigInt(kernelCall(32, fd));
+				self._ptyAlias(src, Number(BigInt.asIntN(32, out)));
+				return out;
 			}
 			if (cmd === F_GETFD) return 0n;
 			if (cmd === F_SETFD) return 0n;
@@ -6165,6 +6547,15 @@ export class Runtime {
 			if (ret > 0 && (nr === 0 || nr === 17 || nr === 78 || nr === 217)) {
 				return { ptrRaw: a[1], len: ret };
 			}
+			/* poll(2)/ppoll(2): the answer is not only the count, it is the
+			 * revents word of every entry.  The child has to see the parent's
+			 * readiness, not today's: a replayed shell polls the terminal it is
+			 * reconstructing, and "nothing is ready yet" would send it down a
+			 * branch its parent never took. */
+			if ((nr === 7 || nr === 271) && ret >= 0) {
+				const nfds = Number(BigInt.asIntN(32, a[1]));
+				if (nfds > 0 && nfds <= 1024) return { ptrRaw: a[0], len: nfds * 8 };
+			}
 			return null;
 		};
 
@@ -6184,6 +6575,17 @@ export class Runtime {
 				return null;
 			}
 			rp.index += 1;
+			/* A descriptor the parent allocated and then closed *before* this
+			 * fork is in the history but not in the child's cloned row, so the
+			 * guest is right and the row cannot follow it: answer the call from
+			 * the record.  Re-executing it would return -EBADF and send the
+			 * guest down a branch its parent never took (that is exactly how
+			 * BusyBox ash loses job control and stops running commands: it
+			 * opens /dev/tty, fcntls it to a high number, closes the original,
+			 * and the replay's fcntl on the closed number fails). */
+			const fd0 = Number(BigInt.asIntN(32, a[0]));
+			const ghost = rp.closed.has(fd0);
+			const answered = ghost || nr === 61 || !!rec.data || DIRECT_REPLAY_ANSWERED.has(nr);
 			if (rec.data) {
 				/* Put back the bytes the parent saw in this call's buffer
 				 * (console input, file bytes, directory entries, descriptor
@@ -6206,7 +6608,7 @@ export class Runtime {
 				}
 				return BigInt(rec.ret);
 			}
-			if (DIRECT_REPLAY_ANSWERED.has(nr)) return BigInt(rec.ret);
+			if (answered) return BigInt(rec.ret);
 			return null;
 		};
 
@@ -6244,6 +6646,8 @@ export class Runtime {
 					rec.status = new DataView(guestMemoryRef.mem.buffer).getInt32(ptr, true);
 				}
 			}
+			/* close(2): the number, for replayClosedFds(). */
+			if (nr === 3) rec.a0 = Number(BigInt.asIntN(32, a[0]));
 			proc.sysLog.push(rec);
 		};
 
@@ -6400,6 +6804,9 @@ export class Runtime {
 					return BigInt(kernelCall(nr, a[0], a[1], a[2], a[3], a[4], a[5]));
 				case 3: {
 					const fd = Number(BigInt.asIntN(32, a[0]));
+					/* A dup'd console number dies with the descriptor (see
+					 * _ptyAlias): a later open() may reuse it. */
+					if (self.ptyAliases.size) self.ptyAliases.delete(fd);
 					/* The adapter's name record dies with the descriptor:
 					 * a later open()/socket() may reuse the number. */
 					self._forgetSockName(fd);
@@ -6423,13 +6830,22 @@ export class Runtime {
 				}
 				case 32: {
 					const dup = pairDup(Number(BigInt.asIntN(32, a[0])), null);
-					return dup === null ? lowestFdOf(BigInt(kernelCall(32, a[0]))) : dup;
+					if (dup !== null) return dup;
+					const out = lowestFdOf(BigInt(kernelCall(32, a[0])));
+					self._ptyAlias(Number(BigInt.asIntN(32, a[0])),
+						Number(BigInt.asIntN(32, out)));
+					return out;
 				}
 				case 33: {
-					const dup = pairDup(Number(BigInt.asIntN(32, a[0])),
-						Number(BigInt.asIntN(32, a[1])));
-					return dup === null
-						? BigInt(kernelCall(33, a[0], a[1])) : dup;
+					const src = Number(BigInt.asIntN(32, a[0]));
+					const dst = Number(BigInt.asIntN(32, a[1]));
+					const dup = pairDup(src, dst);
+					if (dup !== null) return dup;
+					/* dup2 replaces whatever number it is given. */
+					if (self.ptyAliases.size) self.ptyAliases.delete(dst);
+					const out = BigInt(kernelCall(33, a[0], a[1]));
+					self._ptyAlias(src, dst);
+					return out;
 				}
 				case 22: return sysPipe2(a[0], 0);
 				case 293: return sysPipe2(a[0], a[1]);
@@ -6654,7 +7070,9 @@ export class Runtime {
 		if (!(at >= 0 && at + 8 <= memory.buffer.byteLength)) return null;
 		const view = new DataView(memory.buffer);
 		const count = view.getUint32(at, true);
-		if (count > 64) throw new Error(`direct module window table claims ${count} rows`);
+		if (count > DIRECT_WINDOW_ROWS) {
+			throw new Error(`direct module window table claims ${count} rows; the emitter writes at most ${DIRECT_WINDOW_ROWS} (64 modules + 5 process rows + scratch)`);
+		}
 		const rows = [];
 		for (let i = 0; i < count; i += 1) {
 			const row = at + 8 + i * 24;
@@ -6726,7 +7144,7 @@ export class Runtime {
 		if (!(tableAt >= 0 && tableAt + 8 <= byteLength)) return false;
 		const view = new DataView(memory.buffer);
 		const count = view.getUint32(tableAt, true);
-		if (!(count > 0 && count <= 64)) return false;
+		if (!(count > 0 && count <= DIRECT_WINDOW_ROWS)) return false;
 		const rows = [];
 		for (let i = 0; i < count; i += 1) {
 			const at = tableAt + 8 + i * 24;
@@ -7322,7 +7740,15 @@ export class Runtime {
 			this.kernel.exports.wasm_proc_clone(proc.kernelSlot, childSlot);
 		}
 		proc.children.push(child);
-		child.replay = { log: proc.sysLog, index: 0, snapshot: snap, fromPid: proc.pid };
+		child.replay = {
+			log: proc.sysLog, index: 0, snapshot: snap, fromPid: proc.pid,
+			/* Descriptor numbers the parent closed at some point in this
+			 * history.  The child's row is cloned from the parent's *fork-time*
+			 * row, so a number the parent had already closed is not in it; a
+			 * replayed call on such a number has to be answered from the record
+			 * instead of re-executed (see replaySyscall). */
+			closed: replayClosedFds(proc.sysLog),
+		};
 		this.log(`[x4d] direct fork parent=${proc.pid} child=${childPid} ` +
 			`replay=${proc.sysLog.length} call(s), snapshot=${snap.bytes.length}B`);
 		/* Run the child through the parent's history now, while the parent is
@@ -8545,6 +8971,13 @@ export class Runtime {
 			 * console, installed once the initial process's kernel row is
 			 * the selected one (pipe2/dup2 act on that row). */
 			this._installStdinPipe(this._initialProcess);
+			/* The page's default boot runs the image's own interactive shell, so
+			 * it gets what Linux gives an interactive shell: a controlling
+			 * terminal (see _installConsolePty).  ?guest= / the upload box keep
+			 * working because this only ever *adds* a terminal -- a caller that
+			 * supplied stdin, or a host tty without a raw input ring, stays on
+			 * the console. */
+			this._installConsolePty(this._initialProcess);
 			const code = this._runProcess(this._initialProcess) ?? 0;
 			return {
 				exitCode: code & 0xff,
