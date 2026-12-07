@@ -102,6 +102,35 @@ LLVM IR / clang / wasm-ld / wasm-opt）能处理**带 `PT_INTERP` + `DT_NEEDED` 
   `fpatan` 各 N≥200 组输入，guest 里的 80-bit 结果与黄金向量逐位相同，报告里给出
   N、失配数（必须 0）和向量文件路径；静态 busybox 产物 sha 不变、D2 subset 32 ok。
 
+- **黄金向量工具（S4a–S4c 共用，已就绪）**：`tools/x64lang/x87-golden.mjs`，纯 Node
+  加 `/usr/bin/bc`，**不需要先构建 lifter**，因此各子任务可以在同一份向量上各出各的
+  对拍报告；S4d 的三角指令不在当前向量里，需要时按同样的方式加四类输入。
+  - `gen [--n 200] [--out tools/x64lang/x87-golden.json]`：四指令各 N 组输入（显式
+    覆盖精确 2 的幂、1 的邻域、次正规输入/结果区、`f2xm1`/`fyl2xp1` 在 0 附近的
+    相消输入、`fpatan` 的四象限与坐标轴及跨 ∓16382 量级的比值），一次批量
+    `bc -l`（`scale=60`）求 `e()/l()/a()`，再在 BigInt 有理数上**精确**舍入到
+    64-bit 尾数（RNE，含次正规/溢出边界）。随机输入用固定种子（`seed` 字段），
+    两次 `gen` 产物逐字节相同。
+  - `check --vectors … --got results.txt`：候选程序按向量顺序每行输出一个 80-bit
+    hex，逐位比对后打印 `N=<n> mismatches=<k>` 与最多 10 条失配（输入、期望、实际、
+    ULP 距离），`k>0` 退出 1。
+  - `selftest`：72 条断言（RNE 的平局/进位、次正规与溢出阈值、编解码往返、
+    `f2xm1(0.5)=√2−1`（整数平方验证）、π、π/2、π/4、3π/4 与 x87 `FLDPI` 常量一致等）。
+- **向量文件 `tools/x64lang/x87-golden.json`**：800 行（四指令各 200），每行
+  `{"op","in":[…],"out":…,"note"}`；`in` 的顺序是 `f2xm1:[x]`、`fyl2x:[x,y]`、
+  `fyl2xp1:[x,y]`（两者都是 ST(0),ST(1)）、`fpatan:[y,x]`（ST(1),ST(0)，
+  结果 = atan2(y,x) 弧度）。
+- **80-bit hex 布局（20 个 hex 字符）**：`0x` + `(sign:1)(exp:15)(mantissa:64)`，即前
+  4 个 hex 是 `(sign<<15)|biased_exp`，后 16 个 hex 是**带显式整数位**的 64-bit 尾数；
+  bias = 16383；`E>=1` 时 `value = (-1)^s·M·2^(E-16446)`，`E=0` 时
+  `value = (-1)^s·M·2^-16445`（次正规，最小次正规 = `0x00000000000000000001`）；
+  `E=0x7fff` 且 `M=0x8000…` 为 ±∞，其余为 NaN。例：1.0 = `0x3fff8000000000000000`，
+  `√2−1` = `0x3ffdd413cccfe7799211`。
+- **对拍口径**：目标是"正确舍入到 64-bit 精度"（本文档 §S4 第一条），**不是**与硬件
+  逐位相同——真机只保证约 1 ULP。按本文档的策略报告：溢出→±∞（向量里有 4 条这样的
+  行，模型必须真的给出 ±∞）、下溢→0 **且保留符号位**（负结果是 -0，向量里有 8 条）、
+  次正规结果照常逐位比对（向量里有 12 条）、RNE 平局取偶。
+
 ### S5 — TCB 与 argv
 
 - **改动**：初始化 `%fs:0` 的 TCB（`arch_prctl` 已有 `fs_base`）；`--argv` 对动态
@@ -471,3 +500,111 @@ S2 的判断在 S3 用模块本身验证了一遍（把 `fix.wasm` 的段表解�
 - **`lock` 语义的边界写在这里**：`lock xadd`/`lock add`/`lock cmpxchg` 等一律按非原子
   的 RMW 发射（单 guest CPU 语义等价）。将来直出要跑多线程 guest 时，这一批 lowering
   必须一起换成原子序列，不能只改 xadd。
+
+## 10. D5 step 0 实测（`tools/x64lang/patches/d5-s0-data-carve.patch`，基线 `51efc9f` + S1 + S2 + S3）
+
+编号照 §2.2 的优化清单：本节就是那份清单的**第 0 项**——"data 段不重发 `.text`"。
+（§9 留给 S5，本节先落 D5 的第一笔。）以下全部是对 `51efc9f` 干净副本按 S1 → S2 → S3 →
+S4 之后接本补丁、`sh build.sh` 通过之后的实测。
+
+### 10.1 问题锚点：每条指令字节发货两次
+
+`wm_data_image`（`src/x64/wasm/module.c6`）过去把每个 `PT_LOAD` 的整段 `p_filesz` 发一遍。
+静态 busybox 的段表是
+
+| PT_LOAD | vaddr | filesz | 内容 |
+|---|---|---:|---|
+| 0 | `0x400000` | 616 | ELF 头 + 程序头（`AT_PHDR` 要它） |
+| 1 | `0x401000` | **897,342** | `.init` `.text` `.fini`（R E） |
+| 2 | `0x4dd000` | 235,112 | `.rodata` `.eh_frame` |
+| 3 | `0x517f00` | 1,405 | `.ctors` `.data` `.got` |
+
+第 1 段就是本次发射已经覆盖的指令字节：**代码已经按指令 lowering 发了一遍，文件字节又当
+数据发了一遍**。所以 data 段 1,135,242 B ≈ 整个 ELF（1,145,088 B），而 IR 链只发
+650,209 B 且不含 `.text`。
+
+### 10.2 规则：只丢"可达指令覆盖"的字节
+
+`--stats` 每模块一张逐字节 bitmap（覆盖 `[base, base + image_size)`，静态 busybox 是
+1,171,456 B → 146,432 B 位图），一个字节被标记当且仅当**两条同时成立**：
+
+1. 本次发射成功的一个 body 里的一条已解码指令覆盖它（`insn.addr .. +len`）；
+2. 那条指令属于该函数 CFG 从入口**可达**的基本块（`wm_cover_body` 走的是
+   `x64.wasm.blocks::wb_rpo` 用的同一组后继边，所以"可达"两处同义）。
+
+第 2 条是保住 `.text` 里数据的关键：switch 表永远跟在读它的那条间接跳转后面，而间接跳转
+的编译期后继是未知的，于是表字节被解码成"入口到不了的指令"，**不进丢弃集**，guest 的
+`movslq table(,%rax,4)` 仍从镜像里读到它。对齐填充、函数尾部到不了的多余解码、`.rodata`、
+`.eh_frame`、`.data`、`.bss` 也都不满足条件（没有任何可达指令覆盖它们）。可疑的字节一律留下。
+
+发射侧是补集：逐段扫 `p_filesz`，把未覆盖的字节切成若干 active 段。短于 `W_DATA_MIN_GAP`
+（12 B）的洞被**吸收**进相邻段而不是切出去——多一个段头要 1 字节 flags + `i32.const 偏移`
+（2..6）+ 1 字节 end + 长度 uleb（1..3）≈ 10 B，洞比它小就不值得切。被吸收的字节按原值重
+发（无副作用：模块自己的代码从不取指），没发的字节保持线性内存的初值 0。
+
+时间/空间代价：每函数一次 `calloc` 级的位图走查（随 `wb_analyse` 已有开销），整程序一次
+位图分配，静态 busybox 的 data 段被切成 264 段。
+
+### 10.3 数字（`tools/x64lang/wasm-size-report.mjs`，zlib level 9）
+
+| 静态 busybox `--argv busybox,--list --soft-mmu` | 改前 | 改后 | Δ |
+|---|---:|---:|---:|
+| raw | 43,040,452 | **42,202,113** | **−838,339（−1.95%）** |
+| code | 41,893,222 | 41,893,222 | 0（发射器没动） |
+| data | 1,135,242 | **296,903** | **−838,339（−73.8%）** |
+| elem | 7,717 | 7,717 | 0 |
+| **gz** | **3,504,901** | **2,953,936** | **−550,965（−15.7%）** |
+| B/指令 | 157.44 | 154.37 | −3.07 |
+| gz/指令 | 12.82 | 10.81 | −2.01 |
+| data 段自身 gz | 713,647 | 162,951 | −550,696 |
+
+对账（新的 `--stats` 行，`data_bytes= dropped_code_bytes= data_segments=`）：
+
+- `dropped_code_bytes=840248`、`data_bytes=294227`，两者和 **1,134,475** = 上表四个
+  `PT_LOAD` 的 `filesz` 之和，一个字节不差。
+- `840,248 / 897,296`（`.text`）= **93.64%**；按第 1 段（897,342 B）算是 93.63%。
+- 第 1 段里留下的 `897,342 − 840,248 = 57,094 B` 是不可达解码尾巴 + 对齐填充 + 被吸收的
+  短洞；非可执行三段 `616 + 235,112 + 1,405 = 237,133 B` 全留，合计 294,227 B
+  （`237,133 + 57,094`，与 `data_bytes` 对上）。
+- `data_segments=264`：段头约 10 B/段，264 段即约 2.6 KB 固定开销，已含在 −838,339 里。
+- 1:1 形状同样受益：`39,748,413 → 38,910,334 B`（−838,079），同一批计数器
+  （`dropped=840,248`）——说明 carve 与地址翻译形态无关。
+
+gz 结论（§10.5 的诚实判断）：被丢掉的 840,248 B 是 x86 指令字节，不是零填充（data 段里零
+只占 11.4%），按 65.6% 的比率压出 550,965 B 的 gz 收益，**比 §2.2 预估的 −0.4 MB 还多 0.15 MB**。
+
+### 10.4 验收
+
+| 验收 | 命令 / 事实 |
+|---|---|
+| ① 体积五联表 | 上表：raw 43,040,452 → 42,202,113、code 不变、data 1,135,242 → 296,903、gz 3,504,901 → 2,953,936、elem 不变；新产物 sha256 `fb2f5fa33b1fd79e0e181c15371109a57f12c087dbc82aa82077ee7cdd1549b7`（旧产物 `94dce2347b03dac75e3c05f8152c2b4789dabc9b2d77fc4359a3f26f50e15f7f`，重合说明基线可复现）；`dropped_code_bytes=840248` 对 `.text` 897,296 B |
+| ② 全 applet 逐字节（**门禁**） | `node tools/parity/all-applets.mjs --backend direct --guest … --jobs 8`：`applets 405, cases 405, byte-identical 405, mismatched 0, excluded 184`，66.3 s。语料用的是 `busybox:1.36.1-uclibc` 的 busybox，两侧都用本轮 x64lang 重出：**改后 guest 42,278,569 B / `4869aaa1…`，改前（S3 树）guest 43,118,115 B / `0bd2763a…`——后者与上一轮 405/405 的 stamp 逐字节相同**，所以这次对比的确实是"同一个程序的改前 vs 改后"，不是陈旧产物 |
+| ③ 无补丁依赖的 spot check | `--list`：旧产物 404 行 vs 新产物 404 行 `diff` 空，两者又与 native alpine busybox 的 `--list`（404 行）逐字节相同。`df -h`：两个 guest 走 harness 自己的 `--wasm-case` 通道，stdout 均 67 B（`Filesystem … Mounted on` 一行），`cmp` 相同、exit 0 |
+| ④ D2 子集 + S3 fixture | `bash out/d2-subset.sh /tmp/d5s0/build/x64lang` → **32 ok / PASS**（IR 参考腿需要 clang，所以这条在带 `clang` 的 PATH 下跑）。S3 fixture `fixmain --lib libdso.so --soft-mmu` → `modules=2 relocs=3 copies=0 plts=1`、6,577 B（S3 记录是 6,655 B；data 段 2,829 → 2,751 B：70 B 代码不再重发，段头/切段把差额补回来一部分）、宿主 exit 7、stdout `42\n` |
+| ⑤ 补丁本身 | 全新 `51efc9f` 副本依次 `patch -p1` S1/S2/S3/d5-s0 干净（2 文件、+341/−2），`diff -r src` 与施工树完全相同，`sh build.sh` 通过（21,935,953 B / 63,596 符号），用它重出静态 busybox 产物 sha 与施工树一致（`fb2f5fa3…`） |
+| 单元测试 | `c6c -I src -test`：`wasm/module` 186、`wasm/blocks` 13、`wasm/lower` 4、`wasm/encode` 4，全部 0 failure（与 S3/S4 的计数相同） |
+| `--stats` 新行 | `x64lang: stats data_bytes=294227 dropped_code_bytes=840248 data_segments=264`，单独一行：上面那条 `backend=direct …` 是冻结契约（`tests/run.sh:5224` 的 `d2_stats_re` 锚了 `$`），没有增删字段 |
+
+### 10.5 结论与起手点
+
+- **gz 真的降了 0.55 MB**（预测 0.4 MB）：被丢的是可执行段的原始机器码，压缩率 65.6%。
+  这一项之后 gz 的构成变成 code 2,781,796（94.2%）+ data 162,951（5.5%）+ 其余 ~9 KB——
+  **data 侧已经没有肉了，D5 剩下的 2.95 MB 全在 code 侧**，这也是 §2.2 第 1 项（guest 状态
+  进 wasm globals）该被当成下一个主线的原因。
+- **step 1 直接建在这套度量上**：`--stats` 再加一行 `spill_bytes=`/`globals=`（同样不碰冻结
+  行），KPI 仍是 `wasm-size-report` 的 gz + 405/405 门禁。要注意的耦合：call 边界 spill 的
+  消除必须照顾 `__w_resume` 的**函数内部重入**（`WEntry`/`wn_resume` 那一套）——被内部重入
+  的 body 只有在入口块才能假设"状态块 = 活值"，这正是 §2.2 第 3 项要按 guest 函数重划边界的
+  地方。
+- **carve 的三条边界**（都不影响正确性，但是下一步的体积空间）：
+  1. `.eh_frame` 34,080 B 仍然照发。它不是代码，规则不碰它；只有"guest 真的 unwedge 到
+     `.eh_frame`"时才需要它，可按段名单独丢（下一笔约 −34 KB raw）。
+  2. 可执行段里还剩 57,094 B（不可达尾巴 + 对齐填充 + 被吸收的短洞）。把短洞阈值降到 ~4 B
+     或改用 passive 段 + `memory.init` 还能再挤出几十 KB，代价是段表变长。
+  3. 本项的正确性前提写死在这里：**guest 从不读自己的代码字节**。运行期唯一读可执行段的是
+     上面说的表；直出的 trap 诊断只打 `where`/`reason`（`adapter.mjs::_directDiagnostic`），
+     不回读指令字节。证据是 405/405 + D2 32 ok + S3 fixture；若将来有程序做自校验
+     （`/proc/self/exe` 之外的 self-CRC、运行时改写 `.text`），要先把对应段加回白名单。
+- **与 carve 无关的既有缺口**：1:1 形状跑静态 busybox 仍报
+  `bad guest address 0x00000000fffffff8 width 4`（`%fs` 未落地），**改前改后同一条消息、同一个
+  地址**，本项没有让它变好也没有让它变坏。
