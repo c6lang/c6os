@@ -29,6 +29,17 @@ u32 s3_ccount_now(void)
 
 /* §2347 中断里要调的"晚绑定"函数指针（IRAM 侧只做一次间接调用）。 */
 extern void (*g_isr_poll_late)(void);
+/* §NEW call0→windowed 桥（port/s3/win_bridge.S）。g_isr_poll_late 指向的
+ * `s3_wifi_isr_poll` 是 windowed 编译（开场 `entry a1,48`），而本文件用
+ * `-mabi=call0` 编译，直接 `g_isr_poll_late()` 会被编成 `callx0`
+ * （CALLINC=0、窗口不旋转）⇒ 被调者的 `entry` 在中断上下文(EXCM=1)里抛异常
+ * ⇒ double exception ⇒ `_vec_default` ⇒ rst:0xc 软复位循环。 */
+extern void s3_win_call_isr_poll(void (*fn)(void));
+/* §NEW ISR→任务上下文的"库 ISR 轮询待办"位：ISR 只写它（纯内存 store，
+ * 不跨 ABI、不碰窗口），由任务上下文里已有的泵消费并真正调用
+ * `s3_wifi_isr_poll()`（见 port/s3/wifi_glue.c 的 s3_delay_advance /
+ * s3_real_wait_ms）。 */
+volatile u32 g_isr_poll_pend;
 
 void s3_irq_set_hook(void (*fn)(void))
 {
@@ -239,6 +250,20 @@ void s3_trap(u32 frame_sp)
         trap_hex((ps >> 16) & 0x3u);
         port_puts(" a0=");
         trap_hex(((u32 *)frame_sp)[0]);
+        /* §3413：异常落在**窗口化库函数**（如 memcpy）内部时，该函数入口的
+         * `entry a1,32` 已经把本窗口的寄存器落到栈帧上，布局与 §485 记的
+         * `12:` 帧一致：**[0]=a0 [1]=a2 [2]=a3 [3]=a4 [4]=a5 …**（a1 是帧
+         * 指针本身，不落帧）。所以下面两格其实是 **a3 与 a4**：
+         *   · post-auth 崩点 `memcpy+0xA`（`l8ui a10,a9,0`，a9=src+i）
+         *     ⇒ [2]=src、[3]=n；
+         *   · 实测 [2]=3fcd87c4（= profile+8）、[3]=ffffffff（ssid_len=-1）
+         *     ⇒ 一次就能读出"负长度 + src 指针"两个入参，不必再猜。
+         * 标签沿用 `a2=`/`a3=` 是为了不改变本轮已验收镜像的字节（槽位语义
+         * 以本注释为准：第 2 格=a3、第 3 格=a4）。 */
+        port_puts(" a2=");
+        trap_hex(((u32 *)frame_sp)[2]);
+        port_puts(" a3=");
+        trap_hex(((u32 *)frame_sp)[3]);
     }
     if (&g_osi_calls[0] != 0) {
         u32 i = 0;
@@ -326,22 +351,47 @@ void s3_isr_timeout_scan(void)
         n = n - 1u;
         g_to_count = n;
         if (id < 32u) {
-            /* §§1435 ★★★★ **偏移硬编码错了**。
-             * `include/c6os/task.h` 里 `state` 在 +34，但 .c6 编译器
-             * 对 `OsTask` 的实际排布不同（u64 对齐差异）。
-             * 真板实测（g_tasks 首槽，stride 0x70 已由 g_tasks 大小 0x700/16 确认）：
-             *   +0x1C magic, +0x20 stack_size, +0x24 slice, +0x28 delay_left,
-             *   +0x2C prio/base/state/core  ← state 在 **+44**，值 0x01=READY
-             *   +0x30 wait_obj, +0x34 wait_result, ...
-             * 旧代码写 `task[34]` —— 那里是 0，所以 `==4` 永不成立，
-             * 超时条目已被从 g_to 摘除但任务永远不被唤醒
-             * ⇒ 死锁。这就是 §1433 里 switch/yield 冻结在 3 的根因。 */
-            volatile unsigned char *task = g_tasks + id * 0x70u;
-            volatile unsigned int  *wr   = (volatile unsigned int *)(void *)(task + 52u);
-            if (task[44] == 4u) {
-                *wr = 0xFFFFFFFEu;          /* wait_result = -2 (超时) */
-                *(volatile unsigned int *)(void *)(task + 40u) = 0u;  /* delay_left = 0 */
-                task[44] = 1u;              /* state = READY */
+            /* §3200（本轮 A6）★★★★ **偏移一直是错的，这次按实测布局改正**。
+             *
+             * 真板/链接期证据：`g_tasks` 符号大小 0x600，`C6OS_MAX_TASKS=16`
+             * ⇒ **stride = 0x60**（旧代码按 0x70 索引，从第 1 个槽之后全错位）。
+             * `include/c6os/task.h` 的字段偏移（.c6 编译器实测一致）：
+             *   +0  ctx        +4  entry      +8  arg        +12 id
+             *   +16 magic      +20 stack_size +24 slice      +28 delay_left
+             *   +32 prio       +33 base_prio  +34 **state**  +35 core
+             *   +36 wait_kind  +40 wait_obj   +44 **wait_result**
+             * 旧代码写 `task[44]`（那是 wait_result）判 `==4`，永远不成立；
+             * 又把 wait_result 写到 +52（suspend_cnt）——超时条目已经从
+             * g_to 摘掉，任务却永远不会被唤醒 ⇒ 死锁。
+             * 现在：state@+34、wait_result@+44、delay_left@+28。
+             *
+             * §§3200b ★★★★★ **还有第二个更致命的错：按 id 当槽号索引。**
+             * `g_tasks` 是**槽数组**，而 id 从 1 开始分配；旧代码
+             * `g_tasks + id * stride` 于是永远指到"槽 id"（比正确槽多一格），
+             * 只是以前 `task[44]==4` 永不成立，这段写操作从来没执行过，
+             * 错位也就没暴露。本轮把偏移改对之后它**真的会写**，
+             * 结果把别的任务槽的 state/wait_result 改掉
+             * （真板：改完立刻在 `[ppq6] #5` 打印途中双异常 → 65 次
+             *  RTC_SW_CPU_RST，护栏 RTC 全 0、不是栈溢出）。
+             * 修正：先按 magic+id 找到**正确槽**，找不到就不碰。
+             * 16 个槽的线性比较在这个扫描里可以接受（本来就有循环）。 */
+            volatile unsigned char *task = 0;
+            u32 slot = 0u;
+
+            while (slot < 16u) {
+                volatile unsigned char *t = g_tasks + slot * 0x60u;
+
+                if (*(volatile unsigned int *)(void *)(t + 16u) == 0xC6A50001u &&
+                    *(volatile unsigned int *)(void *)(t + 12u) == id) {
+                    task = t;
+                    break;
+                }
+                slot++;
+            }
+            if (task != 0 && task[34] == 4u) {
+                *(volatile unsigned int *)(void *)(task + 44u) = 0xFFFFFFFEu; /* wait_result = -2 */
+                *(volatile unsigned int *)(void *)(task + 28u) = 0u;          /* delay_left = 0 */
+                task[34] = 1u;                                                /* state = READY */
             }
         }
     }
@@ -575,7 +625,30 @@ void *s3_timer_irq(u32 frame_sp)
     /* §2347 **让库注册的 ISR 第一次从硬件中断路径被调用**
      * （评审 docs/ARCH-REVIEW.md 建议的最小改动）。
      * 用函数指针做晚绑定，IRAM 侧只多一次间接调用。 */
-    if (g_isr_poll_late != 0) { g_isr_poll_late(); }
+    /* §NEW ★★★★★ **本 ISR 里绝不能进 windowed 代码**（连合法桥也不行）。
+     *
+     * 迭代实测（真板 GDB，0x50000100）：
+     *   ① 旧写法 `g_isr_poll_late()` = call0 里 `callx0` 进 windowed 的
+     *     `s3_wifi_isr_poll`（`entry a1,48`）：double exception，
+     *     depc = s3_wifi_isr_poll 的 entry、epc1=0x40378c39(port_putc+0x29)、
+     *     ps=0x00060010(EXCM=1)、windowbase=0xa、windowstart=0x550。
+     *   ② 改走 `s3_win_call_isr_poll` 桥（PS.WOE=1 + `a9=sp` + `callx8`，
+     *     与真板已验证的 s3_win_call_timer_dispatch 同款）：**现场一字不变**,
+     *     depc 仍然 = s3_wifi_isr_poll 的 entry(0x42013664)、cause=0。
+     *   ⇒ 结论：`entry` 在本端口的 level-1 中断上下文里根本不能执行
+     *     （`_vec_level1` 用 `rotw -1` 借寄存器，窗口账目不是 windowed ABI
+     *     期望的"call8 之后"状态；EXCM=1 又让任何窗口事件升级成
+     *     double exception）。与 ABI 用什么 call 无关，所以桥也救不了。
+     *
+     * 现在的做法：ISR 侧**只置一个 pending 位**（纯内存写，零 ABI 跨越），
+     * 真正的 `s3_wifi_isr_poll()` 由任务上下文里已有的泵执行 ——
+     * `s3_delay_advance()`（每 10 tick）和 `s3_real_wait_ms()`（每 1ms）
+     * 早就无条件在调它（§1745/§1845），所以轮询频率不受影响。 */
+    if (g_isr_poll_late != 0) { g_isr_poll_pend = 1u; }
+#ifdef S3_ISR_POLL_BRIDGE
+    /* 实验开关：保留"从 ISR 走桥"这条路径用于对照（会复位，别开）。 */
+    if (g_isr_poll_late != 0) { s3_win_call_isr_poll(g_isr_poll_late); }
+#endif
     if (g_hook != 0) {
         g_hook();
     }

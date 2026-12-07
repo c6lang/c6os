@@ -5,6 +5,15 @@
 #include "c6os/config.h"
 #include "c6os/types.h"
 #include "c6os/port.h"
+#include "c6os/log.h"     /* kprintf：A2 的 [stk] 行（call0 printf，不碰窗口链） */
+#include "c6os/task.h"    /* os_task_info：把 ctx 槽号映射回任务 id */
+
+/* §3200（本轮）：IRAM 只差 904 字节就溢出，所以**新增的护栏/统计代码全部
+ * 放 flash**（本仓库既有的做法：task.o / kprintf.o / sem.o 都在 .flash.text）。
+ * 只有中断入口真正用到的 port_irq_fill / s3_stk_sample / s3_stk_slot_of
+ * 留在 IRAM —— 其余都是任务上下文（建任务、切换后的检查、每 10s 报告）。 */
+#define S3_FLASH_TEXT __attribute__((section(".flash.text")))
+extern int s3_ets_printf_call0(const char *fmt, ...);   /* w2c.S 的 call0→windowed printf */
 
 extern void s3_task_tramp(void);
 extern void os_task_exit(void);
@@ -52,7 +61,52 @@ typedef char s3_ctx_size_check[(sizeof(S3Ctx) == 76) ? 1 : -1];
  * `S3_STACK_TOP=0x3FCD9500`（链接器报 "S3 BSS/stack collision"）。
  * 池从 0x9000 涨到 0xA000，`_bss_end` 上移 0x1000，
  * 主栈从约 20KB 降到约 16KB（§432 那次只剩 146 字节才出事，16KB 够用）。 */
-#define S3_STACK_POOL    32768u   /* §1562 40KB->32KB（tcpip 任务已不创建） */
+/* §3200（本轮 A1）★ 栈账重算 —— **不是"再抬池子"，而是先把每个任务的账做对**。
+ *
+ * 真板证实的旧账：
+ *     wifi 主任务（tests/t_s3_wifi3.c6，12288）+ 库任务（clamp 16384）= 28672，
+ *     tcpip 再要 8192 ⇒ 36864 > 32768 ⇒ 第 3 次 create 返回 0；
+ *     而且那条分支里的 s3_ets_printf 在脏窗口链上本身就是二次崩溃源。
+ *
+ * 本轮的账（真板实测，见 wifi_glue.c 的 osi_task_create 注释）：
+ *     wifi 主任务 12288 + 库任务 16384 = 28672 ≤ 32768，**不需要涨池**。
+ *     （"降到 8192"那条路已被真板否决：库任务 8KB 栈在 bringup 里就崩，
+ *      55 秒内 RST 65 次；clamp 保持 16384。ppT 本次运行没被创建。）
+ *
+ * 为什么**不能**涨到 40960（任务书里的"建议值"）：
+ *     链接后实测（nm -n，https 目标 S3_STACK_TOP=0x3FCDD000）：
+ *         _bss_end   = 0x3fcdb252
+ *         _stack_top = 0x3fcdd000
+ *         ⇒ 主栈只剩 0x1DAE = 7598 字节
+ *     涨 +4096 ⇒ 主栈 3502 字节；涨 +8192（40960）⇒ _bss_end 0x3fcdd252
+ *     **越过 _stack_top**，链接期直接 ASSERT "S3 BSS/stack collision"。
+ *     主栈是 boot/ROM PHY 初始化的栈（§432 只剩 146 字节时崩过），
+ *     所以这里选择"降 clamp"而不是"抬池子"。
+ *
+ * 另加两道护栏（A2）：
+ *   - 池底 256B（g_stack_pool[0..256)）**不分配给任何任务**，g_pool_off 初值=256
+ *     ⇒ 最底层任务向下溢出时先撞 canary，而不是像以前那样直接踩到池底下方
+ *     16B 的 g_pool_off、再往下 0x1D78 处的 g_tasks / g_wifi_nvs
+ *     （这就是本轮要修的"任务栈溢出踩 .bss 全局区"根因）。
+ *   - 每个分片底部再留 16B canary。 */
+#define S3_STACK_POOL    32768u
+#define S3_STK_MAGIC     0xC6C0C0DEu   /* canary 毒值（池底 256B / 分片底 16B） */
+#define S3_STK_PAINT     0xC0C0C0C0u   /* 未用栈区的涂色：高水位扫描用 */
+#define S3_POOL_RESERVE  256u          /* 池底让出的护栏字节数 */
+#define S3_CTX_GUARD     16u           /* 每个分片底部的 canary 字节数 */
+
+/* 栈护栏 RTC 槽（0x500001E0..0x500001FF）。选这里是因为
+ * 0x50000100 / 0x50000140 / 0x50000180 / 0x500001A0 已被
+ * `_vec_default` / `s3_trap` / irq.S / irq.c 的异常现场占着
+ * （0x1A0 起 16 个字到 0x1E0），0x50001E00 / 0x50001E80 是 ctx.S 的切换诊断。
+ * 本块在启动时自己清零（RTC 跨复位保留，不清会读到上一次的数）。
+ *   [0] 护栏事件总数         [1] 最后一次坏掉的 ctx（0=无 ctx 事件）
+ *   [2] 该 ctx 的 size（池满时是 want）  [3] 事件时的 g_pool_off
+ *   [4] 种类：1=分片 canary 2=池底 canary 3=g_pool_off 越界 4=池满 5=槽满
+ *   [5] 任务创建失败（id<0）次数（wifi_glue.c 的 osi_task_create 写）
+ *   [6] 最后一次创建失败想要的栈（同上）
+ *   [7] wifi 主任务（ctx 槽 0）高水位，每 10s 刷新，复位后可直接 read-mem */
+#define S3_STK_RTC ((volatile u32 *)0x500001E0u)
 
 /* 窗口 spill 的总开关（w2c.S 的每个壳在进内核前读它）。
  *   0 = 完全不动窗口状态（和以前的行为一致，保住已通过的 PHY/串口基线）
@@ -98,10 +152,221 @@ u32 g_yl_cnt = 0;
 S3Ctx *g_s3_cur[C6OS_MAX_CORES];
 
 static S3Ctx g_ctx[S3_MAX_CTX];
+/* 每槽的最低 sp（切换点 / 定时器中断点采样）。和涂色扫描一起算高水位；
+ * 涂色扫描给的是"真实最大用量"，采样给的是"最后一次执行到过哪"。 */
+static u32 g_stk_low[S3_MAX_CTX];
 static u8 g_stack_pool[S3_STACK_POOL] __attribute__((aligned(16)));
-static u32 g_pool_off = 0u;
+/* A2：初值 = S3_POOL_RESERVE —— 池底 256B 是护栏，不分配给任何任务，
+ * 这样最底层任务向下溢出先撞 canary，而不是池底下方 16B 的 g_pool_off。 */
+static u32 g_pool_off = S3_POOL_RESERVE;
 static u32 g_ctx_dbg_n = 0u;
+/* 第一次报告在 10s（1000 tick）。§3200 实测：**不能更早** ——
+ * 把第一次报告提前到 tick=10 之后，真板在 `[ppq6] #5` 打印途中就
+ * _vec_default → RTC_SW_CPU_RST（55s 内 65 次复位），而基线（无此打印）
+ * 同一位置不复位。根因是那条路径在闭源库的 recv/深调用里，
+ * 从那里再 callx8 进 windowed printf 会把窗口链/栈压坏。
+ * 所以打印严格按 10s 低频；崩溃前的 wifi 高水位改由 **切换点采样** 写进
+ * RTC（S3_STK_RTC[7]，见 port_task_stack_ok），复位后用 read-mem 直接读。 */
+static u32 g_stk_rep_next = 1u;
 
+/* ---- A2：栈护栏 / 高水位 -------------------------------------------------- */
+
+/* 池底 256B 毒值是否完好。最底层任务向下溢出会先踩这里。 */
+S3_FLASH_TEXT
+static u32 s3_stk_pool_ok(void)
+{
+    u32 i = 0u;
+
+    while (i < S3_POOL_RESERVE) {
+        if (*(volatile u32 *)(void *)(g_stack_pool + i) != S3_STK_MAGIC) {
+            return 0u;
+        }
+        i += 4u;
+    }
+    return 1u;
+}
+
+static u32 s3_stk_slot_of(S3Ctx *c)
+{
+    if (c == 0 || c < g_ctx || c >= (g_ctx + S3_MAX_CTX)) {
+        return (u32)S3_MAX_CTX;
+    }
+    return (u32)(c - g_ctx);
+}
+
+/* 记录一次 sp 采样（越低 = 用得越深）。 */
+static void s3_stk_sample(S3Ctx *c, u32 sp)
+{
+    u32 slot;
+    u32 lo;
+    u32 hi;
+
+    if (c == 0 || c->stack == 0) {
+        return;
+    }
+    lo = (u32)(void *)c->stack;
+    hi = lo + (u32)c->size;
+    if (sp < lo || sp >= hi) {
+        return;
+    }
+    slot = s3_stk_slot_of(c);
+    if (slot < (u32)S3_MAX_CTX && sp < g_stk_low[slot]) {
+        g_stk_low[slot] = sp;
+    }
+}
+
+/* 已用栈字节数：涂色扫描（真实最大用量）与采样最低 sp 取较大者。
+ * `*size`（可选）带回分片总大小。 */
+S3_FLASH_TEXT
+static u32 s3_stk_used(void *ctx, u32 *size)
+{
+    S3Ctx *c = (S3Ctx *)ctx;
+    u32 base;
+    u32 top;
+    u32 p;
+    u32 used_paint;
+    u32 used_low = 0u;
+    u32 slot;
+
+    if (size != 0) {
+        *size = 0u;
+    }
+    if (c == 0 || c->stack == 0) {
+        return 0u;
+    }
+    base = (u32)(void *)c->stack;
+    /* 与 port_task_ctx_create 的 top 同一口径：base+size 16B 对齐再减 128。 */
+    top = ((base + (u32)c->size) & ~15u) - 128u;
+    if (size != 0) {
+        *size = (u32)c->size;
+    }
+    /* 从 canary 上方往上扫，第一个非涂色字 = 栈曾到过的最低地址。 */
+    p = base + S3_CTX_GUARD;
+    while (p < top) {
+        if (*(volatile u32 *)(void *)p != S3_STK_PAINT) {
+            break;
+        }
+        p += 4u;
+    }
+    used_paint = top - p;
+    slot = s3_stk_slot_of(c);
+    if (slot < (u32)S3_MAX_CTX && g_stk_low[slot] < top) {
+        used_low = top - g_stk_low[slot];
+    }
+    return (used_paint > used_low) ? used_paint : used_low;
+}
+
+/* 记一次护栏事件（纯内存写，绝不 printf：这条路径可能已经在坏栈上）。 */
+S3_FLASH_TEXT
+static void s3_stk_rec(void *ctx, u32 extra, u32 kind)
+{
+    S3_STK_RTC[0] = S3_STK_RTC[0] + 1u;
+    S3_STK_RTC[1] = (u32)ctx;
+    S3_STK_RTC[2] = extra;
+    S3_STK_RTC[3] = g_pool_off;
+    S3_STK_RTC[4] = kind;
+}
+
+/* 护栏破了：写 RTC + 打一行（kprintf 是我们自己的 call0 printf，
+ * 不碰窗口链；这里**不能**用 s3_ets_printf，它走 windowed ABI）。 */
+S3_FLASH_TEXT
+static void s3_stk_bad(void *ctx, u32 extra, u32 kind)
+{
+    S3Ctx *c = (S3Ctx *)ctx;
+    u32 size = 0u;
+    u32 used = s3_stk_used(ctx, &size);
+
+    (void)c;
+    s3_stk_rec(ctx, extra, kind);
+    kprintf("[stk] bad slot=%x used=%u/%u pool=%u/%u\n",
+            (u32)ctx, used, size, g_pool_off, S3_STACK_POOL);
+}
+
+/* 启动期初始化：池底毒值 + 护栏 RTC 清零 + `g_stack_pool + S3_STACK_POOL <=
+ * _stack_limit` 检查（A1 的启动期兜底；链接期还有 link.ld 的 ASSERT）。 */
+S3_FLASH_TEXT
+static void s3_stk_pool_init(void)
+{
+    static u32 done = 0u;
+    u32 i = 0u;
+
+    if (done != 0u) {
+        return;
+    }
+    done = 1u;
+    while (i < S3_POOL_RESERVE) {
+        *(u32 *)(void *)(g_stack_pool + i) = S3_STK_MAGIC;
+        i += 4u;
+    }
+    i = 0u;
+    while (i < 8u) {
+        S3_STK_RTC[i] = 0u;
+        i++;
+    }
+    {
+        extern u8 _stack_limit[];
+        extern u8 _stack_top[];
+        u32 end = (u32)(void *)(g_stack_pool + S3_STACK_POOL);
+        u32 lim = (u32)(void *)_stack_limit;
+        u32 top = (u32)(void *)_stack_top;
+        volatile u32 *m = (volatile u32 *)0x50000BF0u;
+
+        m[0] = end - lim;               /* <=0 就是"池越过 _stack_limit"（不许） */
+        m[1] = top - end;               /* 池尾到栈顶：主栈 + 0x800 护栏的实际余量 */
+        if (end > lim || lim >= top) {
+            S3_STK_RTC[0] = S3_STK_RTC[0] + 1u;
+            S3_STK_RTC[4] = 6u;         /* 6 = 池越界/_stack_limit 不合理 */
+        }
+    }
+}
+
+/* A2：每 10s 打一遍各任务的高水位。**由任务上下文调用**
+ * （console.c 的 s3_tick_consume），不要在 ISR 里调。 */
+S3_FLASH_TEXT
+void port_stk_report(void)
+{
+    extern u64 g_c6os_ticks;
+    u32 now = (u32)g_c6os_ticks;    /* 低 32 位；10ms/tick ⇒ 497 天才回绕 */
+    u32 slot;
+    u32 wifi_used = 0u;
+
+    if ((int)(now - g_stk_rep_next) < 0) {
+        return;
+    }
+    g_stk_rep_next = now + 1000u;   /* C6OS_TICK_HZ=100 ⇒ 1000 tick = 10s */
+    slot = 0u;
+    while (slot < (u32)S3_MAX_CTX) {
+        u32 id = 0u;
+        u32 prio = 0u;
+        u32 st = 0u;
+        u32 size = 0u;
+        u32 used;
+
+        if (g_ctx[slot].stack == 0) {
+            slot++;
+            continue;
+        }
+        used = s3_stk_used(&g_ctx[slot], &size);
+        /* ctx 槽与 g_tasks 槽同为"第一个空位"分配、同样不回收，
+         * 所以槽号一致；万一对不上就写 0xFFFF，不猜。 */
+        if (os_task_info(slot, &id, &prio, &st, 0, 0u) == 0u) {
+            id = 0xFFFFu;
+        }
+        /* 用 w2c.S 的 call0→windowed printf 桥（console.c 里同样的用法），
+         * **不用 kprintf**：真板实测 kprintf 的 `x % (u64)base` 会走到
+         * __umoddi3 并触发 EXCCAUSE=6（IntegerDivideByZero），
+         * 二次异常直接走 _vec_default → RTC_SW_CPU_RST（65 次复位）。
+         * 这条桥是 console.c 已经在用的、本镜像里被证明可用的打印路径。 */
+        s3_ets_printf_call0("[stk] id=%u used=%u/%u\n", id, used, size);
+        if (slot == 0u) {
+            wifi_used = used;
+        }
+        slot++;
+    }
+    S3_STK_RTC[7] = wifi_used;      /* wifi 主任务高水位，复位后可 read-mem */
+}
+
+S3_FLASH_TEXT
 void *port_task_ctx_create(void (*entry)(void *), void *arg, u32 stack_size)
 {
     u32 i = 0;
@@ -110,24 +375,23 @@ void *port_task_ctx_create(void (*entry)(void *), void *arg, u32 stack_size)
     u32 want = stack_size;
     u32 *f = 0;
 
+    s3_stk_pool_init();
     if (want < 1024u) {
         want = 1024u;         /* 512 太少了：闭源库/ lwIP 的线程都要几千字节 */
     }
     want = (want + 15u) & ~15u;
     if (g_pool_off + want > S3_STACK_POOL) {
-        /* 栈池不够：**必须吭声**。以前这里静默返回 0，表现是"某个任务凭空
-         * 没起来"，很难查（§219）。 */
-        {
-            extern int s3_ets_printf(const char *fmt, ...);
-            volatile u32 *m = (volatile u32 *)0x50000BE0u;
+        /* A3：栈池不够 —— **只留 RTC，不许 printf**。
+         * 这条分支过去调 s3_ets_printf（windowed ABI），而此时窗口链/栈
+         * 往往已经是脏的，printf 自己会二次崩溃，把第一现场冲掉。
+         * RTC：0x50000BE0（want/used/total/次数）+ 护栏块的 [0..4]。 */
+        volatile u32 *m = (volatile u32 *)0x50000BE0u;
 
-            m[0] = want;
-            m[1] = g_pool_off;
-            m[2] = S3_STACK_POOL;
-            m[3] = m[3] + 1u;
-            s3_ets_printf("[ctx] 栈池不够：需要 %u，已用 %u/%u\n",
-                       (unsigned)want, (unsigned)g_pool_off, (unsigned)S3_STACK_POOL);
-        }
+        m[0] = want;
+        m[1] = g_pool_off;
+        m[2] = S3_STACK_POOL;
+        m[3] = m[3] + 1u;
+        s3_stk_bad(0, want, 4u);
         return 0;
     }
     while (i < (u32)S3_MAX_CTX) {
@@ -138,6 +402,8 @@ void *port_task_ctx_create(void (*entry)(void *), void *arg, u32 stack_size)
         i++;
     }
     if (c == 0) {
+        /* A5：槽满也不许静默 —— 写 RTC（种类 5）并打一行。 */
+        s3_stk_bad(0, want, 5u);
         return 0;
     }
 
@@ -157,16 +423,43 @@ void *port_task_ctx_create(void (*entry)(void *), void *arg, u32 stack_size)
     top = ((u32)(g_stack_pool + g_pool_off) & ~15u) - 128u;
     f = (u32 *)top;
 
+    /* A2：分片底 16B 是 canary，其余未用区涂色 —— 高水位扫描靠它。
+     * canary 必须在涂色之后写（涂色从 base+16 开始，不覆盖 canary）。 */
+    {
+        u32 base = (u32)(void *)c->stack;
+        u32 p = base + S3_CTX_GUARD;
+
+        while (p < top) {
+            *(u32 *)(void *)p = S3_STK_PAINT;
+            p += 4u;
+        }
+        i = 0u;
+        while (i < S3_CTX_GUARD) {
+            *(u32 *)(void *)(base + i) = S3_STK_MAGIC;
+            i += 4u;
+        }
+        g_stk_low[s3_stk_slot_of(c)] = top;
+    }
+
     /* §339：**必须把整帧 20 个字都清零**。原来只清 17 个字（a0..a15 + EPC
      * + PS），帧偏移 68（WINDOWSTART）和 72（WINDOWBASE）里是栈上的垃圾；
      * RESTORE_FRAME 看到"WINDOWSTART 非 0"就跳过归一化、直接把垃圾写进
      * WINDOWSTART —— 新任务一开始窗口账目就是错的，闭源库的 ppTask 第一次
-     * 用 ROM 打印就 `retw.n` 炸掉（cause=0、a0=PS 值 0x60900，§327/§338）。 */
+     * 用 ROM 打印就 `retw.n` 炸掉（cause=0、a0=PS 值 0x60900，§327/§338）。
+     *
+     * A5（本轮）：20 → **32 个字（128B，整帧）**。`S3_SPILL_SHELL` 的恢复
+     * 分支会读帧偏移 80..108（f[20..27]），那一段以前从来没清过 ——
+     * 槽位复用（任务死掉后分片回池）时读到的是上一个任务留下的垃圾。
+     * 这里再把两处历史现场显式写 0：f[17]（WINDOWSTART）、f[18]（WINDOWBASE）
+     * 和 f+108（WINDOWOVERFLOW 之后的 spill 尾巴）。 */
     i = 0;
-    while (i < 20u) {
+    while (i < 32u) {
         f[i] = 0u;
         i++;
     }
+    f[17] = 0u;
+    f[18] = 0u;
+    *(volatile u32 *)(void *)((u8 *)f + 108u) = 0u;
     /* §372：帧自描述 —— 偏移 76 = 恢复这个帧之后的 sp。
      *
      * §420 ★（真 bug）：**这里必须是 `top`，不能是 `top + 128`。**
@@ -250,10 +543,10 @@ void *port_task_ctx_create(void (*entry)(void *), void *arg, u32 stack_size)
         f[16] = (ps_ & ~0x1Fu & ~0xF00u & ~0x30000u) | 0x40000u;
     }
     c->sp = top;
-    *(volatile u32 *)c->stack = 0xC6C0DEADu;
     return c;
 }
 
+S3_FLASH_TEXT
 void port_task_ctx_free(void *ctx)
 {
     S3Ctx *c = (S3Ctx *)ctx;
@@ -263,11 +556,16 @@ void port_task_ctx_free(void *ctx)
     }
     c->stack = 0;
     c->size = 0u;
+    /* A5：sp 也要清。以前只清 stack/size，残留的 sp 会让
+     * port_task_ctx_check() 在"槽已释放但 ctx 指针还被引用"的窗口里
+     * 把一个陈旧 sp 当成现场记录，误导排查。 */
+    c->sp = 0u;
 }
 
 /* §294：切换目标是闭源库的任务时，它的 sp 必须是"自己那块栈里、且 16 字节对齐"
  * 的值。历史上出过 sp 一路走穿到 DRAM 底部（0x3fca0565，还不对齐）然后在 ROM 里
  * 取到非法指令的事故；这个守卫把第一现场打出来并停机。 */
+S3_FLASH_TEXT
 void port_task_ctx_check(void *ctx)
 {
     S3Ctx *c = (S3Ctx *)ctx;
@@ -276,6 +574,13 @@ void port_task_ctx_check(void *ctx)
     u32 hi;
 
     if (c == 0) {
+        /* A5：**不再静默返回**。ctx == 0 说明调度器拿到了空对象
+         *（典型：port_task_ctx_free 之后还有引用），写 RTC 留证再放行。 */
+        S3_STK_RTC[0] = S3_STK_RTC[0] + 1u;
+        S3_STK_RTC[1] = 0u;
+        S3_STK_RTC[2] = 0u;
+        S3_STK_RTC[3] = g_pool_off;
+        S3_STK_RTC[4] = 7u;         /* 7 = ctx_check(NULL) */
         return;
     }
     lo = (u32)(c->stack);
@@ -332,6 +637,9 @@ void port_irq_fill(u32 frame_sp)
         u32 hi = lo + c->size;
 
         if (frame_sp >= lo && frame_sp < hi) {
+            /* A2：顺手做一次高水位采样（定时器中断每 10ms 一次，
+             * 这是"任务正跑着的时候 sp 到过哪"的唯一证据）。 */
+            s3_stk_sample(c, frame_sp);
 #ifndef S3_ISR_SAVE_CTX
             /* §376：**中断帧不能当成任务的保存点**（默认行为已改）。
              *
@@ -376,12 +684,54 @@ void port_irq_fill(u32 frame_sp)
     }
 }
 
+/* A2：护栏总检查（内核每切换出一个任务就调一次，见 kernel/task.c6）。
+ * 返回 0 ⇒ 内核 os_panic("task stack overflow") —— 溢出从"静默踩全局区"
+ * 变成"可见且可停"的失败。
+ *
+ * 检查项：
+ *   1) 池底 256B 毒值完好（最底层任务向下溢出会先踩这里）；
+ *   2) g_pool_off 不许越过池尾（它就在池底下方 16B，历史上是第一个被踩的）；
+ *   3) 本分片底部 16B canary 完好。
+ * 同时做两件事：切换点 sp 采样、每 10s 的高水位报告（任务上下文）。 */
+S3_FLASH_TEXT
 u32 port_task_stack_ok(void *ctx)
 {
     S3Ctx *c = (S3Ctx *)ctx;
+    u32 i;
 
     if (c == 0 || c->stack == 0) {
         return 0u;
     }
-    return (*(volatile u32 *)c->stack == 0xC6C0DEADu) ? 1u : 0u;
+    if (s3_stk_pool_ok() == 0u) {
+        s3_stk_bad(ctx, (u32)c->size, 2u);
+        return 0u;
+    }
+    if (g_pool_off > S3_STACK_POOL) {
+        s3_stk_bad(ctx, (u32)c->size, 3u);
+        return 0u;
+    }
+    i = 0u;
+    while (i < S3_CTX_GUARD) {
+        if (*(volatile u32 *)(void *)((u8 *)c->stack + i) != S3_STK_MAGIC) {
+            s3_stk_bad(ctx, (u32)c->size, 1u);
+            return 0u;
+        }
+        i += 4u;
+    }
+    /* 切换点采样：ctx->sp 是它刚才让出时存的帧（真实运行深度之一）。 */
+    s3_stk_sample(c, c->sp);
+    /* A2：wifi 主任务（ctx 槽 0）的高水位随时落进 RTC[7]。
+     * 纯算术、不扫描、不打印 —— 这样即便 [stk] 周期还没到就崩，
+     * 复位后用 `esptool read-mem 0x500001E0 0x20` 也能读到真实用量。 */
+    if (s3_stk_slot_of(c) == 0u) {
+        u32 top = ((u32)(void *)c->stack + (u32)c->size) & ~15u;
+
+        top -= 128u;
+        S3_STK_RTC[7] = (g_stk_low[0] < top) ? (top - g_stk_low[0]) : 0u;
+    }
+    return 1u;
 }
+
+/* A2：每 10s 的 [stk] 报告由 port_stk_report() 负责，入口放在
+ * console.c 的 s3_tick_consume()（任务上下文、每次 delay 都会走到），
+ * 不放这里 —— 这条路径在调度器栈上，printf 会吃掉本来就很紧的主栈。 */

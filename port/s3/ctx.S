@@ -1615,3 +1615,180 @@ s3_task_tramp:
     .literal .Lstklo2, 0x3FCA0000
     .literal .Lstkhi2, 0x3FCEF000
     .literal .Lbadsp,  0x500018E0
+
+/* ==========================================================================
+ * §4498 ★★★★★ **只读测量：`s3_recv_retry` 的 `retw` 到底返回到哪个 PC。**
+ *
+ * 背景（§4497b 已定案，不要再推翻）：本函数的 prologue 每次开机只执行一次，
+ * 而 8 次"成功返回"既没经过函数入口、也没执行 caller 的续点
+ * （`bn` 恒 0）⇒ 必须先测出 retw 用的 a0 究竟是什么，才允许提修法。
+ *
+ * 做法：把 `wifi_glue.c` 里那个 C 版循环**逐条对齐**地落成本函数（同样的
+ * `entry a1,32`、同样的两条进入计数 + `0x50000E50/E54` 实参转存、同样的
+ * `call8 retry_once / ry_out / delay` 次序、同样的 `movi.n a2,0` + `retw.n`），
+ * **只增加 RTC 写入，不改返回值 / 不改控制流 / 不做任何窗口操作**：
+ *
+ *   1) `entry` 之后立刻：记 a0 / windowbase / windowstart / a9（入口样本）；
+ *   2) 第一次 `call8 s3_recv_retry_once` 返回后立刻：再记一份
+ *      （判据：a0 在这一层有没有被窗口机制改掉）；
+ *   3) `retw.n` 之前（最后一次）：记 a0 / wb / ws / ps / a9、
+ *      本帧 `[a1-16] [a1-12] [a1+16]`、`[a9-16]`（守卫读）、
+ *      以及 call0 版 `_win_unf8` 真正会消费的 6 个 RTC 字
+ *      （0x50001120/2C/38/3C/40/44 —— 它 `l32e a0,a9,-16` 等，a9 若等于
+ *      0x50001148 就直接读这一片），并把这 8 次返回写成环形样本；
+ *   4) 每次返回样本：a0 / wb|ws<<16 / a9 / [a1-16] / [a1-12] / [a1+16]。
+ *
+ * 打印侧在 `s3_pq_print()`（[pz]/[p0]/[p1]..[p4]）。判据：
+ *   · `[pz] ea0` 与 `[p1] a0` 环里的值相同 ⇒ a0 在函数内部没被动过；
+ *   · `[p2] wb` 的 windowbase 若恒 = 入口值 ⇒ 没有窗口轮转/欠载；
+ *   · `[p0] w38` 与 `[p1] a0` 的 tag 位 ⇒ 若 a0 正确但 w38 是**别的**
+ *     tagged 返回地址，则实际 PC 来自 underflow 处理器读的 RTC 槽。
+ *
+ * RTC 占用（字面量扫描确认全镜像无人引用；不在 start.S / console.c 清区）：
+ *   表头   0x50001380 .. 0x500013CF（20 字）
+ *   环     0x50001404 .. 0x500014C3（8 × 6 字 = 192 B）
+ * ========================================================================== */
+    .section .flash.text, "ax", @progbits
+    .align  4
+    /* l32r 只能往前引用（= 字面量必须在指令之前），所以池子放在函数前面；
+     * 执行流从 s3_recv_retry 开始，永远不会落进池子里。 */
+    .align  4
+.Lpz_hdr:       .word 0x50001380
+.Lpz_ring:      .word 0x50001404
+.Lpz_e50:       .word 0x50000E50
+.Lpz_pqx_enter: .word 0x500011CC
+.Lpz_pqy_enter: .word 0x50001148
+.Lpz_w1138:     .word 0x50001138
+.Lpz_lo:        .word 0x3F000000
+.Lpz_hi:        .word 0x50002000
+.Lpz_magic:     .word 0x5A410001
+.Lpz_once:      .word s3_recv_retry_once
+.Lpz_ry_out:    .word s3_pq_ry_out
+.Lpz_delay:     .word s3_w2c_task_delay
+
+    .global s3_recv_retry
+    .type   s3_recv_retry, @function
+s3_recv_retry:
+    entry   a1, 32
+    /* ---- (1) 入口样本：本帧 entry 之后、任何 call8 之前 ---- */
+    l32r    a8, .Lpz_hdr
+    l32r    a4, .Lpz_magic
+    s32i    a4, a8, 0               /* [0] magic（证明本函数跑过） */
+    s32i    a0, a8, 4               /* [1] 入口 a0（期望 = 调用点续点，带 tag） */
+    rsr     a4, windowbase
+    rsr     a5, windowstart
+    slli    a5, a5, 16
+    or      a4, a4, a5
+    s32i    a4, a8, 8               /* [2] wb | ws<<16 */
+    s32i    a9, a8, 12              /* [3] 入口 a9 */
+    /* ---- 原 C 版 prologue：两份进入计数 + 实参转存（逐条对齐） ---- */
+    l32r    a9, .Lpz_pqx_enter
+    memw
+    l32i    a8, a9, 0
+    addi    a8, a8, 1
+    memw
+    s32i    a8, a9, 0
+    l32r    a9, .Lpz_pqy_enter
+    memw
+    l32i    a8, a9, 0
+    addi    a8, a8, 1
+    memw
+    s32i    a8, a9, 0
+    l32r    a8, .Lpz_e50
+    memw
+    s32i    a2, a8, 0               /* 0x50000E50 = kq */
+    memw
+    s32i    a3, a8, 4               /* 0x50000E54 = item */
+.Lpz_loop:
+    l32r    a8, .Lpz_once
+    callx8  a8
+    mov.n   a3, a10                 /* rr */
+    /* ---- (2) 第一次 call8 返回后立刻采样（只做一次） ---- */
+    l32r    a8, .Lpz_hdr
+    l32i    a4, a8, 28              /* [7] post1_done */
+    bnez    a4, .Lpz_after1
+    movi    a4, 1
+    s32i    a4, a8, 28
+    s32i    a0, a8, 16              /* [4] 第一次返回后的 a0 */
+    rsr     a4, windowbase
+    rsr     a5, windowstart
+    slli    a5, a5, 16
+    or      a4, a4, a5
+    s32i    a4, a8, 20              /* [5] wb | ws<<16 */
+    s32i    a9, a8, 24              /* [6] a9 */
+.Lpz_after1:
+    l32r    a8, .Lpz_ry_out
+    callx8  a8
+    beqz    a3, .Lpz_ret
+    movi.n  a10, 1
+    l32r    a8, .Lpz_delay
+    callx8  a8
+    j       .Lpz_loop
+
+.Lpz_ret:
+    movi.n  a2, 0                   /* 与原 C 版一致：返回 0 */
+    /* ---- (3) retw 之前：把 a0 与窗口现场钉进 RTC ---- */
+    l32r    a8, .Lpz_hdr
+    l32i    a4, a8, 32              /* [8] ret_n */
+    addi    a4, a4, 1
+    s32i    a4, a8, 32
+    l32r    a5, .Lpz_ring
+    extui   a6, a4, 0, 3            /* idx = ret_n & 7 */
+    slli    a7, a6, 4               /* idx*16 */
+    slli    a6, a6, 3               /* idx*8  */
+    add     a6, a7, a6              /* idx*24 */
+    add     a5, a5, a6
+    s32i    a0, a5, 0               /* 环 +0  : retw 将要用的 a0（原值） */
+    rsr     a6, windowbase
+    rsr     a7, windowstart
+    slli    a7, a7, 16
+    or      a6, a6, a7
+    s32i    a6, a5, 4               /* 环 +4  : wb | ws<<16 */
+    s32i    a9, a5, 8               /* 环 +8  : a9 */
+    addi    a6, a1, -16
+    l32i    a6, a6, 0
+    s32i    a6, a5, 12              /* 环 +12 : [a1-16] */
+    addi    a6, a1, -12
+    l32i    a6, a6, 0
+    s32i    a6, a5, 16              /* 环 +16 : [a1-12] */
+    l32i    a6, a1, 16
+    s32i    a6, a5, 20              /* 环 +20 : [a1+16] */
+    /* 表头：最后一次样本的其余现场 */
+    rsr     a6, ps
+    s32i    a6, a8, 36              /* [9]  ps */
+    addi    a6, a1, -16
+    l32i    a6, a6, 0
+    s32i    a6, a8, 40              /* [10] [a1-16] */
+    l32i    a6, a1, 16
+    s32i    a6, a8, 44              /* [11] [a1+16] */
+    addi    a6, a1, -12
+    l32i    a6, a6, 0
+    s32i    a6, a8, 48              /* [12] [a1-12] */
+    /* [a9-16]：守卫读（只有 a9 落在可读区才读，避免测量代码自己 trap） */
+    l32r    a6, .Lpz_lo
+    bltu    a9, a6, .Lpz_noguard
+    l32r    a6, .Lpz_hi
+    bltu    a6, a9, .Lpz_noguard
+    addi    a6, a9, -16
+    l32i    a6, a6, 0
+    s32i    a6, a8, 52              /* [13] [a9-16] */
+.Lpz_noguard:
+    /* call0 版 _win_unf8 的消费点（l32e a0,a9,-16 / a1,-12 / a2,-8 / a3,-4，
+     * 再 a4..a7 ← [a1-32..-20]；a9 == 0x50001148 时正好读下面这一片） */
+    l32r    a6, .Lpz_w1138
+    l32i    a7, a6, 0
+    s32i    a7, a8, 56              /* [14] 0x50001138（→ a0） */
+    l32i    a7, a6, 4
+    s32i    a7, a8, 60              /* [15] 0x5000113C（→ a1） */
+    l32i    a7, a6, 8
+    s32i    a7, a8, 64              /* [16] 0x50001140（→ a2） */
+    l32i    a7, a6, 12
+    s32i    a7, a8, 68              /* [17] 0x50001144（→ a3） */
+    addi    a7, a6, -24
+    l32i    a7, a7, 0
+    s32i    a7, a8, 72              /* [18] 0x50001120（→ a4） */
+    addi    a7, a6, -12
+    l32i    a7, a7, 0
+    s32i    a7, a8, 76              /* [19] 0x5000112C（→ a7） */
+    retw.n
+    .size s3_recv_retry, . - s3_recv_retry

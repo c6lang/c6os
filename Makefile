@@ -112,7 +112,7 @@ S3_OBJ_WIFI := $(BUILD)/obj/idf_shim.o \
            $(BUILD)/obj/irampad.o $(BUILD)/obj/phy_init_data.o $(BUILD)/obj/phy_cal_idf.o \
            $(BUILD)/obj/wifi_glue.o $(BUILD)/obj/wifi_win2.o $(BUILD)/obj/wifi_stub.o \
            $(BUILD)/obj/lmac_tramp.o \
-           $(BUILD)/obj/wpa_crypto.o
+           $(BUILD)/obj/wpa_crypto.o $(BUILD)/obj/wpa_supp.o
 
 # 真正链闭源 WiFi 库（libnet80211/libpp）时才需要监管域数据表
 ifneq ($(findstring -DS3_WITH_WIFI,$(S3_CDEFS)),)
@@ -309,6 +309,12 @@ $(BUILD)/obj/wifi_win2.o: port/s3/wifi_win2.c port/s3/wifi_win2.h $(S3_HDRS)
 	$(XTGCC) -mabi=$(S3_SHIM_ABI) $(S3_CDEFS) $(S3_SHIM_OPT) -Wa,--no-transform -ffreestanding -fno-builtin -fno-common -mlongcalls -mtext-section-literals -Iinclude -c $< -o $@
 
 $(BUILD)/obj/wpa_crypto.o: port/s3/wpa_crypto.c $(S3_HDRS)
+	@mkdir -p $(BUILD)/obj
+	$(XTGCC) -mabi=$(S3_SHIM_ABI) $(S3_CDEFS) $(S3_SHIM_OPT) -ffreestanding -fno-builtin -fno-common -mlongcalls -mtext-section-literals -Iinclude -c $< -o $@
+
+# §3700 WPA2 supplicant（4 步握手）：和 wpa_crypto 同一套 ABI/选项——
+# 它被闭源库的回调路径（callx8）调用，自己也要调 windowed 库函数。
+$(BUILD)/obj/wpa_supp.o: port/s3/wpa_supp.c $(S3_HDRS)
 	@mkdir -p $(BUILD)/obj
 	$(XTGCC) -mabi=$(S3_SHIM_ABI) $(S3_CDEFS) $(S3_SHIM_OPT) -ffreestanding -fno-builtin -fno-common -mlongcalls -mtext-section-literals -Iinclude -c $< -o $@
 
@@ -3993,7 +3999,7 @@ WIFI_WRAP := -Wl,--wrap=wifi_menuconfig_init -Wl,--wrap=misc_nvs_init \
              -Wl,--wrap=ppTask -Wl,--wrap=ieee80211_timer_process -Wl,--wrap=ieee80211_send_probereq -Wl,--wrap=ieee80211_regdomain_is_active_scan -Wl,--wrap=ieee80211_regdomain_check_channel -Wl,--wrap=scan_bitmap_to_channel_list -Wl,--wrap=wifi_set_channel_process -Wl,--defsym=__wrap_wifi_set_channel_process=s3_wrap_set_channel -Wl,--wrap=set_channel_rfpll_freq -Wl,--wrap=wDev_AppendRxBlocks \
              -Wl,--wrap=ic_tx_pkt \
              -Wl,--wrap=lmacTxDone -Wl,--wrap=ppProcTxDone \
-             -Wl,--wrap=ppRxPkt \
+             -Wl,--wrap=ppRxPkt -Wl,--wrap=wDev_Rxbuf_Init \
              -Wl,--wrap=wifi_nvs_init -Wl,--wrap=wifi_nvs_set
 # §846: S3_TARGET_BSSID 时在 flash 侧 wrap get_ap_records，把扫描结果的 BSSID
 # 改成目标 weforpay.com（wifi_glue.c 保持字节不变，避免破坏脆弱的同步扫描）
@@ -4016,6 +4022,13 @@ WIFI_WRAP += -Wl,--wrap=sta_recv_mgmt
 # 只在真的编译了那个包装时才加 --wrap（否则链接会找不到 __real_*）。
 ifneq ($(findstring -DS3_WRAP_GETMGT,$(S3_CDEFS)),)
 WIFI_WRAP += -Wl,--wrap=ieee80211_getmgtframe
+endif
+# §4330 在 `hal_mac_tx_set_ppdu`（库编程 PPDU 的最后一步，紧接
+# `hal_mac_txq_enable`）上做"非 HT 强制 + 取证"。它定义在 hal_mac.o、
+# 调用点在 lmac.o/wdev.o —— 跨目标文件，`--wrap` 拦得到（同目标文件
+# 内部调用才拦不到，见 §2271）。
+ifneq ($(findstring -DS3_WRAP_TXPPDU,$(S3_CDEFS)),)
+WIFI_WRAP += -Wl,--wrap=hal_mac_tx_set_ppdu
 endif
 # §2271 试过 --wrap=esf_buf_setup，但**库内部调用拦不到**
 # （闭源库是静态归档，同目标文件内部符号不走 --wrap）。
@@ -4564,7 +4577,7 @@ endif
 ifneq ($(S3_NO_WIN_SPILL),)
 WIFI_CDEFS += -DS3_NO_WIN_SPILL
 endif
-HTTPS_CDEFS = $(WIFI_CDEFS) -DS3_WITH_LWIP -DS3_WITH_HTTPS $(WIFI_CREDS)
+HTTPS_CDEFS = $(WIFI_CDEFS) -DS3_WITH_LWIP -DS3_WITH_HTTPS -DS3_HTTPS_DEMO $(WIFI_CREDS)
 https:
 	@rm -rf $(WIFI_DIR)
 	$(MAKE) C6_ROOT=$(C6_ROOT) BUILD=$(WIFI_DIR) $(WIFI_DIR)/libphy_win.a

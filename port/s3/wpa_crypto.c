@@ -875,6 +875,151 @@ int c6_ccmp_encrypt(const unsigned char *key, const unsigned char *iv,
     return -1;
 }
 
+/* ====================================================================
+ *  WPA2 四步握手必需的三个"派生"原语（M2/M3 用）
+ *
+ *  参考：esp-idf/components/wpa_supplicant/src/crypto/sha1-prf.c、
+ *        src/common/wpa_common.c (wpa_eapol_key_mic)、
+ *        src/crypto/aes-unwrap.c
+ *
+ *  这三个函数**不在** wpa_crypto_funcs_t 表里（IDF 的 supplicant 直接链
+ *  libcrypto），所以只能由端口自己提供；调用者是 port/s3/wpa_supp.c。
+ * ==================================================================== */
+
+/* HMAC-SHA1 的"三段向量"版本：PRF 需要把 label 和 data 当成同一条消息
+ * 连续喂进哈希（sha1_prf: HMAC(key, label||NUL || data || counter)）。 */
+static void hmac_sha1_vec3(const u8 *key, u32 klen,
+                           const u8 *a0, u32 l0,
+                           const u8 *a1, u32 l1,
+                           const u8 *a2, u32 l2, u8 *out20)
+{
+    u8 k[64];
+    u8 ipad[64];
+    u8 opad[64];
+    u8 tmp[20];
+    Sha1 s;
+    u32 i = 0;
+
+    memset(k, 0, sizeof k);
+    if (klen > 64u) {
+        sha1_hash(key, klen, k);
+    } else {
+        memcpy(k, key, klen);
+    }
+    for (i = 0; i < 64u; i++) {
+        ipad[i] = (u8)(k[i] ^ 0x36u);
+        opad[i] = (u8)(k[i] ^ 0x5cu);
+    }
+    sha1_init(&s);
+    sha1_update(&s, ipad, 64);
+    sha1_update(&s, a0, l0);
+    sha1_update(&s, a1, l1);
+    sha1_update(&s, a2, l2);
+    sha1_final(&s, tmp);
+    sha1_init(&s);
+    sha1_update(&s, opad, 64);
+    sha1_update(&s, tmp, 20);
+    sha1_final(&s, out20);
+}
+
+/* IEEE 802.11i 的 SHA1-PRF（= wpa_supplicant 的 sha1_prf）：
+ *   PRF(key,label,data,len) = HMAC-SHA1(key, label||0x00 || data || counter)
+ *   counter 从 0 开始递增，每次取 20 字节，直到凑满 buf_len。
+ * label 是 C 字符串（**连结尾 NUL 一起**进哈希）。 */
+int c6_sha1_prf(const unsigned char *key, unsigned int key_len,
+                const char *label, const unsigned char *data,
+                unsigned int data_len, unsigned char *buf, unsigned int buf_len)
+{
+    u8 hash[20];
+    u8 counter = 0u;
+    u32 pos = 0u;
+    u32 label_len = 0u;
+
+    if (key == 0 || label == 0 || buf == 0 || key_len == 0u) { return -1; }
+    if (data == 0 && data_len != 0u) { return -1; }
+    while (label[label_len] != (char)0) { label_len++; }
+    label_len = label_len + 1u;                  /* 含 NUL */
+    while (pos < buf_len) {
+        u32 n;
+        u8 c = counter;
+
+        hmac_sha1_vec3(key, key_len, (const u8 *)label, label_len,
+                       data, data_len, (const u8 *)&c, 1u, hash);
+        n = buf_len - pos;
+        if (n > 20u) { n = 20u; }
+        memcpy(buf + pos, hash, n);
+        pos = pos + n;
+        counter = (u8)(counter + 1u);
+    }
+    return 0;
+}
+
+/* EAPOL-Key MIC。ver = KeyInfo & 7：
+ *   2 = HMAC-SHA1（WPA2-PSK/CCMP 就是它，结果截断到 16 字节）
+ *   3 = AES-128-CMAC（WPA3/PMF 才会出现）
+ * buf 必须是**整条 EAPOL 帧**（EAPOL 头 + Key 描述符 + KeyData），
+ * 调用前把 MIC 字段清零（与 wpa_eapol_key_mic 的语义一致）。 */
+int c6_wpa_eapol_key_mic(const unsigned char *kck, unsigned int kck_len,
+                         int ver, const unsigned char *buf, unsigned int len,
+                         unsigned char *mic)
+{
+    u8 h[20];
+
+    if (kck == 0 || buf == 0 || mic == 0) { return -1; }
+    if (ver == 2) {
+        hmac_sha1(kck, kck_len, buf, len, h);
+        memcpy(mic, h, 16);
+        return 0;
+    }
+    if (ver == 3) {
+        return c6_omac1_aes_128(kck, buf, len, mic);
+    }
+    return -1;
+}
+
+/* RFC 3394 AES Key Wrap 的"解包"（= wpa_supplicant 的 aes_unwrap）。
+ *   n     = 明文块数（密文长度 = (n+1)*8）
+ *   plain 收到 n*8 字节
+ * 成功返回 0，并校验 IV = A6A6A6A6A6A6A6A6。 */
+int c6_aes_unwrap(const unsigned char *kek, unsigned int kek_len,
+                  int n, const unsigned char *cipher, unsigned char *plain)
+{
+    u8 rk[176];
+    u8 a[8];
+    u8 r[16][8];
+    u8 b[16];
+    int i;
+    int j;
+    u32 t;
+
+    if (kek == 0 || cipher == 0 || plain == 0) { return -1; }
+    if (kek_len != 16u || n <= 0 || n > 16) { return -1; }
+    aes128_expand(kek, rk);
+    memcpy(a, cipher, 8);
+    for (i = 0; i < n; i++) { memcpy(r[i], cipher + 8 + i * 8, 8); }
+    for (j = 5; j >= 0; j--) {
+        for (i = n - 1; i >= 0; i--) {
+            u8 out[16];
+
+            t = (u32)n * (u32)j + (u32)i + 1u;
+            memcpy(b, a, 8);
+            b[7] = (u8)(b[7] ^ (u8)(t & 0xFFu));
+            b[6] = (u8)(b[6] ^ (u8)((t >> 8) & 0xFFu));
+            b[5] = (u8)(b[5] ^ (u8)((t >> 16) & 0xFFu));
+            b[4] = (u8)(b[4] ^ (u8)((t >> 24) & 0xFFu));
+            memcpy(b + 8, r[i], 8);
+            aes128_dec_block(rk, b, out);
+            memcpy(a, out, 8);
+            memcpy(r[i], out + 8, 8);
+        }
+    }
+    for (i = 0; i < 8; i++) {
+        if (a[i] != 0xA6u) { return -1; }
+    }
+    for (i = 0; i < n; i++) { memcpy(plain + i * 8, r[i], 8); }
+    return 0;
+}
+
 /* ---- 表（44 字节，布局同 IDF 的 wpa_crypto_funcs_t）---- */
 static unsigned int g_wpa_crypto[11] = {
     44u,                    /* size */

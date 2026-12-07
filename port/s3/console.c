@@ -595,6 +595,15 @@ void s3_tick_consume(void)
         n = n + 1u;
         if (n >= 8u) { break; }          /* 一次最多补 8 个 tick，别拖住任务 */
     }
+    /* A2（本轮）：每 10s 打一遍各任务栈高水位（`[stk] id=… used=…/…`）。
+     * 放这里是因为它是**任务上下文**（每次 delay 都会走到），
+     * 而且这条路径跑在 wifi 主任务 12KB 的栈上 —— printf 不会吃掉
+     * 只剩 7.5KB 的调度器/主栈（port_task_stack_ok 那条路径就不能打）。
+     * 频率由 port_stk_report() 内部按 g_c6os_ticks 限制。 */
+    {
+        extern void port_stk_report(void);
+        port_stk_report();
+    }
 #ifdef S3_TIMER_DISPATCH
     /* §§1460 ★★★★★ **根因：`s3_ets_timer_dispatch()` 从来没被调用过。**
      *

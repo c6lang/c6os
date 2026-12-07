@@ -72,6 +72,57 @@ static struct c6_lwip_mbox  s_mboxes[C6_LWIP_MAX_MBOX];
 /* =0 时表示"无限等待"（内核里 timeout 0 就是永久） */
 #define C6_WAIT_FOREVER 0u
 
+/* §4015 ★★★★★ **等待期 WiFi RX 泵（HTTPS/DNS 必需）。**
+ *
+ * 本端口的 WiFi 收包**不是中断驱动**：硬件中断只置 pending，真正的
+ * `s3_wifi_isr_poll()`（wifi_glue.c）必须由任务上下文显式调用，帧才会
+ * 经 `c6_lwip_rx → tcpip_input` 进入 lwIP（见 /tmp/dhcp-plan.md §7）。
+ *
+ * 这带来一个隐藏死结：`lwip_getaddrinfo()` / `lwip_connect()` / `lwip_read()`
+ * 都会**阻塞**在 sys_arch 的 sem/mbox 等待上，而阻塞期间没有任何人在泵 RX
+ * ⇒ DNS 应答 / SYN-ACK / TLS 记录永远进不了 lwIP ⇒ HTTPS demo 卡死。
+ * DHCP 之所以能通，是因为 `c6_lwip_wait_ip()` 在等待循环里每轮泵一次。
+ *
+ * 解法：在这里挂一个**可选**钩子。默认 NULL ⇒ 走原来的"一次等到底"路径，
+ * 行为完全不变；`c6_https_demo()` 开始时把它设成 `s3_wifi_isr_poll`，
+ * 之后所有阻塞等待都按 10ms 切片：先泵一次 RX，再等一个切片。
+ * 只改等待的**粒度**，超时语义（0=永久、毫秒→tick、返回值）保持不变。
+ */
+void (*c6_lwip_wait_pump)(void) = 0;
+
+#define C6_LWIP_PUMP_SLICE_MS 10u
+
+/* 毫秒 → 内核 tick（与原来的两处公式一致：0 在两边都表示"永久"） */
+static u32_t c6_wait_ticks(u32_t ms)
+{
+    u32_t hz;
+
+    if (ms == 0u) {
+        return 0u;               /* ★ 0 = 永远等待；绝不能 +1 变成 1 tick */
+    }
+    hz = s3_w2c_tick_hz();
+    return (hz == 0u) ? ms : ((ms * hz) / 1000u + 1u);
+}
+
+/* 这一轮切片等多久（毫秒）：不超过 C6_LWIP_PUMP_SLICE_MS，也不超过剩余时间；
+ * 返回 0 = 已到期。 */
+static u32_t c6_slice_ms(u32_t timeout, u32_t before)
+{
+    u32_t slice = C6_LWIP_PUMP_SLICE_MS;
+
+    if (timeout != 0u) {
+        u32_t el = sys_now() - before;
+
+        if (el >= timeout) {
+            return 0u;
+        }
+        if ((timeout - el) < slice) {
+            slice = timeout - el;
+        }
+    }
+    return slice;
+}
+
 void sys_init(void)
 {
     /* 静态池，什么都不用做 */
@@ -115,23 +166,32 @@ void sys_sem_signal(sys_sem_t *sem)
 u32_t sys_arch_sem_wait(sys_sem_t *sem, u32_t timeout)
 {
     u32_t before;
-    u32_t ticks;
+    u32_t slice;
 
     if (sem == 0 || *sem == 0) {
         return SYS_ARCH_TIMEOUT;
     }
     before = sys_now();
-    /* lwIP 给的是毫秒，内核要 tick：0 在两边都表示"永久" */
-    ticks = timeout;
-    if (timeout != 0u) {
-        u32_t hz = s3_w2c_tick_hz();
-
-        ticks = (hz == 0u) ? timeout : ((timeout * hz) / 1000u + 1u);
+    if (c6_lwip_wait_pump == 0) {
+        /* 原路径（钩子没装）：一次等到唤醒或超时，行为完全不变。 */
+        if (s3_w2c_sem_pend((*sem)->obj, c6_wait_ticks(timeout)) != 0) {
+            return SYS_ARCH_TIMEOUT;
+        }
+        return sys_now() - before;
     }
-    if (s3_w2c_sem_pend((*sem)->obj, ticks) != 0) {
-        return SYS_ARCH_TIMEOUT;
+    /* §4015 切片等待：每片之前泵一次 WiFi RX（钩子见文件头）。
+     * timeout==0 的"永久"语义靠 c6_slice_ms() 返回 10ms 切片保持：
+     * 永不判定到期，只是把等待拆成一片一片。 */
+    for (;;) {
+        slice = c6_slice_ms(timeout, before);
+        if (slice == 0u) {
+            return SYS_ARCH_TIMEOUT;
+        }
+        c6_lwip_wait_pump();
+        if (s3_w2c_sem_pend((*sem)->obj, c6_wait_ticks(slice)) == 0) {
+            return sys_now() - before;
+        }
     }
-    return sys_now() - before;
 }
 
 /* ---- 互斥量 ------------------------------------------------------------- */
@@ -230,26 +290,39 @@ err_t sys_mbox_trypost_fromisr(sys_mbox_t *mbox, void *msg)
 u32_t sys_arch_mbox_fetch(sys_mbox_t *mbox, void **msg, u32_t timeout)
 {
     u32_t before;
-    u32_t ticks;
+    u32_t slice;
     void *got = 0;
 
     if (mbox == 0 || *mbox == 0) {
         return SYS_ARCH_TIMEOUT;
     }
     before = sys_now();
-    ticks = timeout;
-    if (timeout != 0u) {
-        u32_t hz = s3_w2c_tick_hz();
-
-        ticks = (hz == 0u) ? timeout : ((timeout * hz) / 1000u + 1u);
+    if (c6_lwip_wait_pump == 0) {
+        /* 原路径（钩子没装）：一次等到有消息或超时。 */
+        if (s3_w2c_queue_get((*mbox)->obj, &got, c6_wait_ticks(timeout)) != 0) {
+            return SYS_ARCH_TIMEOUT;
+        }
+        if (msg != 0) {
+            *msg = got;
+        }
+        return sys_now() - before;
     }
-    if (s3_w2c_queue_get((*mbox)->obj, &got, ticks) != 0) {
-        return SYS_ARCH_TIMEOUT;
+    /* §4015 切片等待：每片之前泵一次 WiFi RX（DNS 应答 / SYN-ACK / TLS
+     * 记录都要靠它进来）。timeout==0 的"永久"语义由 c6_slice_ms() 保持。 */
+    for (;;) {
+        slice = c6_slice_ms(timeout, before);
+        if (slice == 0u) {
+            return SYS_ARCH_TIMEOUT;
+        }
+        c6_lwip_wait_pump();
+        if (s3_w2c_queue_get((*mbox)->obj, &got,
+                             c6_wait_ticks(slice)) == 0) {
+            if (msg != 0) {
+                *msg = got;
+            }
+            return sys_now() - before;
+        }
     }
-    if (msg != 0) {
-        *msg = got;
-    }
-    return sys_now() - before;
 }
 
 u32_t sys_arch_mbox_tryfetch(sys_mbox_t *mbox, void **msg)
@@ -331,12 +404,36 @@ sys_thread_t sys_thread_new(const char *name, lwip_thread_fn thread,
         t = (int)s3_w2c_task_create(name, (void *)s_thread_thunk, 0,
                                     (u32_t)prio, (u32_t)stacksize);
         g_lwip_stage[5] = (unsigned int)t;
-        { extern unsigned int os_task_count(void);
-          s3_ets_printf("[lwip] tcpip=%d cnt=%u\n", t, os_task_count()); }
+        /* §P1 ★★★★★ **必须走 s3_w2c 的窗口化壳，不能直调 os_task_count。**
+         *
+         * 本轮 GDB 单步铁证（P1 镜像，pc=0x42090bc3 `call8 os_task_count`）：
+         *   执行前 pc=42090bc1 a0=820906c6 wb=4 ws=0x14
+         *   执行后 pc=42021f04 a0=820906c6 wb=4 ws=0x14
+         * 即 `call8` **只把返回地址写进"未来被调者"的 a0 槽并置
+         * PS.CALLINC=2，真正轮转窗口的是被调者的 `entry`**。而
+         * `os_task_count` 是 call0 内核函数（`l32r/movi/loop/ret.n`，没有
+         * entry）⇒ 窗口不轮转，它看到的 a0 还是调用者 `sys_thread_new`
+         * 自己的返回地址 0x820906c6（= tcpip_init+0x4a 带 CALLINC 标记），
+         * `ret.n`=jx a0 直接跳到 0x820906c6（未映射）⇒ EXCCAUSE=0x14、
+         * pc=0x820906c6、vaddr=0x820906c4，tcpip 线程一个字节都没跑就停在
+         * wifi 主任务的栈上。
+         *
+         * 这正是 w2c.S 文件头写的"windowed 单元直调 call0 内核符号"坑；
+         * 表里早就有现成的 `s3_w2c_task_count` 壳（entry a1,160 → callx0 →
+         * retw），换成它即可。 */
+        { extern unsigned int s3_w2c_task_count(void);
+          s3_ets_printf("[lwip] tcpip=%d cnt=%u\n", t, s3_w2c_task_count()); }
+        g_lwip_stage[4] = 0x542u;
+        g_next_task_windowed = saved;
+        if (t <= 0) {
+            /* A4（本轮）：**创建失败必须返回失败**。
+             * 原来无论 s3_w2c_task_create 返回什么都是 `return 1`，
+             * lwIP 永远以为线程已建 —— 于是 tcpip_init 成功、mbox 有人投、
+             * 任务却不存在，整条 TCP/IP 后半段静默停摆。 */
+            return (sys_thread_t)0;
+        }
+        return (sys_thread_t)1;
     }
-    g_lwip_stage[4] = 0x542u;
-    g_next_task_windowed = saved;
-    return 1;
 }
 
 #endif /* !NO_SYS */

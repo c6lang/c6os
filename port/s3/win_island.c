@@ -423,7 +423,151 @@ void s3_r2c_fix(void)
 
 #ifdef S3_REGI2C_SNAP
 /* §2620 ★★★★★★★★ **读 PHY 内部 I2C（regi2c）寄存器** —— 唯一能触及模拟侧的手段。
- * 签名: uint8_t rom_i2c_readReg(uint8_t block, uint8_t host_id, uint8_t reg_add) */
+ * 签名: uint8_t rom_i2c_readReg(uint8_t block, uint8_t host_id, uint8_t reg_add)
+ *
+ * §4420 ★★★★★★★★★★★ **全量版本（本轮 P0 交付）**。修正两处旧错误：
+ *
+ *  1) **host_id 一直是错的。** ROM 的 `rom_get_i2c_hostid(block)`（反汇编
+ *     esp32s3_rev0_rom.elf @0x400354bc）规则是：
+ *         block-0x62 <= 2  ⇒ host_id = 1   （即 0x62/0x63/0x64）
+ *         其它             ⇒ host_id = 0
+ *     并改写 ANA_CONFIG2(0x6000E048) 的 [4:20] 做路由。
+ *     旧快照对所有块传 host 0 ⇒ **0x62/0x63/0x64 读的是错宿主**，
+ *     所以"0x63 只有 IDF 有值 / reg3/4/5 不同"这条历史结论不可信。
+ *     现在按 ROM 规则选 host，扫全部 0x60..0x6F（PHY 库实际用到的块：
+ *     0x61/62/63/64/65/66/67/69/6A/6B/6D，见 phy_i2c.o / phy_hw_freq.o /
+ *     phy_rfpll.o / phy_feature.o 的调用点扫描）。
+ *
+ *  2) **不只读快照，还要证明写路径真的跑过。** 库对模拟总线的写都经过
+ *     g_phyFuns[0x190]（4 参写）与 g_phyFuns[0x198]（6 参掩码写）
+ *     （ROM 里 `rom_i2c_writeReg` 尾调 funs[0x18c]；库自己调 0x190/0x198）。
+ *     把这两个槽换成计数包装，原指针照调；指针不在 ROM 段
+ *     （0x40000000..0x4007FFFF）时**完全不动表**。
+ *     ⇒ 回答 "`bias_reg_set`(PA bias, blk 0x6A) / `phy_i2c_init2`(0x67/0x62) /
+ *     `ram_set_txcap_reg`(0x6B) 到底执行了没有"。
+ *
+ * 判据：同一状态连读两遍一致（`rep=` 为 0）。 */
+#define R2C_NB 16u          /* 块 0x60..0x6F */
+#define R2C_NR 0x20u        /* 寄存器 0x00..0x1F */
+
+__attribute__((section(".flash.rodata"), used))
+static const char s3_r2c_hf[] = "[i2c] hk=%u tab=%08x p190=%08x p198=%08x\n";
+__attribute__((section(".flash.rodata"), used))
+static const char s3_r2c_bf[] =
+    "[i2c] b%02x %02x%02x%02x%02x%02x%02x%02x%02x"
+    " %02x%02x%02x%02x%02x%02x%02x%02x"
+    " %02x%02x%02x%02x%02x%02x%02x%02x"
+    " %02x%02x%02x%02x%02x%02x%02x%02x\n";
+__attribute__((section(".flash.rodata"), used))
+static const char s3_r2c_rf[] = "[i2c] rep=%04x n=%u\n";
+__attribute__((section(".flash.rodata"), used))
+static const char s3_r2c_wf[] = "[i2c] wr %u %u %u %u %u %u %u %u\n";
+__attribute__((section(".flash.rodata"), used))
+static const char s3_r2c_lf[] =
+    "[i2c] lw %02x:%02x=%02x %02x:%02x=%02x %02x:%02x=%02x %02x:%02x=%02x\n";
+__attribute__((section(".flash.rodata"), used))
+static const char s3_r2c_ef[] = "[i2c] e%02u %02x.%x.%02x=%02x\n";
+__attribute__((section(".flash.rodata"), used))
+static const char s3_r2c_mf[] =
+    "[i2c] mst 000=%08x 004=%08x 040=%08x 044=%08x 048=%08x\n";
+__attribute__((section(".flash.rodata"), used))
+static const char s3_r2c_pf[] =
+    "[i2c] pp 120=%02x e5=%02x 98=%02x 1f2=%02x 1f3=%02x 1f4=%02x"
+    " 20d=%02x 16f=%02x%02x%02x\n";
+__attribute__((section(".flash.rodata"), used))
+static const char s3_r2c_ff[] =
+    "[i2c] fe bd=%02x%02x%02x%02x%02x%02x%02x%02x"
+    " %02x%02x%02x%02x%02x%02x%02x%02x %02x%02x%02x%02x\n";
+
+__attribute__((section(".bss"))) static unsigned char s_r2c_v[R2C_NB][R2C_NR];
+__attribute__((section(".bss"))) static unsigned char s_r2c_ok;
+__attribute__((section(".bss"))) static unsigned s_r2c_wr[R2C_NB];
+__attribute__((section(".bss"))) static unsigned s_r2c_lw[R2C_NB];
+__attribute__((section(".bss"))) static unsigned s_r2c_lv[R2C_NB];
+__attribute__((section(".bss"))) static unsigned s_r2c_ev[32];
+__attribute__((section(".bss"))) static unsigned s_r2c_evn;
+__attribute__((section(".bss"))) static unsigned s_r2c_ow;
+__attribute__((section(".bss"))) static unsigned s_r2c_om;
+__attribute__((section(".bss"))) static unsigned s_r2c_hook;
+__attribute__((section(".bss"))) static unsigned s_r2c_done;
+
+static void s3_r2c_note(u32 b, u32 h, u32 r, u32 v)
+{
+    if (b >= 0x60u && b < 0x70u) {
+        s_r2c_wr[b - 0x60u]++;
+        s_r2c_lw[b - 0x60u] = r;
+        s_r2c_lv[b - 0x60u] = v;
+    }
+    s_r2c_ev[s_r2c_evn & 31u] = (b << 24) | (h << 16) | (r << 8) | v;
+    s_r2c_evn++;
+}
+
+__attribute__((section(".flash.text"), noinline))
+static void s3_r2c_ww(unsigned char b, unsigned char h, unsigned char r, unsigned char d)
+{
+    s3_r2c_note(b, h, r, d);
+    ((void (*)(unsigned char, unsigned char, unsigned char, unsigned char))
+     s_r2c_ow)(b, h, r, d);
+}
+
+__attribute__((section(".flash.text"), noinline))
+static void s3_r2c_wm(unsigned char b, unsigned char h, unsigned char r,
+                      unsigned char msb, unsigned char lsb, unsigned char d)
+{
+    s3_r2c_note(b, h, r, d);
+    ((void (*)(unsigned char, unsigned char, unsigned char, unsigned char,
+               unsigned char, unsigned char))s_r2c_om)(b, h, r, msb, lsb, d);
+}
+
+/* 在 g_phyFuns 填好之后、register_chipv7_phy 之前调用（幂等）。 */
+void s3_i2c_hook(void)
+{
+    unsigned *t;
+    unsigned p1, p2;
+    if (s_r2c_hook != 0u || g_phyFuns == 0u) {
+        return;
+    }
+    t = (unsigned *)(void *)g_phyFuns;
+    p1 = t[0x190u / 4u];
+    p2 = t[0x198u / 4u];
+    s3_ets_printf(s3_r2c_hf, 0u, (unsigned)g_phyFuns, p1, p2);
+    /* 只接 ROM 段里的指针；越界就**完全不动表**（宁可不采也不改行为）。 */
+    if (p1 < 0x40000000u || p1 >= 0x40080000u) {
+        return;
+    }
+    if (p2 < 0x40000000u || p2 >= 0x40080000u) {
+        return;
+    }
+    s_r2c_ow = p1;
+    s_r2c_om = p2;
+    t[0x190u / 4u] = (unsigned)s3_r2c_ww;
+    t[0x198u / 4u] = (unsigned)s3_r2c_wm;
+    s_r2c_hook = 1u;
+}
+
+/* 扫描一遍全部块；返回与上一遍不一致的块掩码（第一遍返回 0）。 */
+__attribute__((section(".flash.text"), noinline))
+static u32 s3_r2c_scan(void)
+{
+    extern unsigned char rom_i2c_readReg(unsigned char, unsigned char, unsigned char);
+    u32 b, r, bad = 0u;
+    for (b = 0u; b < R2C_NB; b++) {
+        unsigned char blk = (unsigned char)(0x60u + b);
+        unsigned char host = ((blk >= 0x62u && blk <= 0x64u) ? 1u : 0u);
+        for (r = 0u; r < R2C_NR; r++) {
+            unsigned char v = rom_i2c_readReg(blk, host, (unsigned char)r);
+            if (s_r2c_ok == 0u) {
+                s_r2c_v[b][r] = v;
+            } else if (s_r2c_v[b][r] != v) {
+                bad |= (1u << b);
+            }
+        }
+    }
+    s_r2c_ok = 1u;
+    return bad;
+}
+
+/* 保留旧符号（gdb 脚本仍在用），行为不变：6 块 × 16 + host 维度。 */
 __attribute__((section(".flash.text"), noinline))
 void s3_regi2c_snap(void)
 {
@@ -437,12 +581,84 @@ void s3_regi2c_snap(void)
             g_s3_r2c[b][r] = (u32)rom_i2c_readReg(blk[b], 0u, (unsigned char)r);
         }
     }
-    /* §2625 ★★★★★ **host_id 维度对照**：确认差异不是"读错了 host"造成的。 */
     for (h = 0u; h < 4u; h++) {
         for (r = 0u; r < 6u; r++) {
             g_s3_r2c_h[h][r] = (u32)rom_i2c_readReg(0x63u, (unsigned char)h, (unsigned char)r);
         }
     }
+}
+
+/* 全量取证：扫两遍（一致性）+ 块表 + 写计数 + 事件环 + 主控 MMIO。 */
+__attribute__((section(".flash.text"), noinline))
+void s3_i2c_dump(void)
+{
+    extern unsigned char phy_param[];
+    u32 b, bad;
+    if (s_r2c_done != 0u) {
+        return;
+    }
+    s_r2c_done = 1u;
+    s_r2c_ok = 0u;
+    (void)s3_r2c_scan();
+    for (b = 0u; b < R2C_NB; b++) {
+        s3_ets_printf(s3_r2c_bf, 0x60u + b,
+            (u32)s_r2c_v[b][0x00], (u32)s_r2c_v[b][0x01],
+            (u32)s_r2c_v[b][0x02], (u32)s_r2c_v[b][0x03],
+            (u32)s_r2c_v[b][0x04], (u32)s_r2c_v[b][0x05],
+            (u32)s_r2c_v[b][0x06], (u32)s_r2c_v[b][0x07],
+            (u32)s_r2c_v[b][0x08], (u32)s_r2c_v[b][0x09],
+            (u32)s_r2c_v[b][0x0A], (u32)s_r2c_v[b][0x0B],
+            (u32)s_r2c_v[b][0x0C], (u32)s_r2c_v[b][0x0D],
+            (u32)s_r2c_v[b][0x0E], (u32)s_r2c_v[b][0x0F],
+            (u32)s_r2c_v[b][0x10], (u32)s_r2c_v[b][0x11],
+            (u32)s_r2c_v[b][0x12], (u32)s_r2c_v[b][0x13],
+            (u32)s_r2c_v[b][0x14], (u32)s_r2c_v[b][0x15],
+            (u32)s_r2c_v[b][0x16], (u32)s_r2c_v[b][0x17],
+            (u32)s_r2c_v[b][0x18], (u32)s_r2c_v[b][0x19],
+            (u32)s_r2c_v[b][0x1A], (u32)s_r2c_v[b][0x1B],
+            (u32)s_r2c_v[b][0x1C], (u32)s_r2c_v[b][0x1D],
+            (u32)s_r2c_v[b][0x1E], (u32)s_r2c_v[b][0x1F]);
+    }
+    bad = s3_r2c_scan();          /* 第二遍：一致性 */
+    s3_ets_printf(s3_r2c_rf, bad, s_r2c_evn);
+    for (b = 0u; b < R2C_NB; b += 8u) {
+        s3_ets_printf(s3_r2c_wf, s_r2c_wr[b], s_r2c_wr[b + 1u],
+                      s_r2c_wr[b + 2u], s_r2c_wr[b + 3u],
+                      s_r2c_wr[b + 4u], s_r2c_wr[b + 5u],
+                      s_r2c_wr[b + 6u], s_r2c_wr[b + 7u]);
+    }
+    for (b = 0u; b < R2C_NB; b += 4u) {
+        s3_ets_printf(s3_r2c_lf,
+            (u32)(0x60u + b), s_r2c_lw[b], s_r2c_lv[b],
+            (u32)(0x60u + b + 1u), s_r2c_lw[b + 1u], s_r2c_lv[b + 1u],
+            (u32)(0x60u + b + 2u), s_r2c_lw[b + 2u], s_r2c_lv[b + 2u],
+            (u32)(0x60u + b + 3u), s_r2c_lw[b + 3u], s_r2c_lv[b + 3u]);
+    }
+    for (b = 0u; b < 16u; b++) {
+        u32 i = (s_r2c_evn - 16u + b) & 31u;
+        u32 e = s_r2c_ev[i];
+        s3_ets_printf(s3_r2c_ef, b, (e >> 24) & 0xFFu, (e >> 16) & 0xFu,
+                      (e >> 8) & 0xFFu, e & 0xFFu);
+    }
+    s3_ets_printf(s3_r2c_mf,
+        (unsigned)*(volatile u32 *)(void *)0x6000E000u,
+        (unsigned)*(volatile u32 *)(void *)0x6000E004u,
+        (unsigned)*(volatile u32 *)(void *)0x6000E040u,
+        (unsigned)*(volatile u32 *)(void *)0x6000E044u,
+        (unsigned)*(volatile u32 *)(void *)0x6000E048u);
+    s3_ets_printf(s3_r2c_pf,
+        (u32)phy_param[0x120], (u32)phy_param[0xE5], (u32)phy_param[0x98],
+        (u32)phy_param[0x1F2], (u32)phy_param[0x1F3], (u32)phy_param[0x1F4],
+        (u32)phy_param[0x20D], (u32)phy_param[0x16F], (u32)phy_param[0x170],
+        (u32)phy_param[0x171]);
+    s3_ets_printf(s3_r2c_ff,
+        (u32)phy_param[0xBD], (u32)phy_param[0xBE], (u32)phy_param[0xBF],
+        (u32)phy_param[0xC0], (u32)phy_param[0xC1], (u32)phy_param[0xC2],
+        (u32)phy_param[0xC3], (u32)phy_param[0xC4], (u32)phy_param[0xC5],
+        (u32)phy_param[0xC6], (u32)phy_param[0xC7], (u32)phy_param[0xC8],
+        (u32)phy_param[0xC9], (u32)phy_param[0xCA], (u32)phy_param[0xCB],
+        (u32)phy_param[0xCC], (u32)phy_param[0xCD], (u32)phy_param[0xCE],
+        (u32)phy_param[0xCF], (u32)phy_param[0xD0]);
 }
 #endif
 
@@ -618,6 +834,41 @@ int s3_win_phy_enable_hook(void)
     return s3_win_phy_enable();
 }
 
+#ifdef S3_CAL_TWICE
+/* §4400 ★★★★★ **PARTIAL 校准成功后的 phy_param 现场（P0 判据）。**
+ *
+ * CAL-TWICE 的第二遍（PARTIAL, mode=0）只有在 `g_phy_cal` 已被第一遍
+ * FULL 填好、且校验通过时才会返回 0。此前的所有实验都停在 rc=1
+ * （`ESP_CAL_DATA_CHECK_FAIL`），`phy_param` 是"没有有效校准系数"下的
+ * init 结果；这里要在**有效校准**下重新采一次，和
+ * `docs/PHY-DIFF-IDF-vs-C6LOS.md` 的 IDF 活跃态基线逐字节对照。
+ *
+ * 只打 `0x16F..0x17A`（文档记录为 ±1 抖动区）+ 库的信道字节
+ * `0x1F2/0x1F3/0x1F4`，避免多参数 varargs（ROM ets_printf 的 windowed
+ * 调用约定下参数越少越稳）。函数体与格式串都放 flash
+ * （IRAM 余量按 §3400 已接近 0）。 */
+__attribute__((section(".flash.rodata"), used))
+static const char s3_cal2f[] =
+    "[cal2] p=%08x %08x %08x ch=%02x bw=%02x i4=%02x\n";
+
+__attribute__((section(".flash.text"), noinline))
+void s3_cal_dump(void)
+{
+    extern unsigned char phy_param[];
+    extern int s3_ets_printf(const char *, ...);
+    const unsigned char *p = (const unsigned char *)phy_param;
+    u32 w0 = (u32)p[0x16Fu] | ((u32)p[0x170u] << 8)
+           | ((u32)p[0x171u] << 16) | ((u32)p[0x172u] << 24);
+    u32 w1 = (u32)p[0x173u] | ((u32)p[0x174u] << 8)
+           | ((u32)p[0x175u] << 16) | ((u32)p[0x176u] << 24);
+    u32 w2 = (u32)p[0x177u] | ((u32)p[0x178u] << 8)
+           | ((u32)p[0x179u] << 16) | ((u32)p[0x17Au] << 24);
+
+    s3_ets_printf(s3_cal2f, w0, w1, w2,
+                  (u32)p[0x1F2u], (u32)p[0x1F3u], (u32)p[0x1F4u]);
+}
+#endif /* S3_CAL_TWICE */
+
 /* 正常路径：**必须**和 bisect_run() 的子步骤顺序完全一致。
  *
  * 这里曾经和诊断路径不一致（少了 power_on、少了 phy_bbpll_en_usb、函数表用的是
@@ -703,6 +954,13 @@ int s3_win_phy_enable(void)
     }
     s3_ets_printf("[phy] g_phyFuns=0x%08x\n", (unsigned)g_phyFuns);
 
+#ifdef S3_REGI2C_SNAP
+    /* §4420 在 register_chipv7_phy() **之前**接上模拟总线的写计数包装：
+     * PHY 的整个模拟/RF 前端初始化（bias/txcap/BBPLL/FE 通道表）都在
+     * register_chipv7_phy 里面发生，晚一步就全漏。 */
+    { extern void s3_i2c_hook(void); s3_i2c_hook(); }
+#endif
+
     /* §292 实验：参照工程运行时 SYSCON_WIFI_RST_EN(0x60026018) = 0x3e08，
      * 我们一直是 0。按参照值写一次，看 MAC 块（0x6001c000 段）会不会活过来。 */
     s3_ets_printf("[phy] MAC 0x6001c08c=%08x OPTIONS0=%08x PWC=%08x ISO=%08x CLK=%08x RST=%08x\n",
@@ -751,8 +1009,31 @@ int s3_win_phy_enable(void)
     { extern volatile u32 g_s3_phy_path; g_s3_phy_path = (s_phy_calibrated != 0u) ? 2u : 1u; }
 #endif
     if (s_phy_calibrated != 0u) {
-        s3_ets_printf("[phy] phy_wakeup_init（已校准，跳过重复标定）\n");
-        phy_wakeup_init();
+        /* §4430 ★★★★★ **重复 enable 必须和 IDF 一样是"什么都不做"。**
+         *
+         * 依据：IDF 参考固件 ELF（带符号）里 `esp_phy_enable` @0x42063df4
+         * 的第一句就是
+         *     42063e00  call8  phy_get_modem_flag
+         *     42063e03  bnez  a10, 42063e69      ; flag != 0 ⇒ 直接跳到收尾
+         * 也就是**只有第一次 enable 才做 common_clock/module_enable/
+         * esp_phy_load_cal_and_init/track_pll_init/ant**；flag 非 0 时
+         * 只做 `phy_set_modem_flag(modem)` + `phy_track_pll()`（= 本函数结尾
+         * 那句 `phy_param_track_tot(1,0)`，二者机器码等价：IDF 的
+         * `phy_track_pll_internal` @0x42063ec8 就是 `phy_param_track_tot(1,0)`）。
+         *
+         * `phy_digital_regs_load()` 也**不在**这条路径上——它只在
+         * "flag==0 且 s_is_phy_calibrated!=0"（即 disable 过、但已校准过）
+         * 时才跑，正常流程（从不 disable）根本不执行。
+         *
+         * 端口原来在这里调 `phy_wakeup_init()`：那是**旧版 IDF 的语义**，
+         * 这份参考固件里根本没有这个调用点。而 `_phy_enable` 按端口自己的
+         * 真板日志在 scan start 之前还会再回调一次（§703 line 164）——
+         * 于是我们在**每次扫描/关联前**都重新按默认值冲一遍 PHY 数字/RF 状态，
+         * 把标定得到的 TX 链路系数（PA bias / IQ / 功率表）覆盖回默认值，
+         * 紧接着发出去的 AUTH 帧自然解不出来（`[ack] s=5`），而 RX 用默认值
+         * 照样能收——与"帧内容/提交路径/信道全对、就是不上空口"完全吻合。
+         * 这与 §703 修掉的是同一类问题（重复回调重复做初始化），这里把它做完。 */
+        s3_ets_printf("[phy] repeat enable: no-op (IDF flag!=0 semantics)\n");
 #ifdef S3_SNAP_PHY
         { extern void s3_snap_phy(void); s3_snap_phy(); }
 #endif
@@ -777,13 +1058,47 @@ int s3_win_phy_enable(void)
             /* §2790 打印实际使用的 cal_mode，确认没有再被 mode=2 覆盖 */
         }
 #else
+#ifdef S3_CAL_TWICE
+        {   /* §4100 ★★★★★ **CAL-TWICE（真实路径）**：FULL 生成系数 → 立刻用
+             * 同一份 cal 做 PARTIAL，等价 IDF 的"FULL 校准→存 NVS→下次启动复用"。
+             *
+             * 反汇编 libphy 的 register_chipv7_phy（phy_init.o，.text+0x54）：
+             *     phy_rfcal_data_check(1, cal, init, ver)   ← 只校验
+             *     if (ret != 0) mode = FULL(2)              ← 校验失败升级 FULL
+             *     rf_init() / bb_init() / get_temp_init()
+             *     rf_cal_data_backup(cal)
+             *     phy_rfcal_data_check(0, cal, init, ver)   ← 真正标定
+             *     return ret                                 ← **返回的是第一次校验的结果**
+             * 所以 rc=1 = "进来时 cal 数据无效"（IDF 首启动同样是 1 并存 NVS）。
+             * 只有把 FULL 产生的 cal 数据**再用一次**（PARTIAL）才可能拿到 0；
+             * 若 PARTIAL 仍为 1，说明 FULL 没把系数写回 cal 数据。 */
+            extern u32 phy_get_rf_cal_version(void);
+            const volatile u32 *cw = (const volatile u32 *)(const void *)g_phy_cal.v;
+            int r1, r2;
+            r1 = (int)register_chipv7_phy(s3_phy_init_data, &g_phy_cal, 2 /* FULL */);
+            s3_ets_printf("[cal] ver=%x FULL rc=%d w0=%x w1=%x w2=%x w3=%x w8=%x w16=%x w20=%x\n",
+                          (unsigned)phy_get_rf_cal_version(), r1,
+                          (unsigned)cw[0], (unsigned)cw[1], (unsigned)cw[2],
+                          (unsigned)cw[3], (unsigned)cw[8], (unsigned)cw[16],
+                          (unsigned)cw[20]);
+            r2 = (int)register_chipv7_phy(s3_phy_init_data, &g_phy_cal, 0 /* PARTIAL */);
+            s3_ets_printf("[phy] CAL-TWICE FULL rc=%d PARTIAL rc=%d\n", r1, r2);
+            /* §4400 **只有 PARTIAL 校验通过（rc=0）才是"有效校准"现场**，
+             * 此时采 phy_param 与 IDF 基线对照。 */
+            if (r2 == 0) { extern void s3_cal_dump(void); s3_cal_dump(); }
+            rc = r2;
+        }
+#else
         rc = (int)register_chipv7_phy(s3_phy_init_data, &g_phy_cal, S3_PHY_CAL_MODE);
         s3_ets_printf("[phy] register_chipv7_phy rc=%d\n", rc);
 #endif
+#endif
+#if !defined(S3_USE_IDF_CAL) && !defined(S3_CAL_TWICE)
         if (rc == 1) {
             rc = (int)register_chipv7_phy(s3_phy_init_data, &g_phy_cal, S3_PHY_CAL_MODE);
             { int r2_ = rc; (void)r2_; }   /* §2573 诊断打印已删（省 IRAM 12 字节） */
         }
+#endif
 #ifdef S3_PHY_RST_TIMING
         /* §2573 IDF 在 PHY 初始化**之后**由 phy_module_disable() 重新 assert。
          * 体量放 flash（IRAM 余量≈0）。 */
@@ -1231,8 +1546,39 @@ u32 s3_win_wifi_main(void)
                 for (k = 0u; k < 24u; k++) { s_wpa_cb_zero[k] = (u32)(void *)s3_wpa_cb_stub; }
                 s_wpa_cb_zero[18] = 0u;
             }
+            /* §3201 ★★★★★ **slot2(+8) 必须补成端口自己的 `s3_auth_push`。**
+             *
+             * 这张表是本 TU 注册、并且**整轮常驻**的那一张：后面的
+             * `s3_wpa_cb_install()` 看到 `g_ic+0x1b4 != 0` 就会直接早退，
+             * 不会再把 wifi_glue 那张带 s3_auth_push 的表装回来。
+             * 库在 `cnx_start_handoff_cb` 里的调用序列是
+             *   l32i a6,[g_ic+0x1b4]; l32i a6,[a6+8]; mov a10,bss+4; callx8 a6
+             * 只有 slot2 才把 node(`bssid-4`) 记进 RTC 0x500003E4。
+             * 之前这里填的是"只返回 0"的 stub，真板表现就是
+             *   `[kick] hcb=0 node=0` ⇒ 端口拿不到 node ⇒ AUTH 帧发不出去。
+             * 其余槽保持返回 0；word18(+0x48) **必须保持 0**——库的
+             * `sta_is_wpa3_enabled` 把它当布尔量读，非 0 会改走 SAE/WPA3。 */
+#if defined(S3_AUTH_PUSH) || defined(S3_AUTH_PUSH2) || defined(S3_AUTH_PUSH_CB_ONLY)
+            {
+                extern int s3_auth_push(void *bssid);
+                s_wpa_cb_zero[2] = (u32)(void *)&s3_auth_push;
+            }
+#endif
+            /* §3700 M1：slot5(+20) = `wpa_funcs.wpa_sta_rx_eapol`。
+             * 库的 `sta_rx_eapol` 只对 `g_ic+0x1FD` ∈ {4,8,12} 才走
+             * wpa2 表（+0x1b8），而端口必须保持 +0x1FD=3（assoc 的 RSN IE），
+             * 所以这条槽位在本工程里也是备胎；真正的交付在
+             * `wifi_glue.c` 的 RX 钩子里（EAPOL 帧直接喂 supplicant）。
+             * 两处填同一个函数，谁先到都不会重复处理（按 replay 去重）。 */
+            {
+                extern int c6_wpa_sm_rx_eapol(void *src, void *buf,
+                                              unsigned int elen);
+                s_wpa_cb_zero[5] = (u32)(void *)&c6_wpa_sm_rx_eapol;
+            }
             s3_ets_printf("[wifi] register_wpa_cb=%d\n",
                        esp_wifi_register_wpa_cb_internal((void *)s_wpa_cb_zero));
+            s3_ets_printf("[reg] s2=%x t=%x\n", (unsigned)s_wpa_cb_zero[2],
+                          (unsigned)(u32)(void *)s_wpa_cb_zero);
             extern u32 s3_wifi_associate(const char *ssid, const char *pass);
             extern int s3_wifi_wait_connected(int ms);
             extern int c6_lwip_wait_ip(int ms);
@@ -1254,13 +1600,27 @@ u32 s3_win_wifi_main(void)
                 s3_ets_printf("[wifi] 已关联（DHCP 见下）\n");
                 s3_wifi_dump_osi("关联成功");
                 s3_wifi_dump_events("关联成功");
-#ifndef S3_NO_TCPIP_TASK
-                (void)c6_lwip_start_dhcp();
-                if (c6_lwip_wait_ip(20000) != 0) {
-                    WSTAGE(0x1023u);
-                    c6_lwip_print_ip();
-                } else {
-                    s3_ets_printf("[lwip] DHCP 超时\n");
+#if defined(S3_NO_TCPIP_TASK)
+                /* 整段 lwIP 已在上面 `c6_lwip_start` 那处跳过，这里什么都不做。 */
+#elif defined(S3_NO_DHCP)
+                /* §4011 **P1 闸门**：只验"tcpip 线程建得出来、WiFi 主任务还活"，
+                 * 不启动 DHCP —— AP 不在空口时 DHCP 必然等满 20 s 超时，
+                 * 白白占掉烧板窗口，也让 P1 的判据（[stk]/[lwip] tcpip）被噪声淹没。
+                 * P2/P3 验完 tcpip 线程是好的之后，构建脚本去掉这个宏即可放开。 */
+                s3_ets_printf("[lwip] dhcp skipped (S3_NO_DHCP)\n");
+#else
+                /* §4013 ★★★★★ P2/P3：DHCP 改由 **tcpip 线程** 启动
+                 * （`c6_lwip_start_dhcp` 内部走 `tcpip_try_callback`）。
+                 * 等地址期间 `c6_lwip_wait_ip` 会泵 `s3_wifi_isr_poll()` ——
+                 * 这个端口的收包不是中断驱动，不泵的话 DHCP OFFER/ACK
+                 * 根本进不了 lwIP（见 /tmp/dhcp-plan.md 结论 3）。 */
+                if (c6_lwip_start_dhcp() == 0) {
+                    if (c6_lwip_wait_ip(20000) != 0) {
+                        WSTAGE(0x1023u);
+                        c6_lwip_print_ip();
+                    } else {
+                        s3_ets_printf("[lwip] DHCP 超时\n");
+                    }
                 }
 #endif
             }
@@ -1273,12 +1633,32 @@ u32 s3_win_wifi_main(void)
         }
         WSTAGE(0x1011u);
         s3_ets_printf("[lwip] polled %u\n", (unsigned)n);
-#ifdef S3_WITH_HTTPS
+        /* §4014 ★ 唯一的 HTTPS 调用点（默认关：默认构建带 -DS3_NO_TCPIP_TASK，
+         * 上面整段 `#ifndef` 已经把它编译掉了；这里再要求显式的
+         * -DS3_HTTPS_DEMO（`https` 目标在 HTTPS_CDEFS 里给），
+         * 使"起 tcpip"与"跑 HTTPS 验收"可以独立开关）。 */
+#if defined(S3_WITH_HTTPS) && defined(S3_HTTPS_DEMO)
         {
+            /* §4012 ★★★★★ HTTPS 验收接线：`c6_https_demo()` 在 ELF 里一直存在
+             * （`nm` 有 `T c6_https_demo`）却**没有任何调用点**，所以之前
+             * 就算 DHCP 拿到地址也不会去打 www.qq.com。这里在 IP 就绪后才调，
+             * 避免 AP 不在时 `getaddrinfo` 在 DNS 上白等（lwIP 的
+             * netconn_gethostbyname 没有超时上限）。
+             * 地址来自 `c6_lwip_wait_ip` / `c6_lwip_print_ip` 记录进
+             * `g_s3_got_ip4` 的那一份（见 c6_lwip_port.c §4013）。 */
             extern int c6_https_demo(void);
-            int hrc = c6_https_demo();
+            extern unsigned int c6_lwip_got_ip4(void);
+            unsigned int ip4 = c6_lwip_got_ip4();
+            int hrc;
 
-            s3_ets_printf("[https] demo rc=%d\n", hrc);
+            if (ip4 != 0u) {
+                hrc = c6_https_demo();
+                s3_ets_printf("[https] demo rc=%d\n", hrc);
+            } else {
+                /* 本轮 AP 不在空口 ⇒ 预期就走这条；AP 回来后这里应变成
+                 * `[https] status=200` / `[https] title ok`。 */
+                s3_ets_printf("[https] skipped (no ip)\n");
+            }
             WSTAGE(0x1020u);
         }
 #endif

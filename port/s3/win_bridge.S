@@ -1359,3 +1359,63 @@ s3_win_call_timer_dispatch:
     l32i    a15, a1, 16
     addi    a1, a1, 32
     BRIDGE_RET
+
+/* §NEW void s3_win_call_isr_poll(void (*fn)(void))
+ *   —— 从 **call0 的 level-1 ISR** 调 **windowed** 的 WiFi 轮询函数
+ *      （`s3_wifi_isr_poll`，链接在 .flash.text，开场是 `entry a1,48`）。
+ *
+ * 病灶（真板 GDB 取证）：
+ *   irq.c 里 `if (g_isr_poll_late != 0) { g_isr_poll_late(); }` 是 call0 代码，
+ *   对函数指针生成 `callx0 a9` —— **不旋转窗口**，只把 PS.CALLINC 置 0；
+ *   而被调者是 windowed 编译，`entry a1,48` 必须在 CALLINC=2 的窗口旋转之后
+ *   执行。于是 `entry` 在 CALLINC=0 上抛出异常，而此时 PS.EXCM=1
+ *   ⇒ 该异常无法按 level-1 派发，直接升级为 **double exception**
+ *   ⇒ `_vec_default`(0x4037a2b5) ⇒ rst:0xc(RTC_SW_CPU_RST) 65 次循环。
+ *   现场：depc=0x420132a8(= s3_wifi_isr_poll 的 entry)、epc1=0x40378c39、
+ *        windowbase=0xa、windowstart=0x550。
+ *
+ * 修法与同文件 `s3_win_call_timer_dispatch` 完全一致（该桥已在真板跑通）：
+ *   call0 侧存 a0/a12..a15/PS → 置 PS.WOE=1 → `callx8` 让硬件按 windowed ABI
+ *   旋转窗口(CALLINC=2) → 返回后恢复 PS → `ret`。
+ *   `callx8` 前显式 `a9 = a1`，被调者的 `entry` 才会把帧开在本桥帧**之下**
+ *   （同 §955 给 s3_ets_timer_dispatch 的 a6 被清 0 修法）。
+ *
+ * 需要"彻底不触发窗口异常"时可加 -DS3_ISR_POLL_WOE0：置 WOE=0 后硬件
+ * 完全不做溢出/欠载检查（不会再有 double exception），代价是可能覆盖
+ * 已 spill 的祖先窗口。 */
+    .align  4
+    .global s3_win_call_isr_poll
+    .type   s3_win_call_isr_poll, @function
+s3_win_call_isr_poll:
+    addi    a1, a1, -32
+    s32i    a0, a1, 0
+    s32i    a12, a1, 4
+    s32i    a13, a1, 8
+    s32i    a14, a1, 12
+    s32i    a15, a1, 16
+    rsr     a12, ps
+    s32i    a12, a1, 20
+    movi    a13, 1
+    slli    a13, a13, 18            /* PS.WOE */
+#ifdef S3_ISR_POLL_WOE0
+    movi    a14, -1
+    xor     a13, a13, a14           /* 全 1 除 bit18 */
+    and     a12, a12, a13
+#else
+    or      a12, a12, a13
+#endif
+    wsr     a12, ps
+    rsync
+    mov     a8, a2                  /* fn（call0 的参数 0） */
+    mov     a9, a1                  /* 被调者的帧开在本桥帧之下 */
+    callx8  a8
+    l32i    a12, a1, 20             /* 恢复 PS（含 WOE 原值） */
+    wsr     a12, ps
+    rsync
+    l32i    a0, a1, 0
+    l32i    a12, a1, 4
+    l32i    a13, a1, 8
+    l32i    a14, a1, 12
+    l32i    a15, a1, 16
+    addi    a1, a1, 32
+    BRIDGE_RET
