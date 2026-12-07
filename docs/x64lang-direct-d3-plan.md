@@ -395,3 +395,71 @@ S2 的判断在 S3 用模块本身验证了一遍（把 `fix.wasm` 的段表解�
   平移（`shift = modbase − image_base`）拿到（S2 遗留）。真表已经落地，这段应改为问
   `lf_plan_load_time` 的同一张表，否则两套近似会互相掩盖；这一条不影响"能起"，属于正确性
   收尾。
+
+## 8. S4 实测（`tools/x64lang/patches/d3-s4-xadd.patch`，基线 `51efc9f` + S1 + S2 + S3）
+
+以下全部是对 lifter `main` `51efc9f` 干净副本按 S1 → S2 → S3 → S4 顺序 `patch -p1`、
+`sh build.sh` 通过之后的实测输出（`PATH=/usr/bin:/bin`，clang 在 `/usr/lib/llvm-19/bin`，
+该 PATH 够不到它；xadd fixture 由宿主 gcc 编出，被举证的发射/运行路径全程零 clang）。
+
+### 8.1 做了什么（一处实现位置修正 + `xadd` 真模型）
+
+- **实现落在真正的发射路径上**：§1 的 S4 条目写的是 `src/x64/wasm/alu.c6`，实测该文件只被
+  `tests/alu_emit.c6`（`tests/alu.sh` 的对拍单元）引用，产线
+  `module.c6 → lower.c6/blocks.c6` **不 import 它**；拒绝行
+  `… xadd unsupported by the direct backend` 由 `src/x64/wasm/lower.c6` 的
+  `wl_unsupported` 产生。所以 `xadd` 实现在 `lower.c6`，`alu.c6` 一行没动——在它里面加
+  实现只会是产线走不到的死代码。
+- **改动（1 文件，+105/−0 行）**：`WM_XADD = 78` 进 `enum WMnem`（镜像
+  `x64.decode.M_XADD`：解码侧本来就把 `0f c0`/`0f c1`（含 `0x66`/REX.W）解成
+  dst = r/m、src = GPR、同宽）；`WD_XADD` 进 `enum WDKind`；`WD_ROWS` 加一行
+  `{WM_XADD, WD_XADD, 0, 0, 0}`，于是 `wd_find` 不再掉进 `wl_unsupported`（不告警、
+  不跳过、不回落 IR）；`wl_insn` 加一个 `case`；发射体是紧跟 `wl_xchg` 的 `wl_xadd`。
+- **语义**：`TEMP = DEST + SRC; SRC = DEST; DEST = TEMP`。flags 与 `add` 完全同源：a/b/r
+  落 `WL_FA/WL_FB/WL_FR`、`WL_FK = FK_ADD | 宽度<<8`、`WL_FCF = 0`，正是 `wl_alu` 给普通
+  `add` 留下的那份惰性状态，因此 CF/OF/ZF/SF/PF 由同一个 flag helper 算，不存在第二份
+  可以漂移的公式。
+- **宽度 1/2/4/8 全走**（`0f c0`、`0f c1`、`66 0f c1`、`48 0f c1`），内存/寄存器目的操作数
+  都走，`AH..BH` 源也走；写入宽度的合并/清零策略原样沿用 `wl_put_gpr`。
+- **两处写顺序（都可被观测）**：寄存器目的先写 SRC（旧 DEST）再写 DEST（和），
+  `xadd %rax,%rax` 因此得 `2*rax`；内存目的先存和、后写 SRC——因为 `wl_put_gpr` 的
+  1/2 字节合并路径借用 `WL_TMP`，而 `--soft-mmu` 解析后的宿主地址正躺在那儿，存储必须先
+  消费它（该顺序对结果不可观测：有效地址早已解析完）。
+- **`lock` 政策照抄其它 RMW**：`f0` 前缀由解码器接受（`x64.decode.lock_lowered` 列了
+  `M_XADD`），本后端不建模原子性，理由与 `lock add`/`lock or`/`lock xchg` 一字不差
+  （单 guest CPU，load/add/store 本身就是整个事务）；`lock` 落在**寄存器目的**上仍是
+  解码期的 #UD 拒绝。这一条不是可选的：这对程序里的每个真实站点都是 `lock xadd`
+  （首个是 `0x11068280 [f0 0f c1 05 38 cc 03 00]`），不接受它 xadd 的拒绝数不可能归零。
+
+### 8.2 验收
+
+| 验收 | 命令 / 事实 |
+|---|---|
+| **动态对 xadd 拒绝归零** | `/tmp/dynroot/bin/busybox --lib /tmp/dynroot/lib/libc.musl-x86_64.so.1 --soft-mmu --survey`：`refused=18` → **`refused=13`**，`survey refusal xadd=5` **整行消失**，`survey refusal x87=13` 不动（module 0 仍 `refused=0`，module 1 `18 → 13`）。行数变化只有这一类解释得通：`blocks 19814 → 19980`、`structured 1590 → 1593`、`dispatcher 308 → 310`、`instructions 79822 → 80257`、`syscalls 469 → 503`，即原来被拒绝的 5 个 body 现在正常发射了 |
+| 新的 refusal_first 就是 xadd 之后的下一个缺口 | 改后 `survey refusal_first 0x0000000011054a7a [d9 fa] x87 unsupported by the direct backend`（libc `sqrtl` 的 `fsqrt`）；改前是 `0x0000000011068280 [f0 0f c1 05 38 cc 03 00] xadd …` |
+| **fixture：真机 vs 直出逐字节** | 10 个 `xadd` 用例 + 2 个 `add` 对照（`xaddq-m64`、`xaddb-m8`、`xaddw-m16`、`xaddl-m32`、`xaddq-rr`、`xaddq-cf`、`xaddq-zf`、`xaddq-self`、`lock-xaddq`、`xaddb-ah`、`addq-cf`、`addq-of`），stdout 连头行与 `sig` 行共 14 行：native、1:1 直出（68,640 B wasm）、`--soft-mmu` 直出（73,067 B）三次 stdout **逐字节相同**（`sha256 0280a4e995cef927…`），exit code 均 87，`sig=0xc3211669f768a257`、`selfcheck=ok`。每行都是 `dst/src/old/new/f=` 四个值加一个 flags word（`cf|of<<1|zf<<2|sf<<3|pf<<4`）：`old` 是被 xadd 换回源寄存器的旧目的（`xaddb` 的 `old=0xdeadbe9a` 还证明 1 字节写只并进低 8 位），`xaddq-self` 的 `new=0x200000002` 证明 DEST 最后写，`lock-xaddq` 覆盖 musl 实际用的锁定形 |
+| **改前同一 fixture 是硬错误** | S3 树（无本补丁）：`x64lang: /tmp/xadd-fix/xadd: 0x000000000040138a [4c 0f c1 03] xadd unsupported by the direct backend`，exit 1，无产物。fixture 实际覆盖的编码：`4c 0f c1 03`、`44 0f c0 45 00`、`66 45 0f c1 01`、`45 0f c1 01`、`4d 0f c1 c1`、`48 0f c1 c0`、`f0 4c 0f c1 03`、`0f c0 22` |
+| **flags 与 add 同源（fixture 自证）** | 两个对照行把同样的操作数走一遍 `add`：`addq-cf … xaddf=0x1 addf=0x1 same=1`、`addq-of … xaddf=0x1a addf=0x1a same=1`；不等即 fixture 以 99 退出 |
+| 单模块逐字节不变 | 静态 `/tmp/bb/busybox --argv busybox,--list --soft-mmu`：sha256 `94dce2347b03dac75e3c05f8152c2b4789dabc9b2d77fc4359a3f26f50e15f7f`、43,040,452 B、`unsupported_insns=0`、`windows=7`，与 S1–S3 逐字节相同。`--stats` 只有一处必然变化：`coverage=82 → 83 opcodes`（多了一行 dispatch） |
+| D2 四例全绿 | `sh out/d2-subset.sh` → **32 ok**，四个 `.wasm` 与 S3 逐字节相同（`afc1e0ed2d67a18e`/`b86f3f634558a2ee`/`260d487fbe7fd76f`/`8e54788fa062f0b6`）——新行不影响不含 xadd 的程序 |
+| S3 fixture 不动 | `fixmain --lib libdso.so --soft-mmu` → `modules=2 relocs=3 copies=0 plts=1`，宿主 exit 7、stdout `42\n` |
+| 单元测试 | `c6c -I src -test`：`wasm/module` 186、`wasm/lower` 4、`wasm/blocks` 13、`wasm/encode` 4、`lift` 512，全部 0 failure |
+| 补丁本身 | 全新 `51efc9f` 副本上 `patch -p1` 依次应用 S1、S2、S3、S4 均干净（S4：1 文件 +105 行），`sh build.sh` 通过（21,942,362 B / 63,601 符号），`src/` 与施工树 `diff -r` 完全相同；用这份新构建重跑 survey 与 fixture，结论与上表逐字一致 |
+
+### 8.3 剩下的指令面（S4 之后）
+
+- **x87 仍是 13 个 body，且比 §S4 记的更宽**：§S4 的括注说"`fsqrt`/`fscale` 已支持"，
+  实测不是——解码把整个 `d9 f0..ff` 归成 `X87_TRANS_REG`（`src/x64/decode.c6:970`），
+  直接后端的 x87 模型对它整体按名拒绝，`fsqrt` 与 `fscale` 都在里面。libc 里共 17 个
+  long-double 数学 body 带这一组（`acosl`/`asinl`/`atan2l`/`atanl`/`exp2l`/`expl`/
+  `expm1l`/`floorl`/`fmodl`/`log10l`/`log1pl`/`log2l`/`logl`/`remainderl`/`remquol`/
+  `rintl`/`sqrtl`），其中 13 个进了 plan 并被拒绝（`survey refusal x87=13`，与 S2/S3 一字
+  不差）。所以 S4 的这个子项应当按"整组 `d9 f0..ff` + 80-bit 正确舍入"来做，而不是只做
+  §S4 列的 `f2xm1`/`fyl2x`/`fyl2xp1`/`fpatan` 四条。
+- **发射仍停在同一处**：`busybox --lib libc --soft-mmu -o dyn.wasm` 现在报
+  `0x00000000110541e7 [d9 f3] x87 unsupported by the direct backend`（`atan2l` 的
+  `fpatan`），与 S3 相同——S4 把 xadd 这一类清掉后，唯一的硬阻断就是这 13 个 x87 body，
+  它们正是 §7.4 说的"整程序发射"代价。
+- **`lock` 语义的边界写在这里**：`lock xadd`/`lock add`/`lock cmpxchg` 等一律按非原子
+  的 RMW 发射（单 guest CPU 语义等价）。将来直出要跑多线程 guest 时，这一批 lowering
+  必须一起换成原子序列，不能只改 xadd。
