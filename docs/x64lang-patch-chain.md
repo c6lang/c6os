@@ -25,9 +25,10 @@ d3-s6e-misc-opcodes   d3-s6f-block-boundaries d3-s6g-long-names
 d3-s6h-needed-limit   d3-s6i-reloc-budget
 d3-s6j-dt-symbolic    d3-s6k-data-only-dso
 d3-s6l-insn-cap       d3-s6m-zero-length    d3-s6n-stripped-bounds
+d3-s6o-trap-reason-9
 ```
 
-**这 41 片是一条链**（第 40 片 `d3-s6m-zero-length`、第 41 片 `d3-s6n-stripped-bounds`）；`patches/` 目录里另有 27 个更早的补丁（`tls.patch`、
+**这 42 片是一条链**（第 40 片 `d3-s6m-zero-length`、第 41 片 `d3-s6n-stripped-bounds`、第 42 片 `d3-s6o-trap-reason-9`）；`patches/` 目录里另有 27 个更早的补丁（`tls.patch`、
 `signal-engine.patch`、`smp-threads.patch` 等），它们属于别的基线、**不在本链**，
 不要按文件名排序一股脑地贴。
 
@@ -605,6 +606,25 @@ stdout 6 B / 2,031 B，uya-agent `96,571,789` B / `e368c860…` 且 guest 打印
 `wasm/blocks` 13、`wasm/encode` 4、`wasm/flags` 9、`wasm/alu` 23，全 0 失败）——本片
 **没有加任何 `test` 块**（`lift` 的 512 槽注册表已满、`elf` 的 22 个是钉值），提升侧断言
 都在 M2 L24 里。
+
+**42. `d3-s6o-trap-reason-9.patch`——trap reason 9 的文案补全（S6o）**
+
+陷阱行 `x64lang: guest trap at 0x<16 位小写十六进制> reason N (<文字>)` 的文字表在几处
+不齐：`js/errors.mjs` 只到 reason 5，`wasm/x64_runtime.c` 与 `src/x64/wasm/alu.c6` 的
+`switch` 只到 case 8，`docs/semantics.md` 的 reason 表只到第 8 行。本片只补**文案**，
+不碰发射与语义：`js/errors.mjs` 补 reason 6–9（`misaligned SSE memory operand` /
+`misaligned guest call stack` / `guest return address mismatch` / `host refused a
+service`）；`wasm/x64_runtime.c` 与 `src/x64/wasm/alu.c6` 各补 `case 9`；
+`docs/semantics.md` 补第 9 行（主机拒绝了客户机无法绕过的服务，如 `rdtsc` 降成的
+`clock_gettime(228)` 返回负 errno，见 §2.28）；`src/x64/wasm/alu.c6` 另新增一个单测
+`陷阱文本覆盖 reason 6 到 9`，逐字节比对四行完整陷阱文本。**4 个文件、5 个 hunk**
+（`docs/semantics.md` 1、`js/errors.mjs` 1、`src/x64/wasm/alu.c6` 2、
+`wasm/x64_runtime.c` 1），这 4 个文件与 S6n 动的文件互不相交，所以追加在链末尾即可。
+在 `/tmp/v6m` 的这 4 个基线文件副本上 `patch -p1 --dry-run -F0` 与真实应用都是 exit 0
+（无 reject），应用后与施工树 `/tmp/v6o` 的对应文件逐字节相同。**钉值不变**：静态
+busybox `42,215,445` B / `113cb636…`、uya-agent `96,571,793` B / `7f6111d1…`——原因是
+本片只改文案表。验收时记录；本次落地没有重出这些产物，`tests/run.sh` 完整回归与
+`build-wasm.sh` 完整链接都没跑。
 
 ## 2. 构建
 

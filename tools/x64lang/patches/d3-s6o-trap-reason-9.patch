@@ -1,0 +1,76 @@
+--- a/docs/semantics.md
++++ b/docs/semantics.md
+@@ -1784,6 +1784,7 @@
+ | 6 | `movaps`/`movdqa` 等的内存操作数未 16 字节对齐（`#GP`） | `misaligned SSE memory operand` | 132 |
+ | 7 | 客户机调用帧的 `%rsp` 未按 8 字节对齐 | `misaligned guest call stack` | 132 |
+ | 8 | `ret` 弹出的值与调用点记录的返回地址不一致 | `guest return address mismatch` | 132 |
++| 9 | 主机拒绝了客户机无法绕过的服务（如 `rdtsc` 降成的 `clock_gettime(228)` 返回负 errno，见 §2.28） | `host refused a service` | 132 |
+ 
+ 格式：`x64lang: guest trap at 0x<16 位小写十六进制> reason N (<文字>)`。
+ M1 的提升器只发射 reason 1/2/3；**M2 起** `@__x64_call` dispatcher 会发射
+--- a/js/errors.mjs
++++ b/js/errors.mjs
+@@ -31,6 +31,10 @@
+     3: 'undefined instruction',
+     4: 'unknown control-flow target',
+     5: 'privileged instruction',
++    6: 'misaligned SSE memory operand',
++    7: 'misaligned guest call stack',
++    8: 'guest return address mismatch',
++    9: 'host refused a service',
+ };
+ 
+ function toNumber(value) {
+--- a/src/x64/wasm/alu.c6
++++ b/src/x64/wasm/alu.c6
+@@ -1331,6 +1331,7 @@
+     case 6: text = "misaligned SSE memory operand"; break;
+     case 7: text = "misaligned guest call stack"; break;
+     case 8: text = "guest return address mismatch"; break;
++    case 9: text = "host refused a service"; break;
+     }
+     int n = snprintf(buf, (unsigned long)cap,
+                      "x64lang: guest trap at 0x%016llx reason %lld (%s)\n",
+@@ -1857,6 +1858,31 @@
+     return 0;
+ }
+ 
++test "陷阱文本覆盖 reason 6 到 9" {
++    const char *want[4] = {
++        "x64lang: guest trap at 0x0000000000401000 reason 6 (misaligned SSE memory operand)\n",
++        "x64lang: guest trap at 0x0000000000401000 reason 7 (misaligned guest call stack)\n",
++        "x64lang: guest trap at 0x0000000000401000 reason 8 (guest return address mismatch)\n",
++        "x64lang: guest trap at 0x0000000000401000 reason 9 (host refused a service)\n",
++    };
++    u32 r = 0;
++    while (r < 4) {
++        char buf[160] = {0};
++        u32 n = wa_trap_text(buf, 160, 0x401000, (i64)(r + 6));
++        u32 wn = (u32)strlen(want[r]);
++        if (n != wn)
++            return err(1, "the trap line length must match the runtime's");
++        u32 i = 0;
++        while (i < wn) {
++            if (buf[i] != want[r][i])
++                return err(2, "the trap text must match byte for byte");
++            i++;
++        }
++        r++;
++    }
++    return 0;
++}
++
+ test "陷阱文本与 IR 链一致" {
+     char buf[128] = {0};
+     u32 n = wa_trap_text(buf, 128, 0x401000, 2);
+--- a/wasm/x64_runtime.c
++++ b/wasm/x64_runtime.c
+@@ -1133,6 +1133,8 @@
+         return "misaligned guest call stack";
+     case 8:
+         return "guest return address mismatch";
++    case 9:
++        return "host refused a service";
+     default:
+         return "unknown reason";
+     }

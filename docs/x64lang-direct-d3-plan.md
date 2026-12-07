@@ -3635,6 +3635,40 @@ uya-agent `96,571,789` B / `e368c860…` 且 guest 打印 `uya-agent 1.1.0` 16 B
 理由同 §9f.17/§9f.18：`lift` 的 512 槽注册表已经满了，`elf` 的 22 个也是钉值，所以提升侧
 断言都在 M2 L24 里。
 
+### 9f.21 trap reason 9 的文案补全（`d3-s6o-trap-reason-9`，S6o）
+
+陷阱行的格式是 `x64lang: guest trap at 0x<16 位小写十六进制> reason N (<文字>)`，而 reason 6–9 的
+文字在几处文案表里不齐：`js/errors.mjs` 的表只到 reason 5，`wasm/x64_runtime.c` 与
+`src/x64/wasm/alu.c6`（`wa_trap_text`）的 `switch` 只到 case 8，`docs/semantics.md` 的 reason 表只到第 8 行。
+本片只补**文案**，不改任何发射或语义：
+
+| 文件 | 改动 |
+|---|---|
+| `js/errors.mjs` | 表里补 reason 6–9：`misaligned SSE memory operand` / `misaligned guest call stack` / `guest return address mismatch` / `host refused a service` |
+| `wasm/x64_runtime.c` | 补 `case 9: return "host refused a service";` |
+| `src/x64/wasm/alu.c6` | 补 `case 9: text = "host refused a service";`，并新增 `test "陷阱文本覆盖 reason 6 到 9"`（逐字节比对 reason 6–9 四行完整陷阱文本与长度） |
+| `docs/semantics.md` | reason 表补第 9 行：主机拒绝了客户机无法绕过的服务（如 `rdtsc` 降成的 `clock_gettime(228)` 返回负 errno，见 §2.28），文字 `host refused a service`，退出码 132 |
+
+#### 钉值：不变（只改文案表）
+
+静态 busybox `--soft-mmu` `42,215,445` B / `113cb636…`、uya-agent `96,571,793` B / `7f6111d1…`
+不动，原因是本片只动文案表（一个 `switch` 多一个 case、一张 JS 表、一行文档），不碰任何发射路径。
+这是验收时的记录；本次落地**没有**重出这些产物（见下面「未做」）。
+
+#### 补丁本身
+
+`tools/x64lang/patches/d3-s6o-trap-reason-9.patch`：**4 个文件**、5 个 hunk——`docs/semantics.md` 1、
+`js/errors.mjs` 1、`src/x64/wasm/alu.c6` 2、`wasm/x64_runtime.c` 1。落地时在 `/tmp/v6m` 的这 4 个基线文件
+副本上 `patch -p1 --dry-run -F0` 与真实应用都是 exit 0（无 reject），应用后与施工树 `/tmp/v6o` 的对应 4 个文件
+逐字节相同。这 4 个文件与 S6n 动的文件（`elf.c6`、`discover.c6`、`driver.c6`、`tests/run.sh`）互不相交，
+所以本片追加在链末尾，与 S6n 的先后不构成文本依赖。
+
+#### 未做
+
+- **`_directDiagnostic` 尚未带 reason 文案**：直连路径的诊断输出仍不带这行文字，需要**另起一片补丁**。
+- `tests/run.sh` 完整回归**没跑**。
+- `build-wasm.sh` 完整链接**没跑**，所以上面的钉值是验收记录，不是本次落地重出的。
+
 ## 10. D5 step 0 实测（`tools/x64lang/patches/d5-s0-data-carve.patch`，基线 `51efc9f` + S1 + S2 + S3 + S4 + S4a）
 
 编号照 §2.2 的优化清单：本节就是那份清单的**第 0 项**——"data 段不重发 `.text`"。
