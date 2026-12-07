@@ -56,8 +56,15 @@
  *   (busybox:1.36.1-musl/-uclibc) does lift: the entries are synthesised from
  *   the code by an x64lang carrying
  *   tools/x64lang/patches/stripped-entry.patch, so the static image no longer
- *   has to be unstripped.  Multi-DSO lifting stays the open follow-up for
- *   dynamic images: docs/x64lang-dynamic-linking.md.
+ *   has to be unstripped.  Multi-DSO lifting is the open follow-up for
+ *   dynamic images, and it is measured — not assumed — that the loader is not
+ *   the first obstacle: with the reviewed patch set (dt-relr, stripped-entry,
+ *   tls, ...) the stock alpine pair lifts past PT_INTERP/DT_RELR/stripped
+ *   entry and stops on an unmodelled SSE2 conversion inside musl's libc.so
+ *   (`f2 48 0f 2d`, cvtsd2si in `llrint`), with the DSO's .dynsym unable to
+ *   bound its own functions (memcpy/memset are st_size=0).  Transcripts, the
+ *   six candidate blockers classified by measurement, and the next step with
+ *   its size: docs/x64lang-dynamic-linking.md §3–§5.
  *
  * USAGE
  *   node tools/x64-docker-guest.mjs <ref|url|local-image> [options]
@@ -93,7 +100,9 @@
  *                         the image's Entrypoint+Cmd, else argv[0]'s basename)
  *   --split <N|auto>      build-guest-fast IR split
  *   --jobs <N>            build-guest-fast parallel part compiles
- *   --allow-dynamic       lift a PT_INTERP ELF anyway (it traps at startup)
+ *   --allow-dynamic       lift a PT_INTERP ELF anyway (it still stops at the
+ *                         measured first blocker in musl libc.so, and the
+ *                         runtime has no loader)
  *   --lib <path>          extra x64lang --lib module (repeatable, guest path)
  *   --lib-path <dir>      x64lang --lib-path dir (repeatable, guest path)
  *   --max-bytes <n|K|M|G> refuse a rootfs/tar larger than this
@@ -192,8 +201,12 @@ guest selection
                         /usr/bin/env).  A static ELF with no symbol table at
                         all is liftable by synthesis (an x64lang built with
                         tools/x64lang/patches/stripped-entry.patch)
-  --allow-dynamic       lift a PT_INTERP dynamic ELF anyway (it will trap at
-                        startup: the runtime has no dynamic loader)
+  --allow-dynamic       lift a PT_INTERP dynamic ELF anyway.  It still does not
+                        produce a guest today: the runtime has no dynamic
+                        loader and the multi-DSO lift stops on an unmodelled
+                        musl libc.so instruction ('f2 48 0f 2d', cvtsd2si in
+                        llrint) before any DSO function boundary is settled;
+                        see docs/x64lang-dynamic-linking.md §3
   --lib <path>          extra x64lang --lib module (repeatable, guest path)
   --lib-path <dir>      x64lang --lib-path dir (repeatable, guest path)
 
@@ -259,7 +272,13 @@ typed.  A local miss falls back to normalizeImageRef() + \`docker pull\` unless
 --no-pull; --pull always pulls.
 
 note: the entry ELF must be static (no PT_INTERP); dynamic images are refused
-because the runtime has no dynamic loader.  A static ELF with NO symbol table
+because the runtime has no dynamic loader AND the multi-DSO lift is not usable
+yet.  Measured 2026-12-07 on the stock alpine pair (/bin/busybox +
+libc.musl-x86_64.so.1, docs/x64lang-dynamic-linking.md §3): the lift stops at
+'f2 48 0f 2d' (cvtsd2si) in musl libc 'llrint' (libc+0x549a1) — the loader
+prelude is never reached — and behind it musl's .dynsym cannot bound its own
+functions (memcpy/memset are st_size=0), so a dynamic image still produces no
+guest.  A static ELF with NO symbol table
 at all (fully stripped: no .symtab and no .dynsym) is accepted — x64lang
 synthesises its entry/init/fini/IFUNC/direct-call seeds from the code, which
 requires a compiler carrying tools/x64lang/patches/stripped-entry.patch (an
@@ -368,7 +387,9 @@ const UNSUPPORTED_INSN_HINT = 'use --backend=ir to fall back until the instructi
 const DYNAMIC_HINT_STATIC =
 	'the wasm runtime has no dynamic loader (AT_BASE=0): only static, self-contained ELFs lift';
 const DYNAMIC_HINT_MULTI =
-	'dynamic images need the multi-DSO lift (--lib/--lib-path): see docs/x64lang-dynamic-linking.md';
+	'dynamic images need the multi-DSO lift (--lib/--lib-path), which is not usable yet: the measured ' +
+	'first blocker is an unmodelled musl libc.so instruction (`f2 48 0f 2d` cvtsd2si in llrint) and ' +
+	'open DSO function boundaries — see docs/x64lang-dynamic-linking.md §3';
 /* Not a suggestion to switch backends: both backends take --soft-mmu today, so
  * this line means the *toolchain* is older than the tool. */
 const STALE_HINT =
@@ -799,16 +820,25 @@ function validateExecutable(hostFile, guestPath, opts) {
 	}
 	if (elf.interpreter || !elf.static) {
 		const needed = elf.needed.length ? `, DT_NEEDED ${elf.needed.join(', ')}` : '';
+		/* Measured, not assumed (docs/x64lang-dynamic-linking.md §3): for the
+		 * stock alpine pair the lift dies long before AT_BASE matters, on an
+		 * unmodelled SSE2 conversion inside musl's libc.so, and the DSO's
+		 * .dynsym cannot bound its own functions (memset is st_size=0).  The
+		 * message names that, so a reader is not sent hunting for a loader. */
 		const message =
 			`${guestPath}: dynamic ELF (PT_INTERP ${elf.interpreter || '(unnamed)'}${needed}); ` +
 			'x64lang lifts static/self-contained ELFs only — the wasm runtime has no dynamic loader, ' +
-			'so the guest would trap at startup';
+			'and the multi-DSO lift is not usable yet: measured 2026-12-07 the lift of the stock ' +
+			'alpine pair stops at `f2 48 0f 2d` (cvtsd2si) in musl libc `llrint` (libc+0x549a1), ' +
+			'and behind it the DSO function-boundary problem is open, so no guest is produced';
 		if (!opts.allowDynamic) {
 			throw fail('EDYNAMIC', message, [
 				'use an image whose entry binary is static (a `-musl`/`-uclibc` static build, a Go static binary, ...), ' +
 					'or pass --exe with a static program from the same rootfs',
-				'--allow-dynamic lifts it anyway for inspection, but the result traps at startup',
-				'multi-DSO lifting (x64lang --lib / --lib-path) is the open follow-up: docs/x64lang-dynamic-linking.md',
+				'--allow-dynamic lifts it anyway for inspection, but the lift still stops at the same ' +
+					'unmodelled-instruction/dynsym-boundary point (no wasm is written)',
+				'multi-DSO lifting (x64lang --lib / --lib-path) is the open follow-up, with the measured ' +
+					'first blocker and its size in docs/x64lang-dynamic-linking.md §3–§5',
 			]);
 		}
 	}
@@ -1419,7 +1449,10 @@ export async function buildGuest(inputOpts) {
 		const choice = selectExecutable(rootfs, opts, imageConfig);
 		timings.selectMs = now() - t;
 		if (choice.elf.interpreter && opts.allowDynamic) {
-			warnings.push(`dynamic ELF lifted with --allow-dynamic: the guest traps at startup (no loader in the runtime)`);
+			/* Measured 2026-12-07 (docs/x64lang-dynamic-linking.md §3): a dynamic
+			 * lift does not reach the loader at all — it stops inside musl's
+			 * libc.so — so the warning says that instead of "traps at startup". */
+			warnings.push(`dynamic ELF lifted with --allow-dynamic: no loader in the runtime, and the multi-DSO lift currently stops inside musl libc.so (see docs/x64lang-dynamic-linking.md §3)`);
 			log(`warn    ${choice.guestPath} is dynamic; --allow-dynamic was given`);
 		}
 		log(

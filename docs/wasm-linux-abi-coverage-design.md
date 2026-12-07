@@ -344,7 +344,7 @@ unsigned int *lx_cov_bitmap(void) { return lx_cov_hits; }
 
 ### 4.2 为什么不能直接把 `/bin/busybox` 提上来
 
-按 `docs/x64lang-dynamic-linking.md`：DT_RELR 已经支持（patch `dt-relr.patch`），动态链接不再是拦路虎；**当前卡在 stripped ELF 的入口**——lift 报 `entry point is not the start of a sized function at 0x6ed1`，因为没有 `.symtab`，`fix-start-sym.py` 也无从下手。
+按 `docs/x64lang-dynamic-linking.md`（2026-12-07 实测版）：DT_RELR 已支持（patch `dt-relr.patch`），stripped 入口也已过去（`e_entry=0x6ed1` 不再报 `entry point is not the start of a sized function`）；**现在的第一阻塞在 DSO 内部**——musl `libc.so` 里未建模的 `f2 48 0f 2d`（`cvtsd2si`，`llrint`，libc+`0x549a1`），其后是 `libc.so` 的 `.dynsym` 无法给自己的函数定边界（`memcpy`/`memset` 是 `st_size=0`）。loader（`AT_BASE=0`）根本还没走到。
 
 本文实测把这个缺口和镜像钉在一起了：`alpine:3.22` 的 `/bin/busybox` `e_entry` **正好是 `0x6ed1`**，且**确实没有 `.symtab`**（24 个 section 里只有 `.dynsym`）。也就是说：
 

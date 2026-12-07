@@ -171,10 +171,12 @@ handle。A 只作为“模块已随主 wasm 打包”时的回退优化，不满
 
 `/home/winger/x64lang` 目前只带 `stripped-entry.patch` + `lift-opcode-gaps.patch`；
 `tools/x64lang/patches/` 里的 `dt-relr.patch`、`tls.patch`、
-`softmmu-ceiling-windows.patch`（及 `tests-dt-relr-cache.patch`）尚未应用——审计
-确认 `src/x64/elf.c6` 仍对 `DT_RELR` 报错、TLS 仍被整类拒绝。动态 DSO 几乎
-都带 `DT_RELR`，因此这是 B 路线的第 0 步（已派工，验收：套件 598/1/7 不变，
-真实 musl DSO lift 越过 DT_RELR 报错）。
+`softmmu-ceiling-windows.patch`（及 `tests-dt-relr-cache.patch`）在那棵树上尚未应用。
+2026-12-07 在一份打过这四个补丁的快照（`/tmp/base-x64lang` 的副本）上实测：
+`DT_RELR` 报错消失，真实 musl `libc.so` 的 lift **越过了** DT_RELR/stripped
+入口，停在其中一条未建模的 SSE2 指令上（`f2 48 0f 2d`，`llrint`），随后是
+DSO 的函数边界问题——transcript 与尺寸见 `docs/x64lang-dynamic-linking.md` §3–§5。
+所以 B 路线的第 0 步（DT_RELR）已完成，真正的门槛是 DSO 的代码覆盖与边界。
 
 ## 3.2 第一个可用里程碑（M1）
 
