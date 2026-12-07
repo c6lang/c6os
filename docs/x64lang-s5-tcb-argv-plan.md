@@ -538,6 +538,148 @@ scratch 行（kind 0）的 guest base 与 stack 行（最大的 kind 2）的顶�
 | 冻结 stats 行 | `tests/run.sh` 的 `$` 锚定正则不因 S5 改字段 |
 | IR 路径 | S5 的改动要么在 `src/x64/wasm/`（直出独有），要么在 `link/`/`lift/` 但 gate 在直出的 `run_direct` 或"模块名含 musl"；`dispatch.c6` 的两处 `set_force_tcb` 不搬 |
 
+### 5.5 判定通道（已可运行）
+
+§5.1 的"合并流逐字节 + 退出码低 8 位"现在有一个可执行的入口：
+`tools/x64lang/s5-four-commands.mjs`（纯 Node ESM、无依赖、无网络、不重建任何产物）。
+它今天**两绿两红**，红的那半边每个 case 只打印一行：
+
+| 腿 | 今日 | 怎么跑 |
+|---|---|---|
+| native 腿（四条 docker 命令，真字节、真退出码） | 绿 4/4 | `--native-only` |
+| 自测（22 组合成对 + 14 条结构断言，其中 6 条是 rootfs 先决条件） | 绿 36/36 | `--self-test` |
+| wasm 腿（镜像自己的动态 busybox） | 红：`0x110541e7 [d9 f3] fpatan`（§0） | 整跑不带 `--guest`，或 S5 之后带真实产物 |
+| 静态 busybox 产物（`build/parity/guest.wasm`） | 2/4 绿、2/4 红（原因见下，不是闸门的问题） | `--guest build/parity/guest.wasm` |
+
+```
+node tools/x64lang/s5-four-commands.mjs --self-test
+node tools/x64lang/s5-four-commands.mjs --native-only
+node tools/x64lang/s5-four-commands.mjs --firmware <c6img>            # 只跑 rootfs 先决条件
+node tools/x64lang/s5-four-commands.mjs --guest <wasm> [--firmware <c6img>] [--json <file>]
+node tools/x64lang/s5-four-commands.mjs --dry-run [--json <file>]
+```
+
+退出码：0 四案全过；1 有 FAIL 或 BLOCKED（今天整跑就是 1）；2 用法/环境错误
+（没有 docker、没有可用镜像、没有内核 wasm）。`--dry-run` 不碰 docker 也不碰 guest。
+`--firmware` 单独给就只做先决条件对拍（不启动 guest）；rootfs 不对是 **FAIL**
+（§5.3.3），guest 跑不动是 **BLOCKED**，两种结论不混。
+
+**判定内核**。`judge()` 是两侧与 `--self-test` 共用的唯一比较函数，产出三个 check：
+`exit-code`（低 8 位）、`merged-write-order`（**按写顺序**拼接后的字节，不是 per-fd
+拼接）、以及仅 `uname -a` 有的 `uname-fields`。capture 是 `[{fd, bytes}…]` 的写序
+列表：真实两侧都只有一个 `merged` 块（容器内 `2>&1`、guest 控制台单通道），而自测用
+fd 1/2 打标签的合成对来钉住"per-fd 字节相同、交错顺序不同 → FAIL"这条规则。
+
+**自测**。22 组合成对，每对都标明它练的是哪条规则，并在构造时就断言自己确实只差那
+一处：四条命令 × {identical→PASS、stdout 一字节→FAIL、stderr 一字节→FAIL、写序
+交换→FAIL、退出码→FAIL} = 20，加 `uname -a` 的两条（三个排除字段不同而其余相同
+→PASS；非排除字段 `machine` 差一字节→FAIL）。另有 14 条结构断言："写序交换对的
+per-fd 字节完全相同"4 条、四条命令的定义 4 条、以及 rootfs 先决条件 6 条（同一
+rootfs→OK、只有注入项不同→OK 且四条都记为 waived、顶层缺目录→拒、os-release
+不同→拒、busybox 不同→拒、每条 ignored 都带理由），合计 36/36。不需要任何 guest、
+docker 或工具链。
+
+**fd 类型也是前置条件（对 §5.1 的一处必要补充）**。guest 的 fd 1/2 是**终端**：
+adapter 把 tty 装在 console 上、内核 `wasm_syscall.c6` 的 `g_obj_kind[2..3]=OBJ_TTY`
+让 `TCGETS` 成功，WindowSize 是 80×24；而 alpine 的 busybox 在终端上会给 `ls /` 上色
+并**分栏**（实测：pty 上 `ls /` = 283 B / 2 行、管道上 = 74 B / 17 行）。也就是说
+§5.1 字面上的"native 用管道、wasm 用 `--wasm-case` 的 tty"两边 fd 类型不同，
+`ls /` 会比两个不同环境。这条按 §5.3.3 的同一逻辑处理——它是**前置条件，不是归一化**：
+两侧都钉成终端，于是 `docker run … -t` 加容器内的
+`stty -F /dev/tty -opost rows 24 cols 80`（容器的 pty 默认 ONLCR，会把每个 `\n` 变
+`\r\n`，而 guest 的 console 不转换；尺寸钉成 guest 报的 80×24）。`stty` 失败时容器
+以 98 退出，工具把它报成 ENVIRONMENT，而不是一个静默的字节差。将来适配器若长出
+"stdout 是管道"选项（fd 0 的 `stdin` 管道已经存在），这层钉法可以整段删掉、回到
+§5.1 的字面命令行。
+
+**native 腿**。容器内 `sh -c '…exec "$@" 2>&1' sh /bin/busybox <argv…>` 让管道承载
+程序自己的写顺序（同 `tools/parity/all-applets.mjs` 的 `runNative`），`--hostname
+alpine` 钉住 `-n`，env 恰好 `DEFAULT_ENVP` 两条。镜像不是按 tag 信任而是按**事实**
+校验（见下一段），不一致就 exit 2 响亮拒绝——"比的是两个文件系统"这种失败不允许
+悄悄发生；有 `Entrypoint` 的镜像同样拒绝，因为 §5.1 的 `/bin/busybox` 会被它顶掉
+——`c6os-wasm-tty:alpine3.22-20261203` 正是这种派生 bundle
+（`Entrypoint=./bin/run-tui.sh`），所以本机选中的是 `alpine:3.22`
+（`sha256:0d7a267c3bfe`，3.22.8，与 committed rootfs 同源）。今天四条的真字节：
+`ls /` 283 B / 2 行、`cat /etc/os-release` 188 B / 6 行、`uname -a` 118 B、
+`busybox --list` 2031 B / 304 行，退出码全 0。
+
+**先决条件：同一 rootfs + 同一个 ELF（§5.3.3）**。两条腿走同一个
+`checkRootfsIdentity()`，对拍 `web/x64-alpine/image/{manifest.json,image.bin}` 的三样
+东西：`/` 顶层、`/etc/os-release` 的字节、`/bin/busybox` 的 sha256（第 4 条命令的
+对象）。**唯一放行的是容器运行时注入的条目**，逐条带实测理由，且每次运行打印一遍、
+JSON 里逐条记录（`ignored[]` 带两侧取值和理由）：
+
+| 路径 | committed | 运行中的容器 | docker export | 为什么放行 |
+|---|---|---|---|---|
+| `.dockerenv` | 无 | 有 | 有 | docker 在容器根创建的标记文件，不属 minirootfs；`ls -1 /` 不带 `-a` 看不见它，而 firmware manifest 列全部条目——这正是"用真实镜像打出的 firmware 看起来不一样"的根因 |
+| `/etc/hostname` | 10 B | 13 B（= `--hostname alpine`） | 0 B | 启动时被 docker 守护进程 bind-mount 覆盖 |
+| `/etc/hosts` | 79 B | 148 B | 0 B | 同上的 bind-mount |
+| `/etc/resolv.conf` | 无 | 218 B | 0 B | 同上的 bind-mount |
+
+四条命令都不读这些路径（`ls /` 只看顶层、`cat` 读 `/etc/os-release`、`uname` 读
+`uname(2)`、`busybox --list` 读 applet 表）。其余一律不放宽：换一个 busybox（sha256
+不同）、换一份 `/etc/os-release`、顶层少一个目录，都判 **FAIL**（不是 SKIP）。
+
+**负验收（真的不同就必须拒）**：`--firmware build/parity/guest.c6img.gz`（busybox
+fixture 的 rootfs）→ 顶层少 `lib/media/mnt/opt/run/sbin/srv`、`/etc/os-release` 根本
+不存在、`/bin/busybox` 的 sha256 不是 `6dcd5f01…`，三条问题一次报全，exit 1；四个
+case 判 FAIL 而不是"跳过"。同一套规则在 `--self-test` 里离线钉住（6 条 identity
+断言：同一 rootfs→OK、只有 4 条注入项不同→OK 且四条都记为 waived、顶层缺目录→拒、
+os-release 不同→拒、busybox 不同→拒、每条 ignored 都带理由）。
+
+**firmware 怎么来**（同一条命令，可复现）：
+```
+node tools/x64-docker-image.mjs alpine:3.22 --no-pull --out /tmp/alpine322_x86_64.c6img.gz
+# 525 entries, blob 8,297,189 B, 3,759,671 B gz
+```
+它带 `.dockerenv` 与三个 0 B 的 `/etc/*`（export 把被覆盖的路径写成 0 B），
+`/bin/busybox` 808,712 B、sha256 `6dcd5f0190e8f4b0…`，与 native 侧、与 committed
+镜像**全同**。头部把两边并排打出来（native image 的 id 与 `/bin/busybox` sha256 一行，
+guest rootfs 的同一条 sha256 一行 + `same ELF`），所以"同一份构建"是看出来的，不是
+假设的。`--firmware <path>` 单独给就够：不启动 guest，只跑这段对拍。
+
+**wasm 腿**。`--guest` 是**输入**：工具不调 x64lang、不调 wasm-ld、不碰网络，每个
+case 用 adapter 自己的 `createRuntime` + `ImageFs` 起一次（argv/envp 由
+`directProcessImage` 重写，§4.6，所以四条共用一个产物）。rootfs 默认用
+`web/x64-alpine/image/`（它就是 alpine:3.22 那份 rootfs），`--firmware` 可换成打包
+容器（`/1` 或 `/2`；`/2` 的 `modules` 会同时接进 `moduleStore`）。
+**不走 `all-applets.mjs --wasm-case`**：那条通道无条件把 `/work` 和 `/fixture` 加进
+firmware manifest，`ls /` 会变成比两个文件系统（§5.3.3 明令禁止）。guest 抛错时
+`classifyBlocker()` 把它压成一行（`bad guest address A width W` → §3.3 的 TCB、
+`guest trap at PC reason N`、x87 拒收、`-ENOSYS` 等），绝不打印调用栈。rootfs 先决
+条件不满足与"guest 跑不动"是两种结论：前者 FAIL（§5.3.3），后者 BLOCKED（还没比）。
+
+**拿静态产物跑一遍会看到什么**。今天能拿到的"能启动"的产物只有静态 busybox 的直出
+（`build/parity/guest.wasm`，或 `/tmp/b0.wasm`，sha256 `fb2f5fa3…`，都是 busybox
+1.36.1-uclibc），而闸门要的是**镜像自己的**那份动态 busybox。用
+`--guest /tmp/b0.wasm --firmware /tmp/alpine322_x86_64.c6img.gz` 跑：
+- `ls /`（283 B）与 `cat /etc/os-release`（188 B）**逐字节相同**——先决条件、fd 钉法
+  与比较内核都是对的；
+- `uname -a` 与 `busybox --list` 判 FAIL，并各印一行"为什么"（诊断，不是归一化）：
+  - `uname -a`：`os` 字段是 busybox `-o` 的**编译期常量**（uClibc 版印 `GNU/Linux`，
+    alpine 的 musl 版印 `Linux`），不是 utsname 字段；`sysname`/`machine` 相同。
+  - `busybox --list`：404 条 vs 304 条 applet。
+  换句话说，**第 3、4 条要的是镜像自己的 ELF**，换成另一份 busybox 就必然不同；
+  这正是先决条件里 `/bin/busybox` 的 sha256 那条在管的事。
+- 真正的红是"没有那份产物"：整跑不带 `--guest`（只给 `--firmware` 也够）时，四个
+  case 是 `BLOCKED`，一行写明 §0 的 `0x110541e7 [d9 f3] fpatan` 与 S5a–S5e，
+  **不是** rootfs 那一行——rootfs 对拍此时是 OK 的。
+
+**JSON**（`--json <file>`）是确定性的：无时间戳、无绝对临时路径，两侧的合并字节以
+`mergedB64` 一起记入（一份文档就是证据），`rootfs.{committed,native,guest}` 记录三样
+被比的东西、`busyboxElf` 两边的 sha256 和 `ignored[]`（每条注入项的路径、两侧取值、
+理由），`--dry-run --json` 连跑两次 sha256 相同。
+
+**边界**。只用 docker 的是 native 腿：docker 缺失是 exit 2 的 `ENVIRONMENT` 行，
+不是 guest 的 FAIL；`--self-test`、`--dry-run`、wasm 腿都不需要 docker，也不需要
+wasm 工具链、网络或特定的宿主 PATH。这个闸门需要 docker，因此**不**注册进
+`tools/ci/**` 的确定性套件。
+
+**每条命令等哪一片**（§5.2 的表的复述，便于对照红/绿）：四条全部等 S5a–S5d 落地；
+`ls /`、`busybox --list` 还要求 S5d 的 390 个指针表入口全对；`cat /etc/os-release`、
+`uname -a` 可能还要 S5e 的 `td->locale`。今天这四条的 wasm 侧一行 blocker 是 §0 的
+x87 拒收，不是别的原因。
+
 ## 6. 未测量（每条给原因）
 
 | 事项 | 为什么没测 |
