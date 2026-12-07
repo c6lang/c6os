@@ -90,7 +90,7 @@ general-dynamic（这些整函数回退 IR）。
 | D2 | m2 fixtures（hello/sumloop/args/aluops）直出，与 IR 链逐字节输出一致 | `tests/run.sh` 里新增的直出对照用例全绿 | 已落地 |
 | D3 | 覆盖度量 + 回退：busybox 每函数分类，直出/回退比例与体积/速度报告 | 真 guest 能跑 `busybox echo hello`（或明确列出回退函数清单） | **未做**：`run_direct()` 拒绝 `--lib/--module/--rtld`，也没有 hybrid 回退；只剩 `--survey` 的覆盖率度量 |
 | D4 | 驱动集成：`--backend=ir\|direct\|hybrid`（默认 ir，行为不变），stats 行 `backend=` | 默认产物 hash 不变；直出用例进 `tests/run.sh` | 已落地但**默认反了**：缺省是 `direct`，`--backend=ir` 是显式逃生门，`hybrid` 不存在；`--stats` 有 `backend=direct/direct_functions=/direct_insns=/unsupported_insns=` |
-| D5 | 速度/体积收尾：outline 软 MMU、窗口免翻译、`-Oz` 级常量折叠 | 镜像 ≤ 12 MB（D5 目标）与 guest 基准对照 | 未做（直出模块体积尚未对照 shipped 的 11,346,777 B） |
+| D5 | 速度/体积收尾：outline 软 MMU、窗口免翻译、`-Oz` 级常量折叠 | 镜像 ≤ 12 MB（D5 目标）与 guest 基准对照 | **未做，且差距是实测的**：静态 busybox 直出 43,040,503 B / 157.4 B per instruction（gzip 3,508,346 B），对 shipped IR 11,346,777 B / 41.5 B per instruction（gzip 1,831,681 B）——直出是 IR 的 3.8×，离本文件的 9.4–20.2 B/指令投影还差 8–16×；`wasm-opt -Oz`（binaryen 120）目前直接 `error validating input — all used types should be allowed`（function 3918），所以连"补一刀"的前置条件都还不满足。逐项拆解见 `docs/x64lang-direct-d3-plan.md` §2.1 |
 
 ## 风险与约束
 

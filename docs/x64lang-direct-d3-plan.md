@@ -93,6 +93,34 @@ LLVM IR / clang / wasm-ld / wasm-opt）能处理**带 `PT_INTERP` + `DT_NEEDED` 
   动态程序只会更大。S6 之后必须先做体积优化（文档 `docs/x64lang-wasm-backend.md`
   的 D5：outline 软 MMU、窗口免翻译、常量折叠），否则页面下载不可接受。
 
+### 2.1 为什么"直出应当更小"今天不成立（实测对齐，2026-12-07）
+
+设计文档的"约 6x 小"是相对**当时**那个 IR 产物说的：`docs/x64lang-wasm-backend.md`
+钉的基线是 `run-Et7xxG/guest.wasm` 43,130,864 B（318,738 指令 → 135 B/指令）。
+今天的三个数放在一起才说得清：
+
+| 产物 | 字节 | 指令数 | B/指令 | gzip -9 |
+|---|---:|---:|---:|---:|
+| 设计基线 IR（2026-12-05 前后） | 43,130,864 | 318,738 | 135 | — |
+| **现在发布的 IR**（`busybox-sh-uya.wasm`，`e2edd99d…`） | 11,346,777 | 273,379 | **41.5** | 1,831,681 |
+| **现在的直出**（静态 busybox，`--soft-mmu`） | 43,040,503 | 273,379 | **157.4** | 3,508,346 |
+| 设计给直出的投影 | 6.5–8.1 MB | — | **9.4–20.2** | — |
+
+也就是说：IR 链从 135 B/指令优化到 41.5 B/指令（`-Oz` + mem2reg + outline），
+直出实现却停在 157 B/指令——**比它自己的投影差 8–16×，比今天的 IR 差 3.8×**。
+原因是明确的，且都属于 D5 而不是 D3：
+
+1. 直出不经过任何优化 pass（不走 IR，就没有 `clang -Oz`，也没有 post-link 优化）；
+2. `--soft-mmu` 把地址翻译**内联**在每个访存点（设计要的是 outline 成 `noinline`）；
+3. 每条 x86 指令都带着 spill/reload 的 wasm 取值序列；
+4. 标准后处理也还不通：`wasm-opt -Oz`（binaryen 120）在 function 3918 直接
+   `Fatal: error validating input — all used types should be allowed`（4 s 失败），
+   所以"拿 binaryen 补一刀"之前，模块的类型用法要先过验证器。
+
+结论：**D3 负责"能跑动态程序"，D5 负责"比 IR 更小更快"**；两者之间还夹一个
+"模块先过 wasm 验证器"的前置项。S6 的验收不包含体积目标，页面默认产物在 D5
+完成前仍是 IR 链。
+
 ## 3. 交付方式（本仓库约定）
 
 - 每个阶段产出 `tools/x64lang/patches/d3-s<N>-*.patch`（`diff -Naur`，对 lifter
@@ -108,3 +136,23 @@ LLVM IR / clang / wasm-ld / wasm-opt）能处理**带 `PT_INTERP` + `DT_NEEDED` 
 | 产物体积继续膨胀 | S3 前先测一次 `--soft-mmu` 的 gzip 体积曲线；超过 6 MB gz 就先做 outline |
 | 直出与 IR 的 ABI 分叉 | 每阶段用同一 fixture 跑两条后端，逐字节比较 stdout/exit code，不一致即回退 |
 | 页面上线压力 | 页面默认仍用 IR 产物；直出产物只走 `?guest=` 覆盖通道，直到 S6 通过 |
+
+## 5. S1 实测（`tools/x64lang/patches/d3-s1-libs.patch`，基线 `51efc9f`）
+
+以下全部是对 lifter `main` `51efc9f` 快照副本的实测输出（`PATH=/usr/bin:/bin`，
+clang 在 `/usr/lib/llvm-19/bin`，该 PATH 够不到它）：
+
+| 验收 | 命令 / 事实 |
+|---|---|
+| 动态程序过 flag 关 | `x64lang /tmp/dyn/busybox --lib /tmp/dyn/libc.musl-x86_64.so.1 -o x.wasm --soft-mmu --stats` → `x64lang: stats backend=direct modules=2 relocs=1540` + `x64lang: d3: multi-module emission not implemented (needs the guest-addr resolver)`，exit 1，`x.wasm` 未创建 |
+| `relocs=` 与 IR 同源 | 同一输入 `--backend=ir --stats` → `modules=2 relocs=1540`；直出的 `relocs=` 就是 `lf_count_rows`（`lift/relocs.c6:133`）数出的 `@x64_reloc_*` 行数，只是计划期算、不发射 |
+| 单模块逐字节不变 | 静态 `/tmp/bb/busybox --argv busybox,--list --soft-mmu`：改前改后 sha256 均 `94dce2347b03dac75e3c05f8152c2b4789dabc9b2d77fc4359a3f26f50e15f7f`（43,040,452 B），`unsupported_insns=0`，新行 `modules=1 relocs=0` |
+| `--lib-path` 亦可 | `--lib-path /tmp/dyn`（不给 `--lib`）同样 `modules=2 relocs=1540`，说明 `link_resolve_needed` 的 `$ORIGIN`/`--lib-path` 解析在直出侧已生效 |
+| `--survey` 需要 S2 | 放开限制实测：`x64lang: /tmp/dyn/busybox: a function is outside every executable section`（`WImage{Elf*}` 只认主 ELF），因此改为具名拒绝 `x64lang: d3: multi-module survey not implemented (needs the per-module image)` |
+| 四个 fixture 全绿 | D2 直出四例（hello/sumloop/aluops/callind，即 `tests/run.sh:5284`–`5295` 的 `d2_case` 组）：32 ok，且四个 `.wasm` 与改前 lifter 产物 sha256 完全一致 |
+| 单元测试 | `c6c -I src -test src/x64/lift.c6`：改前改后均 `512 test(s), 0 failure(s)` |
+
+S2 起手点（实测到的具体缺口）：`src/x64/wasm/module.c6:299` 的 `WImage{Elf *e}`
+要按模块索引；`wm_layout`(:341) 的 image 行只有一行；`wm_exec_section_at`(:425)、
+`wm_bytes`(:440)、`wm_data_image`(:1327) 都按单个 ELF 取值。`lift_plan` 侧已把
+`PlanFunc.mod` 填好（`src/x64/lift/dispatch.c6:1029` 那个拼接循环），不需要再改。
