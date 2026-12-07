@@ -962,6 +962,168 @@ guest 入口前 `libc+0xa4f08` 仍是 0（`--save-mem` 读 host `0x58bf08` 验�
   TCB 的 `0x20`/`0xa8` 常量来自镜像，换 libc 版本要么命中要么整段跳过（同
   `seed.c6` 的 gate），不能猜。
 
+### 4.5b S5e 实测（TCB 的其余字段、AT_BASE）
+
+**落地形态**：`tools/x64lang/patches/d3-s5e-tcb-rest.patch`（`patch -p1`，接在 §4.4b 的
+十八张补丁之后），**只动 `src/x64/wasm/module.c6`，+199/−2**。`lower.c6` / `blocks.c6` /
+`encode.c6` / `lift/**` / `link/**` / `main.c6` 一个字节没动，也没有新增测试文件。
+
+**一、先把"谁读"数清楚，再决定写什么**
+
+§4.5 列了 `0x10/0x18/0x20/0x30/0x38/0x88/0xa8` 七个偏移加 AT_BASE。本节没有按计划
+逐个写——**先对探针 libc 做了一次读点普查**：`objdump -d` 里 `%fs:0x0` 共 **89** 处，
+其中 **75** 处在下一条到第 13 条之间真的解引用了自指针；把每处的第一次解引用按偏移
+归类，得到下面这张表（脚本 `/tmp/s5e/audit.py`，输入 `/tmp/s5e/libc.dis`）：
+
+| 偏移 | §4.5 要求 | 本 image 的读点 | 落地 |
+|---|---|---|---|
+| `0x10` prev | 写 TP | **0** 处（除 `__init_tp` 自己的 `movups` 存储，见下） | **不写** |
+| `0x18` next | 写 TP | **2** 处 | **写 TP** |
+| `0x20` sysinfo | 写 `*(libc+0xa4d90)` = 0 | **0 处读**，只有 1 处**写** | 不写（本来就 0） |
+| `0x30` tid | 写 0 | 20 处读，**全是 32 位标量，没有一处解引用** | 不写（本来就 0） |
+| `0x38` detach_state | 写 2 | **0** 处 | **不写** |
+| `0x88` robust_list | 写 TP+0x88 | **0 处读**（只有 `__init_tp` 的写） | **不写** |
+| `0xa8` locale | 写 `libc+0xa28b8` | **23** 处 | **写** |
+| auxv `AT_BASE`(7) | 首个非主模块 base | `getauxval`、§4.5 的 loader 助手 | **写** |
+
+逐条的指令级证据（地址都是 libc 内偏移，guest 地址 = `0x11000000 + 偏移`）：
+
+```
+0x18  next     0x2f7cb mov %fs:0x0,%rcx -> 0x2f7d9 mov 0x18(%rcx),%r13   (fork)
+               0x43645 mov %fs:0x0,%r14 -> 0x43652 mov 0x18(%r14),%rdx   (membarrier)
+0x20  sysinfo  0x3927f mov %fs:0x0,%rdx -> 0x39288 mov %rax,0x20(%rdx)   ← 写，不是读
+0x28  canary   0x41523 mov %fs:0x0,%rax -> 0x4152c mov %rdx,0x28(%rax)   ← __init_ssp，S5a 之后就会跑
+0x30  tid      0x3441b -> 0x34424 movslq 0x30(%rax),%rcx
+               0x253a3 -> 0x253ac mov 0x30(%rax),%eax   （另有 18 处 cmp/mov 标量）
+0x3c/0x40/0x41 取消/清理状态，20 余处，均不在启动路径上，且 §4.5 没列
+0xa8  locale   0x16f34 -> 0x16f3d mov 0xa8(%rdx),%rdx          (mbsrtowcs)
+               0x4089f -> 0x408a8 mov 0xa8(%rax),%rdx          (__ctype_get_mb_cur_max)
+               ……共 23 处（dlopen/dladdr/strftime 一族同形）
+0x08  dtv      0x25079 -> 0x25086 / 0x41491 -> 0x414a0 / 0x6536a -> 0x65376
+```
+
+`0x10`/`0x38`/`0x88` 的 0 处不是"没找到"，是普查覆盖了全部 89 个 `%fs:0x0` 点之后仍
+为 0；`0x88` 唯一一次出现是 `__init_tp` 自己的 `lea 0x88(%rbx)` + `mov %rax,0x88(%rbx)`
+（libc+0x4137f/0x41386），而内核要在 `set_robust_list(273)` 之后才会走它，两个镜像都
+没发过这个系统调用。`0x20` 唯一一处是**写**：`__init_tp` 把 `__sysinfo` 全局
+（libc+0xa4d90）抄进 TCB，而那个全局是 `.bss`、没有重定位覆盖、也没有 vDSO 可指，
+值就是 0——**写它等于写 0，读它得到也是 0**，所以不写（少 28→14 字节，也就少一份
+"我改过但没人看"的字节）。
+
+**二、`0xa8` 的写值是从镜像字节里读出来的，不是常量**
+
+`__init_tp`（libc+0x4132a）里那条 locale 存储的编码是 7 字节（`0xa8` 当 disp8 是负数，
+汇编器只能取 disp32 形式）：
+
+```
+4136c: 48 8d 05 45 15 06 00   lea    0x61545(%rip),%rax   # a28b8 <optind+0x4dc>
+41373: 66 0f 6f 0c 24         movdqa (%rsp),%xmm1
+41378: 48 89 83 a8 00 00 00   mov    %rax,0xa8(%rbx)
+```
+
+所以补丁的做法是：在模块的 exec 字节里找 `48 8d 05`（`lea disp32(%rip),%rax`），向后
+最多 32 字节扫那条 7 字节存储（**中间隔着 `movdqa`，不能写死偏移**——第一版写死
+`i+7` 就漏掉了这一对，产物少了这两条存储，实测立刻暴露：TCB `+0xa8` 仍是 0），并且
+要求 lea 的目标落在**非 exec 段**（`wm_tcb_target_is_data`）才算命中，命中的目标就是
+`global_locale` 的地址，取出后加模块基址写进 TCB。命中不了就整段不写——和 `seed.c6`
+同一条"要么对、要么一个字都不发"的规矩。
+
+**三、`0x18` 写成 self 的理由**
+
+`__init_tp` 用一条 `movups %xmm1,0x10(%rbx)` 把 prev/next 一起写成 self（`xmm1` 由
+`movq %rdi,%xmm0` + `punpcklqdq` 得到，两条通道都是 rdi = TCB 基址）。读者只有 `next`
+那半（fork 的线程表遍历、membarrier），所以只补 `0x18 = TP`：`prev` 一个读者都没有，
+留下 0 是**已知的、被计过数的**状态，不是遗漏。
+
+**四、AT_BASE**
+
+`wm_layout` 里加一句（`WMem.at_base`，模块 1 存在才取基址）：
+
+```c
+Elf *interp = wm_nmod(img) > 1 ? wm_mod_elf(img, 1) : 0;
+mem->at_base = interp != 0 ? wm_mod_base(img, 1) : 0;
+```
+
+`wm_initial_stack` 的 tag 7 从硬编码 0 改成 `mem->at_base`。单模块构建 `at_base` 恒 0，
+所以**静态产物的栈数据一个字都不变**（下表的 sha 就是这条的证据）。没有按
+`PT_INTERP` 字符串匹配——§4.5 已经说明本 image 的 `PT_INTERP`
+（`/lib/ld-musl-x86_64.so.1`）和模块名（`libc.musl-x86_64.so.1`）对不上。
+
+**五、实测量（探针对 = `/tmp/dynroot/bin/busybox` + 24 站点中和 libc，sha256
+`d30843e0…`）**
+
+| 产物 | 十八张（无 S5e） | **+S5e（十九张）** |
+|---|---|---|
+| 静态（`--argv busybox,--list`） | `42,202,113 B` / `fb2f5fa3…` | **同尺寸同 sha** |
+| 动态，默认 argv | `30,368,515 B` | **`30,368,543 B`（+28）** |
+| 动态，`--lift-all` + `echo,hello` | `32,920,211 B` | **`32,920,239 B`（+28）** |
+
+`--stats` 除 `bytes=` 之外逐字相同（`windows=8 mem_pages=489 mem_bytes=32047104`、
+`relocs=1540`、`unsupported_insns=0`、`plan=4192 reached=3860`）。
+
+**六、TCB 与 auxv 的前后转储**（`/tmp/s5e/poison_host.mjs` 的 `dumpTcbAux`，两种构建
+各跑一次默认 argv 产物）
+
+```
+前: TCB @host 0x58d000 +0=0x20000000 +8=0x0 +10=0x0 +18=0x0 +20=0x0 +28=0x9e3779b97f4a0015
+                     +30=0x0 +34=0x0 +38=0x0 +40=0x0 +80=0x0 +88=0x0 +98=0x0 +a8=0x0
+    auxv 3=0x40 4=0x38 5=0xc 6=0x1000 **7=0x0** 9=0x6ed1 17=0x64 23=0x0 25=0x318 31=0x300
+后: TCB @host 0x58d000 +0=0x20000000 +8=0x0 +10=0x0 +18=0x20000000 +20=0x0 +28=0x9e3779b97f4a0015
+                     +30=0x0 +34=0x0 +38=0x0 +40=0x0 +80=0x0 +88=0x0 +98=0x0 +a8=0x110a28b8
+    auxv 3=0x40 4=0x38 5=0xc 6=0x1000 **7=0x11000000** 9=0x6ed1 17=0x64 23=0x0 25=0x318 31=0x300
+```
+
+`+0`（S5a 自指针）与 `+0x28`（`__init_ssp` 的 canary，`0x9e3779b97f4a0015` 由
+AT_RANDOM 种子派生）前后**同一个值**，这就是"没回退 S5a/S5c"的直接证据；`+0x18` 与
+`+0xa8` 是这一片补上的两个字；其余仍为 0，与第一节的表一致。
+
+**七、毒化探针：为什么"这个 image 不读那些字段"这句话能成立**
+
+把 TCB 的 13 个偏移（`0x0/0x8/0x10/0x18/0x20/0x28/0x30/0x34/0x38/0x3c/0x80/0x88/0xa8`）
+在 wrapper 之后全部改写成 `0xcabafeee`，两种构建各跑一遍：**墙一字不动**（默认
+`0x11041453`、`--lift-all` `0x1e8dd18`），TCB 里也没有任何 host 偏移漏进 GPR spill
+被读出来。也就是说在到达当前墙之前，这个 image 只解引用过 `TCB+0x0`——S5e 补的两个
+字段是"给墙之后的读者把值备好"，本轮**不推进墙**，也不假装推进。
+
+**八、验收**
+
+- 静态产物：`42,202,113 B` / sha256 `fb2f5fa33b1fd79e0e181c15371109a57f12c087dbc82aa82077ee7cdd1549b7`
+  ——与 §4.1b/§4.4b 同一个 sha。
+- C6 单测（每模块一个进程）：`wasm/module 186`、`lift 512`、`link 52`、`decode 129`、
+  `elf 20`、`wasm/blocks 13`、`wasm/lower 4`、`wasm/encode 4`，**0 failure**。
+- 405 applet parity：用新二进制重出 parity guest（`tools/x64-docker-guest.mjs
+  busybox:1.36.1-uclibc --backend direct`，`--argv sh`）→ `42,278,564 B` / sha256
+  `b5caf69d74b617d1aeeaa1ef5d78e50e6c9e2948401974c96528c42b96c9b7f6`，与 S5d 的产物
+  **同一个 sha**（S5e 的字节全在 `nmod > 1` 里）；再跑 `tools/parity/all-applets.mjs`：
+  `applets 405, cases 405, byte-identical 405, mismatched 0, excluded 184`。
+- S5a/S5c 不变量：TCB `+0 = 0x20000000`、canary `+0x28 = 0x9e3779b97f4a0015`、
+  `soft_mmu` 仍报 `windows=8`（含 TLS 行 `0x20000000`，size `0x100000`）。
+
+**九、没做的事（诚实清单）**
+
+1. `0x08` dtv 不写：三个读者都在 dlopen/dladdr/`__tls_get_addr` 一路上，但 dtv 指向
+   "TLS 块地址表"，而两个 ELF 都**没有 PT_TLS**，没有可指的东西；写了就是编一个。
+2. `0x30` tid 仍是 0：读者全是标量比较，0 不会崩；要真 tid 得在 wrapper 里发一次
+   `set_tid_address`（宿主已实现 nr 218），那会改掉每个动态产物的系统调用流，是另一个
+   决定，不在本片。
+3. `0x10`/`0x38`/`0x88` 不写（0 读点，见第一节）。
+4. `AT_ENTRY`/`AT_PHDR` 仍是 ELF 内偏移（`0x6ed1`/`0x40`），`AT_BASE` 是 guest 基址
+   （`0x11000000`）——§4.5 明确要求前两者保持原样，本片没动；三者语义不一致这件事
+   记在这里，等真有读者混用时再统一。
+5. `at_base` 取"模块 1"，依赖 `link` 的既有约定（主模块 `0`、其余按下标、解释器在前）；
+   本 image 的模块 1 就是 libc，所以对得上，但没有做"哪个模块是解释器"的判定。
+6. TCB 写点的 gate 是"模块名含 musl + 字节对命中 + 目标落在非 exec 段"。换一个 libc
+   版本，命中即写、不命中整段跳过（0 字节），这也是设计：**宁可少写，不可乱写**。
+
+**新墙与归属**：本片前后墙**同一行**——默认 argv 仍是
+`guest trap at 0x0000000011041453 reason 4`（`__cstart+0x28` 的 `call *%r12`，
+`r12 = 0x10007505` = busybox `main`，而它还没有 body：`plan=4192` 里 `3860` 个有体），
+`--lift-all --argv busybox,echo,hello` 仍是 `bad guest address 0x0000000001e8dd18`
+（§4.4b 记的栈行尾部，fault rip 恒 `0x11065c8e`）。两处都不是 TCB 字段：前者归
+§4.2b 末段"只被值命名的计划函数要不要发射"这个基线决定，后者归 §6 第 1 行那处没有
+归属的栈行尾部。S5e 之后 TCB 侧**没有已知的读点缺值**了——下一个再被 `%fs:` 挡住的
+读者，在本 census 里不存在。
+
 ### 4.6 `--argv` 与烘焙模型：镜像的 busybox 需要运行时 argv
 
 **证据 1：`_start` 从栈上取 argv。** busybox 的 entry `0x6ed1`
