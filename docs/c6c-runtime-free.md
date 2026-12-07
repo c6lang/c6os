@@ -423,7 +423,7 @@ FAIL: has_symtab 区分 ...
 
 | 检查 | 命令 | 结果 |
 |---|---|---|
-| 静态发射、**新** c6c | `build/x64lang /tmp/bb/busybox --argv busybox,--list --soft-mmu -o out.wasm` | 退出 0，**42,202,113 B / `fb2f5fa33b1fd79e0e181c15371109a57f12c087dbc82aa82077ee7cdd1549b7`**，stderr 只有那一行 `wrote`，**0 行 `free():`**（改前：5 行 + exit 139、无产物）。**S5f 之后**同一条命令读 `7a6530ed3f100532b8acdce086613cd99283e59f951383196c192980dee1920e`（大小、5 行 `--stats`、`--list` 输出都不变——`wl_push` 重排，见 `docs/x64lang-s5-tcb-argv-plan.md` §6.1.9）；本行保留当时的值 |
+| 静态发射、**新** c6c | `build/x64lang /tmp/bb/busybox --argv busybox,--list --soft-mmu -o out.wasm` | 退出 0，**42,202,113 B / `fb2f5fa33b1fd79e0e181c15371109a57f12c087dbc82aa82077ee7cdd1549b7`**，stderr 只有那一行 `wrote`，**0 行 `free():`**（改前：5 行 + exit 139、无产物）。**S5f 之后**同一条命令读 `7a6530ed3f100532b8acdce086613cd99283e59f951383196c192980dee1920e`（大小、5 行 `--stats`、`--list` 输出都不变——`wl_push` 重排，见 `docs/x64lang-s5-tcb-argv-plan.md` §6.1.9）；本行保留当时的值；**S5g 之后**读 **42,203,967 B / `45e9b643…`**（cmovcc 写宽度，`docs/x64lang-s5-tcb-argv-plan.md` §6.1.10） |
 | 静态发射、**旧** c6c（同一份源码） | 同上，`C6C=/home/winger/.local/bin/c6c sh build.sh` | 同一 sha、0 行诊断（修法不在分配器上讨便宜） |
 | 单元测试（新 c6c） | `c6c -I src -test src/x64/<m>.c6` | `wasm/module 186/0`、`wasm/blocks 13/0`、`wasm/lower 4/0`、`wasm/encode 4/0`、`wasm/flags 9/0`、`wasm/alu 23/0`、`lift 512/0`、`link 52/0`、`decode 129/0`；另 `types 3/0`、`diag 6/0`、`elf 20/0`、`ir 12/0`、`machine 177/0`、`hash 5/0`。**改前**：module 1、lift 4、link 1 条失败 |
 | 405 applet parity（新 c6c 构建的 x64lang） | `X64LANG_BIN=<新 build> node tools/x64lang-parity.mjs suite --all-applets --backend direct --jobs 8` | **cases 405、byte-identical 405、mismatched 0**（25.7 s） |

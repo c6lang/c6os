@@ -346,7 +346,7 @@ mem_pages=484 mem_bytes=31719424` 也一字不变）。注意这个 sha **不是
 `94dce234…`（43,040,452 B）：本链含 `d5-s0-data-carve` + `d5-s1-memory` +
 `d5-s2-code-chunks`，同一份输入会把可重建的镜像字节改发成代码并重新切段，
 少 838,339 B——`fb2f5fa3…` 就是 D5 那几片的登记值（`docs/x64lang-lifter-memory.md`），
-S5a 只负责守"前后不变"（**S5f 之后**这条命令读 `7a6530ed…`，大小与 5 行 `--stats` 都不变，见 §6.1.9）。1:1 形状（不带 `--soft-mmu`）的静态产物同样 `cmp` 相同
+S5a 只负责守"前后不变"（**S5f 之后**这条命令读 `7a6530ed…`，大小与 5 行 `--stats` 都不变，见 §6.1.9）。1:1 形状（不带 `--soft-mmu`）的静态产物同样 `cmp` 相同 **S5g 之后**同一条命令读 `45e9b643…` / **42,203,967 B**（cmovcc 写宽度是真语义变更，大小也动了，见 §6.1.10）。
 （38,910,334 B、sha256 `7ab969b6a5b7ceb1582a8704f936c009c93dc8cc17240a18d71d81f7
 32128b26`），`--survey` 的 `refused=0`/`plan=1916 reached=1813` 也一字不变。
 
@@ -1699,6 +1699,7 @@ node tests/direct_host.mjs /tmp/w.wasm --expect-exit 0 --expect-out /tmp/want_he
 sha256sum /tmp/bb.wasm ; stat -c%s /tmp/bb.wasm
 node tests/direct_host.mjs /tmp/bb.wasm --expect-exit 0 --save-out /tmp/bb.out
 #   未修 42,202,113 B / fb2f5fa3…；修后 42,202,113 B / 7a6530ed…
+#   5) S5g 之后（cmovcc 写宽度，§6.1.10）：42,203,967 B / 45e9b643…（+1,854 B）
 #   5 行 --stats 逐字节相同；bb.out 2,777 B 两棵树 `cmp` 相同、exit 0
 
 # 4) d6 式差分（34 个 fixture：native vs 直出 --soft-mmu，比较退出码与 stdout）
@@ -1707,7 +1708,7 @@ node tests/direct_host.mjs /tmp/bb.wasm --expect-exit 0 --save-out /tmp/bb.out
 
 **对三件事的影响**：
 
-- (i) **静态产物** `42,202,113 B`：**大小不变**，sha `fb2f5fa3…` → `7a6530ed3f100532b8acdce086613cd99283e59f951383196c192980dee1920e`；5 行 `--stats` 逐字节不变（`funcs=3921 … bytes=42202113 … unsupported_insns=0`）；guest 侧 `--list` 输出 2,777 B 逐字节不变、exit 0。**钉着 `fb2f5fa3…` 的地方必须重新钉**（`docs/x64lang-lifter-memory.md` 的 §8/§12 等）：语义变的是"会执行 `push m*` 的程序"，静态产物里必然有这种站点，所以 sha 一定变——这是修 bug，不是回归。
+- (i) **静态产物** `42,202,113 B`：**大小不变**，sha `fb2f5fa3…` → `7a6530ed3f100532b8acdce086613cd99283e59f951383196c192980dee1920e`；5 行 `--stats` 逐字节不变（`funcs=3921 … bytes=42202113 … unsupported_insns=0`）；guest 侧 `--list` 输出 2,777 B 逐字节不变、exit 0。**钉着 `fb2f5fa3…` 的地方必须重新钉**（`docs/x64lang-lifter-memory.md` 的 §8/§12 等）：语义变的是"会执行 `push m*` 的程序"，静态产物里必然有这种站点，所以 sha 一定变——这是修 bug，不是回归。 **S5g 之后**（cmovcc 写宽度，§6.1.10）这条命令读 **42,203,967 B / `45e9b643…`**：这一次大小也动了（+1,854 B），5 行 `--stats` 仍是 5 行、只有 `bytes=` 跟着走，`--list` 仍 2,777 B 逐字节不变。
 - (ii) **405 applet parity**：补丁只改"真正执行 `push m*`"的程序语义，不碰窗口表、syscall 模型、argv 布局；`--list` 通道实测 guest 输出不变。405 全量要按 §5.1 的通道重跑（本地没有 alpine rootfs 副本，原因同 §6）。另注：附录 **C9** 记的 43,040,452 B / `94dce234…` 是 S5a 之前那棵树的数；本节的 42,202,113 B / `fb2f5fa3…` 与 `docs/x64lang-lifter-memory.md` §8 的钉值一致，是 `/tmp/ch19`（十八片全落）实测。
 - (iii) **probe pair 产物**：`32,920,211 B` 不变（重排，指令条数与字节数不变），sha `40ee2107231d594345ef0dc63d064ca00d3c847861cb38a140c9ce5b0b5d971f` → `b00965d64172c06ce03c53be25593eeb3db27335259f879814025f2576e7a059`；guest 从 134 变成 exit 0 + stdout `hello\n`。
 
@@ -1751,6 +1752,7 @@ node tests/direct_host.mjs /tmp/bb.wasm --expect-exit 0 --save-out /tmp/bb.out
 |---|---|---|
 | 大小 | 42,202,113 B | **42,202,113 B**（不变） |
 | sha256 | `fb2f5fa3…d1549b7` | **`7a6530ed3f100532b8acdce086613cd99283e59f951383196c192980dee1920e`** |
+| S5g 之后（cmovcc 写宽度，§6.1.10） | 42,202,113 B / `7a6530ed…` | **42,203,967 B（+1,854 B）/ `45e9b643f42c32ec3dc87165d4ca6fca39e2085fe4216077de4638de71560f17`**，`--stats` 仍 5 行、只有 `bytes=` 动，`--list` 仍 2,777 B |
 | 5 行 `--stats` | 见下 | **逐字节相同**（两棵树 stats 块的 sha256 都是 `37fadb5d…`，`diff` 为空） |
 | guest `busybox --list` | 2,777 B / `97dfde92…` / exit 0 | **2,777 B / `97dfde92…` / exit 0**（两棵树 `cmp` 相同） |
 
@@ -1770,7 +1772,7 @@ stats backend=direct modules=1 relocs=0 copies=0 plts=0
 
 **⑥ d6 差分（34 个 fixture：native vs 直出 `--soft-mmu`，比退出码与 stdout）**：未修 **33/34**、修后 **33/34**，唯一不合格的仍是 `tests/fixtures/insns.c` 的 `cmov32n`（§6.1.7）。但**死点挪了**：未修树 `insns` 在第 3 条记录 `pushmem:…` 上就被自己的 `push m` 打死（`bad guest address 0x156a8`、exit 134、stdout 只有 47 B 的前两条记录）；修后它打满 4,163 B / 135 条记录，只剩 `cmov32n` 一条不同（`cmov32n:0000000000000005` vs `cmov32n:aaaaaaaa00000005`，报文 `first difference at byte 1642`，即 1 基 1643）。另外 25 个 fixture 的产物字节变了、**大小一个字节没变**（`insns` 247,255 B、`poprm` 18,703 B、`xchg` 29,694 B 两棵树相同），符合"只重排、不增删指令"。
 
-**⑦ 补丁本身**：见开头的树——`-p1` 干净、`diff -r src` 相同、`sh build.sh` 通过、二进制与施工树逐字节相同；用这枚全新二进制复跑 ①–⑤ 得到同一批数字（`7a6530ed…`、`b00965d6…`、405/405、上面那 8 个单元测试计数）。
+**⑦ 补丁本身**：见开头的树——`-p1` 干净、`diff -r src` 相同、`sh build.sh` 通过、二进制与施工树逐字节相同；用这枚全新二进制复跑 ①–⑤ 得到同一批数字（`7a6530ed…`、`b00965d6…`、405/405、上面那 8 个单元测试计数）。 S5g 的同一套复核见 §6.1.10：`45e9b643…`、34/34、405/405、十个单元测试计数。
 
 **⑧ 一处与本补丁无关的既有偏差**：探针对的 `--stats` 里 `relocs` 两棵树都读 **1540**，§6 表第 2 行记的是 1541。本补丁不碰重定位，两棵树在这五行上逐字节相同，所以那行记录保持原样，只在此标注。
 
@@ -1792,6 +1794,95 @@ node <fresh>/tests/direct_host.mjs /tmp/w.wasm --expect-exit 0 --expect-out /tmp
 # 静态产物
 ./<fresh>/build/x64lang /tmp/bb/busybox --argv busybox,--list --soft-mmu --stats -o /tmp/bb.wasm
 stat -c%s /tmp/bb.wasm; sha256sum /tmp/bb.wasm          # 42202113 / 7a6530ed…
+                                                        # S5g: 42203967 / 45e9b643…（§6.1.10）
+```
+
+
+#### 6.1.10 cmovcc 写宽度实测（S5g，§6.1.7 那一片的落地）
+
+**结论**：`CMOVcc` 不是条件存储。x86-64 的 32 位写一律零扩展，而 `cmov r32` 无论条件真假都写目标（条件假时写的是目标自己的低 32 位），所以条件假也要清 32..63；16 位 `cmov r16` 只并低 2 字节、16..63 原样保留；64 位写满 8 字节。`wl_cmovcc` 原来把整条写放在 `if` 里，条件假就一条指令都不发——§6.1.7 记的就是这个。
+
+**未修行为（两棵树都测，`/tmp/pr_cmov.c` 与 `insns.c`）**
+
+| 用例 | native | 未修直出 | 修后直出 |
+|---|---|---|---|
+| `/tmp/pr_cmov.c`（高半 `0xAA`，条件假） | exit **0** | exit **170** | exit **0** |
+| `insns.c` 的 `cmov32n` 记录 | `0000000000000005` | `aaaaaaaa00000005` | `0000000000000005` |
+
+`pr_cmov.c` 的 170 与 1:1/`--soft-mmu` 无关，两种形状一样错；`insns.c` 的报文原本是 `first difference at byte 1642`（1 基 1643）。
+
+**修法（`src/x64/wasm/lower.c6` 的 `wl_cmovcc`，唯一一处生产文件改动）**
+
+```c
+    try wl_read_rm(m, l, ins, src, 0);
+    try w_op_local_set(m, (u32)WL_TMP2);
+    try wl_cond(m, l, ins->cc);
+    try w_op_if(m, (u8)WT_I64);
+    try w_op_local_get(m, (u32)WL_TMP2);
+    try w_op_else(m);
+    try wl_get_gpr(m, dst->reg);
+    try w_op_end(m);
+    return wl_put_gpr(m, dst->reg, dst->size);
+```
+
+一个 select：条件真取源，条件假取目标现值，**两条腿都过 `wl_put_gpr`**。宽度策略本来就在那儿（`lower.c6:716`）——8 位写满、4 位 `i32.wrap_i64` + `i64.extend_i32_u`（两条腿都清 32..63）、2/1 位掩码合并（16..63 保留）——所以不需要新 local、不需要新 helper、不改 `wl_put_gpr`。`WL_TMP2` 照旧跨 `wl_cond` 携带选中值（`wl_cond` 不借它）；`WL_TMP` 一次都不碰，内存源的翻译结果（`wl_read_rm`→`wl_load` 留在 `WL_TMP` 的 host offset）不会被当地址复用——§6.1.5 的 `wl_store` 契约，也是 S5f 刚修过的那个坑。
+
+**新 fixture `tests/fixtures/cmovwidth.c`（六条探针，每条记录都是整个目标寄存器）**
+
+native 参照 = 同一份 C 用 `gcc -nostdlib -static -no-pie -O0`（-O1 会把常量折掉、cmov 消失，所以 `tests/run.sh` 的构建行带 `-O0`）：
+
+| 记录 | 语义 | native（硬件） | 未修直出 | 修后直出（1:1 与 `--soft-mmu`） |
+|---|---|---|---|---|
+| `cmov32n` | 32 位、条件假 | `0000000000000005` | `aaaaaaaa00000005` | **`0000000000000005`** |
+| `cmov32t` | 32 位、条件真 | `0000000077777777` | `0000000077777777` | `0000000077777777` |
+| `cmov16t` | 16 位、条件真 | `aaaaaaaa00007777` | `aaaaaaaa00007777` | `aaaaaaaa00007777` |
+| `cmov16n` | 16 位、条件假 | `aaaaaaaa00000005` | `aaaaaaaa00000005` | `aaaaaaaa00000005` |
+| `cmov64t` | 64 位、条件真 | `deadbeefcafebabe` | `deadbeefcafebabe` | `deadbeefcafebabe` |
+| `cmov64n` | 64 位、条件假 | `aaaaaaaa00000005` | `aaaaaaaa00000005` | `aaaaaaaa00000005` |
+
+native 退出码 187 = 六条记录之和的低字节。未修树只差 `cmov32n` 一条（两形状都一样），修后两形状的 stdout 与 native **逐字节相同**、exit 187。16 位两条在未修树上就是对的——它们是这条修复的**反例守卫**：谁要是把"总是写"写成"总是零扩展 32 位"，`cmov16n`/`cmov16t` 立刻变红。
+
+**静态产物（这一片真的会挪，是语义变更）**
+
+`./x64lang /tmp/bb/busybox --argv busybox,--list --soft-mmu --stats -o out.wasm`：
+
+| 项 | S5f 之后（旧钉值） | S5g 之后（本片） |
+|---|---|---|
+| 大小 | 42,202,113 B | **42,203,967 B**（+1,854 B） |
+| sha256 | `7a6530ed3f100532b8acdce086613cd99283e59f951383196c192980dee1920e` | **`45e9b643f42c32ec3dc87165d4ca6fca39e2085fe4216077de4638de71560f17`** |
+| 5 行 `--stats` | 5 行 | **仍 5 行**，只有 `bytes=` 从 42202113 变 42203967；`funcs=3921 blocks=75178 instructions=273379 syscalls=216 structured=2751 dispatcher=1165 reachable=3916 plan=3932 direct_functions=3916 direct_insns=273379 unsupported_insns=0` 与 `coverage`/`soft_mmu`/`data`/`modules` 四行逐字节不变 |
+| guest `busybox --list` | 2,777 B / exit 0 | **2,777 B 逐字节不变 / exit 0** |
+
+**那个程序里到底是哪些站点**（用一枚只加了一行 `fprintf` 的临时构建枚举，构建树 `/tmp/cmovw/probe`，不进货）：
+
+- **526 个不同的 guest 地址**是 `cmovcc`：**313 个 `cmov r32`**（`size=4`）、**213 个 `cmov r64`**（`size=8`），**没有 16 位形式**；分布在 **361 个被 lift 的函数**里。
+- `wl_cmovcc` 被调用 **643 次**＞526：被 dispatcher 回落重出的函数会把同一批 cmov 再发一遍（`w_abort_body` 丢弃结构化那具 body）。
+- 单站增量是常数 **+3 B**（`w_op_else` 1 B + `local.get dst` 2 B；单站程序实测 +3 B、六站 fixture +18 B），**618 × 3 B = 测到的 +1,854 B**；也就是说 643 次里 618 次进了产物。
+- 反汇编看到 **529** 条静态 `cmov`，差的那 3 条是 `0x4cb4e4`、`0x4d2970`、`0x4d67eb`，落在 plan 丢弃的 840,248 B 代码里（`dropped_code_bytes=840248`），从来没被 lift。
+
+**d6 差分（34 条腿：30 个树内 `d6_case` + `insns` + `poprm` + `pushmem` 的 1:1/`--soft-mmu`）**
+
+未修 **33/34** → 修后 **34/34**，且挪动的正是 `tests/fixtures/insns.c`：它现在打满 **4,163 B / 135 条记录 / exit 55**（与 native 相同），`cmov32n` 记录是 `0000000000000005`。这一条**不需要改任何期望文件**——`insns` 是 native-vs-lift 差分，没有存档 golden。其余 29 条腿的 stdout/exit 与本片无关地保持不变。
+
+**单元测试**（`c6c -I src -test`，与 §6.1.9 ⑤ 逐项相同）：`wasm/module` **186/0**、`wasm/lower` **4/0**、`wasm/blocks` **13/0**、`wasm/encode` **4/0**、`wasm/flags` **9/0**、`wasm/alu` **23/0**、`lift` **512/0**、`link` **52/0**、`decode` **129/0**、`elf` **20/0**。`wasm/lower` 仍然没有 test 块（那 4 条来自它 import 的 `wasm/encode`），这条回归的家是 `tests/run.sh` 的 `cmovwidth_1to1` / `cmovwidth_soft` 两条 D6 腿，不是单元测试。
+
+**405 applet parity**：`X64LANG_BIN=<fresh>/build/x64lang node tools/x64lang-parity.mjs suite --all-applets --backend direct --jobs 8` → `applets 405, cases 405, byte-identical 405, mismatched 0, excluded 184`、exit 0、25.7 s；harness 用新编译器重出的 `build/parity/guest.wasm` 42,280,418 B（S5f 时 42,278,564 B，+1,854 B，与静态产物同一个常量）。
+
+**补丁与树**：`tools/x64lang/patches/d3-s5g-cmov-width.patch`（`-p1`，接在 `d3-s5f-push-mem.patch` 之后）三个路径 **+292/−4**——`src/x64/wasm/lower.c6` 只 `wl_cmovcc` **+27/−4**、`tests/run.sh` **+65**（构建行 + 两条 D6 腿 + 注释）、新增 `tests/fixtures/cmovwidth.c` **+200**。`wl_get_gpr`/`wl_put_gpr`/`wl_read_rm`/`wl_load`/`wl_store`、`blocks.c6`/`encode.c6`/`module.c6`、`src/x64/lift/*`、工具与其它文档一个字节都没动。全新树：干净 `51efc9f` → 二十一片 → 本片，`patch -p1` 全部干净（本片无 offset）、`diff -r src` 与 `diff -r tests` 全部相同、`sh build.sh` 通过、二进制与施工树**逐字节相同**（`55aa981354403efaaae800040c0f33a42a537ad493b7884f7e7f351a14ac3997`），用这枚全新二进制复跑 ①–⑥ 得到同一批数字（`45e9b643…`、34/34、405/405、上面十个单元测试计数）。
+
+复现命令（`<fresh>` 指上面那棵树）：
+
+```sh
+gcc -nostdlib -static -no-pie -O0 -fno-asynchronous-unwind-tables \
+    -fno-stack-protector -fcf-protection=none -fno-pic \
+    tests/fixtures/cmovwidth.c -o build/fixtures/cmovwidth
+./build/fixtures/cmovwidth; echo $?                       # 六条记录 / 187（native 参照）
+./<fresh>/build/x64lang build/fixtures/cmovwidth --backend=direct -o /tmp/cw.wasm
+node <fresh>/tests/direct_host.mjs /tmp/cw.wasm --expect-exit 187
+./<fresh>/build/x64lang build/fixtures/cmovwidth --backend=direct --soft-mmu -o /tmp/cw2.wasm
+node <fresh>/tests/direct_host.mjs /tmp/cw2.wasm --expect-exit 187
+./<fresh>/build/x64lang /tmp/bb/busybox --argv busybox,--list --soft-mmu --stats -o /tmp/bb.wasm
+stat -c%s /tmp/bb.wasm; sha256sum /tmp/bb.wasm    # 42203967 / 45e9b643…
 ```
 
 ## 7. 风险与不做的事

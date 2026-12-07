@@ -1,0 +1,431 @@
+# d3-s5g-cmov-width.patch -- S5g: cmovcc always writes, so a 32-bit cmov
+# zero-extends its destination even when the condition is false
+# (docs/x64lang-s5-tcb-argv-plan.md §6.1.7 found it, §6.1.10 is this fix).
+#
+# Baseline: lifter `main` `51efc9f` + the twenty-one-patch chain d3-s1-libs,
+# d3-s2-modules, d3-s3-relocs, d3-s4-xadd, d3-s4a-f2xm1, d3-s4a-fix-tests,
+# d5-s0-data-carve, d5-s1-memory, d5-s2-code-chunks, d5-s2-block-pool,
+# d5-s3-plan, d3-s5a-tcb, d3-s4c-fpatan, d5-s5-heap-ownership,
+# d3-s4a2-frndint, d3-s5b-lea-reach, d3-s5c-loader-seed,
+# d3-s5d-relative-reach, d3-s5e-tcb-rest, d3-s4b-fyl2x, d3-s5f-push-mem.
+# Applies with `patch -p1` from the repo root after d3-s5f-push-mem.patch.
+# Three paths, +292/-4 lines:
+#   src/x64/wasm/lower.c6       wl_cmovcc only, +27/-4
+#   tests/run.sh                the cmovwidth fixture build + two D6 legs, +65
+#   tests/fixtures/cmovwidth.c  new, the six-probe write-width fixture, +200
+# Nothing else: not wl_get_gpr/wl_put_gpr, not wl_read_rm/wl_load/wl_store,
+# not blocks.c6/encode.c6/module.c6, not src/x64/lift/*, no tool, no document.
+#
+# WHAT WAS WRONG (§6.1.7, measured)
+#   wl_cmovcc put the whole destination write inside
+#     cond; if (void) { local.get TMP2; put_gpr }
+#   so a *false* condition emitted no write at all. CMOVcc is not a conditional
+#   store: x86-64 always writes the destination, and a 32-bit write
+#   zero-extends, so `cmovel %k[s], %k[d]` with a false condition leaves d =
+#   d's own low 32 bits -- the destination's upper half is cleared exactly as
+#   if the condition had held. The old shape left 0xAAAAAAAA00000005 where
+#   hardware leaves 0x0000000000000005:
+#     /tmp/pr_cmov.c        native exit 0, unfixed tree 170 (high half 0xAA survives)
+#     insns.c cmov32n       native 0000000000000005, direct aaaaaaaa00000005
+#                           (d6 first difference at byte 1642, 1-based 1643)
+#
+# WHAT IT CHANGES (§6.1.10)
+#   One select, written through wl_put_gpr so the *write width* is x86's on
+#   both arms:
+#     cond; if (i64) { local.get TMP2 } else { local.get dst }
+#     end; wl_put_gpr(dst->reg, dst->size)
+#   wl_put_gpr's policy (lower.c6:716) is exactly the rule: 8 -> the whole
+#   local, 4 -> i32.wrap_i64 + i64.extend_i32_u (clears 32..63 on both arms),
+#   2/1 -> mask and merge (16..63 preserved). The source value still rides in
+#   WL_TMP2 across wl_cond, as before; WL_TMP is not borrowed, so a memory
+#   source's translation from wl_read_rm/wl_load is never reused as an address
+#   (the §6.1.5 wl_store contract, and the bug S5f fixed). No new local, no
+#   new helper, no change to wl_put_gpr.
+#
+# MEASURED (fixed tree, /tmp/cmovw/work; native reference = the same C at
+# gcc -nostdlib -static -no-pie -O0)
+#   tests/fixtures/cmovwidth.c, six records, one per case, the whole
+#   destination in every record -- native: exit 187 (checksum of the records)
+#     cmov32n 32-bit false  0000000000000005 (was aaaaaaaa00000005)
+#     cmov32t 32-bit true   0000000077777777
+#     cmov16t 16-bit true   aaaaaaaa00007777 (16..63 preserved)
+#     cmov16n 16-bit false  aaaaaaaa00000005 (16..63 preserved)
+#     cmov64t 64-bit true   deadbeefcafebabe
+#     cmov64n 64-bit false  aaaaaaaa00000005 (untouched)
+#   Both `--backend=direct` and `--backend=direct --soft-mmu` print those six
+#   records byte for byte and exit 187; before the patch only cmov32n differed
+#   (both shapes). /tmp/pr_cmov.c now exits 0 on both shapes (1:1 and --soft-mmu
+#   both measured), was 170.
+#   Static artifact gate (`x64lang /tmp/bb/busybox --argv busybox,--list
+#   --soft-mmu --stats -o out.wasm`): this is a real semantics change and the
+#   artifact moves -- 42,202,113 B / 7a6530ed... -> 42,203,967 B (+1,854) /
+#   45e9b643f42c32ec3dc87165d4ca6fca39e2085fe4216077de4638de71560f17.
+#   The 5 `--stats` lines are still 5 and only `bytes=` moves (42,202,113 ->
+#   42,203,967); funcs=3921 blocks=75178 instructions=273379 syscalls=216
+#   structured=2751 dispatcher=1165 reachable=3916 plan=3932
+#   direct_functions=3916 direct_insns=273379 unsupported_insns=0, the
+#   coverage/soft_mmu/data lines and the modules line are byte-identical. Guest
+#   side: `busybox --list` is still 2,777 B byte for byte and exit 0.
+#   Which guest sites: 526 distinct cmovcc addresses in that program -- 313
+#   `cmov r32` (size=4) and 213 `cmov r64` (size=8), no 16-bit form -- spread
+#   over 361 lifted functions and reached by 643 wl_cmovcc calls (a function
+#   re-emitted through the dispatcher fallback emits its cmovs twice; the
+#   structured body is abandoned through w_abort_body). A site costs exactly
+#   3 B (w_op_else + local.get dst; measured +3 B on a one-site and +18 B on a
+#   six-site fixture), and 618 site-writes x 3 B = the measured +1,854 B. The
+#   three static cmovs that are *not* lifted (0x4cb4e4, 0x4d2970, 0x4d67eb)
+#   live in the 840,248 B of code the plan drops (dropped_code_bytes).
+#   d6 differential over the same 34 legs the S5 milestones use (30 in-tree
+#   d6_case fixtures + insns + poprm + pushmem 1:1 --soft-mmu): unfixed 33/34,
+#   fixed 34/34, and the one that moves is exactly tests/fixtures/insns.c --
+#   it now prints 4,163 B / 135 records and exits 55 like the native run, with
+#   the `cmov32n` record 0000000000000005. No expectation file changes: the
+#   insns leg is a native-vs-lift differential, not a stored golden.
+#   Unit tests unchanged: wasm/module 186/0, wasm/lower 4/0, wasm/blocks 13/0,
+#   wasm/encode 4/0, wasm/flags 9/0, wasm/alu 23/0, lift 512/0, link 52/0,
+#   decode 129/0, elf 20/0.
+#   405-applet parity with the rebuilt guest: applets 405, cases 405,
+#   byte-identical 405, mismatched 0, excluded 184 (exit 0).
+#
+# INTEGRATION
+#   One hunk in src/x64/wasm/lower.c6, confined to wl_cmovcc's comment and
+#   body. d3-s4a2-exact.patch is being regenerated in the same region
+#   independently, so expect a small offset here; the hunk's context is
+#   wl_setcc's tail, wl_cmovcc and wl_push's comment, and nothing else in the
+#   file is touched by this patch.
+--- a/src/x64/wasm/lower.c6
++++ b/src/x64/wasm/lower.c6
+@@ -2285,7 +2285,29 @@
+     return wl_pop_gpr(m, dst->reg, dst->high != 0, 1);
+ }
+ 
+-/* cmovcc r, r/m: the destination keeps its value unless the condition holds. */
++/* cmovcc r, r/m: a select between the destination's current value and the
++ * source, written through wl_put_gpr rather than *skipped* when the condition
++ * is false.
++ *
++ * CMOVcc is not a conditional store: it always writes its destination, and
++ * x86-64's zero-extension of a 32-bit write applies to the value it writes.
++ * `cmovel %k[s], %k[d]` with a false condition therefore leaves d equal to
++ * d's own low 32 bits, i.e. the destination's upper half is cleared -- the
++ * same architectural event as a taken `cmovl`. A 16-bit `cmovew` merges into
++ * bits 0..15 and keeps 16..63, and `cmoveq` replaces all eight bytes, so the
++ * width policy is exactly wl_put_gpr's (lower.c6:716): 8 -> the whole local,
++ * 4 -> wrap and zero-extend, 2/1 -> merge.
++ *
++ * The old shape put the whole write inside the `if`, so a false condition
++ * skipped it and 0xAAAAAAAA00000005 stayed 0xAAAAAAAA00000005 where hardware
++ * gives 0x0000000000000005 (docs/x64lang-s5-tcb-argv-plan.md §6.1.7,
++ * tests/fixtures/cmovwidth.c's cmov32n record).
++ *
++ * WL_TMP2 carries the selected source across wl_cond (the flag materialisation
++ * never borrows it); WL_TMP is free here because wl_read_rm has finished with
++ * the operand -- for a memory source it holds that load's host offset, which
++ * must not be reused as an address (wl_store's contract, §6.1.5) and is not
++ * touched by the write below. */
+ static void!error wl_cmovcc(WModule *m, WLower *l, WInsn *ins)
+ {
+     WOperand *dst = &ins->dst;
+@@ -2297,11 +2319,12 @@
+     try wl_read_rm(m, l, ins, src, 0);
+     try w_op_local_set(m, (u32)WL_TMP2);
+     try wl_cond(m, l, ins->cc);
+-    try w_op_if(m, (u8)WT_VOID);
++    try w_op_if(m, (u8)WT_I64);
+     try w_op_local_get(m, (u32)WL_TMP2);
+-    try wl_put_gpr(m, dst->reg, dst->size);
++    try w_op_else(m);
++    try wl_get_gpr(m, dst->reg);
+     try w_op_end(m);
+-    return 0;
++    return wl_put_gpr(m, dst->reg, dst->size);
+ }
+ 
+ /* push r/m/imm and pop r/m: the guest stack, not the wasm stack.
+--- a/tests/run.sh
++++ b/tests/run.sh
+@@ -228,6 +228,13 @@
+ # overwritten by that read. Six instructions, no libc, no --lift-all: the two D6
+ # legs below (1:1 and --soft-mmu) both exit 136.
+ build_fixture pushmem.c pushmem
++# cmovwidth: cmovcc's *write width*, which the condition does not gate. Six
++# probes, one record each, the whole destination register in every record: the
++# 32-bit form clears 32..63 on a false condition too, the 16-bit form keeps
++# 16..63, the 64-bit form replaces all eight bytes. -O0 because -O1 folds the
++# constants and the cmov disappears; the two D6 legs below (1:1 and --soft-mmu)
++# both reproduce the native records and exit 187.
++build_fixture cmovwidth.c cmovwidth -O0
+ build_fixture badaddr.c badaddr
+ build_fixture reachable.c reachable
+ # nullcall_dead / nullcall_live: the linker resolves the undefined weak
+@@ -5811,6 +5818,65 @@
+ d6_pushmem pushmem_1to1
+ d6_pushmem pushmem_soft --soft-mmu
+ 
++say "D6: cmovcc always writes, and it zero-extends a 32-bit destination"
++# CMOVcc is not a conditional store. The 32-bit form writes the 32-bit result
++# *whatever the condition says*, so a false condition leaves the destination's
++# upper half cleared; the 16-bit form merges into the low two bytes and the
++# 64-bit form replaces all eight. wl_cmovcc used to put the whole write inside
++# the `if`, so a false condition skipped it (docs/x64lang-s5-tcb-argv-plan.md
++# §6.1.7 found it, §6.1.10 is the fix). The fixture prints one record per case,
++# the whole destination register, so `cmov32n` alone moves from
++# aaaaaaaa00000005 to 0000000000000005 when the write is gated wrongly. Both
++# shapes are run because the lowering of the chosen value differs between the
++# 1:1 and --soft-mmu addressing paths, and because the native run is the
++# reference in both.
++d6_cmovwidth() {
++    local tag=$1
++    shift
++    if ! lock ./"$BUILD/x64lang" "$FIXTURES/cmovwidth" -o "$D2OUT/$tag.wasm" \
++            --backend=direct "$@" --stats >"$D2OUT/$tag.emit.out" \
++            2>"$D2OUT/$tag.emit.err"; then
++        cat "$D2OUT/$tag.emit.err"
++        bad "$tag: --backend=direct $* failed"
++        return 1
++    fi
++    if grep -qE "$d2_stats_re" "$D2OUT/$tag.emit.err"; then
++        ok "$tag: $(grep -E '^x64lang: stats backend=' "$D2OUT/$tag.emit.err" | tail -1)"
++    else
++        cat "$D2OUT/$tag.emit.err"
++        bad "$tag: the direct stats line does not report unsupported_insns=0"
++    fi
++    if lock "$NODE" tests/direct_host.mjs "$D2OUT/$tag.wasm" \
++            --expect-exit "$cmovwidth_native" --save-out "$D2OUT/$tag.direct.out" \
++            >"$D2OUT/$tag.host.log" 2>&1; then
++        ok "$tag: the direct module exited $cmovwidth_native like the native run"
++    else
++        cat "$D2OUT/$tag.host.log"
++        bad "$tag: the direct module did not exit $cmovwidth_native"
++    fi
++    if cmp -s "$D2OUT/cmovwidth.native.out" "$D2OUT/$tag.direct.out"; then
++        ok "$tag: stdout is byte-for-byte the native run's (6 records)"
++    else
++        bad "$tag: stdout differs from the native run"
++        diff -u "$D2OUT/cmovwidth.native.out" "$D2OUT/$tag.direct.out" | head -20
++    fi
++    return 0
++}
++cmovwidth_native=0
++lock "$FIXTURES/cmovwidth" >"$D2OUT/cmovwidth.native.out" \
++    2>"$D2OUT/cmovwidth.native.err" || cmovwidth_native=$?
++# 187 is the low byte of the six records' sum: 0x5 + 0x77777777 +
++# 0xAAAAAAAA00007777 + 0xAAAAAAAA00000005 + 0xDEADBEEFCAFEBABE + 0xAAAAAAAA00000005.
++# The record values are hardware's, not the compiler's, so the pin survives a
++# gcc change; it is what makes "the fixture still tests what it says" visible.
++if [ "$cmovwidth_native" -eq 187 ]; then
++    ok "cmovwidth: the native run exits 187 (the six records' checksum)"
++else
++    bad "cmovwidth: the native run exits $cmovwidth_native, want 187"
++fi
++d6_cmovwidth cmovwidth_1to1
++d6_cmovwidth cmovwidth_soft --soft-mmu
++
+ say "D6: cpuid answers the documented model through the direct backend"
+ # cpuid never matches the host (the guest is a fixed model, docs/semantics.md
+ # 2.10), so this leg compares the direct module's stdout with
+--- a/tests/fixtures/cmovwidth.c
++++ b/tests/fixtures/cmovwidth.c
+@@ -0,0 +1,201 @@
++/* SPDX-License-Identifier: MIT */
++/* tests/fixtures/cmovwidth.c — cmovcc's *write width*, which is the part of
++ * CMOVcc the condition does not gate.
++ *
++ * x86-64 zero-extends every 32-bit register write, and CMOVcc writes its
++ * destination whatever the condition says: when the condition is false the
++ * value written is the destination's own, after the same 32-bit wrap. So
++ *
++ *   cmovel %k[s], %k[d]   d = 0xAAAAAAAA_00000005, condition false
++ *
++ * leaves d = 0x00000000_00000005, not 0xAAAAAAAA_00000005. The 16-bit form is
++ * the other half of the rule: `cmovew` merges into the low 16 bits and leaves
++ * 16..63 alone, and the 64-bit form replaces all eight bytes. Nothing here is
++ * about flags or about the selected value -- every record dumps the *whole*
++ * destination register, so a lowering that only moves the right 32 bits still
++ * fails the record:
++ *
++ *   cmov32n  32-bit, condition false   want 0000000000000005  (upper half cleared)
++ *   cmov32t  32-bit, condition true    want 0000000077777777  (zero-extended)
++ *   cmov16t  16-bit, condition true    want aaaaaaaa00007777  (upper 48 kept)
++ *   cmov16n  16-bit, condition false   want aaaaaaaa00000005  (upper 48 kept)
++ *   cmov64t  64-bit, condition true    want deadbeefcafebabe  (all eight bytes)
++ *   cmov64n  64-bit, condition false   want aaaaaaaa00000005  (untouched)
++ *
++ * The `n` rows are what the direct backend's wl_cmovcc used to get wrong: it
++ * skipped the whole instruction on a false condition, so `cmov32n` printed
++ * aaaaaaaa00000005 (docs/x64lang-s5-tcb-argv-plan.md §6.1.7, §6.1.10). The
++ * `t` rows pin the other side of the same select -- the true arm must still be
++ * written through wl_put_gpr's width policy rather than a bare local.set.
++ *
++ * The destination and source registers are GCC's choice ("+r"/"r"); every
++ * probe reads the destination back as a 64-bit value, and the fixture prints
++ * one deterministic record per case plus the checksum of everything it printed
++ * as the exit status, like tests/fixtures/insns.c. The native binary, built
++ * from this same source, is the reference for both D6 legs in tests/run.sh
++ * (1:1 and --soft-mmu) -- and it is the reference by construction: the record
++ * values above are the hardware's.
++ *
++ * -O0 is deliberate: at -O1 the compiler folds these constants and the cmov
++ * disappears (tests/run.sh passes -O0 for this fixture).
++ *
++ * build: gcc -nostdlib -static -no-pie -O0 -fcf-protection=none
++ */
++#define SYS_write 1
++#define SYS_exit 60
++
++static char obuf[256];
++static unsigned int olen = 0;
++static unsigned long chk = 0;
++
++static void oflush(void)
++{
++    long ret = 0;
++    __asm__ volatile ("syscall"
++                      : "=a"(ret)
++                      : "a"((long)SYS_write), "D"(1L), "S"(obuf), "d"((long)olen)
++                      : "rcx", "r11", "memory");
++    olen = 0;
++}
++
++static void ohex(unsigned long v)
++{
++    int i = 60;
++    while (i >= 0) {
++        unsigned long d = (v >> i) & 15UL;
++        obuf[olen] = (char)(d < 10 ? '0' + d : 'a' + d - 10);
++        olen = olen + 1;
++        i = i - 4;
++    }
++    chk = chk + v;
++}
++
++static void ostr(const char *s)
++{
++    while (*s != '\0') {
++        obuf[olen] = *s;
++        olen = olen + 1;
++        s = s + 1;
++    }
++}
++
++static void orec(const char *tag, unsigned long v)
++{
++    ostr(tag);
++    obuf[olen] = ':';
++    olen = olen + 1;
++    ohex(v);
++    obuf[olen] = '\n';
++    olen = olen + 1;
++    oflush();
++}
++
++/* ---- the six probes ------------------------------------------------------ */
++
++/* 32-bit destination whose upper half is nonzero. A 32-bit CMOVcc in 64-bit
++ * mode clears that upper half whether or not the condition holds, so both
++ * 32-bit probes end up zero-extended. */
++static unsigned long t_cmov32_taken(void)
++{
++    unsigned long d = 0xAAAAAAAA00000005UL;
++    unsigned long s = 0x1111111177777777UL;
++    __asm__ volatile (
++        "movq $5, %%rax\n\t"
++        "cmpq %%rax, %%rax\n\t"
++        "cmovel %k[s], %k[d]\n\t"
++        : [d]"+r"(d)
++        : [s]"r"(s)
++        : "rax", "cc");
++    return d;
++}
++
++static unsigned long t_cmov32_not(void)
++{
++    unsigned long d = 0xAAAAAAAA00000005UL;
++    unsigned long s = 0x1111111177777777UL;
++    __asm__ volatile (
++        "movq $5, %%rax\n\t"
++        "movq $6, %%rcx\n\t"
++        "cmpq %%rcx, %%rax\n\t"
++        "cmovel %k[s], %k[d]\n\t"
++        : [d]"+r"(d)
++        : [s]"r"(s)
++        : "rax", "rcx", "cc");
++    return d;
++}
++
++/* 16-bit: the low two bytes move, 16..63 keep whatever the destination had. */
++static unsigned long t_cmov16_taken(void)
++{
++    unsigned long d = 0xAAAAAAAA00000005UL;
++    unsigned long s = 0x1111111177777777UL;
++    __asm__ volatile (
++        "movq $5, %%rax\n\t"
++        "cmpq %%rax, %%rax\n\t"
++        "cmovew %w[s], %w[d]\n\t"
++        : [d]"+r"(d)
++        : [s]"r"(s)
++        : "rax", "cc");
++    return d;
++}
++
++static unsigned long t_cmov16_not(void)
++{
++    unsigned long d = 0xAAAAAAAA00000005UL;
++    unsigned long s = 0x1111111177777777UL;
++    __asm__ volatile (
++        "movq $5, %%rax\n\t"
++        "movq $6, %%rcx\n\t"
++        "cmpq %%rcx, %%rax\n\t"
++        "cmovew %w[s], %w[d]\n\t"
++        : [d]"+r"(d)
++        : [s]"r"(s)
++        : "rax", "rcx", "cc");
++    return d;
++}
++
++/* 64-bit: all eight bytes, no extension question. */
++static unsigned long t_cmov64_taken(void)
++{
++    unsigned long d = 0xAAAAAAAA00000005UL;
++    unsigned long s = 0xDEADBEEFCAFEBABEUL;
++    __asm__ volatile (
++        "movq $5, %%rax\n\t"
++        "cmpq %%rax, %%rax\n\t"
++        "cmoveq %[s], %[d]\n\t"
++        : [d]"+r"(d)
++        : [s]"r"(s)
++        : "rax", "cc");
++    return d;
++}
++
++static unsigned long t_cmov64_not(void)
++{
++    unsigned long d = 0xAAAAAAAA00000005UL;
++    unsigned long s = 0xDEADBEEFCAFEBABEUL;
++    __asm__ volatile (
++        "movq $5, %%rax\n\t"
++        "movq $6, %%rcx\n\t"
++        "cmpq %%rcx, %%rax\n\t"
++        "cmoveq %[s], %[d]\n\t"
++        : [d]"+r"(d)
++        : [s]"r"(s)
++        : "rax", "rcx", "cc");
++    return d;
++}
++
++void _start(void)
++{
++    orec("cmov32n", t_cmov32_not());
++    orec("cmov32t", t_cmov32_taken());
++    orec("cmov16t", t_cmov16_taken());
++    orec("cmov16n", t_cmov16_not());
++    orec("cmov64t", t_cmov64_taken());
++    orec("cmov64n", t_cmov64_not());
++
++    long ret = 0;
++    __asm__ volatile ("syscall"
++                      : "=a"(ret)
++                      : "a"((long)SYS_exit), "D"((long)(chk & 0xFFUL))
++                      : "rcx", "r11", "memory");
++}
+\ 文件末尾没有换行符
