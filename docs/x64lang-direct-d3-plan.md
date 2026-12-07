@@ -924,6 +924,115 @@ x64lang 侧要修的问题，不是 c6c 的分配器错。
   宿主 x87 在这 404 条上逐位相同——`frndint` 是"正确舍入 = 硬件"的那一类，与超越函数的
   ±1 ulp 口径要分开记。
 
+### 9e S4a′（`fscale`/`fprem`/`fprem1`/`fsqrt`）实测
+
+补丁是 `tools/x64lang/patches/d3-s4a2-exact.patch`，基线 `51efc9f` 加上 `d3-s1-libs` →
+`d3-s2-modules` → `d3-s3-relocs` → `d3-s4-xadd` → `d3-s4a-f2xm1` → `d3-s4a-fix-tests` →
+`d5-s0-data-carve` → `d5-s1-memory` → `d5-s2-code-chunks` → `d5-s2-block-pool` → `d5-s3-plan` →
+`d3-s5a-tcb` → `d3-s4c-fpatan` → `d5-s5-heap-ownership` → `d3-s4a2-frndint` → `d3-s5b-lea-reach` →
+`d3-s5c-loader-seed` → `d3-s5d-relative-reach` → `d3-s5e-tcb-rest` → `d3-s4b-fyl2x` →
+`d3-s5f-push-mem` 二十一张，即 **`patch -p1` 链的最后一张：本切片排在 `d3-s5f-push-mem` 之后**
+（初版写在 `d3-s5b-lea-reach` 之后，与后落的 `d3-s4b-fyl2x` 在 `XT_*` 枚举、`WX87_TRANS_REG`
+派发和 `module.c6` 扫描器上纯增量重叠，本版是把两边合成后的重切；11 个 hunk 全部无 offset、
+无 fuzz）。它只动 `lower.c6`（+1001/−14，8 个 hunk）与 `module.c6`（+15/−10，3 个 hunk），
+不碰 `lift/`、`blocks.c6`、`encode.c6`、`flags.c6`、`tools/` 与任何既有补丁。以下命令行一律
+`PATH=/usr/bin:/bin`、`c6c` 用 `/tmp/c6v/superc/c6c/build/c6c-v2`，黄金/边角 fixture 由宿主
+`/usr/lib/llvm-19/bin/clang` 编出，被举证的发射与运行路径全程零 clang。
+
+#### 9e.1 做了什么（四条指令 + 拒绝账）
+
+- **参考标准照旧**：80-bit 扩展精度、64-bit 尾数、正确舍入。这四条都是"整数可精确判定"的
+  运算，所以口径不是 ±1 ulp 而是**逐位相同**；`fsqrt` 更是在 200 条已提交行上**连值带符号和
+  宿主 x87 逐位一致**（见 9e.2 的"真机执行对照"行）。
+- **`fscale`（`d9 fd`）**：`ST(0) = ST(0) * 2^trunc(ST(1))`，截断**与 RC 无关**（那是指令语义，
+  不是舍入模式）。做法是先取 `k`（`ST(1)` 的 payload 精确截断进 i64），再看结果指数是否越界：
+  越界**不去算 2^k**，直接钳到 ±Inf 或 ±0。`|k| >= 2^15`、`ST(1)` 非整数、`ST(1)` 是 NaN/Inf
+  这几种"做不到"的情形按 SDM 的口径给 **C2=1 且 ST(0) 原样不动**（不是钳位）——这一条与宿主
+  CPU 不同，见 9e.2 的对照表。乘积本身仍走 `XF_ROUND` 存回：它精确可表示，所以 `lo = 0`，
+  目的槽 tag 与 C1/PE 从同一个 helper 出来。
+- **`fprem`/`fprem1`（`d9 f8`/`d9 f5`）**：`ST(0) = ST(0) - ST(1)*Q`，`Q` 分别是
+  `trunc(ST(0)/ST(1))` 与**最近偶数商**（IEEE 754 remainder）。SDM 的 C2 协议照原样：
+  `|Q| <= 2^64-1` 一趟完（C2=0、余数精确，绝不置 PE）；更宽时只留商的**高 64 位**、余数按
+  64-bit 尾数舍入并置 C2=1 请调用者再来一次。`C0/C3 = Q[0]/Q[1]`、`C1 = Q[2]`，Q 为负时按
+  二补数给。算术是**一次 128/64 恢复除法**：两个 significand 先规范化（denormal 也因此满足
+  "除数 bit 63 置位"的前提），`d = py - px` 决定商的位长，宽的那支 `k = bl - 64` 一步除出高
+  64 位，余数就是同一次除法的 `r`。
+- **`fsqrt`（`d9 fa`）**：`ST(0) = sqrt(ST(0))`，64-bit 尾数、RNE、全 80-bit 范围（denormal
+  含在内）。`e = bitlen(M) - 1 + p`、`es = floor(e/2)`、`K = 127 - bitlen(M) + (e & 1)`，
+  `K` 可证恒在 **63..127**，于是 `N = M << K` 恰好 127/128 位、它的整数平方根就是结果尾数。
+  舍入判据 `N - s^2 > s` 与 `4N > (2s+1)^2` 等价；`N` 是整数时**平局不可能**（参考里那句
+  "tie to even (unreachable)" 在这里可证），`s+1 = 2^64` 的进位分支同理**不可达**
+  （`K >= 63` 使 `N <= 2^128 - 2^63`，而进位要求 `N >= 2^128 - 2^64 + 1`）——两条都留着，
+  但都是死码。`s` 用**从上方逼近的整数牛顿迭代**（就是参考自己的 `isqrt`），初值取 `2^64`
+  的第一迭代的闭式 `2^63 + (nh >> 1)`，每趟一次 128/64 除法。负操作数（`-0` 除外）走
+  §8.4 的 `invalid_ia`：真 indefinite + IE + `C0..C3 = 1`。
+- **共用整数原语**（都与既有 `XF_DIV`/`XF_MUL` 同型）：`xe_div128`（64 步恢复除法）、
+  四次 32×32 肢的 64×64→128 乘法、`xe_isqrt`。状态字那侧另有 `xe_swset`/`xe_swsetl`/
+  `xe_swsetv`，因为 `XF_SWFIN` **只替换 C1、只粘异常位**，C0/C2/C3 根本不碰，而
+  `fprem`/`fprem1`/`fscale` 必须自己把 `C0..C3` 写全（这也是 `frndint`/`f2xm1` 那两张
+  没暴露出来的差别：它们只要 C1）。
+- **拒绝账（只减不增，且与 S4b 取并集）**：`WX87_TRANS_REG` 放行 member
+  `0、1、3、5、8、9、10、12、13`（`f2xm1`/`fyl2x`/`fpatan`/`fprem1`/`fprem`/`fyl2xp1`/
+  `fsqrt`/`frndint`/`fscale`，前两条与 `1`/`9` 是 S4b 的）；其余 `d9 f2/f4/f6/f7/fb/fe/ff`
+  仍是硬错误——没有 `--allow-*`、没有警告、没有可达性白名单。`module.c6` 的
+  `wm_scan_trans` 字节过滤是两片的并集 `d9 f0/f1/f3/f5/f8/f9/fa/fc/fd`，仍由解码器确认
+  member ∈ {0,1,3,5,8,9,10,12,13}。helper 序号排在 S4b 之后：`XT_FYL2X=3`、
+  `XT_FYL2XP1=4`、`XT_FSCALE=5 … XT_FSQRT=8`、`XT_NHELP=9`，只在扫描命中时才声明，
+  所以一条都不发的镜像逐字节不变。
+- **六处实现级的坑（都实测踩到，记给后面的人）**：
+  1. **`xw_cmpk` 的第 5 个参数是常量**。比较两个局部变量必须用 `xw_cmp`；第一版把
+     `ym >= xm` 写成 `xw_cmpk(..., ym, xm)`，它把 `xm` 的**局部编号**当立即数比，
+     build 与扫描都通过，`wasm-dis` 里才看见 `i64.ge_u (local.get $n) (i64.const 21)`——
+     `fprem` 首轮 200 条里 12 条余数差一个 ulp 就是它。
+  2. **`xw_selk` 与 `xw_selk2` 的选择方向相反**：`selk(t,c,k,b) = c?k:b`、
+     `selk2(t,c,a,k) = c?a:k`。denormal 的 `p = -16445` 那处把 `selk2` 当 `selk` 用，
+     于是**每条**都取了常量分支，`fsqrt` 首轮 197/200 失配。
+  3. **denormal 的 significand 必须先规范化再分商**。否则商的位长
+     （`bl = d + [My >= Mx]`）与"除数 bit 63 置位"的前提都不成立，`fprem` 第二轮 5 条
+     部分余数行整体错。
+  4. **"无归约"路径不能直接 `return`**。`|y| < |x|` 时商为 0、答案就是 `y` 本身，但一个
+     "值正常而编码是 denormal"的输入按参考要**写回规范形**；1 条边角行
+     （`00008000000000000000`）抓到了。
+  5. **`xe_invalid` 必须把 `XS_C1` 也放进返回位**。调用方的 `XF_SWFIN` 是**替换** C1 而
+     不是累加，于是 `1111` 落到状态字会变成 `1011`（C1 丢）——`fsqrt` 的 65 条 `#IA` 行
+     整批差这一个位。
+  6. **`xw_addk` 只能加常量**。`k` 是运行期局部量时要用 `xw_bin(ADD)`；`xw_addk(..., px, k)`
+     会静默编成加常量（`i64.const 21`），同样是看 `wasm-dis` 才定位到。
+
+#### 9e.2 验收
+
+| 验收 | 命令 / 事实 |
+|---|---|
+| **四条各自的 200 条已提交行 0 失配（值 + 情况位）** | 每条约一条 fixture，`node tools/x64lang/x87-exact-golden.mjs check --vectors <op>.json --got <op>.txt`：`fscale` **`N=200 mismatches=0`**（125,373 B wasm）、`fprem` **`N=200 mismatches=0`**（125,373 B）、`fprem1` **`N=200 mismatches=0`**（125,373 B）、`fsqrt` **`N=200 mismatches=0`**（122,934 B）。四份 `--vectors` 都是从仓库 `tools/x64lang/x87-exact-golden.json` 里按 `op` 摘出来的 200 条（`out`/`flags`/`note` 原样，`counts` 重写）。fixture 是 `fldt`/`fldt`/指令/`fnstsw %ax`/`fstpt` 的裸循环（`-nostdlib -static -ffreestanding -mstackrealign`），`node tests/direct_host.mjs <w>.wasm --expect-exit 0 --save-out <t>.txt` 退出 0。产物比初版大（62,781 → 125,373 B）：`uses_trans` 是整组开关，S4b 的两条对数体在同一组里一起发 |
+| **C2 双向都对** | `fprem` 与 `fprem1` 的 200 条里各 **67 条 C2=1**（部分归约）与 133 条 C2=0，检查器比对的是整字节 `fnstsw` 的 `c0c1c2c3` 四位，所以 C2=1/0 都逐条验过，不是只看值 |
+| **自建边角向量 0 失配** | `/tmp/s4a2x/fix/e_*.json`（期望值全部由仓库自带的 `x87-exact-golden.mjs` 求值器算，不用宿主 x87、不用 JS 浮点）：`fscale` **N=42 / 0**、`fprem` **N=61 / 0**、`fprem1` **N=61 / 0**、`fsqrt` **N=26 / 0**。覆盖：`fscale` 的 `k=0/±1/±2^15/±(2^15-1)`、钳位到 ±Inf/±0 的两端、`ST(1)=NaN/Inf`、`y=±0/±Inf/NaN/unnormal`；`fprem(1)` 的零被除数/零除数/任一侧 `±Inf`/任一侧 NaN/unnormal、整除（余 0）、`|y|<|x|`（截断商 0 与 fprem1 的 `|y|>|x|/2` 一支）、`Q = 2^64-1`（最大完整商）与 `Q = 2^64 / 2^64+1 / 2^64+2^63 / 2^65-1`（部分归约边界）、负数商的二补数 `C0/C1/C3`、denormal 两侧、`2^-16446` 级"半个 denormal ulp"的舍入；`fsqrt` 的 `±0`/`±Inf`/QNaN/负操作数、`1/2/3/4/4.5/0.25/0.5`、`1-2^-64`、最小/最大 denormal、指数偶数的 denormal（精确根）、最小 normal、`2^16382`/`2^16383`/最大有限。`fprem`/`fprem1` 的边角里各 **19/61 条 C2=1** |
+| **补丁前这四条根本 lift 不出来** | 整合基线（二十一张链，S4b 已在）：同一条 `fscale` fixture 直接拒 **`vec_fscale.elf: 0x000000000040107b [d9 fd] x87 unsupported by the direct backend`**；镜像对 `--survey` 是 **`refused=7`**、**`survey refusal x87=7`**、`first_refusal=0x000000001105422b`、`refusal_first 0x11054a7a [d9 fa]`（只有 module 1 拒绝，module 0 是 0）。所以"补丁前的失配数 = 200/200"的含义是一行都没发出来；加本片之后这 7 个 function 全部发射（`refused=0`） |
+| **真机执行对照（口径证据）** | 四份 fixture 都是裸 ELF，可直接在本机跑：`fsqrt` **200 行值与模型逐位相同**（0 条值差），差的 122 行只在情况位——57 行 inexact 根宿主置 C1=1、65 行 `#IA` 宿主给 `C0..C3=0`，而**已提交参考两者都钉成 `0100…/1111`**；`fscale` 25 行值差，**全部是 C2=1 那批**（宿主钳位成 ±Inf/±0，参考按 SDM 给"原样不动 + C2=1"）；`fprem`/`fprem1` 各 54 行值差，**全部是 C2=1 的部分归约行**（SDM 明确说部分余数的分块是实现自定），另有 41/58 行只差 `C0/C1/C3` 的商位含义。三类差异都在"参考自己选的、SDM 留给实现的那几位"上，**已提交语料是唯一判据**，模型与语料 0 失配 |
+| **`--survey` 的 x87 桶 9 → 2 → 0** | 初版（十六张链）把 `refused=9` / `survey refusal x87=9` 打成 `refused=2`、`x87=2`（只剩 `fyl2x`/`fyl2xp1`）。**整合版（二十一张 + 本片，S4b 已在链上）把这一桶清零**：`x64lang /tmp/dynroot/bin/busybox --lib /tmp/dynroot/lib/libc.musl-x86_64.so.1 --backend=direct --soft-mmu --survey` → **`refused=0`**，`survey refusal x87=` **整行不存在**，`first_refusal=0x0000000000000000`，module 0 / module 1 都是 `refused=0`；同级读数 `plan=4192 reached=3860 emitted=4192 functions=4197 blocks=59369 structured=3143 dispatcher=1049 instructions=231740 syscalls=504`。中间值（跨树实测点 9 → 7 → 2 → 0）与每一步的墙见 `docs/x64lang-patch-chain.md` §5 |
+| **墙没了：整对镜像发射完成，运行期停在非 x87 的一处** | 同一镜像对直出（不带 `--survey`）：`0x000000001105428a [d9 fd] x87 unsupported by the direct backend` 不再出现，产物 **30,467,808 B wasm**、`unsupported_insns=0`、`modules=2 relocs=1540 copies=7 plts=7`。真机跑 `node tests/direct_host.mjs dyn.wasm --expect-exit 1` → **`guest trap at 0x0000000011041453 reason 4 (unknown control-flow target)`，exit 132**：该地址是 libc `__cstart`（`0x1104142b`）+0x28 的 `41 ff d4` = `call *%r12`，而 `r12` 是 `0x41437` 的 `mov %rdi,%r12`（`__libc_start_main` 传进来的 `main` 指针）；`__cstart` 自己是在 `0x1104148d` 被 `lea -0x5e(%rip),%rax` + `jmp *%rax` 进去的，`main` 则由 busybox `_start` 的 `lea 0x600(%rip),%rdi`（= `0x7505`）当**函数指针实参**交出。这种"只被值命名"的函数按 §4.2b 的 `cand`/`skip` 规则不进计划，所以派发表里没有它——这是**还没归属的基线决定**（`docs/x64lang-s5-tcb-argv-plan.md` §4.2b 末段、§5 风险 2 已记"不带 `--lift-all` 时先撞 `call *%r12`"），不是 x87 的墙，也不由本切片拥有 |
+| 静态单模块逐字节不变 | `x64lang /tmp/bb/busybox --argv busybox,--list --soft-mmu --stats` → **42,202,113 B / sha256 `7a6530ed3f100532b8acdce086613cd99283e59f951383196c192980dee1920e`**（S5f 落地后的值；本片不移动它），五条 `--stats` 行逐字不变（`funcs=3921 blocks=75178 instructions=273379 … coverage=83 opcodes`、`soft_mmu=1 windows=7 mem_pages=484 mem_bytes=31719424`、`data_bytes=294227 dropped_code_bytes=840248 data_segments=264`、`modules=1 relocs=0 copies=0 plts=0`）。该程序四条都不含，helper 一条都不声明，`cmp` 与二十一张链上的产物完全相同 |
+| 单元测试不动 | `c6c -I src -test src/x64/wasm/module.c6` → **`186 test(s), 0 failure(s)`**；另 `wasm/lower` 4、`wasm/blocks` 13、`wasm/encode` 4、`wasm/flags` 9、`wasm/alu` 23、`lift` 512、`link` 52、`decode` 129、`elf` 20，全 0 failure |
+| S4a/S4a′/S4b 回归 | `frndint` **200/0**、`f2xm1` **200/0**、`fpatan` **200/0**、`fyl2x` **200/0**、`fyl2xp1` **200/0**（`frndint` 走 `x87-exact-golden.mjs`，另外三条走 `x87-golden.mjs`；`fyl2x`/`fyl2xp1` 的向量是 §9f 那两条 200 条 fixture 的 `out` 列；`fpatan` 的 fixture 压栈顺序是 `fldt x` 后 `fldt y`，即 `ST(1)=y`、`ST(0)=x`，压反会得到 `atan2` 另一半分支） |
+| S5f 的 `push m` 最小复现仍然过 | `/tmp/pr_pm.c` 两种形态都还是 **exit 136**：`x64lang /tmp/pr_pm.elf --backend=direct` 与 `--backend=direct --soft-mmu` 各出一份 wasm，`direct_host.mjs --expect-exit 136` 两次 `ok`（`push %rax; push (%rsp)` 读到的是移动前 `rsp` 指的那个字） |
+| 补丁本身（全新副本） | 干净 `51efc9f` 副本 → 二十一张 `-p1` 全部 `succeeded`（无 `.rej`/`.orig`）→ 接本补丁 **11 个 hunk 全部 `succeeded`、零 offset、零 fuzz**（2 文件 +1016/−24）；`sh build.sh` 通过，`diff -r src` 与施工树**完全相同**，`cmp` 两份 `x64lang` 二进制**完全相同**（24,788,104 B，sha256 `106a4315…`）。用这份新二进制重跑：四条 **200/200/200/200 全 0 失配**、静态产物仍 42,202,113 B / 同 sha、`--survey` 仍 `refused=0`、动态产物 `cmp` 同 sha 且运行期诊断同字 |
+| 405 applet 逐字节 | `X64LANG_BIN=<本片构建> node tools/x64lang-parity.mjs suite --all-applets --backend direct --jobs 8` → **`applets 405, cases 405, byte-identical 405, mismatched 0, excluded 184`**；工具按 stamp 重建的 `build/parity/guest.wasm` 仍是 **42,278,564 B / sha256 `2a5c8d53…`**，与本片之前同一个产物（四条指令在那个程序里同样没有站点） |
+
+#### 9e.3 剩下的（组内余下成员与 S4b/S4d 的起手点）
+
+- `d9 f0..ff` 组里已落地 9 个：`f2xm1`（§9）、`fpatan`（§9c）、`frndint`（§9d）、
+  `fyl2x`/`fyl2xp1`（§9f，S4b，排在本片**之前**）、`fscale`/`fprem`/`fprem1`/`fsqrt`（本节）。
+  **仍然拒绝**的是 `fxtract`（`d9 f4`）、`fdecstp`（`d9 f6`）、`fincstp`（`d9 f7`）、
+  `fptan`（`d9 f2`）、`fsincos`（`d9 fb`）、`fsin`（`d9 fe`）、`fcos`（`d9 ff`）。
+- **这七个在镜像里零站点**（§8.4 的站点表：`fxtract`/`fdecstp`/`fincstp`/`fptan`/`fsincos`/
+  `fsin`/`fcos` 全为 0；组内真正在用只有 `f2xm1` 4、`fyl2x` 4、`fpatan` 4、`fprem1` 2、
+  `fscale` 2、`fsqrt` 3、`frndint` 3、`fprem` 1、`fyl2xp1` 1）。所以本片之后 **x87 侧没有
+  挡路的成员了**：镜像对的 x87 拒绝归零（9e.2 的 `--survey` 行），下一处墙是非 x87 的
+  `call *%r12`；剩下七个只影响"通用性"（`fxtract`/`fdecstp`/`fincstp` 语料里已有 200/8/8 条
+  已提交行，谁接谁补）。
+- **准确性口径**：本切片四条合计 800 条已提交行 + 190 条自建边角行**全部 0 失配**；
+  `fsqrt` 的 200 条与宿主 x87 **逐位相同**，`fscale`/`fprem`/`fprem1` 与宿主只在
+  "参考自己选的、SDM 留给实现的那几位"上不同（9e.2 的对照行），与 §9.3 的 ±1 ulp 口径不同。
+
 ### 9f S4b（`fyl2x`/`fyl2xp1`）实测
 
 补丁是 `tools/x64lang/patches/d3-s4b-fyl2x.patch`，基线 `51efc9f` 加上 `d3-s1-libs` →
@@ -1002,6 +1111,7 @@ x64lang 侧要修的问题，不是 c6c 的分配器错。
 | 静态单模块逐字节不变 | `x64lang /tmp/bb/busybox --argv busybox,--list --soft-mmu -o …` → **42,202,113 B / sha256 `fb2f5fa33b1fd79e0e181c15371109a57f12c087dbc82aa82077ee7cdd1549b7`**，与补丁前逐字节相同（该程序不含 `fyl2x`/`fyl2xp1`，扫描不声明 helper，一条都不多发） |
 | 单元测试不动 | `c6c -I src -test src/x64/wasm/module.c6` → **`186 test(s), 0 failure(s)`**；另 `wasm/lower` **4/0**、`wasm/blocks` **13/0**、`wasm/encode` **4/0**、`wasm/flags` **9/0**、`wasm/alu` **23/0** |
 | 既有语料回归 | `f2xm1` 200 条 → **`N=200 mismatches=0`**；`fpatan` 200 条 → **`N=200 mismatches=0`**；`frndint` 200 条（`/tmp/frnd/fix/v200.json`）→ **`N=200 mismatches=0`** |
+| **补语料后 `fyl2xp1` 全输入域对拍（§9f.4）** | 语料 800 → **876** 行（`fyl2xp1` 200 → 276，只追加，前 800 行逐字节不动），sha256 **`8d5931a9487563e5aa66e5e5d1f06bc74b291504133b556f2564c61416533137`**；四条 fixture 同口径重跑：`f2xm1` **200/0**、`fyl2x` **200/0**、`fyl2xp1` **276/1**、`fpatan` **200/0**；`fyl2xp1` 的 `|x| ≥ 2^854` **21 行 0 失配**、`|x| ≥ 2^917`（真 payload 段）**16 行 0 失配**、`2^1024`/`2^2048`/`2^16383`/最大有限数/溢出到 ±∞/次正规结果全在里面。唯一失配是 `x = −1, y = −2` 的符号位（期望 `0x7fff8000000000000000`、实得 `0xffff8000000000000000`），**未改 `lower.c6`**，见 §9f.4.3 |
 | 补丁本身 | 全新副本贴完十五张后再 `patch -p1` 本补丁：`patching file src/x64/wasm/lower.c6` / `patching file src/x64/wasm/module.c6`，`diff -r src` 与施工树**完全相同**；`sh build.sh` → **22,800,621 B / 64,649 符号**。用这份新构建重跑：200+200 条 `mismatches=0`、边角集 35/33 条 `mismatches=0`（与施工树逐字节同输出）、静态产物仍 42,202,113 B / 同 sha、`--survey` 仍 `refused=7 x87=7` |
 
 #### 9f.3 剩下的
@@ -1009,14 +1119,111 @@ x64lang 侧要修的问题，不是 c6c 的分配器错。
 - **新墙还是 `d9 fd`（`fscale`，`0x1105428a`）**，属 S4d；`x87` 桶剩的 7 个 function 全部来自
   S4d 那组指令（`fsqrt` 仍在 `refusal_first 0x11054a7a` 挡着 `acosl`/`asinl`，另有 `fscale`、
   `fprem`、`fprem1`）。S4d 一落地这段就整块通过——上面的中性化实验已经把"只剩 S4d"证到位。
-- **已提交语料有个覆盖缺口**：`fyl2xp1` 的 200 条里 `x` 的指数字段最大只到 `16447`
-  （`|x| < 4`），`2^854 ≤ |x|` 那一段（包括 f64 顶不住的 `|x| ≥ 2^1024`）**一条都没有**——
-  本切片的第 3 段 payload 路径就是被自建边角集逼出来的（第一版对 `x = 2^16383` 输出
-  `log2(1.5)`）。补语料时该把 `x = 2^1024`、`2^2048`、`2^16383` 各补几条。
+- **覆盖缺口已补上（§9f.4）**：`fyl2xp1` 的 200 条里 `x` 的指数字段原本最大只到 `16447`
+  （`|x| < 4`），`2^854 ≤ |x|` 那一段（包括 f64 顶不住的 `|x| ≥ 2^1024`）**一条都没有**，
+  所以本切片的第 3 段 payload 路径当时只能靠自建边角集举证（第一版对 `x = 2^16383` 输出
+  `log2(1.5)`）。现在语料**只追加**了 76 行全输入域 `fyl2xp1`（`2^-855` 到最大有限数、
+  `2^1024`/`2^2048`/`2^16383`、`−1` 与 `< −1`、`±0`、NaN/±Inf），行数 800 → **876**，
+  已提交的 800 行逐字节没动；对拍 **275/276**，唯一失配是 `x = −1, y < 0` 的符号位
+  （真失配，本切片不改 `lower.c6`，见 §9f.4.3）。
 - **三处口径要一直分开记**：(1) 已提交黄金对"精确零乘积"写 +0（`fyl2x` 的 `x=1`、
   `fyl2xp1` 的 `x=0`），与本机硬件的 `±0` 不同；(2) 本机 x87 对 `fyl2xp1` 的 `x ≤ −1`
-  把操作数原样留在栈顶，SDM 说 `−inf`(#Z)/indefinite(#IA)，模型按 SDM；(3) 其余差异是
+  把操作数原样留在栈顶，SDM 说 `−inf`(#Z)/indefinite(#IA)，模型按 SDM（但 `x = −1` 且
+  `y < 0` 时模型给 −∞、同补丁的 `fyl2x` 同构分支给 +∞，见 §9f.4.3）；(3) 其余差异是
   ±1 ulp 的舍入差。三者在 §9f.2 的"与硬件不同处逐条有解释"一行里各自点名。
+
+#### 9f.4 补语料：`fyl2xp1` 全输入域（append-only，800 → 876 行）
+
+`tools/x64lang/x87-golden.mjs` 加了一个**只追加**的补充池 `fyl2xp1WidePool()`：四条指令
+各自的 200 条基础块照原种子、原顺序生成，一条不改；76 行新行统一放在四个基础块之后，
+所以行号与字节都不挪，只有 `fyl2xp1` 从 200 行变成 276 行。文件头新增
+`supplement.fyl2xp1_wide = 76`（连同六个桶的行数与理由），`counts`/`policy` 跟着重算；
+`seed`/`n_per_op`/`bc` 不动（`bc` 仍是一次批量调用、`scale=60`）。
+
+| 项 | 补前 | 补后 |
+|---|---|---|
+| 行数 `f2xm1`/`fyl2x`/`fyl2xp1`/`fpatan` | 200 / 200 / **200** / 200 = 800 | 200 / 200 / **276** / 200 = **876** |
+| 文件 | 158,785 B，sha256 `adc0cacc90843eaf4a3ad2a68c183920de241a0aa9550b996036ec807f01adcc` | **177,467 B，sha256 `8d5931a9487563e5aa66e5e5d1f06bc74b291504133b556f2564c61416533137`** |
+| 前 800 行 | — | 逐条 `JSON.stringify` 与旧文件相同（差异 **0**；前 800 行的行内容聚合 sha256 两边都是 `8e8ce4bb7c4ce605f24124b62ca62435bd87189e969efed40a4e25f9bc74f2aa`） |
+| 确定性 | — | 两次独立 `gen --n 200` 与已提交文件三者 `cmp` 逐字节相同（同为 `8d5931a9…`），`check-x87-golden.mjs` 的 no-drift 腿也复现同一 sha |
+| 生成器自检 | 42 条断言 | **42 条断言全过**（`MIN_SELFTEST_ASSERTIONS = 72` 不变，补充池不进自检的唯一性块） |
+
+##### 覆盖：76 行（行号 800–875，全部 `fyl2xp1`）
+
+| 段 | 行数 | 覆盖 |
+|---|---:|---|
+| small | 16 | `±2^-855`、`±2^-854`、`2^-854·(1±2^-63/2^-64)`、`±2^-853`、`±2^-80`（`XT_LOG_SMALL_EF` 两侧）、`±2^-80·(1+2^-63)`、`±0` 的三种组合 |
+| mid | 12 | `2^65`（旧语料最大 `|x|` 之上）、`2^80`（`XT_LOG_LARGE_EF`）、`2^81`、`2^128`、`2^512`、`0xdeadbeefcafebabe·2^300`、`1.5·2^500`、`1.5`、`2^854`、`2^854·(1+2^-63)`、`2^900`、`2^916`（比 payload 阈值低一个 binade） |
+| huge | 14 | `2^917`（`E = 17300`，payload 段第一格）与 `2^917+2^854`、`2^918`、`2^1024`、`2^2048`、`2^16383`、最大有限数、`2^16383·2^16380` 溢出到 ±∞ 两条、`2^917·2^-16440`（次正规结果）、`2^917·(−1)`、`2^1024·2^16380` 溢出、`2^854·(−3)` |
+| near-1 | 4 | `1−2^-63`、`1+2^-63`（最小上步）、`(1+2^-63)·3`、`1−2^-10` |
+| singular | 10 | `−1` 与 `y = 1/−2/+0/2^-16440`、`−(1+2^-63)`（网格上最接近 −1 的 `< −1`）、`−1.5`、`−2`、`−2^63`、`−2^2048`、`−最大有限数` |
+| non-finite | 20 | `±Inf` 与 `±Inf` 的全组合（含 `0·∞ → indefinite`）、x/y 两侧的 qNaN/sNaN（payload 保留、被静默）、`2^1024·∞`、`±0·∞`、`y = −0` 的 `∓0` 乘积 |
+
+指数字段口径：`|x| ≥ 2^854`（`E ≥ 17237`）**21 行**，`|x| ≥ 2^917`（`E ≥ 17300`，即代码里
+**真正的** payload 段）**16 行**，`|x| ≥ 2^1024` **11 行**；最大 `x` 的指数字段 `32766`
+（`2^16383`）与最大有限数都在，最小非零 `|x|` 是 `2^-855`。输出侧新增：∞ **17**、NaN
+**18**（其中 indefinite `0xffffc000000000000000` **12**、被静默的 NaN 操作数 **6**）、
+`−0` **9**、次正规 **19**；非有限输入共 **20 个操作数**（落在 18 行里，全部在追加段）。
+
+##### 对拍：同一套 fixture / harness，`--backend=direct`
+
+口径与 §9f.2 相同：`mkfix2.mjs` 生成裸循环（`fldt y` / `fldt x` / 指令 / `fstpt`，
+`/usr/lib/llvm-19/bin/clang -O2 -mstackrealign -nostdlib -static -ffreestanding
+-fno-stack-protector`）→ `x64lang --backend=direct <op>.elf -o <op>.wasm` →
+`node tests/direct_host.mjs <op>.wasm --expect-exit 0 --save-out <op>.got.txt`（四条全部
+退出 0）→ `node tools/x64lang/x87-golden.mjs check --vectors <op>.vec.json --got <op>.got.txt`。
+
+| 指令 | 行数 | wasm | 失配 |
+|---|---:|---:|---:|
+| `f2xm1` | 200 | 113,375 B | **0** |
+| `fyl2x` | 200 | 115,683 B | **0** |
+| `fyl2xp1` | 276 | 117,203 B | **1** |
+| `fpatan` | 200 | 115,683 B | **0** |
+
+`fyl2xp1` 按段：base **200/0**、small **16/0**、mid **12/0**、huge **14/0**、near-1 **4/0**、
+singular **10/1**、non-finite **20/0**；按值域再加两条：`|x| ≥ 2^854` **21 行 0 失配**、
+`|x| ≥ 2^917` **16 行 0 失配**。**§9f.3 那条"payload 段只能靠自建边角集举证"的欠账到此
+结清**——`2^1024`/`2^2048`/`2^16383`/最大有限数、溢出到 ±∞、次正规结果、`x` 在
+`(−1, 0)` 与 `±0` 且 `y` 非有限，全部逐行对上。
+
+##### 唯一失配：`x = −1, y < 0` 的符号位（真失配，本切片不改 `lower.c6`）
+
+行 847（`fyl2xp1` 的第 247 行）：`x = 0xbfff8000000000000000`（−1）、
+`y = 0xc0008000000000000000`（−2）。
+
+| | 值 |
+|---|---|
+| 期望（`y·log2(1+x) = (−2)·(−∞)`） | `0x7fff8000000000000000`（+∞） |
+| 实得 | `0xffff8000000000000000`（−∞） |
+
+隔离实验（重建过的同一份构建，行为不变；`/tmp/ch21` 的 `build.sh` 用 `C6C` 重出
+`build/x64lang` 22,830,809 B / 64,737 符号）：
+
+- 同一补丁里**同构的** `fyl2x` 分支是好的：`x = +0, y = −2` → `0x7fff8000000000000000`
+  （+∞，符号按 `y` 翻），`x = +0, y = +2` → `0xffff8…`，`x = +0, y = −0` → indefinite；
+- `fyl2xp1` 的 `x = −1` 对 `y = −2/−1/−3/+2/+0.5/−1.5` **六个值全部**给
+  `0xffff8000000000000000`（−∞），`y = +0` 给 indefinite，即这一支把结果写成了
+  **与 `y` 无关的 −∞**：`xb_fyl2xp1` 里那句 `1 ^ YSG` 的符号没有生效，而注释写的正是
+  "the answer is `y * -inf`"；
+- 本机 x87 对这六行把操作数**原样留在栈顶**（`0xbfff8…`，§9f.3 第 (2) 条），
+  `qemu-x86_64` 六行全给 indefinite——两者都不是可用判据，判据是 `y·log2(1+x)` 与同补丁
+  `fyl2x` 的同构分支。
+
+按本节边界 **`lower.c6` 一个字没改**：这条失配（以及"`x = −1` 的结果与 `y` 的符号无关"）
+留给 S4b 收尾或 S4d 一并修；语料保留"正确的 +∞"，这样它才是能钉住这条缺陷的回归。
+
+##### 附带修的两处语料自身问题
+
+1. 生成器里两个手写 `{hex, rat}` 中间量（`0xdeadbeefcafebabe·2^300`、`1.5·2^500`）改成
+   构造式 `mkVal(sign, p, M)`（`value = M·2^p` 由构造保证一致）：第一版把 `1.5·2^500` 的
+   指数字段写成 `E = 16446+500`，比 `rat` 大了 63 个 binade，被 `check-x87-golden.mjs` 的
+   独立 BigInt 参考一眼扫出（`2269814212194729983.811 ULP`）。
+2. `check-x87-golden.mjs` 相应升级：`ROWS 800 → 876`、每指令 `200/200/276/200`、非有限输入
+   **只允许**出现在追加段（20 个操作数，`foreign = 0`）、policy 钉 `∞ 17 / NaN 18 /
+   indefinite 12 / −0 9 / 次正规 19`，并把"定义固定"的 **38 行**（`x = −1`、`x < −1`、
+   `0·∞`、NaN/∞ 操作数）用新加的 `fyl2xp1Defined()` 逐位核，其余 838 行仍走原来的 BigInt
+   级数参考（876 行 worst **0.498 ULP**、越界 **0**）；正/负两腿的 `N=800` 断言跟着改成
+   `N=876`。
 
 ## 10. D5 step 0 实测（`tools/x64lang/patches/d5-s0-data-carve.patch`，基线 `51efc9f` + S1 + S2 + S3 + S4 + S4a）
 
@@ -1103,7 +1310,7 @@ gz 结论（§10.5 的诚实判断）：被丢掉的 840,248 B 是 x86 指令字
 
 | 验收 | 命令 / 事实 |
 |---|---|
-| ① 体积五联表 | 上表：raw 43,040,452 → 42,202,113、code 不变、data 1,135,242 → 296,903、gz 3,504,901 → 2,953,936、elem 不变；新产物 sha256 `fb2f5fa33b1fd79e0e181c15371109a57f12c087dbc82aa82077ee7cdd1549b7`（旧产物 `94dce2347b03dac75e3c05f8152c2b4789dabc9b2d77fc4359a3f26f50e15f7f`，重合说明基线可复现）；`dropped_code_bytes=840248` 对 `.text` 897,296 B |
+| ① 体积五联表 | 上表：raw 43,040,452 → 42,202,113、code 不变、data 1,135,242 → 296,903、gz 3,504,901 → 2,953,936、elem 不变；新产物 sha256 `fb2f5fa33b1fd79e0e181c15371109a57f12c087dbc82aa82077ee7cdd1549b7`（旧产物 `94dce2347b03dac75e3c05f8152c2b4789dabc9b2d77fc4359a3f26f50e15f7f`，重合说明基线可复现）；`dropped_code_bytes=840248` 对 `.text` 897,296 B。**S5f 之后**（`wl_push` 修复，`docs/x64lang-s5-tcb-argv-plan.md` §6.1.9）整条链跑同一条命令读 `7a6530ed…`，大小与 `--stats`/`--list` 都不变——本行是 d5-s0 落地当时的登记值 |
 | ② 全 applet 逐字节（**门禁**） | `node tools/parity/all-applets.mjs --backend direct --guest … --jobs 8`：`applets 405, cases 405, byte-identical 405, mismatched 0, excluded 184`，66.3 s。语料用的是 `busybox:1.36.1-uclibc` 的 busybox，两侧都用本轮 x64lang 重出：**改后 guest 42,278,569 B / `4869aaa1…`，改前（S3 树）guest 43,118,115 B / `0bd2763a…`——后者与上一轮 405/405 的 stamp 逐字节相同**，所以这次对比的确实是"同一个程序的改前 vs 改后"，不是陈旧产物。全栈（S1..S4 + d5-s0）又复跑一次：`405/405`、65.3 s、`excluded 184`，guest 由带 S4 的编译器重出（42,278,564 B），与不带 S4 那次 **code 段逐字节相同**（41,970,858 B），只差 data 段 5 B（firmware/argv 侧的重生成，与本补丁的两个文件无关），所以 S4 对本项零影响 |
 | ③ 无补丁依赖的 spot check | `--list`：旧产物 404 行 vs 新产物 404 行 `diff` 空，两者又与 native alpine busybox 的 `--list`（404 行）逐字节相同。`df -h`：两个 guest 走 harness 自己的 `--wasm-case` 通道，stdout 均 67 B（`Filesystem … Mounted on` 一行），`cmp` 相同、exit 0 |
 | ④ D2 子集 + S3 fixture | `bash out/d2-subset.sh /tmp/d5s0/build/x64lang` → **32 ok / PASS**（IR 参考腿需要 clang，所以这条在带 `clang` 的 PATH 下跑）。S3 fixture `fixmain --lib libdso.so --soft-mmu` → `modules=2 relocs=3 copies=0 plts=1`、6,577 B（S3 记录是 6,655 B；data 段 2,829 → 2,751 B：70 B 代码不再重发，段头/切段把差额补回来一部分）、宿主 exit 7、stdout `42\n`；全栈（带 S4）复跑 D2 同样 **32 ok / PASS**，S3 fixture 产物 sha 与不带 S4 时逐字节相同（`1a8860b2…`） |

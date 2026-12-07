@@ -970,6 +970,294 @@ function fyl2xp1Pool(rng, n) {
   return dedupeCases(hard.concat(rand));
 }
 
+// ---- fyl2xp1 wide-range supplement ----------------------------------------
+//
+// Plan §9f.3 recorded a coverage gap in the 200 committed rows: x's exponent
+// field stops at 16447 (|x| < 2^65), so neither of the landed implementation's
+// wide paths is reachable from the corpus -- the |x| >= 2^80 double-double
+// path (XT_LOG_LARGE_EF = 16463) and the |x| >= 2^854 payload path
+// (XT_LOG_HUGE_EF = 17300, i.e. an exponent field of 17300 and above) -- and no
+// special case (-1, < -1, +-inf, NaN, +-0) has a row either.  The rows below
+// close that gap.  They are APPENDED after the four 200-row blocks (and after
+// every random draw of the seeded PRNG), so every pre-existing row keeps its
+// index and its bytes: the extension is purely additive.
+//
+// The reference for an ordinary input (finite x > -1, finite y) is the same
+// exact/BigInt/bc machinery as `caseFyl2xp1`.  For |x| >= 2^854 it uses the
+// mathematically equivalent log2(x) form instead: log2(1+x) = log2(x) +
+// log2(1+1/x), and 1/x <= 2^-917, so the correction is more than 850 bits below
+// the half ulp of a result whose magnitude is at least 854 -- the same argument
+// the implementation's payload branch is built on.  The rows whose result is
+// fixed by the instruction definition carry an explicit `out` and a note that
+// names the rule (indefinite NaN = 0xffffc000000000000000).
+
+const X87_INDEFINITE = '0xffffc000000000000000';
+const X87_HUGE_P = 854n; // |x| >= 2^854: the plan's payload boundary
+
+function wideFyl2xp1Case(xv, yv, note) {
+  if (log2ExactPow2(rAdd(R_ONE, xv.rat)) === null && xv.M >= TOP && xv.p >= X87_HUGE_P) {
+    const px = `+(${xv.p})`;
+    return {
+      op: 'fyl2xp1',
+      ins: [xv.hex, yv.hex],
+      note,
+      append: true,
+      expr: `l(${xv.M})/l(2)${px}`,
+      resolve: (bc) => rMul(yv.rat, bc),
+    };
+  }
+  const c = caseFyl2xp1(xv, yv, note);
+  c.append = true;
+  return c;
+}
+
+/** A row whose result is fixed by the definition, not correctly rounded. */
+function wideFyl2xp1Special(xhex, yhex, outHex, note) {
+  return { op: 'fyl2xp1', ins: [xhex, yhex], note, append: true, specialOut: outHex };
+}
+
+const QNAN = '0x7fffc000000000000000';
+const X87_QUIET_BIT = 1n << 62n;
+
+function inf80(sign) {
+  return enc80(sign, E_INF, TOP);
+}
+
+function quietNaN80(hex) {
+  const v = dec80(hex);
+  return enc80(v.sign, E_INF, v.M | X87_QUIET_BIT);
+}
+
+function fyl2xp1WideInputs() {
+  const out = [];
+  const fin = (xv, yv, note) => out.push(wideFyl2xp1Case(xv, yv, note));
+  const spec = (xhex, yhex, outHex, note) =>
+    out.push(wideFyl2xp1Special(xhex, yhex, outHex, note));
+
+  const P = (k) => valOfRat(rPow2(k));
+  const NP = (k) => valOfRat(rNeg(rPow2(k)));
+  const PS = (k) => valOfRat(rPow2(-k)); // 2^-k
+  const NS = (k) => valOfRat(rNeg(rPow2(-k))); // -2^-k
+  const ONE = valOfRat(R_ONE);
+  const THREE = valOfRat(R(3n, 1n));
+  const NEG_ONE = valOfRat(R(-1n, 1n));
+  const NEG_TWO = valOfRat(R(-2n, 1n));
+  const HALF = valOfRat(R(1n, 2n));
+  const NEG_HALF = valOfRat(R(-1n, 2n));
+  const HALF3 = valOfRat(R(3n, 2n)); // 1.5
+  const ZERO = valOfRat(R(0n, 1n));
+  const NEG_ZERO = { hex: enc80(1n, 0n, 0n), rat: R(0n, 1n) };
+  const INF_P = { hex: inf80(0n), rat: null };
+  const INF_N = { hex: inf80(1n), rat: null };
+  const NEG_MAX_FINITE = valOfRat(
+    rNeg(ratOf(((1n << 64n) - 1n) << 16320n, 1n))
+  );
+  const MAX_FINITE = valOfRat(ratOf(((1n << 64n) - 1n) << 16320n, 1n));
+
+  // -- small: the 2^-854 region, just below and above on the 80-bit grid -----
+  fin(PS(854n), ONE, 'wide small: x=2^-854 y=1 (2^-854-scale, |x| < 2^-80 path)');
+  fin(NS(854n), ONE, 'wide small: x=-2^-854 y=1');
+  fin(
+    valOfRat(rMul(rPow2(-854n), rAdd(R_ONE, rPow2(-63n)))),
+    ONE,
+    'wide small: x=2^-854*(1+2^-63) y=1 (just above 2^-854)'
+  );
+  fin(
+    valOfRat(rMul(rPow2(-854n), rSub(R_ONE, rPow2(-64n)))),
+    ONE,
+    'wide small: x=2^-854*(1-2^-64) y=1 (just below 2^-854)'
+  );
+  fin(
+    valOfRat(rNeg(rMul(rPow2(-854n), rAdd(R_ONE, rPow2(-63n))))),
+    ONE,
+    'wide small: x=-2^-854*(1+2^-63) y=1'
+  );
+  fin(
+    valOfRat(rNeg(rMul(rPow2(-854n), rSub(R_ONE, rPow2(-64n))))),
+    ONE,
+    'wide small: x=-2^-854*(1-2^-64) y=1'
+  );
+  fin(PS(853n), ONE, 'wide small: x=2^-853 y=1');
+  fin(NS(853n), ONE, 'wide small: x=-2^-853 y=1');
+  fin(PS(855n), THREE, 'wide small: x=2^-855 y=3');
+  fin(NS(855n), THREE, 'wide small: x=-2^-855 y=3');
+  // the |x| < 2^-80 small path and the double-double path meet at 2^-80
+  fin(PS(80n), ONE, 'wide small: x=2^-80 y=1 (small/double-double boundary)');
+  fin(
+    valOfRat(rMul(rPow2(-80n), rAdd(R_ONE, rPow2(-63n)))),
+    ONE,
+    'wide small: x=2^-80*(1+2^-63) y=1 (just above the boundary)'
+  );
+  fin(NS(80n), ONE, 'wide small: x=-2^-80 y=1');
+  // +-0: the committed standard writes the exact zero product as +0
+  spec(ZERO.hex, NEG_ZERO.hex, enc80(0n, 0n, 0n), 'wide small: x=+0 y=-0 -> +0 [spec]');
+  spec(NEG_ZERO.hex, ONE.hex, enc80(0n, 0n, 0n), 'wide small: x=-0 y=1 -> +0 [spec]');
+  spec(NEG_ZERO.hex, NEG_ZERO.hex, enc80(0n, 0n, 0n), 'wide small: x=-0 y=-0 -> +0 [spec]');
+
+  // -- mid: 2^65 .. the 2^854 region, the |x| >= 2^80 double-double path -----
+  fin(P(65n), ONE, 'wide mid: x=2^65 y=1 (just above the old corpus max |x|)');
+  fin(P(80n), ONE, 'wide mid: x=2^80 y=1 (XT_LOG_LARGE_EF boundary)');
+  fin(P(81n), ONE, 'wide mid: x=2^81 y=1');
+  fin(P(128n), valOfRat(R(-3n, 1n)), 'wide mid: x=2^128 y=-3');
+  fin(P(512n), ONE, 'wide mid: x=2^512 y=1');
+  // mkVal keeps the encoding and the value consistent by construction
+  // (value = M * 2^p); the two hand-built encodings below it are checked by the
+  // independent reference in check-x87-golden.mjs.
+  fin(
+    mkVal(0n, 300n, 0xdeadbeefcafebaben),
+    ONE,
+    'wide mid: x=0xdeadbeefcafebabe*2^300 y=1 (non-power-of-two mantissa)'
+  );
+  fin(mkVal(0n, 437n, 0xc000000000000000n), ONE, 'wide mid: x=1.5*2^500 y=1');
+  fin(HALF3, ONE, 'wide mid: x=1.5 y=1');
+  fin(P(854n), ONE, 'wide mid: x=2^854 y=1 (the plan names this magnitude)');
+  fin(
+    mkVal(0n, 791n, (1n << 63n) + 1n),
+    ONE,
+    'wide mid: x=2^854*(1+2^-63) y=1 (just above 2^854)'
+  );
+  fin(P(900n), ONE, 'wide mid: x=2^900 y=1');
+  fin(P(916n), ONE, 'wide mid: x=2^916 y=1 (one binade below the payload threshold)');
+
+  // -- >= 2^854: the payload path (exponent field >= 17300) ------------------
+  fin(P(917n), ONE, 'wide huge: x=2^917 y=1 (payload path starts at E=17300)');
+  fin(
+    mkVal(0n, 854n, (1n << 63n) + 1n),
+    ONE,
+    'wide huge: x=2^917+2^854 y=1 (just above the payload boundary)'
+  );
+  fin(P(918n), ONE, 'wide huge: x=2^918 y=1');
+  fin(P(1024n), ONE, 'wide huge: x=2^1024 y=1 (beyond f64)');
+  fin(P(1024n), THREE, 'wide huge: x=2^1024 y=3');
+  fin(P(2048n), ONE, 'wide huge: x=2^2048 y=1');
+  fin(P(16383n), ONE, 'wide huge: x=2^16383 y=1');
+  fin(MAX_FINITE, ONE, 'wide huge: x=max finite y=1');
+  fin(P(16383n), valOfRat(rPow2(16380n)), 'wide huge: x=2^16383 y=2^16380 (overflows to +inf)');
+  fin(P(16383n), valOfRat(rNeg(rPow2(16380n))), 'wide huge: x=2^16383 y=-2^16380 (overflows to -inf)');
+  fin(P(917n), valOfRat(rPow2(-16440n)), 'wide huge: x=2^917 y=2^-16440 (subnormal result)');
+  fin(P(917n), valOfRat(R(-1n, 1n)), 'wide huge: x=2^917 y=-1');
+  fin(P(1024n), valOfRat(rPow2(16380n)), 'wide huge: x=2^1024 y=2^16380 (overflows to +inf)');
+  fin(P(854n), valOfRat(R(-3n, 1n)), 'wide huge: x=2^854 y=-3');
+
+  // -- near 1: the window boundary and the smallest step above it ------------
+  fin(
+    valOfRat(rSub(R_ONE, rPow2(-63n))),
+    ONE,
+    'wide near-1: x=1-2^-63 y=1'
+  );
+  fin(
+    valOfRat(rAdd(R_ONE, rPow2(-63n))),
+    ONE,
+    'wide near-1: x=1+2^-63 y=1 (smallest step above 1)'
+  );
+  fin(valOfRat(rAdd(R_ONE, rPow2(-63n))), THREE, 'wide near-1: x=1+2^-63 y=3');
+  fin(
+    valOfRat(rSub(R_ONE, rPow2(-10n))),
+    ONE,
+    'wide near-1: x=1-2^-10 y=1'
+  );
+
+  // -- singular / left of -1 -------------------------------------------------
+  spec(
+    NEG_ONE.hex,
+    ONE.hex,
+    inf80(1n),
+    'wide singular: x=-1 y=1 -> -inf (#Z) [spec]'
+  );
+  spec(
+    NEG_ONE.hex,
+    valOfRat(R(-2n, 1n)).hex,
+    inf80(0n),
+    'wide singular: x=-1 y=-2 -> +inf (#Z) [spec]'
+  );
+  spec(
+    NEG_ONE.hex,
+    ZERO.hex,
+    X87_INDEFINITE,
+    'wide singular: x=-1 y=+0 -> indefinite (#IA) [spec]'
+  );
+  spec(
+    NEG_ONE.hex,
+    valOfRat(rPow2(-16440n)).hex,
+    inf80(1n),
+    'wide singular: x=-1 y=2^-16440 -> -inf (#Z) [spec]'
+  );
+  spec(
+    valOfRat(rNeg(rAdd(R_ONE, rPow2(-63n)))).hex,
+    ONE.hex,
+    X87_INDEFINITE,
+    'wide singular: x=-(1+2^-63) y=1 (closest x < -1 on the grid) -> indefinite (#IA) [spec]'
+  );
+  spec(
+    valOfRat(R(-3n, 2n)).hex,
+    ONE.hex,
+    X87_INDEFINITE,
+    'wide singular: x=-1.5 y=1 -> indefinite (#IA) [spec]'
+  );
+  spec(NEG_TWO.hex, ONE.hex, X87_INDEFINITE, 'wide singular: x=-2 y=1 -> indefinite (#IA) [spec]');
+  spec(
+    NP(63n).hex,
+    ONE.hex,
+    X87_INDEFINITE,
+    'wide singular: x=-2^63 y=1 -> indefinite (#IA) [spec]'
+  );
+  spec(
+    NP(2048n).hex,
+    ONE.hex,
+    X87_INDEFINITE,
+    'wide singular: x=-2^2048 y=1 (huge negative) -> indefinite (#IA) [spec]'
+  );
+  spec(
+    NEG_MAX_FINITE.hex,
+    ONE.hex,
+    X87_INDEFINITE,
+    'wide singular: x=-max finite y=1 (huge negative) -> indefinite (#IA) [spec]'
+  );
+
+  // -- non-finite operands ---------------------------------------------------
+  spec(INF_P.hex, ONE.hex, inf80(0n), 'wide nonfinite: x=+inf y=1 -> +inf [spec]');
+  spec(INF_P.hex, valOfRat(R(-1n, 1n)).hex, inf80(1n), 'wide nonfinite: x=+inf y=-1 -> -inf [spec]');
+  spec(INF_P.hex, ZERO.hex, X87_INDEFINITE, 'wide nonfinite: x=+inf y=+0 -> indefinite (#IA) [spec]');
+  spec(INF_P.hex, INF_P.hex, inf80(0n), 'wide nonfinite: x=+inf y=+inf -> +inf [spec]');
+  spec(INF_N.hex, ONE.hex, X87_INDEFINITE, 'wide nonfinite: x=-inf y=1 -> indefinite (#IA) [spec]');
+  spec(INF_N.hex, ZERO.hex, X87_INDEFINITE, 'wide nonfinite: x=-inf y=+0 -> indefinite (#IA) [spec]');
+  spec(QNAN, ONE.hex, QNAN, 'wide nonfinite: x=qNaN y=1 -> quieted NaN [spec]');
+  spec(
+    '0x7fff8000000000000001',
+    ONE.hex,
+    '0x7fffc000000000000001',
+    'wide nonfinite: x=sNaN y=1 -> quieted NaN [spec]'
+  );
+  spec(
+    '0x7fffa000000000000042',
+    ONE.hex,
+    '0x7fffe000000000000042',
+    'wide nonfinite: x=qNaN(payload) y=1 -> NaN, payload kept [spec]'
+  );
+  spec(INF_P.hex, QNAN, QNAN, 'wide nonfinite: x=+inf y=qNaN -> y quieted NaN [spec]');
+  spec(HALF.hex, QNAN, QNAN, 'wide nonfinite: x=0.5 y=qNaN -> quieted NaN [spec]');
+  spec(
+    HALF.hex,
+    '0x7fff8000000000000007',
+    '0x7fffc000000000000007',
+    'wide nonfinite: x=0.5 y=sNaN -> quieted NaN [spec]'
+  );
+  spec(HALF.hex, INF_P.hex, inf80(0n), 'wide nonfinite: x=0.5 y=+inf -> +inf [spec]');
+  spec(HALF.hex, INF_N.hex, inf80(1n), 'wide nonfinite: x=0.5 y=-inf -> -inf [spec]');
+  spec(NEG_HALF.hex, INF_P.hex, inf80(1n), 'wide nonfinite: x=-0.5 y=+inf -> -inf [spec]');
+  spec(P(1024n).hex, INF_P.hex, inf80(0n), 'wide nonfinite: x=2^1024 y=+inf -> +inf [spec]');
+  spec(ZERO.hex, INF_P.hex, X87_INDEFINITE, 'wide nonfinite: x=+0 y=+inf -> indefinite (#IA) [spec]');
+  spec(NEG_ZERO.hex, INF_P.hex, X87_INDEFINITE, 'wide nonfinite: x=-0 y=+inf -> indefinite (#IA) [spec]');
+  spec(HALF.hex, NEG_ZERO.hex, enc80(1n, 0n, 0n), 'wide nonfinite: x=0.5 y=-0 -> -0 [spec]');
+  spec(NEG_HALF.hex, NEG_ZERO.hex, enc80(0n, 0n, 0n), 'wide nonfinite: x=-0.5 y=-0 -> +0 [spec]');
+
+  return out;
+}
+
+function fyl2xp1WidePool() {
+  return dedupeCases(fyl2xp1WideInputs());
+}
+
 // ---- fpatan ----------------------------------------------------------------
 
 function fpatanHardInputs() {
@@ -1094,12 +1382,25 @@ function fpatanPool(rng, n) {
 
 function buildPools(n) {
   const rng = makeRng(PRNG_SEED);
-  return [
+  // The four base blocks are generated exactly as before, in the same PRNG
+  // order, so their rows keep their values and their positions.
+  const base = [
     ...f2xm1Pool(rng, n),
     ...fyl2xPool(rng, n),
     ...fyl2xp1Pool(rng, n),
     ...fpatanPool(rng, n),
   ];
+  // The §9f.3 wide-range supplement is APPENDED: it never renumbers a base row,
+  // and an input that is already present is dropped rather than duplicated.
+  const seen = new Set(base.map((c) => c.op + '|' + c.ins.join('|')));
+  const wide = [];
+  for (const c of fyl2xp1WidePool()) {
+    const key = c.op + '|' + c.ins.join('|');
+    if (seen.has(key)) continue;
+    seen.add(key);
+    wide.push(c);
+  }
+  return base.concat(wide);
 }
 
 function collectExprs(cases) {
@@ -1141,31 +1442,58 @@ function cmdGen(args) {
   const perOp = new Map(opOrder.map((o) => [o, []]));
   let dropped = 0;
 
-  for (const c of cases) {
-    if (perOp.get(c.op).length >= n) continue;
-    const bcVal = c.expr === null ? null : bc.vals[index.get(c.expr)];
-    const ref = c.resolve(bcVal, C);
-    const out = roundTo80(ref);
-    const v = dec80(out);
-    if (v.E === E_INF && v.M !== TOP) {
-      // NaN cannot be the correct rounding of any of these inputs: treat a
-      // NaN reference as a bug in the reference computation and drop it.
-      dropped++;
-      continue;
+  /* One row for one case, or null when a NaN reference had to be dropped. */
+  const emit = (c) => {
+    let out;
+    if (c.specialOut !== undefined) {
+      // A row whose result is fixed by the instruction definition (-1 -> -inf,
+      // x < -1 -> indefinite, NaN/inf/zero operands): the note names the rule.
+      out = c.specialOut;
+    } else {
+      const bcVal = c.expr === null ? null : bc.vals[index.get(c.expr)];
+      const ref = c.resolve(bcVal, C);
+      out = roundTo80(ref);
+      const v = dec80(out);
+      if (v.E === E_INF && v.M !== TOP) {
+        // NaN cannot be the correct rounding of any of these inputs: treat a
+        // NaN reference as a bug in the reference computation and drop it.
+        dropped++;
+        return null;
+      }
     }
-    perOp.get(c.op).push({ op: c.op, in: c.ins, out, note: c.note });
+    return { op: c.op, in: c.ins, out, note: c.note };
+  };
+
+  for (const c of cases) {
+    if (c.append) continue;
+    if (perOp.get(c.op).length >= n) continue;
+    const row = emit(c);
+    if (row !== null) perOp.get(c.op).push(row);
   }
 
   const vectors = [];
-  const counts = {};
   for (const op of opOrder) {
     const rows = perOp.get(op);
     if (rows.length < n) {
       throw new Error(`op ${op}: only ${rows.length} finite candidates for n=${n}`);
     }
-    counts[op] = rows.length;
     vectors.push(...rows);
   }
+
+  // The §9f.3 wide supplement is appended AFTER the four base blocks, so every
+  // pre-existing row keeps its index as well as its bytes.
+  const tail = [];
+  for (const c of cases) {
+    if (!c.append) continue;
+    const row = emit(c);
+    if (row === null) throw new Error(`wide fyl2xp1 row dropped: ${c.note}`);
+    tail.push(row);
+  }
+  vectors.push(...tail);
+
+  const counts = {};
+  for (const op of opOrder) counts[op] = vectors.filter((r) => r.op === op).length;
+  const wideRows = tail.length;
 
   const doc = {
     format: 'x64lang-x87-golden',
@@ -1186,13 +1514,16 @@ function cmdGen(args) {
     in_order: {
       f2xm1: '[x] (ST(0))',
       fyl2x: '[x, y] (ST(0), ST(1)); result = y * log2(x), x > 0',
-      fyl2xp1: '[x, y] (ST(0), ST(1)); result = y * log2(1+x), x in (-1,1)',
+      fyl2xp1:
+        '[x, y] (ST(0), ST(1)); result = y * log2(1+x); a finite ordinary result ' +
+        'needs x > -1, and the appended §9f wide rows also cover x = -1, x < -1, ' +
+        '+-inf, NaN and +-0 (those rows are fixed by the instruction definition)',
       fpatan: '[y, x] (ST(1), ST(0)); result = atan2(y, x), (y,x) != (0,0)',
     },
     ops: {
       f2xm1: 'ST(0) = 2^ST(0) - 1, x in [-1,1]',
       fyl2x: 'ST(1) = ST(1) * log2(ST(0)), then pop, x > 0',
-      fyl2xp1: 'ST(1) = ST(1) * log2(ST(0)+1), then pop, x in (-1,1)',
+      fyl2xp1: 'ST(1) = ST(1) * log2(ST(0)+1), then pop; ordinary results need x > -1',
       fpatan: 'ST(1) = atan2(ST(1), ST(0)) in radians, then pop',
     },
     bc: {
@@ -1205,6 +1536,24 @@ function cmdGen(args) {
     seed: '0x' + PRNG_SEED.toString(16),
     n_per_op: n,
     counts,
+    supplement: {
+      fyl2xp1_wide: wideRows,
+      position: 'appended after the four base blocks (f2xm1, fyl2x, fyl2xp1, fpatan)',
+      why:
+        'plan §9f.3 coverage gap: the 200 base fyl2xp1 rows have an x exponent field ' +
+        'of at most 16447 (|x| < 2^65), so the |x| >= 2^80 double-double path and the ' +
+        '|x| >= 2^854 payload path were unreachable from the corpus, and no special ' +
+        'case (-1, < -1, +-inf, NaN, +-0) had a row; these rows are additive, every ' +
+        'pre-existing row keeps its index and its bytes',
+      buckets: {
+        small: '|x| around 2^-854 and the |x| < 2^-80 small path, plus +-0',
+        mid: '2^65 .. 2^916, the |x| >= 2^80 double-double path',
+        huge: '|x| >= 2^854, including the payload path at an exponent field >= 17300',
+        'near-1': 'the 1+-2^-63 window boundary',
+        singular: 'x = -1 (#Z) and x < -1 (#IA)',
+        nonfinite: 'NaN / +-inf operands on either side',
+      },
+    },
     policy: {
       overflow:
         'a result whose magnitude rounds at or above 2^16384 becomes +/-infinity (RNE, ties ' +
@@ -1213,9 +1562,17 @@ function cmdGen(args) {
       underflow:
         'a result below half the smallest subnormal rounds to zero (RNE, ties to even), ' +
         'keeping the sign of the exact value, so a negative underflow yields -0',
-      zeros: 'inputs never include -0; results may legitimately be -0 (see underflow)',
+      zeros:
+        'the base rows never include -0; the appended wide rows do. The committed ' +
+        'standard writes the exact zero product as +0 (fyl2x x=1, fyl2xp1 x=+0/-0) ' +
+        'unless the other operand is infinite, which is 0*inf -> invalid',
+      specials:
+        'the appended fyl2xp1 rows whose result is fixed by the definition carry it ' +
+        'verbatim: -1 -> -inf (#Z), x < -1 -> indefinite (#IA) = ' + X87_INDEFINITE +
+        ', NaN -> the quieted payload, +-inf -> +-inf by the sign rule',
       exact_cases: 'exact powers of two, and 1+x a power of two, are computed exactly with BigInt (no bc)',
       cancellation: 'f2xm1/fyl2xp1 inputs with |x| < 1e-25 use exact series expansions; fpatan ratios outside [1e-25,1e25] use exact series',
+      payload: 'fyl2xp1 rows with |x| >= 2^854 take log2(x) + log2(1+1/x); the 1/x correction is below 2^-917, more than 850 bits under the half ulp',
       hardware: 'the vectors are correctly rounded; x87 hardware may differ in the last bit',
     },
     vectors,
@@ -1230,6 +1587,7 @@ function cmdGen(args) {
   out.push(`candidates: ${cases.length} rows, ${exprs.length} unique bc expressions in 1 batch`);
   out.push(`bc: ${doc.bc.version} scale=${BC_SCALE}`);
   out.push(`dropped NaN references: ${dropped}`);
+  out.push(`supplement: ${wideRows} appended fyl2xp1 wide rows (base ${n}/op unchanged)`);
   for (const op of opOrder) {
     out.push(`${op}: N=${counts[op]}`);
     for (const row of perOp.get(op).slice(0, 3)) out.push('  ' + JSON.stringify(row));

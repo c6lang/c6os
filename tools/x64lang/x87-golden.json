@@ -7,13 +7,13 @@
   "in_order": {
     "f2xm1": "[x] (ST(0))",
     "fyl2x": "[x, y] (ST(0), ST(1)); result = y * log2(x), x > 0",
-    "fyl2xp1": "[x, y] (ST(0), ST(1)); result = y * log2(1+x), x in (-1,1)",
+    "fyl2xp1": "[x, y] (ST(0), ST(1)); result = y * log2(1+x); a finite ordinary result needs x > -1, and the appended §9f wide rows also cover x = -1, x < -1, +-inf, NaN and +-0 (those rows are fixed by the instruction definition)",
     "fpatan": "[y, x] (ST(1), ST(0)); result = atan2(y, x), (y,x) != (0,0)"
   },
   "ops": {
     "f2xm1": "ST(0) = 2^ST(0) - 1, x in [-1,1]",
     "fyl2x": "ST(1) = ST(1) * log2(ST(0)), then pop, x > 0",
-    "fyl2xp1": "ST(1) = ST(1) * log2(ST(0)+1), then pop, x in (-1,1)",
+    "fyl2xp1": "ST(1) = ST(1) * log2(ST(0)+1), then pop; ordinary results need x > -1",
     "fpatan": "ST(1) = atan2(ST(1), ST(0)) in radians, then pop"
   },
   "bc": {
@@ -21,22 +21,37 @@
     "version": "bc 1.07.1",
     "scale": 60,
     "invocations": 1,
-    "expressions": 1678
+    "expressions": 1704
   },
   "seed": "0x9e3779b97f4a7c15",
   "n_per_op": 200,
   "counts": {
     "f2xm1": 200,
     "fyl2x": 200,
-    "fyl2xp1": 200,
+    "fyl2xp1": 276,
     "fpatan": 200
+  },
+  "supplement": {
+    "fyl2xp1_wide": 76,
+    "position": "appended after the four base blocks (f2xm1, fyl2x, fyl2xp1, fpatan)",
+    "why": "plan §9f.3 coverage gap: the 200 base fyl2xp1 rows have an x exponent field of at most 16447 (|x| < 2^65), so the |x| >= 2^80 double-double path and the |x| >= 2^854 payload path were unreachable from the corpus, and no special case (-1, < -1, +-inf, NaN, +-0) had a row; these rows are additive, every pre-existing row keeps its index and its bytes",
+    "buckets": {
+      "small": "|x| around 2^-854 and the |x| < 2^-80 small path, plus +-0",
+      "mid": "2^65 .. 2^916, the |x| >= 2^80 double-double path",
+      "huge": "|x| >= 2^854, including the payload path at an exponent field >= 17300",
+      "near-1": "the 1+-2^-63 window boundary",
+      "singular": "x = -1 (#Z) and x < -1 (#IA)",
+      "nonfinite": "NaN / +-inf operands on either side"
+    }
   },
   "policy": {
     "overflow": "a result whose magnitude rounds at or above 2^16384 becomes +/-infinity (RNE, ties to even); the vector set contains both overflow directions and the model must produce +/-infinity for them",
     "underflow": "a result below half the smallest subnormal rounds to zero (RNE, ties to even), keeping the sign of the exact value, so a negative underflow yields -0",
-    "zeros": "inputs never include -0; results may legitimately be -0 (see underflow)",
+    "zeros": "the base rows never include -0; the appended wide rows do. The committed standard writes the exact zero product as +0 (fyl2x x=1, fyl2xp1 x=+0/-0) unless the other operand is infinite, which is 0*inf -> invalid",
+    "specials": "the appended fyl2xp1 rows whose result is fixed by the definition carry it verbatim: -1 -> -inf (#Z), x < -1 -> indefinite (#IA) = 0xffffc000000000000000, NaN -> the quieted payload, +-inf -> +-inf by the sign rule",
     "exact_cases": "exact powers of two, and 1+x a power of two, are computed exactly with BigInt (no bc)",
     "cancellation": "f2xm1/fyl2xp1 inputs with |x| < 1e-25 use exact series expansions; fpatan ratios outside [1e-25,1e25] use exact series",
+    "payload": "fyl2xp1 rows with |x| >= 2^854 take log2(x) + log2(1+1/x); the 1/x correction is below 2^-917, more than 850 bits under the half ulp",
     "hardware": "the vectors are correctly rounded; x87 hardware may differ in the last bit"
   },
   "vectors": [
@@ -7039,6 +7054,690 @@
       ],
       "out": "0x3fff961061fc42451d72",
       "note": "nearby orders y=2^-7392 x=2^-7393"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x3ca98000000000000000",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0x3ca9b8aa3b295c17f0bc",
+      "note": "wide small: x=2^-854 y=1 (2^-854-scale, |x| < 2^-80 path)"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0xbca98000000000000000",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0xbca9b8aa3b295c17f0bc",
+      "note": "wide small: x=-2^-854 y=1"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x3ca98000000000000001",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0x3ca9b8aa3b295c17f0bd",
+      "note": "wide small: x=2^-854*(1+2^-63) y=1 (just above 2^-854)"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x3ca8ffffffffffffffff",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0x3ca9b8aa3b295c17f0bb",
+      "note": "wide small: x=2^-854*(1-2^-64) y=1 (just below 2^-854)"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0xbca98000000000000001",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0xbca9b8aa3b295c17f0bd",
+      "note": "wide small: x=-2^-854*(1+2^-63) y=1"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0xbca8ffffffffffffffff",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0xbca9b8aa3b295c17f0bb",
+      "note": "wide small: x=-2^-854*(1-2^-64) y=1"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x3caa8000000000000000",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0x3caab8aa3b295c17f0bc",
+      "note": "wide small: x=2^-853 y=1"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0xbcaa8000000000000000",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0xbcaab8aa3b295c17f0bc",
+      "note": "wide small: x=-2^-853 y=1"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x3ca88000000000000000",
+        "0x4000c000000000000000"
+      ],
+      "out": "0x3caa8a7fac5f0511f48d",
+      "note": "wide small: x=2^-855 y=3"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0xbca88000000000000000",
+        "0x4000c000000000000000"
+      ],
+      "out": "0xbcaa8a7fac5f0511f48d",
+      "note": "wide small: x=-2^-855 y=3"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x3faf8000000000000000",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0x3fafb8aa3b295c17f0bc",
+      "note": "wide small: x=2^-80 y=1 (small/double-double boundary)"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x3faf8000000000000001",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0x3fafb8aa3b295c17f0bd",
+      "note": "wide small: x=2^-80*(1+2^-63) y=1 (just above the boundary)"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0xbfaf8000000000000000",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0xbfafb8aa3b295c17f0bc",
+      "note": "wide small: x=-2^-80 y=1"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x00000000000000000000",
+        "0x80000000000000000000"
+      ],
+      "out": "0x00000000000000000000",
+      "note": "wide small: x=+0 y=-0 -> +0 [spec]"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x80000000000000000000",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0x00000000000000000000",
+      "note": "wide small: x=-0 y=1 -> +0 [spec]"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x80000000000000000000",
+        "0x80000000000000000000"
+      ],
+      "out": "0x00000000000000000000",
+      "note": "wide small: x=-0 y=-0 -> +0 [spec]"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x40408000000000000000",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0x40058200000000000000",
+      "note": "wide mid: x=2^65 y=1 (just above the old corpus max |x|)"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x404f8000000000000000",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0x4005a000000000000000",
+      "note": "wide mid: x=2^80 y=1 (XT_LOG_LARGE_EF boundary)"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x40508000000000000000",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0x4005a200000000000000",
+      "note": "wide mid: x=2^81 y=1"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x407f8000000000000000",
+        "0xc000c000000000000000"
+      ],
+      "out": "0xc007c000000000000000",
+      "note": "wide mid: x=2^128 y=-3"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x41ff8000000000000000",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0x40088000000000000000",
+      "note": "wide mid: x=2^512 y=1"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x416adeadbeefcafebabe",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0x4007b5e63fb981656a2a",
+      "note": "wide mid: x=0xdeadbeefcafebabe*2^300 y=1 (non-power-of-two mantissa)"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x41f3c000000000000000",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0x4007fa4ae00d1cfdeb44",
+      "note": "wide mid: x=1.5*2^500 y=1"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x3fffc000000000000000",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0x3fffa934f0979a3715fd",
+      "note": "wide mid: x=1.5 y=1"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x43558000000000000000",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0x4008d580000000000000",
+      "note": "wide mid: x=2^854 y=1 (the plan names this magnitude)"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x43558000000000000001",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0x4008d580000000000000",
+      "note": "wide mid: x=2^854*(1+2^-63) y=1 (just above 2^854)"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x43838000000000000000",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0x4008e100000000000000",
+      "note": "wide mid: x=2^900 y=1"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x43938000000000000000",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0x4008e500000000000000",
+      "note": "wide mid: x=2^916 y=1 (one binade below the payload threshold)"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x43948000000000000000",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0x4008e540000000000000",
+      "note": "wide huge: x=2^917 y=1 (payload path starts at E=17300)"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x43948000000000000001",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0x4008e540000000000000",
+      "note": "wide huge: x=2^917+2^854 y=1 (just above the payload boundary)"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x43958000000000000000",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0x4008e580000000000000",
+      "note": "wide huge: x=2^918 y=1"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x43ff8000000000000000",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0x40098000000000000000",
+      "note": "wide huge: x=2^1024 y=1 (beyond f64)"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x43ff8000000000000000",
+        "0x4000c000000000000000"
+      ],
+      "out": "0x400ac000000000000000",
+      "note": "wide huge: x=2^1024 y=3"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x47ff8000000000000000",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0x400a8000000000000000",
+      "note": "wide huge: x=2^2048 y=1"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x7ffe8000000000000000",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0x400cfffc000000000000",
+      "note": "wide huge: x=2^16383 y=1"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x7ffeffffffffffffffff",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0x400d8000000000000000",
+      "note": "wide huge: x=max finite y=1"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x7ffe8000000000000000",
+        "0x7ffb8000000000000000"
+      ],
+      "out": "0x7fff8000000000000000",
+      "note": "wide huge: x=2^16383 y=2^16380 (overflows to +inf)"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x7ffe8000000000000000",
+        "0xfffb8000000000000000"
+      ],
+      "out": "0xffff8000000000000000",
+      "note": "wide huge: x=2^16383 y=-2^16380 (overflows to -inf)"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x43948000000000000000",
+        "0x00000000000000000020"
+      ],
+      "out": "0x000000000000000072a0",
+      "note": "wide huge: x=2^917 y=2^-16440 (subnormal result)"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x43948000000000000000",
+        "0xbfff8000000000000000"
+      ],
+      "out": "0xc008e540000000000000",
+      "note": "wide huge: x=2^917 y=-1"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x43ff8000000000000000",
+        "0x7ffb8000000000000000"
+      ],
+      "out": "0x7fff8000000000000000",
+      "note": "wide huge: x=2^1024 y=2^16380 (overflows to +inf)"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x43558000000000000000",
+        "0xc000c000000000000000"
+      ],
+      "out": "0xc00aa020000000000000",
+      "note": "wide huge: x=2^854 y=-3"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x3ffefffffffffffffffe",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0x3ffeffffffffffffffff",
+      "note": "wide near-1: x=1-2^-63 y=1"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x3fff8000000000000001",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0x3fff8000000000000001",
+      "note": "wide near-1: x=1+2^-63 y=1 (smallest step above 1)"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x3fff8000000000000001",
+        "0x4000c000000000000000"
+      ],
+      "out": "0x4000c000000000000001",
+      "note": "wide near-1: x=1+2^-63 y=3"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x3ffeffc0000000000000",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0x3ffeffd1d28e4f287af5",
+      "note": "wide near-1: x=1-2^-10 y=1"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0xbfff8000000000000000",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0xffff8000000000000000",
+      "note": "wide singular: x=-1 y=1 -> -inf (#Z) [spec]"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0xbfff8000000000000000",
+        "0xc0008000000000000000"
+      ],
+      "out": "0x7fff8000000000000000",
+      "note": "wide singular: x=-1 y=-2 -> +inf (#Z) [spec]"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0xbfff8000000000000000",
+        "0x00000000000000000000"
+      ],
+      "out": "0xffffc000000000000000",
+      "note": "wide singular: x=-1 y=+0 -> indefinite (#IA) [spec]"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0xbfff8000000000000000",
+        "0x00000000000000000020"
+      ],
+      "out": "0xffff8000000000000000",
+      "note": "wide singular: x=-1 y=2^-16440 -> -inf (#Z) [spec]"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0xbfff8000000000000001",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0xffffc000000000000000",
+      "note": "wide singular: x=-(1+2^-63) y=1 (closest x < -1 on the grid) -> indefinite (#IA) [spec]"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0xbfffc000000000000000",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0xffffc000000000000000",
+      "note": "wide singular: x=-1.5 y=1 -> indefinite (#IA) [spec]"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0xc0008000000000000000",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0xffffc000000000000000",
+      "note": "wide singular: x=-2 y=1 -> indefinite (#IA) [spec]"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0xc03e8000000000000000",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0xffffc000000000000000",
+      "note": "wide singular: x=-2^63 y=1 -> indefinite (#IA) [spec]"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0xc7ff8000000000000000",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0xffffc000000000000000",
+      "note": "wide singular: x=-2^2048 y=1 (huge negative) -> indefinite (#IA) [spec]"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0xfffeffffffffffffffff",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0xffffc000000000000000",
+      "note": "wide singular: x=-max finite y=1 (huge negative) -> indefinite (#IA) [spec]"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x7fff8000000000000000",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0x7fff8000000000000000",
+      "note": "wide nonfinite: x=+inf y=1 -> +inf [spec]"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x7fff8000000000000000",
+        "0xbfff8000000000000000"
+      ],
+      "out": "0xffff8000000000000000",
+      "note": "wide nonfinite: x=+inf y=-1 -> -inf [spec]"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x7fff8000000000000000",
+        "0x00000000000000000000"
+      ],
+      "out": "0xffffc000000000000000",
+      "note": "wide nonfinite: x=+inf y=+0 -> indefinite (#IA) [spec]"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x7fff8000000000000000",
+        "0x7fff8000000000000000"
+      ],
+      "out": "0x7fff8000000000000000",
+      "note": "wide nonfinite: x=+inf y=+inf -> +inf [spec]"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0xffff8000000000000000",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0xffffc000000000000000",
+      "note": "wide nonfinite: x=-inf y=1 -> indefinite (#IA) [spec]"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0xffff8000000000000000",
+        "0x00000000000000000000"
+      ],
+      "out": "0xffffc000000000000000",
+      "note": "wide nonfinite: x=-inf y=+0 -> indefinite (#IA) [spec]"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x7fffc000000000000000",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0x7fffc000000000000000",
+      "note": "wide nonfinite: x=qNaN y=1 -> quieted NaN [spec]"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x7fff8000000000000001",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0x7fffc000000000000001",
+      "note": "wide nonfinite: x=sNaN y=1 -> quieted NaN [spec]"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x7fffa000000000000042",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0x7fffe000000000000042",
+      "note": "wide nonfinite: x=qNaN(payload) y=1 -> NaN, payload kept [spec]"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x7fff8000000000000000",
+        "0x7fffc000000000000000"
+      ],
+      "out": "0x7fffc000000000000000",
+      "note": "wide nonfinite: x=+inf y=qNaN -> y quieted NaN [spec]"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x3ffe8000000000000000",
+        "0x7fffc000000000000000"
+      ],
+      "out": "0x7fffc000000000000000",
+      "note": "wide nonfinite: x=0.5 y=qNaN -> quieted NaN [spec]"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x3ffe8000000000000000",
+        "0x7fff8000000000000007"
+      ],
+      "out": "0x7fffc000000000000007",
+      "note": "wide nonfinite: x=0.5 y=sNaN -> quieted NaN [spec]"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x3ffe8000000000000000",
+        "0x7fff8000000000000000"
+      ],
+      "out": "0x7fff8000000000000000",
+      "note": "wide nonfinite: x=0.5 y=+inf -> +inf [spec]"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x3ffe8000000000000000",
+        "0xffff8000000000000000"
+      ],
+      "out": "0xffff8000000000000000",
+      "note": "wide nonfinite: x=0.5 y=-inf -> -inf [spec]"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0xbffe8000000000000000",
+        "0x7fff8000000000000000"
+      ],
+      "out": "0xffff8000000000000000",
+      "note": "wide nonfinite: x=-0.5 y=+inf -> -inf [spec]"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x43ff8000000000000000",
+        "0x7fff8000000000000000"
+      ],
+      "out": "0x7fff8000000000000000",
+      "note": "wide nonfinite: x=2^1024 y=+inf -> +inf [spec]"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x00000000000000000000",
+        "0x7fff8000000000000000"
+      ],
+      "out": "0xffffc000000000000000",
+      "note": "wide nonfinite: x=+0 y=+inf -> indefinite (#IA) [spec]"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x80000000000000000000",
+        "0x7fff8000000000000000"
+      ],
+      "out": "0xffffc000000000000000",
+      "note": "wide nonfinite: x=-0 y=+inf -> indefinite (#IA) [spec]"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x3ffe8000000000000000",
+        "0x80000000000000000000"
+      ],
+      "out": "0x80000000000000000000",
+      "note": "wide nonfinite: x=0.5 y=-0 -> -0 [spec]"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0xbffe8000000000000000",
+        "0x80000000000000000000"
+      ],
+      "out": "0x00000000000000000000",
+      "note": "wide nonfinite: x=-0.5 y=-0 -> +0 [spec]"
     }
   ]
 }

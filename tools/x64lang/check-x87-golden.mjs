@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 /*
- * check-x87-golden.mjs — pins tools/x64lang/x87-golden.mjs and the 800 committed
- * rows of tools/x64lang/x87-golden.json.
+ * check-x87-golden.mjs — pins tools/x64lang/x87-golden.mjs and the committed
+ * rows of tools/x64lang/x87-golden.json: the 800 base rows (200 per op) plus the
+ * 76 appended fyl2xp1 wide-range rows that close the plan's §9f.3 coverage gap.
  *
  * The §S4 acceptance for the x87 80-bit transcendentals is "the guest's 80-bit
  * result is bit-identical to the golden vector" for N>=200 inputs per
@@ -18,9 +19,11 @@
  *      moved seed, a new input set or any change to the reference arithmetic
  *      that moves a single result fails here with the first differing byte;
  *
- *   3. shape: 800 rows, exactly 200 per op, every `in`/`out` a 20-hex-digit
- *      0x… value, every input a finite 80-bit number, `fpatan` rows with two
- *      inputs (the others with one / two), and a note on every row;
+ *   3. shape: 876 rows (200 per op plus the 76 appended §9f.3 fyl2xp1 wide
+ *      rows), every `in`/`out` a 20-hex-digit 0x… value, every base input a
+ *      finite 80-bit number (the appended tail may carry ±inf/NaN operands),
+ *      `fpatan` rows with two inputs (the others with one / two), and a note on
+ *      every row;
  *
  *   4. the comparison is bit-exact, not a float compare: the file's own `out`
  *      column fed back through `check` reports mismatches=0 and exits 0, while
@@ -32,7 +35,7 @@
  *      seeded rule) are recomputed here from scratch with BigInt fixed-point
  *      series for exp/ln/atan/atanh — no floats, no bc, nothing imported from
  *      the tool — and must agree to within 1 ULP of the 80-bit format.  The
- *      same code then re-derives all 800 rows as one extra assertion, so a
+ *      same code then re-derives all rows as one extra assertion, so a
  *      systematically wrong reference in the harness is caught as well.
  *
  * bc: the harness hardcodes /usr/bin/bc for `gen` and `selftest`.  The path is
@@ -62,8 +65,22 @@ const VECTORS = path.join(REPO, VECTORS_REL);
 /* The four instructions, their input arity and the pinned shape. */
 const OPS = ['f2xm1', 'fyl2x', 'fyl2xp1', 'fpatan'];
 const ARITY = { f2xm1: 1, fyl2x: 2, fyl2xp1: 2, fpatan: 2 };
-const ROWS = 800;
+const ROWS = 876;
 const PER_OP = 200;
+/* Plan §9f.3: the base corpus stops at |x| = 2^65, so the |x| >= 2^80 and
+ * |x| >= 2^854 paths of the landed fyl2xp1 had no oracle row.  These are the
+ * rows appended after the four base blocks, and the counts they carry. */
+const WIDE_FYL2XP1 = 76;
+const PER_OP_COUNTS = {
+	f2xm1: 200,
+	fyl2x: 200,
+	fyl2xp1: 200 + WIDE_FYL2XP1,
+	fpatan: 200,
+};
+const NONFINITE_INPUTS = 20; /* input words in the appended wide rows only */
+const DEFINED_ROWS = 38; /* rows whose result the definition fixes, not RNE */
+const INDEFINITE = '0xffffc000000000000000';
+const QUIET_BIT = 1n << 62n;
 const MIN_SELFTEST_ASSERTIONS = 72;
 const SEED = '0x9e3779b97f4a7c15';
 const BC_SCALE = 60;
@@ -197,8 +214,12 @@ ok(doc !== null && doc.format === 'x64lang-x87-golden' && doc.version === 1,
 ok(doc !== null && doc.seed === SEED,
 	'header: the committed PRNG seed is ' + SEED + ' (what gen uses)');
 ok(doc !== null && doc.n_per_op === PER_OP && doc.counts !== null &&
-	OPS.every((op) => doc.counts[op] === PER_OP),
-	'header: n_per_op is 200 and counts say 200 per op');
+	OPS.every((op) => doc.counts[op] === PER_OP_COUNTS[op]),
+	'header: n_per_op is 200 and counts say 200 per op plus the ' + WIDE_FYL2XP1 +
+		' appended §9f.3 wide fyl2xp1 rows');
+ok(doc !== null && doc.supplement !== null && typeof doc.supplement === 'object' &&
+	doc.supplement.fyl2xp1_wide === WIDE_FYL2XP1,
+	'header: the ' + WIDE_FYL2XP1 + ' appended §9f.3 wide rows are declared');
 ok(doc !== null && doc.bc !== null && doc.bc.tool === HARNESS_BC &&
 	doc.bc.scale === BC_SCALE && doc.bc.invocations === 1,
 	'header: the reference is pinned (bc -l at scale ' + BC_SCALE + ', one batch)');
@@ -215,8 +236,11 @@ const vectors = doc !== null && Array.isArray(doc.vectors) ? doc.vectors : [];
 	let badIn = 0;
 	let badArity = 0;
 	let nonFiniteIn = 0;
+	let wideNonFiniteIn = 0;
+	let foreignNonFiniteIn = 0;
 	let noNote = 0;
-	for (const row of vectors) {
+	for (let i = 0; i < vectors.length; i += 1) {
+		const row = vectors[i];
 		if (typeof row.op !== 'string' || !(row.op in ARITY)) badOp += 1;
 		else perOp[row.op] += 1;
 		if (typeof row.out !== 'string' || !HEX80.test(row.out)) badOut += 1;
@@ -224,37 +248,55 @@ const vectors = doc !== null && Array.isArray(doc.vectors) ? doc.vectors : [];
 		if (Array.isArray(row.in)) {
 			for (const h of row.in) {
 				if (typeof h !== 'string' || !HEX80.test(h)) badIn += 1;
-				else if (!isFinite80(decode80(h))) nonFiniteIn += 1;
+				else if (!isFinite80(decode80(h))) {
+					nonFiniteIn += 1;
+					/* Only the appended §9f.3 tail may carry inf/NaN operands. */
+					if (i >= ROWS - WIDE_FYL2XP1 && row.op === 'fyl2xp1') wideNonFiniteIn += 1;
+					else foreignNonFiniteIn += 1;
+				}
 			}
 		}
 		if (typeof row.note !== 'string' || row.note.trim() === '') noNote += 1;
 	}
-	ok(vectors.length === ROWS, 'shape: exactly 800 rows (' + vectors.length + ')');
-	ok(OPS.every((op) => perOp[op] === PER_OP),
-		'shape: exactly 200 rows per op (' +
+	ok(vectors.length === ROWS, 'shape: exactly ' + ROWS + ' rows (' + vectors.length + ')');
+	ok(OPS.every((op) => perOp[op] === PER_OP_COUNTS[op]),
+		'shape: 200 base rows per op plus the ' + WIDE_FYL2XP1 + ' appended fyl2xp1 rows (' +
 			OPS.map((op) => op + '=' + perOp[op]).join(', ') + ')');
 	ok(badOp === 0, 'shape: every row names one of the four ops');
 	ok(badOut === 0, 'shape: every out is a 20-hex-digit 0x… value');
 	ok(badIn === 0, 'shape: every in is a 20-hex-digit 0x… value');
-	ok(nonFiniteIn === 0, 'shape: every in decodes to a finite 80-bit value (no inf/NaN)');
+	ok(nonFiniteIn === NONFINITE_INPUTS && wideNonFiniteIn === NONFINITE_INPUTS &&
+		foreignNonFiniteIn === 0,
+		'shape: exactly ' + NONFINITE_INPUTS + ' non-finite input words, all in the ' +
+			'appended fyl2xp1 tail (' + nonFiniteIn + ' total, ' + wideNonFiniteIn +
+			' wide, ' + foreignNonFiniteIn + ' foreign)');
 	ok(badArity === 0,
 		'shape: input arity matches the op (f2xm1 1, fyl2x/fyl2xp1 2, fpatan 2 — ' +
 			'fpatan rows carry two inputs)');
 	ok(noNote === 0, 'shape: every row carries a note');
 
 	/* The policy rows the plan quotes: the model must really produce ±inf and -0. */
-	const policy = { inf: 0, negZero: 0, subnormal: 0 };
+	const policy = { inf: 0, nan: 0, negZero: 0, subnormal: 0 };
 	for (const row of vectors) {
 		const v = decode80(row.out);
-		if (v.E === 0x7fffn) policy.inf += 1;
-		else if (v.M === 0n) {
+		if (v.E === 0x7fffn) {
+			if (v.M === 1n << 63n) policy.inf += 1;
+			else policy.nan += 1;
+		} else if (v.M === 0n) {
 			if (v.sign === 1n) policy.negZero += 1;
 		} else if (v.M < 1n << 63n) policy.subnormal += 1;
 	}
-	ok(policy.inf === 4,
-		'policy: the vector file contains 4 overflow-to-±∞ rows (' + policy.inf + ')');
-	ok(policy.negZero === 8,
-		'policy: the vector file contains 8 negative-underflow (-0) rows (' + policy.negZero + ')');
+	ok(policy.inf === 17,
+		'policy: the vector file contains 17 infinity rows, 4 overflow plus the ' +
+			'defined -1/+inf ones (' + policy.inf + ')');
+	ok(policy.nan === 18,
+		'policy: the vector file contains 18 NaN rows: 12 indefinite (#IA) and 6 ' +
+			'quieted NaN operands (' + policy.nan + ')');
+	ok(vectors.filter((row) => row.out === INDEFINITE).length === 12,
+		'policy: exactly 12 rows carry the x87 indefinite ' + INDEFINITE);
+	ok(policy.negZero === 9,
+		'policy: the vector file contains 9 negative-zero rows: 8 negative ' +
+			'underflows plus 1 signed zero product (' + policy.negZero + ')');
 	ok(policy.subnormal > 0,
 		'policy: the vector file exercises the subnormal results (' + policy.subnormal + ' rows)');
 }
@@ -272,7 +314,7 @@ const positiveGotPath = path.join(TMP, 'got-positive.txt');
 const negativeGotPath = path.join(TMP, 'got-negative.txt');
 
 if (vectors.length !== ROWS) {
-	skip('check: the vector file is not the expected 800 rows, comparison legs not run');
+	skip('check: the vector file is not the expected ' + ROWS + ' rows, comparison legs not run');
 } else {
 	/* Positive leg: the file's own out column. */
 	fs.writeFileSync(positiveGotPath, gotFromOuts(vectors));
@@ -280,8 +322,8 @@ if (vectors.length !== ROWS) {
 	ok(positiveRun.status === 0,
 		'check: the file\'s own out values round-trip with exit 0 (status ' +
 			positiveRun.status + ')');
-	ok(/N=800 mismatches=0/.test(positiveRun.stdout),
-		'check: the positive pass reports N=800 mismatches=0 (' +
+	ok(new RegExp('N=' + ROWS + ' mismatches=0').test(positiveRun.stdout),
+		'check: the positive pass reports N=' + ROWS + ' mismatches=0 (' +
 			(/N=\d+ mismatches=\d+/.exec(positiveRun.stdout) || ['no summary line'])[0] + ')');
 
 	/* Negative leg: one neighbouring 1-ULP value, chosen deterministically
@@ -315,14 +357,14 @@ if (vectors.length !== ROWS) {
 		for (let i = 0; i < vectors.length; i += 1) {
 			if (tampered[i] !== vectors[i].out) differing += 1;
 		}
-		ok(differing === 1, 'negative: exactly one of the 800 rows was changed');
+		ok(differing === 1, 'negative: exactly one of the ' + ROWS + ' rows was changed');
 
 		fs.writeFileSync(negativeGotPath, gotFromOuts(tampered.map((out) => ({ out }))));
 		const negativeRun = runTool(['check', '--vectors', VECTORS_REL, '--got', negativeGotPath]);
 		ok(negativeRun.status === 1,
 			'negative: check exits 1 on a single 1-ULP change (status ' +
 				negativeRun.status + ')');
-		ok(/N=800 mismatches=1/.test(negativeRun.stdout),
+		ok(new RegExp('N=' + ROWS + ' mismatches=1').test(negativeRun.stdout),
 			'negative: check reports exactly mismatches=1');
 		ok(/(^|\n) {2}ulp +1(\n|$)/.test(negativeRun.stdout),
 			'negative: check reports the distance as "ulp 1" (bit-exact, not approximate)');
@@ -394,7 +436,7 @@ if (bcPath === null) {
 				const a = JSON.parse(raw.toString('utf8'));
 				const b = JSON.parse(regen.toString('utf8'));
 				if (JSON.stringify(a.vectors) === JSON.stringify(b.vectors)) {
-					note('the 800 rows are identical; the header differs (bc here: ' +
+					note('the rows are identical; the header differs (bc here: ' +
 						JSON.stringify(b.bc) + ' vs committed ' + JSON.stringify(a.bc) + ')');
 				}
 			} catch {
@@ -654,6 +696,55 @@ function ln1pParts(M, p, sign) {
 	return lnParts(v, vp);
 }
 
+/** Build a 20-hex-digit 80-bit value from its fields (the file's own layout). */
+function encode80(sign, E, M) {
+	return '0x' + ((sign << 15n) | E).toString(16).padStart(4, '0') +
+		M.toString(16).padStart(16, '0');
+}
+
+/*
+ * The fyl2xp1 rows whose result is fixed by the instruction definition rather
+ * than by correct rounding.  Evaluated from the two encodings alone, against
+ * the standard the plan's §9f records: NaN -> the quieted payload, x = -1 ->
+ * -inf (#Z), x < -1 -> indefinite (#IA), x = +/-0 -> the committed +0 unless
+ * the other operand is infinite, x = +inf -> +-inf by y's sign, y = inf -> +-inf,
+ * y = 0 -> the signed zero product.  Returns null inside the ordinary
+ * (correctly rounded, finite, x > -1) domain -- those rows are checked against
+ * the BigInt series reference instead.
+ */
+function fyl2xp1Defined(ins) {
+	const x = decode80(ins[0]);
+	const y = decode80(ins[1]);
+	const TOP = 1n << 63n;
+	const xNaN = x.E === 0x7fffn && x.M !== TOP;
+	const yNaN = y.E === 0x7fffn && y.M !== TOP;
+	if (xNaN || yNaN) {
+		const src = xNaN ? x : y;
+		return { out: encode80(src.sign, 0x7fffn, src.M | QUIET_BIT), why: 'NaN operand' };
+	}
+	const yInf = y.E === 0x7fffn;
+	const yZero = y.E === 0n && y.M === 0n;
+	if (x.E === 0x7fffn) {
+		if (x.sign === 1n) return { out: INDEFINITE, why: 'x = -inf' };
+		if (yZero) return { out: INDEFINITE, why: 'x = +inf, y = 0 (0*inf)' };
+		return { out: encode80(y.sign, 0x7fffn, TOP), why: 'x = +inf' };
+	}
+	if (x.E === 0n && x.M === 0n) {
+		if (yInf) return { out: INDEFINITE, why: 'x = +-0, y = inf (0*inf)' };
+		return { out: encode80(0n, 0n, 0n), why: 'x = +-0 -> committed +0' };
+	}
+	if (x.sign === 1n && x.E === 16383n && x.M === TOP) {
+		if (yZero) return { out: INDEFINITE, why: 'x = -1, y = 0 (0*inf)' };
+		return { out: encode80(y.sign ^ 1n, 0x7fffn, TOP), why: 'x = -1 -> -inf (#Z)' };
+	}
+	if (x.sign === 1n && (x.E > 16383n || (x.E === 16383n && x.M > TOP))) {
+		return { out: INDEFINITE, why: 'x < -1' };
+	}
+	if (yInf) return { out: encode80(y.sign ^ x.sign, 0x7fffn, TOP), why: 'y = inf' };
+	if (yZero) return { out: encode80(y.sign ^ x.sign, 0n, 0n), why: 'y = 0' };
+	return null;
+}
+
 /** The four instructions, computed from the 80-bit inputs alone. */
 function independentRef(op, ins) {
 	if (op === 'f2xm1') {
@@ -742,6 +833,8 @@ const SPOT_SLOTS = ['f2xm1', 'fyl2x', 'fyl2xp1', 'fpatan', 'f2xm1', 'fpatan'];
 	let beyond = 0;
 	let infinityRows = 0;
 	let infinityOk = 0;
+	let definedRows = 0;
+	let definedOk = 0;
 	for (let i = 0; i < vectors.length; i += 1) {
 		const row = vectors[i];
 		if (typeof row.op !== 'string' || !(row.op in ARITY) ||
@@ -749,6 +842,25 @@ const SPOT_SLOTS = ['f2xm1', 'fyl2x', 'fyl2xp1', 'fpatan', 'f2xm1', 'fpatan'];
 			typeof row.out !== 'string' || !HEX80.test(row.out)) {
 			beyond += 1; // a malformed row is already a shape failure
 			continue;
+		}
+		/* fyl2xp1 rows whose result the instruction definition fixes (-1 -> -inf,
+		 * x < -1 -> indefinite, NaN / inf / zero operands) are compared against
+		 * that rule bit for bit; the rest go through the series reference. */
+		if (row.op === 'fyl2xp1') {
+			const defined = fyl2xp1Defined(row.in);
+			if (defined !== null) {
+				definedRows += 1;
+				if (row.out === defined.out) {
+					definedOk += 1;
+				} else {
+					beyond += 1;
+					if (beyond <= 8) {
+						note('defined-result mismatch row ' + i + ' [' + defined.why + '] in=[' +
+							row.in.join(', ') + '] out=' + row.out + ' want=' + defined.out);
+					}
+				}
+				continue;
+			}
 		}
 		let mine;
 		try {
@@ -781,7 +893,8 @@ const SPOT_SLOTS = ['f2xm1', 'fyl2x', 'fyl2xp1', 'fpatan', 'f2xm1', 'fpatan'];
 	const sweepSeconds = Number(process.hrtime.bigint() - sweepStart) / 1e9;
 	note('independent reference: ' + vectors.length + ' rows re-derived in ' +
 		sweepSeconds.toFixed(2) + ' s, worst ' + dec3(worst.num, worst.den) +
-		' ULP (row ' + worst.row + '), ' + infinityRows + ' overflow rows');
+		' ULP (row ' + worst.row + '), ' + infinityRows + ' overflow rows, ' +
+		definedRows + ' defined-result rows');
 
 	/* The six spot-check rows: each is printed so a failure is diagnosable. */
 	const rng = splitmix(0x9e3779b97f4a7c15n);
@@ -827,9 +940,11 @@ const SPOT_SLOTS = ['f2xm1', 'fyl2x', 'fyl2xp1', 'fpatan', 'f2xm1', 'fpatan'];
 				'within 1 ULP (' + dec3(dist.num, dist.den) + ' ULP)');
 	}
 
-	ok(beyond === 0 && infinityRows > 0 && infinityOk === infinityRows,
+	ok(beyond === 0 && infinityRows > 0 && infinityOk === infinityRows &&
+		definedRows === DEFINED_ROWS && definedOk === definedRows,
 		'reference: all ' + vectors.length + ' rows agree within 1 ULP, including the ' +
-			infinityRows + ' overflow rows (' + beyond + ' row(s) beyond)');
+			infinityRows + ' overflow rows and the ' + definedRows +
+			' defined-result rows (' + beyond + ' row(s) beyond)');
 }
 
 /* ---------------------------------------------------------------- summary */
