@@ -2,7 +2,7 @@
 
 Bounded feasibility spike for **static x86_64 -> LLVM IR -> wasm32 AOT**.
 It does not try to run Alpine packages.  The analysis and measured results
-are in [`../../docs/x86-to-wasm-aot-feasibility.md`](../../docs/x86-to-wasm-aot-feasibility.md).
+are in [`../../docs/archive/x86-to-wasm-aot-feasibility.md`](../../docs/archive/x86-to-wasm-aot-feasibility.md).
 
 Two independent paths are checked in:
 

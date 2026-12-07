@@ -1,0 +1,521 @@
+# x64lang S5f2: the setjmp continuation behind a GOT slot
+# (docs/x64lang-direct-d3-plan.md 9f.5)
+#
+# Apply with -p1 after d3-s5f-value-names (chain piece 26). Files: 6, and none
+# of the ones the chain's own rules reserve is among them (module.c6, the web
+# adapter, the goal gate, every existing patch).
+#   src/x64/lift/scan.c6               the slot form, +90
+#   src/x64/wasm/blocks.c6             the guard after an indirect call, +4
+#   tests/run.sh                       the M2 L16 legs, +120
+#   tests/fixtures/s5f2/sv_lib.c       new, the jmp_buf shape in asm, +56
+#   tests/fixtures/s5f2/sv_main.c      new, the positive leg (42), +48
+#   tests/fixtures/s5f2/sv_main_reg.c  new, the register negative (132), +45
+#
+# What it changes: the continuation rule (S5f) reached its callee through a
+# direct `call rel32` or through a symbol. A dynamically linked program -- every
+# distro build, busybox+musl included -- calls the GOT slot instead:
+#
+#   busybox ash, 0x47ed3:   ff 15 8f d5 07 00   call *0x7d58f(%rip)
+#   its row:                R_X86_64_GLOB_DAT   setjmp -> libc+0x5dc13
+#
+# so the call is M_CALL_IND, no rule fired, and the return site -- 0x47ed9, the
+# one address musl's `_longjmp` restores %rip to -- was not a leader. The
+# --lift-all walk printed "hi" and then trapped reason 4 there, and the default
+# walk was behind it.
+#
+# The naming is proof, not pattern (scan.c6, lf_setjmp_slot): a RIP-relative
+# 8-byte slot with no base and no index -> a JUMP_SLOT/GLOB_DAT row of this
+# module (an IRELATIVE slot is refused: its value only exists after the guest
+# resolver runs) -> the row's dynamic symbol, resolved through the link's global
+# scope when it is an import -> reloc_value says RK_DATA/8 with view.addr ==
+# value (GLOB_DAT and JUMP_SLOT are S, so S+A cannot slip through) and the
+# symbol is a *defined* STT_FUNC -> the body there writes the jmp_buf layout
+# (lf_setjmp_impl). `call *%rax`, `call *(%rax)`, `call *(%rax,%rcx,8)` name no
+# static slot and change nothing.
+#
+# Counters from the instrumented run (X64DBG_SJ, default walk, the pair running
+# `sh -c 'echo hi'`): 6,902 indirect calls with an 8-byte memory operand; 79
+# refused for a base or an index; 6,823 RIP-relative slots; 17 refused for no
+# row (or an IRELATIVE one); 6,806 with a row; 2 refused because the symbol did
+# not resolve to a function; 6,804 rows resolved; 6,772 refused by the shape;
+# 32 named, in two definitions: 19 call sites of libc+0x5dc13 (musl's
+# `__setjmp`) and 13 of libc+0x5dbee (musl's `_longjmp`, whose body falls
+# through into `__setjmp` -- the shape walk's documented leniency, and a
+# `_longjmp` call never returns, so those rows are dead rather than wrong).
+#
+# No reachability moves. Before and after, the pair reports reachable=4159,
+# plan=4192, direct_functions=4159, instructions=229,803, unsupported_insns=0:
+# what changes is 20 new block leaders and 10 more dispatcher-shaped bodies
+# (blocks 58,910 -> 58,930, dispatcher 1,042 -> 1,052, structured 3,117 ->
+# 3,107). This slice names blocks; it does not add bodies.
+#
+# blocks.c6 is the other half, and it is why the run finishes. The
+# pending-resume guard ran after a direct `WM_CALL` only, so the frame a
+# longjmp unwinds through -- ash's own frame, whose `call *longjmp@GOTPCREL(%rip)`
+# is indirect -- stepped into the unwound continuation instead of returning.
+# With the guard: the pair prints "hi" and exits 0. Without it: the pair prints
+# "hi" and then dies reason 5 in musl's mallocng assert (0x11045a93), and the
+# fixture is the reason-4 trap.
+#
+# Before/after on the same argv (`busybox,sh,-c,'echo hi'`, --soft-mmu):
+#   default     bytes 32,739,621 -> 33,067,271
+#               trap 0x10046d9d reason 4 -> the same trap (that wall is the
+#               `call *%rax` at busybox 0x46d9d whose target arrives by `lea`
+#               across a block boundary; it is not this slice's)
+#   --lift-all  bytes 33,021,639 -> 33,377,190
+#               trap 0x10047ed9 reason 4 -> exit 0, "hi\n", byte-identical to
+#               the native `ld-musl ... busybox sh -c 'echo hi'`
+# The +327,650 B (+1.0%) and the lift-all +355,551 B are the guard itself.
+#
+# Gates: 405 applets byte-identical (mismatched 0); wasm/module 186/0, lift
+# 512/0, link 52/0, decode 129/0, elf 20/0, blocks 13/0, lower 4/0, encode 4/0,
+# flags 9/0, alu 23/0; unsupported_insns=0 on both walks. The static
+# single-module artifact is NOT byte-identical any more: 42,203,967 B (sha
+# 45e9b643...) -> 42,215,441 B (sha 43f6c48a...), +11,474 B of the same guard,
+# because a single-module program has interior re-entry points too and the
+# guard is emitted at every indirect call site of a program that has them.
+# Its behaviour is unchanged: --list is still 2,777 B, `sh -c 'echo hi'` is
+# still exit 0 with "hi". The pair's two other pinned artifacts move by the same
+# +327,650 B (echo hello 32,739,610 -> 33,067,260 with its 6 B of output
+# unchanged, --list 32,739,598 -> 33,067,248 with its 2,031 B unchanged), so
+# docs/x64lang-patch-chain.md 3 is updated with this piece.
+#
+diff -Naur base/src/x64/lift/scan.c6 fixed/src/x64/lift/scan.c6
+--- base/src/x64/lift/scan.c6	2026-12-07 23:15:44.812398840 +0800
++++ fixed/src/x64/lift/scan.c6	2026-12-07 23:15:44.814398836 +0800
+@@ -265,14 +265,104 @@
+     return 0;
+ }
+ 
++/* ---- S5f2: the same continuation when the callee is reached through a slot
++ *
++ * A dynamically linked program does not `call setjmp`: it calls the GOT slot a
++ * GLOB_DAT/JUMP_SLOT row fills, `call *disp(%rip)` (busybox's ash at
++ * 0x47ed3). The call is M_CALL_IND, so lf_setjmp_call's direct-call rule never
++ * fired, and the return site -- the one address `longjmp`'s `jmp *0x38(%rdi)`
++ * restores %rip to -- was not a leader and not a `named` block: the guest
++ * printed its output and then trapped reason 4 at the continuation
++ * (docs/x64lang-s5-tcb-argv-plan.md 5.6.5, -4 and -5).
++ *
++ * The name is still not guessed. Every step below is a record the plan already
++ * carries, and a form that is not one of them stays the reason-4 trap:
++ *
++ *   1. the operand is a RIP-relative 8-byte slot with no base and no index --
++ *      the exact shape of `call *foo@GOTPCREL(%rip)`; `call *%rax`,
++ *      `call *(%rax)` and `call *(%rax,%rcx,8)` name no static slot;
++ *   2. the slot is the offset of a JUMP_SLOT or GLOB_DAT row of this module
++ *      (lf_plt_reloc, the same rule the PLT walk uses); an IRELATIVE slot holds
++ *      whatever the guest resolver returns at run time, so it is refused;
++ *   3. the row's dynamic symbol is *defined* -- an import has no body to run and
++ *      would be the loader's answer, not ours;
++ *   4. the loader's own value for the row is that definition's own start: the
++ *      value equals the symbol view's address (GLOB_DAT and JUMP_SLOT are S and
++ *      ignore the addend, docs/m2-design.md 5.2), so S+A cannot slip through;
++ *   5. the body at that address writes the jmp_buf layout (lf_setjmp_impl,
++ *      discover.c6) -- identity by body shape, which is the same conclusion the
++ *      FX_FUNC name reaches for a direct call.
++ *
++ * Only then is the return site marked, exactly like the direct form. The set of
++ * names is still exactly the entry points a longjmp can name. */
++static bool lf_setjmp_slot(Prog *p, LiftMod *m, Lifter *l, Insn *ins)
++{
++    if (ins->dst.kind != K_MEM || ins->dst.size != 8) {
++        return 0;
++    }
++    if (!ins->dst.rip || ins->dst.reg != (u8)REG_NONE
++        || ins->dst.index != (u8)REG_NONE) {
++        return 0;
++    }
++    u64 slot_abs = ins->addr + (u64)ins->len + (u64)ins->dst.disp;
++    if (!lf_has_abs(m, slot_abs)) {
++        return 0;
++    }
++    u64 slot_va = m->elf->image_base + (slot_abs - m->mod->base);
++    Reloc *r = lf_plt_reloc(m->elf, slot_va);
++    if (r == 0 || r->type == (u32)LF_R_IRELATIVE) {
++        return 0;
++    }
++    /* The row's own symbol, before reloc_value() runs. It is usually an import
++     * here: busybox's `.dynsym` has `setjmp` as UNDEF and libc defines it. A
++     * module-lifted DSO turns an undefined symbol into an import row, so the
++     * definition is resolved through the link's global scope first -- this pass
++     * must not add a second import row just to be told there is no body. */
++    Symbol *ds = x64.elf.dynsym_at(m->elf, r->sym);
++    if (ds == 0 || ds->name == 0)
++        return 0;
++    if (ds->shndx == (u16)LF_SHN_UNDEF) {
++        SymbolView g = {0};
++        bool found = x64.link.find_global(p->lk, ds->name, &g) catch ex {
++            return 0;
++        };
++        if (!found || g.sym == 0 || g.sym->type != (u8)LF_STT_FUNC) {
++            return 0;
++        }
++    }
++    u64 value = 0;
++    u8 width = 0;
++    u8 kind = 0;
++    SymbolView view = {0};
++    x64.link.reloc_value(p->lk, m->id, r, &value, &width, &kind, &view) catch ex {
++        return 0;
++    };
++    if (kind != (u8)x64.link.RK_DATA || width != 8) {
++        return 0;
++    }
++    if (view.sym == 0 || view.sym->type != (u8)LF_STT_FUNC) {
++        return 0;
++    }
++    if (view.sym->shndx == (u16)LF_SHN_UNDEF)
++        return 0;
++    if (value == 0 || value != view.addr) {
++        return 0;
++    }
++    return lf_setjmp_impl(p, l, value);
++}
++
+ /* The named form is the exact one: an FX_FUNC fixup carries the callee's
+  * sanitized symbol. When there is no such fixup -- a stripped image has no
+  * symbol table at all -- the callee is classified by the jmp_buf layout it
+  * writes instead (lf_setjmp_impl in discover.c6), which is the same fact the
+- * symbol would have stated. Both routes end at the same conclusion: this call
+- * returns twice, so its return site must be a dispatcher target. */
+-static bool lf_setjmp_call(Prog *p, Lifter *l, Insn *ins)
++ * symbol would have stated. A call through a GOT slot has neither a fixup nor
++ * a displacement target, so it takes the S5f2 slot rule above. All three
++ * routes end at the same conclusion: this call returns twice, so its return
++ * site must be a dispatcher target. */
++static bool lf_setjmp_call(Prog *p, LiftMod *m, Lifter *l, Insn *ins)
+ {
++    if (ins->mnem == M_CALL_IND && ins->dst.kind == K_MEM)
++        return lf_setjmp_slot(p, m, l, ins);
+     if (ins->mnem != M_CALL || ins->dst.kind != K_REL)
+         return 0;
+     if (ins->fixup != x64.machine.fixup_none()) {
+@@ -351,7 +441,7 @@
+          * longjmp can re-enter this function: the continuation after the call
+          * becomes a dispatcher-visible block entry so the restored guest %rip
+          * resolves instead of trapping. Ordinary calls are unchanged. */
+-        if (lf_setjmp_call(p, l, ins) && i + 1 < l->ninsn) {
++        if (lf_setjmp_call(p, m, l, ins) && i + 1 < l->ninsn) {
+             l->leaders[i + 1] = 1;
+             lf_note_setjmp_cont(l, ins->addr + (u64)ins->len);
+         }
+diff -Naur base/src/x64/wasm/blocks.c6 fixed/src/x64/wasm/blocks.c6
+--- base/src/x64/wasm/blocks.c6	2026-12-07 23:15:44.819398823 +0800
++++ fixed/src/x64/wasm/blocks.c6	2026-12-07 23:15:44.821398818 +0800
+@@ -1185,7 +1185,7 @@
+     u32 i = b->start;
+     while (i < last) {
+         try wl_insn(e->l, e->m, &e->ins[i]);
+-        if (e->ins[i].mnem == (int)WM_CALL)
++        if (e->ins[i].mnem == (int)WM_CALL || e->ins[i].mnem == (int)WM_CALL_IND)
+             try wb_pending_guard(e);
+         i++;
+     }
+@@ -1235,7 +1235,11 @@
+         return wb_jmp_ind(e, in);
+     default:
+         try wl_insn(e->l, e->m, in);
+-        if (in->mnem == (int)WM_CALL)
++        /* S5f2: `call *r/m` publishes an interior re-entry exactly like a direct
++         * call does -- a longjmp reached through a GOT slot
++         * (`call *longjmp@GOTPCREL(%rip)`) is the shape every -fno-plt build
++         * has, and the frame it unwinds through has to run the same guard. */
++        if (in->mnem == (int)WM_CALL || in->mnem == (int)WM_CALL_IND)
+             try wb_pending_guard(e);
+         if (in->mnem == (int)WM_RET || in->mnem == (int)WM_RET_IMM
+                 || in->mnem == (int)WM_UD2 || in->mnem == (int)WM_INT3
+diff -Naur base/tests/fixtures/s5f2/sv_lib.c fixed/tests/fixtures/s5f2/sv_lib.c
+--- base/tests/fixtures/s5f2/sv_lib.c	1970-01-01 08:00:00.000000000 +0800
++++ fixed/tests/fixtures/s5f2/sv_lib.c	2026-12-07 23:15:44.835398784 +0800
+@@ -0,0 +1,56 @@
++/* S5f2 fixture, module 1: a setjmp whose continuation is a named block.
++ *
++ * sv_setjmp and sv_longjmp are the real shapes with a 0x40-byte buffer:
++ *
++ *   sv_setjmp   spills the six callee-saved ABI registers, stores the caller's
++ *               resume frame (`lea 0x8(%rsp)`) and resume address (`mov (%rsp)`)
++ *               at +0x30 and +0x38, and returns 0. Every one of those stores is
++ *               what x64.lift's lf_setjmp_shape() looks for; a function that
++ *               spills fewer registers is not a setjmp and gets no continuation.
++ *   sv_longjmp  reloads the six registers, sets %rsp from +0x30 and jumps
++ *               through +0x38 -- an *interior* transfer into sv_setjmp's caller,
++ *               which is the block the continuation form has to name.
++ *
++ * Both are written in asm because the shapes are the fixture: a C compiler is
++ * free to spill a different set, and then the fixture would stop testing the
++ * rule it exists for. Neither touches libc, so the DSO needs no dependency,
++ * and the buffer belongs to the caller (it is the caller's frame).
++ *
++ * docs/x64lang-direct-d3-plan.md 9f.5. */
++
++__asm__(
++".text\n"
++".globl sv_setjmp\n"
++".type sv_setjmp,@function\n"
++"sv_setjmp:\n"
++"  mov %rbx,0x00(%rdi)\n"
++"  mov %rbp,0x08(%rdi)\n"
++"  mov %r12,0x10(%rdi)\n"
++"  mov %r13,0x18(%rdi)\n"
++"  mov %r14,0x20(%rdi)\n"
++"  mov %r15,0x28(%rdi)\n"
++"  lea 0x8(%rsp),%rdx\n"
++"  mov %rdx,0x30(%rdi)\n"
++"  mov (%rsp),%rdx\n"
++"  mov %rdx,0x38(%rdi)\n"
++"  xor %eax,%eax\n"
++"  ret\n"
++".size sv_setjmp,.-sv_setjmp\n"
++".globl sv_longjmp\n"
++".type sv_longjmp,@function\n"
++"sv_longjmp:\n"
++"  mov %rsi,%rax\n"
++"  test %rax,%rax\n"
++"  jne 1f\n"
++"  mov $1,%eax\n"
++"1:\n"
++"  mov 0x00(%rdi),%rbx\n"
++"  mov 0x08(%rdi),%rbp\n"
++"  mov 0x10(%rdi),%r12\n"
++"  mov 0x18(%rdi),%r13\n"
++"  mov 0x20(%rdi),%r14\n"
++"  mov 0x28(%rdi),%r15\n"
++"  mov 0x30(%rdi),%rsp\n"
++"  jmp *0x38(%rdi)\n"
++".size sv_longjmp,.-sv_longjmp\n"
++);
+\ 文件末尾没有换行符
+diff -Naur base/tests/fixtures/s5f2/sv_main.c fixed/tests/fixtures/s5f2/sv_main.c
+--- base/tests/fixtures/s5f2/sv_main.c	1970-01-01 08:00:00.000000000 +0800
++++ fixed/tests/fixtures/s5f2/sv_main.c	2026-12-07 23:15:44.842398767 +0800
+@@ -0,0 +1,48 @@
++/* S5f2 fixture, module 0 (positive leg): the setjmp continuation.
++ *
++ * sv_run calls sv_setjmp through its GOT slot -- `call *sv_setjmp@GOTPCREL(%rip)`,
++ * which is what every -fno-plt build (a distro libc included) does -- so the
++ * call is an indirect transfer whose only static name is a relocation row.
++ * sv_longjmp then jumps back to the instruction after that call: a block in the
++ * middle of sv_run that no branch, no relocation and no symbol names.
++ *
++ * Both calls are asm so the layout is a fixture property and not a compiler's
++ * choice: the resume address has to be the first instruction of a block that
++ * starts right after an indirect call, and the buffer has to be the caller's
++ * own frame. sv_longjmp goes through a GOT slot of its own and must stay
++ * unnamed (it never writes +0x30), so the run also pins the negative half of
++ * the shape rule: the shape is what decides, not the slot.
++ *
++ * Exit 42 is that continuation running: sv_longjmp(1) returns 1 in %rax, the
++ * false leg falls through to +0x58 and returns. Without the form the guest
++ * lifts cleanly and traps reason 4 at the resume address instead.
++ *
++ * docs/x64lang-direct-d3-plan.md 9f.5. */
++
++__asm__(
++".text\n"
++".globl sv_run\n"
++".type sv_run,@function\n"
++"sv_run:\n"
++"  sub $0x58,%rsp\n"
++"  lea 0x8(%rsp),%rdi\n"
++"  call *sv_setjmp@GOTPCREL(%rip)\n"    /* 0 first pass, 1 resumed */
++"  test %rax,%rax\n"
++"  jne 1f\n"
++"  mov $0x1,%esi\n"
++"  lea 0x8(%rsp),%rdi\n"
++"  call *sv_longjmp@GOTPCREL(%rip)\n"
++"1:\n"
++"  add $0x58,%rsp\n"
++"  mov $0x2a,%eax\n"
++"  ret\n"
++".size sv_run,.-sv_run\n"
++".globl _start\n"
++".type _start,@function\n"
++"_start:\n"
++"  call sv_run\n"
++"  mov %eax,%edi\n"
++"  mov $0x3c,%eax\n"
++"  syscall\n"
++".size _start,.-_start\n"
++);
+\ 文件末尾没有换行符
+diff -Naur base/tests/fixtures/s5f2/sv_main_reg.c fixed/tests/fixtures/s5f2/sv_main_reg.c
+--- base/tests/fixtures/s5f2/sv_main_reg.c	1970-01-01 08:00:00.000000000 +0800
++++ fixed/tests/fixtures/s5f2/sv_main_reg.c	2026-12-07 23:15:44.849398750 +0800
+@@ -0,0 +1,45 @@
++/* S5f2 fixture, module 0 (negative leg): the same continuation, one
++ * instruction too far.
++ *
++ * sv_main.c's `call *sv_setjmp@GOTPCREL(%rip)` is statically named by its slot
++ * row. Here the slot is loaded into %rax first and the call is `call *%rax`:
++ * the target is the same function, the shape is the same function, and the
++ * instruction after the call is the same block -- but nothing in the image
++ * spells the target at the call site, and a register value is not a name. The
++ * continuation must stay unnamed, so the run must end in the reason-4 trap at
++ * the resume address rather than in 42.
++ *
++ * The value is the one the positive leg proves correct; only the way it is
++ * carried differs, which is what makes this a negative case and not a second
++ * positive one.
++ *
++ * docs/x64lang-direct-d3-plan.md 9f.5. */
++
++__asm__(
++".text\n"
++".globl sv_run\n"
++".type sv_run,@function\n"
++"sv_run:\n"
++"  sub $0x58,%rsp\n"
++"  mov sv_setjmp@GOTPCREL(%rip),%rax\n" /* the slot's value, in a register */
++"  lea 0x8(%rsp),%rdi\n"
++"  call *%rax\n"
++"  test %rax,%rax\n"
++"  jne 1f\n"
++"  mov $0x1,%esi\n"
++"  lea 0x8(%rsp),%rdi\n"
++"  call *sv_longjmp@GOTPCREL(%rip)\n"
++"1:\n"
++"  add $0x58,%rsp\n"
++"  mov $0x2a,%eax\n"
++"  ret\n"
++".size sv_run,.-sv_run\n"
++".globl _start\n"
++".type _start,@function\n"
++"_start:\n"
++"  call sv_run\n"
++"  mov %eax,%edi\n"
++"  mov $0x3c,%eax\n"
++"  syscall\n"
++".size _start,.-_start\n"
++);
+\ 文件末尾没有换行符
+diff -Naur base/tests/run.sh fixed/tests/run.sh
+--- base/tests/run.sh	2026-12-07 23:15:44.826398806 +0800
++++ fixed/tests/run.sh	2026-12-07 23:15:44.828398801 +0800
+@@ -6190,6 +6190,126 @@
+         bad "s5f $vn_m: no reason-4 trap in the host log"
+     fi
+ done
++# ===========================================================================
++# --- M2 L16 (S5f2): a setjmp continuation reached through a GOT slot -------
++# docs/x64lang-direct-d3-plan.md 9f.5. A dynamically linked program does not
++# `call setjmp`: it calls the GOT slot a GLOB_DAT row fills, and the address the
++# matching longjmp restores %rip to is the instruction right after that call --
++# an address no branch, no relocation and no symbol names. The wall this pins is
++# busybox+libc's own: `call *0x7d58f(%rip)` at 0x47ed3 in ash, whose
++# continuation 0x47ed9 is what musl's longjmp `jmp *0x38(%rdi)` returns to.
++#
++# The form is proof, not pattern: the operand has to be a RIP-relative 8-byte
++# slot with no base and no index, the slot has to be a JUMP_SLOT/GLOB_DAT row of
++# this module, the row has to resolve to a *definition* whose value is that
++# definition's own start, and the body there has to write the jmp_buf layout.
++# sv_lib.c is that layout in asm, so the fixture cannot drift from the shape the
++# rule looks for.
++#
++# sv_main calls sv_setjmp through its slot (positive), sv_main_reg loads the same
++# slot into %rax first so the call is `call *%rax` (negative: the same function,
++# the same continuation, no static name). The DSO's sv_longjmp goes through a
++# slot of its own and must stay unnamed too -- it never writes +0x30, which is
++# the shape rule's other half, and the positive leg would return 0 instead of 42
++# if it were named.
++#
++# The guard after an *indirect* call is the other half of this slice (blocks.c6):
++# the frame a longjmp unwinds through has to run the same pending check a direct
++# call site runs, or the guest keeps executing the unwound frame. Without it the
++# positive leg is the reason-4 trap and the real pair prints "hi" and then dies
++# in musl's mallocng assert (reason 5).
++say "M2 L16: a setjmp continuation reached through a GOT slot is a block (S5f2)"
++S2SRC="tests/fixtures/s5f2"
++S2FIX="$FIXTURES/s5f2"
++lock rm -rf "$S2FIX"
++lock mkdir -p "$S2FIX"
++
++if lock "$GCC" -shared -fPIC -O1 -nostdlib -Wl,-z,nopack-relative-relocs -Wl,-s \
++        "$S2SRC/sv_lib.c" -o "$S2FIX/libsv.so" -Wl,-soname,libsv.so; then
++    ok "s5f2: built $S2FIX/libsv.so"
++else
++    bad "s5f2: cannot build the DSO fixture"
++fi
++# The S5f flags, unchanged: -pie, an explicit _start, and $ORIGIN (expanded by
++# the loader, not by this shell) for the DSO. --emit-relocs is what puts the
++# slot's GLOB_DAT row in front of the lifter at all.
++S2F="-pie -O1 -nostdlib -Wl,-e,_start -Wl,-z,nopack-relative-relocs"
++S2F="$S2F -Wl,--unresolved-symbols=ignore-all -Wl,-rpath,\$ORIGIN -L$S2FIX"
++for s2_m in sv_main sv_main_reg; do
++    if lock "$GCC" $S2F "$S2SRC/$s2_m.c" -o "$S2FIX/$s2_m" -Wl,--emit-relocs -lsv; then
++        ok "s5f2: built $S2FIX/$s2_m"
++    else
++        bad "s5f2: cannot build $s2_m"
++    fi
++done
++
++# s2_field <file> <key>: the value of one field of the stats line.
++s2_field() {
++    sed -n 's/.*'"$2"'=\([0-9][0-9]*\).*/\1/p' "$1" | tail -1
++}
++
++# s2_leg <fixture> <exit the guest must reach> <blocks> <dispatcher>
++s2_leg() {
++    local name=$1 want=$2 want_blocks=$3 want_disp=$4
++    local out="$D2OUT/s5f2.$name"
++    if ! lock ./"$BUILD/x64lang" "$S2FIX/$name" --lib "$S2FIX/libsv.so" \
++            --soft-mmu --backend=direct -o "$out.wasm" --stats \
++            >"$out.emit.out" 2>"$out.emit.err"; then
++        cat "$out.emit.err"
++        bad "s5f2 $name: --backend=direct failed"
++        return 1
++    fi
++    if grep -qE "$d2_stats_re" "$out.emit.err"; then
++        local blocks disp direct
++        blocks=$(s2_field "$out.emit.err" blocks)
++        disp=$(s2_field "$out.emit.err" dispatcher)
++        direct=$(s2_field "$out.emit.err" direct_functions)
++        if [ "$blocks" = "$want_blocks" ] && [ "$disp" = "$want_disp" ]; then
++            ok "s5f2 $name: blocks=$blocks dispatcher=$disp direct_functions=$direct"
++        else
++            bad "s5f2 $name: blocks=$blocks dispatcher=$disp, want" \
++                "$want_blocks/$want_disp"
++        fi
++    else
++        cat "$out.emit.err"
++        bad "s5f2 $name: no unsupported_insns=0 stats line"
++    fi
++    if lock "$NODE" tests/direct_host.mjs "$out.wasm" --expect-exit "$want" \
++            --save-out "$out.direct.out" >"$out.host.log" 2>&1; then
++        ok "s5f2 $name: the direct module exited $want"
++    else
++        cat "$out.host.log"
++        bad "s5f2 $name: the direct module did not exit $want"
++    fi
++}
++
++# The native run is the oracle for the positive leg only. The negative leg is a
++# valid program as well -- it exits 42 on a host -- but its native status is not
++# a fixture property: what it pins is that the *lift* refuses to name a
++# continuation it cannot prove, so its outcome is the backend's trap.
++if lock env LD_LIBRARY_PATH="$S2FIX" "$S2FIX/sv_main" >/dev/null 2>&1; then
++    s2_native=0
++else
++    s2_native=$?
++fi
++if [ "$s2_native" -eq 42 ]; then
++    ok "s5f2: the native sv_main exits 42 (longjmp took the false leg)"
++else
++    bad "s5f2: the native sv_main exits $s2_native, want 42"
++fi
++# The continuation is the block the naming creates: the positive leg has one more
++# block than the negative one (0x1011 is a leader only there) and its dispatcher
++# shape is the resume record. direct_functions= is 4 in both, because naming a
++# block adds no body -- the S5f2 rule moves no reachability at all, which is what
++# separates it from S5f.
++s2_leg sv_main 42 9 2
++s2_leg sv_main_reg 132 8 1
++if grep -q 'reason 4 (unknown control-flow target)' "$D2OUT/s5f2.sv_main_reg.host.log"; then
++    ok "s5f2 sv_main_reg: the register call stayed an unknown control-flow target"
++else
++    cat "$D2OUT/s5f2.sv_main_reg.host.log"
++    bad "s5f2 sv_main_reg: no reason-4 trap in the host log"
++fi
+ # M3 legs (docs/m3-design.md §8.1-§8.6, §10 M3-A). The M1 legs above are
+ # unchanged and the M2 legs above are unchanged: every new failure also sets
+ # FAILED=1, so M3 cannot pass while M1 or M2 is red.

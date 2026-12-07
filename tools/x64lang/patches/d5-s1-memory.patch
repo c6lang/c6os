@@ -1,0 +1,406 @@
+# d5-s1-memory.patch -- D5 step 1: cut the lifter's own peak RSS when it emits a
+# direct wasm32 module (same artifact, byte for byte).
+#
+# Baseline: lifter `main` `51efc9f` + d3-s1-libs.patch + d3-s2-modules.patch +
+# d3-s3-relocs.patch + d3-s4-xadd.patch + d5-s0-data-carve.patch. Applies with
+# `patch -p1` from the repo root (paths below are d5s1base/ and d5s1/ style, one
+# -p strip). Touches src/x64/wasm/module.c6 and src/x64/wasm/encode.c6 only.
+#
+# WHAT WAS WRONG
+#   Peak VmHWM for the static busybox emit was 646.6 MiB for 273,379
+#   instructions and a 42.2 MB artifact -- 2.4 KiB per instruction, linear in
+#   instruction count. The output was not the problem (42 MB); the per-body
+#   working set was.
+#
+#   c6c's runtime (lib/rt.c6) is a bump allocator over brk whose free() is a
+#   documented no-op, so *every* `calloc` in this backend was permanent. The
+#   per-body set was allocated per body anyway:
+#
+#     decode   Insn[size+1]  (152 B per guest code byte)  -- twice per program,
+#              once for the reachability walk and once for the emit pass
+#     views    WInsn[ninsn]  (112 B per instruction)      -- once per body
+#     module   the code section grew by realloc(), whose copy is the *new*
+#              capacity, so each growth faulted in the whole new block and left
+#              the old one resident; the finished module was then copied again
+#              into a caller-owned buffer (a second 42 MB).
+#
+#   Static busybox: 897,342 guest code bytes x 152 B x 2 passes = 272 MB of dead
+#   decode, 273,379 x 112 B = 31 MB of dead views, ~109 MB of code-section
+#   growth ghosts, 42 MB of artifact copy.
+#
+# WHAT IT DOES NOW
+#   1. module.c6 keeps ONE decode buffer and ONE view buffer for the whole
+#      program (struct WScratch). They grow to the largest body the program has
+#      and every following body reuses them, so the per-body set is O(largest
+#      body) instead of O(instructions). A reused Insn slot is memset before
+#      decode() so the reserved fields are K_NONE again, exactly the calloc
+#      state the old code relied on; the `free(f->insn)` / `free(views)` calls
+#      are gone (they would corrupt the next body under a real libc).
+#   2. encode.c6 sizes the finished module's buffer exactly once
+#      (w_finish_module computes the sum of its framed sections first) and
+#      grows buffers by copying exactly `len` bytes instead of realloc()'s
+#      new-capacity copy; the geometric factor is 4 so the superseded blocks of
+#      the 41.9 MB code section cost 14 MB instead of 42 MB.
+#   3. w_take_out hands the finished buffer to the caller, so the artifact is
+#      not copied a second time (wm_build_program used to malloc+memcpy).
+#
+# MEASURED (2 ms VmHWM sampler, same command, same host; static
+# /tmp/bb/busybox --argv busybox,--list --soft-mmu -o out.wasm)
+#   full emit   646.6 MiB -> 148.6 MiB   (4.3x)   wall 20.7 s -> 19.4 s
+#   --survey    542.3 MiB -> 108.2 MiB   (5.0x)
+#   dynamic pair --survey --soft-mmu  169.4 MiB -> 38.2 MiB   (4.4x)
+#   late refusal (dynamic, no --soft-mmu) unchanged (13.4 MiB; refuses before
+#   emitting), --version / a CLI usage error are below the sampler floor in both
+#   builds.
+#
+# CORRECTNESS GATE (artifact must not move at all)
+#   static busybox: 42,202,113 B, sha256 fb2f5fa33b1fd79e0e181c15371109a57f12
+#   c087dbc82aa82077ee7cdd1549b7 -- identical before and after, and the
+#   `stats backend=direct ...` line, coverage=, soft_mmu=, data_bytes=,
+#   dropped_code_bytes=, data_segments= and modules=/relocs= lines are
+#   byte-identical too. Unit tests 186 / 13 / 4 / 4, 0 failures (unchanged).
+#   wasm-size-report: raw 42,202,113, code 41,893,222, data 296,903.
+#   tools/x64lang-parity.mjs run --elf /tmp/bb/busybox --args --list
+#   --backend direct: its own --argv-baked guest (42,278,617 B) is byte-
+#   identical between the two builds (sha256 d1cbe546...) and still boots to
+#   rc=0 with the 2777 B applet list. Details in docs/x64lang-lifter-memory.md.
+diff -Naur d5s1base/src/x64/wasm/encode.c6 d5s1/src/x64/wasm/encode.c6
+--- d5s1base/src/x64/wasm/encode.c6	2026-12-06 21:21:43.000000000 +0800
++++ d5s1/src/x64/wasm/encode.c6	2026-12-07 17:27:22.576379058 +0800
+@@ -662,18 +662,54 @@
+ 
+ /* ---- buffer ------------------------------------------------------------- */
+ 
++/* Give the vector `cap` bytes of storage and move its live bytes there. Written
++ * by hand instead of with realloc() on purpose: this runtime's realloc copies the
++ * *new* length, not the old one, so every growth would write (and therefore fault
++ * in) the whole new capacity -- the superseded blocks are already permanent, and
++ * touching the unused tail on top of that is pure loss. Copying exactly `len`
++ * bytes makes a vector's resident cost its live bytes plus the dead blocks
++ * vec_grow's note describes, and nothing else. */
++static void!error w_vec_realloc(WVec *v, u64 cap)
++{
++    u8 *np = malloc((usize)cap);
++    if (np == 0)
++        return err(OOM, "out of memory growing a wasm buffer");
++    if (v->p != 0 && v->len != 0)
++        memcpy(np, v->p, (usize)v->len);
++    v->p = np;
++    v->cap = cap;
++    return 0;
++}
++
+ static void!error vec_grow(WVec *v, u64 need)
+ {
+     if (v->cap - v->len >= need)
+         return 0;
+     u64 cap = v->cap == 0 ? 256 : v->cap;
++    /* Fourfold, not twofold (D5 step 1). This runtime's free() is a no-op
++     * (lib/rt.c6's bump allocator), so every superseded block of a growing
++     * buffer stays charged to the process: a vector whose final length is L
++     * leaves L/(r-1) dead bytes behind at a growth factor of r. The code section
++     * of static busybox is 41.9 MB, where doubling leaves ~42 MB of dead blocks
++     * and quadrupling ~14 MB. The unused tail of the current block is address
++     * space and is never faulted in (w_vec_realloc copies exactly len bytes), so
++     * a larger factor costs VmSize -- at most 4x the last step -- and no RSS. */
+     while (cap - v->len < need)
+-        cap *= 2;
+-    u8 *np = realloc(v->p, (usize)cap);
+-    if (np == 0)
+-        return err(OOM, "out of memory growing a wasm buffer");
+-    v->p = np;
+-    v->cap = cap;
++        cap *= 4;
++    try w_vec_realloc(v, cap);
++    return 0;
++}
++
++/* Reserve exactly `need` bytes of capacity in one step, for a buffer whose final
++ * length is known before the first byte is written. w_finish_module sizes the
++ * module buffer with this: growing *that* one by doubling would leave a
++ * half-size copy of the artifact behind (see vec_grow's note), and a single
++ * exact block is both cheaper and simpler to reason about. */
++static void!error vec_reserve(WVec *v, u64 need)
++{
++    if (v->cap >= need)
++        return 0;
++    try w_vec_realloc(v, need);
+     return 0;
+ }
+ 
+@@ -1312,6 +1348,15 @@
+     return 0;
+ }
+ 
++/* The bytes put_section writes for one payload: id, its uleb128 length, the
++ * payload. Zero for an empty payload, because put_section skips it. */
++static u64 section_bytes(const WVec *v)
++{
++    if (v->len == 0)
++        return 0;
++    return 1ull + (u64)uleb_len(v->len) + v->len;
++}
++
+ /* The optional "name" custom section (subsection 1 = function names). */
+ static void!error put_name_section(WModule *m)
+ {
+@@ -1338,6 +1383,24 @@
+     return 0;
+ }
+ 
++/* The bytes put_name_section writes, computed from the same rows in the same
++ * order: "name", the subsection id, the subsection's uleb128 length, and the
++ * rows. Zero when there is no name section. */
++static u64 name_section_bytes(WModule *m)
++{
++    if (m->nname == 0)
++        return 0;
++    u64 sub = (u64)uleb_len(m->nname);
++    u32 i = 0;
++    while (i < m->nname) {
++        u64 n = (u64)strlen(m->names[i].name);
++        sub += (u64)uleb_len(m->names[i].fn) + (u64)uleb_len(n) + n;
++        i++;
++    }
++    u64 payload = 5ull + 1ull + (u64)uleb_len(sub) + sub;
++    return 1ull + (u64)uleb_len(payload) + payload;
++}
++
+ /* Close the module and hand back its bytes in *out. Every section's leading
+  * count is back-patched in here, after all declarations are known. The slice is
+  * owned by the module: write (or hash) it before w_module_free. Calling this
+@@ -1374,7 +1437,26 @@
+     try prepend_count(&m->code, m->nbodies);
+     try prepend_count(&m->data, m->ndata);
+ 
++    /* One allocation for the artifact (D5 step 1): the exact length is the sum
++     * of the framed sections, all of which are closed by now. Without this the
++     * buffer doubles (8, 16, ... bytes) and every superseded block is dead
++     * weight in a runtime whose free() is a no-op -- for a 42 MB module that is
++     * a 42 MB ghost. */
++    u64 total = 8ull;
++    total += section_bytes(&m->type);
++    total += section_bytes(&m->import);
++    total += section_bytes(&m->function);
++    total += section_bytes(&m->table);
++    total += section_bytes(&m->memory);
++    total += section_bytes(&m->global);
++    total += section_bytes(&m->export);
++    total += section_bytes(&m->start);
++    total += section_bytes(&m->elem);
++    total += section_bytes(&m->code);
++    total += section_bytes(&m->data);
++    total += name_section_bytes(m);
+     m->out.len = 0;
++    try vec_reserve(&m->out, total);
+     try vec_bytes(&m->out, (const u8 *)"\0asm", 4);
+     try vec_byte(&m->out, 0x01);
+     try vec_byte(&m->out, 0x00);
+@@ -1398,6 +1480,25 @@
+     return 0;
+ }
+ 
++/* Take the finished module's bytes. The buffer becomes the caller's and the
++ * module forgets it, so w_module_free cannot release storage the caller now
++ * owns. This exists because the direct backend's caller writes the artifact and
++ * throws it away: with a real libc it could copy (w_finish_module's slice is
++ * only valid until w_module_free), but a copy of a 42 MB artifact in this
++ * runtime is a permanent 42 MB. Empty if the module is not finished. */
++WBytes w_take_out(WModule *m)
++{
++    WBytes b = {0};
++    if (!m->finished)
++        return b;
++    b.data = m->out.p;
++    b.len = m->out.len;
++    m->out.p = 0;
++    m->out.len = 0;
++    m->out.cap = 0;
++    return b;
++}
++
+ /* Re-walk the finished module and report its sizes. This is the validator the
+  * acceptance uses: it proves the framing (every section header lands exactly on
+  * the next id byte), that the code section holds exactly one body per declared
+diff -Naur d5s1base/src/x64/wasm/module.c6 d5s1/src/x64/wasm/module.c6
+--- d5s1base/src/x64/wasm/module.c6	2026-12-07 17:09:23.323925536 +0800
++++ d5s1/src/x64/wasm/module.c6	2026-12-07 17:16:19.951852729 +0800
+@@ -700,8 +700,57 @@
+     wm_view_op(&in->aux, &out->aux);
+ }
+ 
++/* ---- the per-body scratch set (D5 step 1) ------------------------------- *
++ *
++ * Everything between a function's bytes and its wasm body is a *view* of that
++ * one function: the decode (`Insn[size]`, 152 B per guest byte) and the
++ * lowering's instruction records (`WInsn[ninsn]`, 112 B per instruction). Both
++ * used to be allocated fresh per body -- `calloc` here, `calloc` in wm_views --
++ * and released after it. That is the right shape for a libc, and the wrong one
++ * for this toolchain: c6c's runtime (lib/rt.c6) is a bump allocator over brk
++ * whose free() is a documented no-op, so "allocated and freed per body" is
++ * "allocated and kept forever". The result was O(instructions) of dead memory
++ * (273,986 instructions and 897,342 guest code bytes of static busybox: ~136 MB
++ * of decode per pass, twice, plus ~31 MB of views) and it dominated the
++ * backend's peak RSS.
++ *
++ * The buffers below are that whole working set, they grow to the largest body
++ * the program has, and every following body reuses them. Nothing reads a body's
++ * decode once its bytes are appended to the code section, so one live set is
++ * enough -- the invariant the old `free(f->insn)` expressed, now expressed by
++ * the buffer being shared. */
++struct WScratch {
++    Insn *insn;
++    u64 cap_insn;
++    WInsn *view;
++    u64 cap_view;
++};
++
++static struct WScratch g_scratch;
++
++/* Grow `*buf` to hold at least `need` elements of `esz` bytes, doubling so a
++ * program's largest body costs one allocation amortized and never more than
++ * 2x its own size. The previous contents are dead by contract. */
++static void!error wm_scratch_grow(void **buf, u64 *cap, u64 need, u64 esz,
++                                  const char *what)
++{
++    if (*cap >= need && *buf != 0)
++        return 0;
++    u64 n = *cap == 0 ? 256 : *cap;
++    while (n < need)
++        n *= 2;
++    void *p = realloc(*buf, (usize)(n * esz));
++    if (p == 0)
++        return err(OOM, what);
++    *buf = p;
++    *cap = n;
++    return 0;
++}
++
+ /* Decode one function's bytes into Insn[]. The instruction count is bounded by
+- * the byte count (every instruction is at least one byte). */
++ * the byte count (every instruction is at least one byte). The buffer belongs to
++ * g_scratch: it stays valid until the next wm_decode, which is exactly as long as
++ * the caller may look at f->insn (one body). */
+ static void!error wm_decode(WImage *img, WFnState *f, u64 limit_size)
+ {
+     u64 size = f->size != 0 ? f->size : limit_size;
+@@ -709,29 +758,30 @@
+         return err(SHAPE, "a function of this program has no bytes");
+     u8[:] code = {0};
+     try wm_bytes(img, f->mod, f->addr, size, &code);
+-    Insn *insns = calloc((usize)size + 1, sizeof(Insn));
+-    if (insns == 0)
+-        return err(OOM, "out of memory for the decode buffer");
++    try wm_scratch_grow((void **)&g_scratch.insn, &g_scratch.cap_insn,
++                        (u64)size + 1ull, (u64)sizeof(Insn),
++                        "out of memory for the decode buffer");
++    Insn *insns = g_scratch.insn;
+     u32 n = 0;
+     u64 pos = 0;
+     while (pos < code.len) {
+         Insn *ins = &insns[n];
++        /* calloc's zero state, reproduced per instruction: decode() fills the
++         * fields its opcode has and leaves the rest alone, so the reserved
++         * fields of a reused slot must be K_NONE again, not the previous body's
++         * operand. */
++        memset(ins, 0, sizeof(*ins));
+         ins->fixup = 0xffffffff;
+         decode(code, pos, f->addr + pos, ins) catch ex {
+-            free(insns);
+             return err(SHAPE, ex.msg == 0 ? "decode failed" : ex.msg);
+         };
+-        if (ins->len == 0 || (u64)ins->len > code.len - pos) {
+-            free(insns);
++        if (ins->len == 0 || (u64)ins->len > code.len - pos)
+             return err(SHAPE, "instruction crosses the end of the function");
+-        }
+         n++;
+         pos += (u64)ins->len;
+     }
+-    if (n == 0) {
+-        free(insns);
++    if (n == 0)
+         return err(SHAPE, "a function of this program has no instructions");
+-    }
+     f->insn = insns;
+     f->ninsn = n;
+     return 0;
+@@ -1909,13 +1959,17 @@
+ 
+ /* ---- one function ------------------------------------------------------ */
+ 
+-/* A per-function view buffer, so the lowering and the block model see WInsn and
+- * nothing of x64.decode. Allocated once per function and freed with it. */
++/* The per-function view buffer, so the lowering and the block model see WInsn
++ * and nothing of x64.decode. It lives in g_scratch with the decode it views (so
++ * it costs the program one buffer of the largest body's instruction count, not
++ * one per function). */
+ static void!error wm_views(WFnState *f, WInsn **out)
+ {
+-    WInsn *v = calloc((usize)f->ninsn + 1, sizeof(WInsn));
+-    if (v == 0)
+-        return err(OOM, "out of memory for the instruction views");
++    WInsn *v = g_scratch.view;
++    try wm_scratch_grow((void **)&v, &g_scratch.cap_view, (u64)f->ninsn + 1ull,
++                        (u64)sizeof(WInsn),
++                        "out of memory for the instruction views");
++    g_scratch.view = v;
+     u32 i = 0;
+     while (i < f->ninsn) {
+         wm_view(&f->insn[i], &v[i]);
+@@ -2005,7 +2059,9 @@
+ {
+     WInsn *views = 0;
+     try wm_views(f, &views);
+-    defer free(views);
++    /* No release: the views live in g_scratch and the next body overwrites
++     * them. `free` on them would corrupt the next body under a libc whose free
++     * actually works. */
+     WBlocks wb = {0};
+     /* The candidate list is the lifter's `named` leaders for this function; the
+      * block model answers, per candidate, which block id (if any) it gave that
+@@ -2232,7 +2288,9 @@
+             fns[target].reach = 1;
+             stack[sp++] = target;
+         }
+-        free(f->insn);
++        /* The decode stays in g_scratch and the next function's wm_decode
++         * overwrites it; the pointer is cleared so nothing can read it as this
++         * function's. */
+         f->insn = 0;
+         f->ninsn = 0;
+     }
+@@ -2693,7 +2751,8 @@
+             try w_op_unreachable(m);
+             try w_end_body(m);
+         }
+-        free(f->insn);
++        /* Same as in wm_mark_reachable: the buffer is shared, so the body
++         * releases no storage -- it clears the pointer. */
+         f->insn = 0;
+         f->ninsn = 0;
+         i++;
+@@ -2771,12 +2830,17 @@
+         return err(SHAPE, "the emitted module failed its own validation");
+     };
+     st->bytes = wasm.len;
+-    u8 *copy = malloc((usize)wasm.len);
+-    if (copy == 0)
+-        return err(OOM, "out of memory copying the module");
+-    memcpy(copy, wasm.data, (usize)wasm.len);
+-    out->data = copy;
+-    out->len = wasm.len;
++    /* Hand the finished buffer over instead of copying it (D5 step 1). The
++     * module is done with its bytes -- validated above, nothing reads m->out
++     * after this point -- and a copy would be a second full artifact in a
++     * runtime whose free() is a no-op: 42 MB of the 662 MB peak was exactly
++     * this memcpy. w_take_out empties the module's vector, so w_module_free
++     * (the deferred cleanup) releases nothing it no longer owns. */
++    WBytes take = w_take_out(&m);
++    if (take.data == 0 || take.len != wasm.len)
++        return err(STATE, "the finished module's bytes went missing");
++    out->data = take.data;
++    out->len = take.len;
+     return 0;
+ }
+ 

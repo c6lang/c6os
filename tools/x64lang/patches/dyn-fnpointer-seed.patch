@@ -1,0 +1,116 @@
+# dyn-fnpointer-seed.patch -- seed function discovery from a dynamic image's
+# relocation-defined pointer tables.
+#
+# Failing stop this fixes (same input, after the two patches above):
+#   x64lang: guest trap at 0x0000000010073805 reason 4 (unknown control-flow target)
+# i.e. the dispatcher had no row for busybox+0x73805, the applet entry that
+# `run_applet_no_and_exit` calls through applet_main[applet_no]. 462 of
+# alpine:3.22 /bin/busybox's 1058 DT_RELR slots hold .text addresses (one per
+# applet) and no instruction names any of them: the existing data-pointer scans
+# are gated to ET_EXEC because in a PIE/DSO the slot word is a relocation
+# addend, not the runtime value.
+#
+# What it adds: lf_seed_dynamic_pointers() reads the *relocation-defined* value
+# instead of the file word -- R_X86_64_RELATIVE's r_addend, which is also what
+# every DT_RELR slot expands to -- and applies the same rule the ET_EXEC scan
+# uses: a sized STT_FUNC start is a hard seed, a case label inside a lifted
+# function gets an extra block label, and a stripped image's symbol-less
+# candidate goes through the optional synthesised seed. It runs next to
+# lf_seed_stripped_pointers, after the reachable walk.
+#
+# Verification: busybox+0x73805 has a lifted body (functions 1916 -> 4192,
+# dispatcher 19765 -> 57305 on this input) and the reason-4 trap is gone.
+
+
+diff -Naur base/src/x64/lift/discover.c6 fixed/src/x64/lift/discover.c6
+--- base/src/x64/lift/discover.c6	2026-12-07 05:08:35.560298719 +0800
++++ fixed/src/x64/lift/discover.c6	2026-12-07 14:22:45.721318174 +0800
+@@ -2229,6 +2229,74 @@
+     return 0;
+ }
+ 
++/* ---- dynamic pointer tables (PIE/DSO) ------------------------------------
++ *
++ * The two scans above read *file* words, which are the runtime value only in an
++ * ET_EXEC image: in a PIE/DSO a pointer slot holds a relocation addend and the
++ * loader writes base + addend at load time. One relocation family states that
++ * value statically, so the same callback-table rule can run on a dynamic image
++ * without guessing:
++ *
++ *   - R_X86_64_RELATIVE, whose value is `r_addend`. DT_RELR is the same
++ *     relocation packed: the reader expands every RELR slot into one of these
++ *     rows with the slot's own image word as the implicit addend.
++ *
++ * GLOB_DAT/COPY/JUMP_SLOT rows name a *symbol*, never a code address inside the
++ * image, and IRELATIVE names a resolver, so none of them is a pointer table.
++ *
++ * BusyBox's `applet_main[]` is the shape that matters: 462 of alpine:3.22
++ * /bin/busybox's 1058 RELR slots hold .text addresses, one per applet, and no
++ * instruction ever names them -- `run_applet_no_and_exit` calls
++ * `applet_main[applet_no]`, so without this pass the first applet run is a
++ * reason-4 trap at busybox+0x73805. The seeding is the ET_EXEC rule applied to
++ * the value the relocation states: a sized STT_FUNC start is a hard seed, a
++ * case label inside a lifted function is an extra block label, and a stripped
++ * image's symbol-less candidate goes through the optional synthesised seed
++ * (lf_try_synth_seed) exactly like lf_seed_stripped_pointers' words.
++ *
++ * It runs where lf_seed_stripped_pointers runs -- after the reachable walk,
++ * because that is what tells a table entry nobody called from a case label
++ * inside a lifted function -- and is idempotent, so a second pass on the same
++ * relocation list adds nothing (every seeder de-duplicates). */
++static bool!error lf_seed_dynamic_pointers(Prog *p, LiftMod *m)
++{
++    Elf *e = m->elf;
++    if (e->type == (u16)LF_ET_EXEC)
++        return 0;
++    bool changed = 0;
++    u32 ri = 0;
++    while (ri < e->nreloc) {
++        Reloc *r = &e->relocs[ri];
++        ri++;
++        if (r->type != (u32)LF_R_RELATIVE)
++            continue;
++        u64 val = (u64)r->addend;
++        /* The addend is a module-relative vaddr of this image, or the slot is
++         * not a pointer into it (a NULL, a sentinel, an out-of-image value). */
++        if (val < e->image_base || val - e->image_base >= e->image_size)
++            continue;
++        u64 abs = lf_abs(m, val);
++        Symbol *s = lf_code_func_at(m, abs);
++        if (s != 0) {
++            if (lf_func_in(p, m->id, abs) == 0)
++                changed = 1;
++            try lf_add_func_sized(p, m, s, abs, s->size);
++            continue;
++        }
++        if (lf_func_holding(p, m, abs) != 0) {
++            try lf_add_extra_block(p, abs);
++            changed = 1;
++            continue;
++        }
++        /* No symbol vouches for it and no lifted function holds it: the same
++         * optional synthesised entry the stripped pass uses, so a word that
++         * decodes to no bounded body is ignored instead of failing the lift. */
++        if (lf_try_synth_seed(p, m->id, abs))
++            changed = 1;
++    }
++    return changed;
++}
++
+ /* Cross-module direct branch target: the definition must be a sized function
+  * symbol (or a zero-sized entry lf_entry_at can bound), but it
+  * does not have to be exported (a same-module call seeds it the same way M1's
+diff -Naur base/src/x64/lift/plt.c6 fixed/src/x64/lift/plt.c6
+--- base/src/x64/lift/plt.c6	2026-12-06 16:07:56.624240308 +0800
++++ fixed/src/x64/lift/plt.c6	2026-12-07 14:22:53.862311029 +0800
+@@ -445,6 +445,10 @@
+                 LiftMod *m = &p->mods[i];
+                 if (lf_symtab_stripped(m))
+                     try lf_seed_stripped_pointers(p, m);
++                /* A dynamic image's pointer tables are relocation slots, not
++                 * file words: seed them from the values the relocations state
++                 * (lf_seed_dynamic_pointers, discover.c6). */
++                try lf_seed_dynamic_pointers(p, m);
+                 i++;
+             }
+             /* One more drain, whether or not a pointer seeded anything: the

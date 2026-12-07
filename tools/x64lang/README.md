@@ -584,3 +584,94 @@ patch -p1 --no-backup-if-mismatch < <repo>/tools/x64lang/patches/lift-opcode-gap
 C6C=/path/to/c6c ./build.sh
 ./tests/run.sh
 ```
+
+## 动态镜像运行期补丁（`tls-tcb` / `loader-seed-musl-dso-list` / `dyn-fnpointer-seed` / `native-argv0`）
+
+这四个补丁是一组，让 **动态镜像**（`PT_INTERP` + `DT_NEEDED`，实测输入 =
+`alpine:3.22` 的 `/bin/busybox` + `libc.musl-x86_64.so.1`）在 x64lang 里从
+"boot 停在 guest 打印之前"走到"guest 打印输出"。基线 = `51efc9f`，四个补丁在
+它上面都干净应用，串联后的树与产生它们的树逐文件相同。
+
+| 补丁 | 修的东西 | 失败点（修之前） |
+| --- | --- | --- |
+| `tls-tcb.patch` | 没有任何模块带 `PT_TLS` 时也建 TCB、写 `%fs:0` 自指 | `x64lang: bad guest address 0x0 width 8`，pc `libc+0x4151c`（`__init_ssp` 里 `%fs:0` 为 0） |
+| `loader-seed-musl-dso-list.patch` | 发布真实 ld.so 会写的那一个 loader 数据字（musl 的待初始化 dso 表） | 同一个诊断，pc `libc+0x37c86`（`mov (%r14),%rbx`，`[libc+0xa4f08]=0`） |
+| `dyn-fnpointer-seed.patch` | 动态镜像从 `R_X86_64_RELATIVE` / `DT_RELR` 槽播种函数入口（`applet_main[]` 一类） | `x64lang: guest trap at 0x10073805 reason 4 (unknown control-flow target)` |
+| `native-argv0.patch` | native 参考实现的 `argv[0]` 加一个编译期覆盖（默认仍是 `x64lang`，产物不变） | `x64lang: applet not found`（guest 自己的诊断，因为 argv[0] 被固定成 `x64lang`） |
+
+应用顺序（四者不改同一段代码，顺序只决定先看到哪个阻塞）：
+
+```sh
+cd <x64lang 树，51efc9f>
+for p in tls-tcb loader-seed-musl-dso-list native-argv0 dyn-fnpointer-seed; do
+    patch -p1 --no-backup-if-mismatch < <repo>/tools/x64lang/patches/$p.patch
+done
+C6C=/path/to/c6c ./build.sh
+```
+
+验收（native 参考实现，本机实测）：
+
+```sh
+build/x64lang /tmp/dyn/busybox --lib /tmp/dyn/libc.musl-x86_64.so.1 \
+    --lift-all --backend=ir --stats -o /tmp/dynrt/bb4-plain.ll
+# functions=4192 instructions=273117 syscalls=504 traps=294 modules=2
+# relocs=1541 exports=1663 dispatcher=57305   （IR 185 725 755 B）
+
+clang -O2 -Wno-override-module -fno-builtin -nostdlib -static \
+      -Wl,-e,x64_native_entry -DX64_ARGV0='"busybox"' \
+      /tmp/dynrt/bb4-plain.ll wasm/x64_runtime.c -o /tmp/dynrt/busybox4
+/tmp/dynrt/busybox4 echo hello          # hello，rc=0
+/tmp/dynrt/busybox4 --list              # 304 行，与真 ld.so 的运行逐字节相同（但写在 fd 2）
+/tmp/dynrt/busybox4 sh -c 'echo hi'     # hi，随后 reason-4 trap（rc=132）
+/tmp/dynrt/busybox4 df -h               # 仍是 libc mbsrtowcs 里的 null 访问（rc=134）
+```
+
+- `relocs` 1540 → 1541 就是 `loader-seed` 那一行（`libc+0xa4f08 ← libc+0xa4800`）；
+  `functions`/`dispatcher` 涨 2.2/2.9 倍是 `dyn-fnpointer-seed` 的必然结果
+  （1058 个 RELR 槽里 462 个是 `.text` 地址，`applet_main[]` 一项一个 applet）。
+- 四个补丁都**不改静态镜像产物**：`tls-tcb` 的 TCB-only 布局只对整动态程序打开，
+  `native-argv0` 的默认值不变，`loader-seed` 只对 musl 命名的 libc/loader 模块
+  生效，`dyn-fnpointer-seed` 只对 `ET_DYN` 生效。
+- 剩下的三条功能缺口（`df -h`、`sh -c` 的退出路径、`--list`/`printf` 的 fd）与
+  定位见 `docs/x64lang-dynamic-linking.md` §5.4；补丁的完整推理、gdb 证据和
+  "不做什么"的边界见同一文档 §5.1–§5.3。
+
+## 直出后端补丁（`direct-statfs-ptr`）
+
+上面四个补丁属于 **IR + clang** 那条路（`--backend=ir`）。x64lang 的**默认**
+后端是 `src/x64/wasm/` 的 x86-64 → wasm32 直出编码器（无 clang / opt /
+wasm-ld），它走的是另一条产物链，所以静态镜像的直出实测只发现了一个缺口：
+
+| 补丁 | 修的东西 | 失败点（修之前） |
+| --- | --- | --- |
+| `direct-statfs-ptr.patch` | `x64.wasm.module` 的 `WM_SYS_PTR` 补 `statfs`/`fstatfs` 三行（137 的 path + buf，138 的 buf），把这两个系统调用的 guest 指针翻译成线性偏移 | 不是 trap 而是**错误答案**：按 ABI 严格写的宿主在写 `struct statfs` 时越界，`"offset" is outside of buffer bounds`（guest 栈地址 `0x7fffff0805a0` 被当偏移用） |
+
+应用（同前，`-p1`，基线 `51efc9f`）：
+
+```sh
+cd <x64lang 树>
+patch -p1 --no-backup-if-mismatch < <repo>/tools/x64lang/patches/direct-statfs-ptr.patch
+C6C=/path/to/c6c ./build.sh
+```
+
+验收（静态 busybox，全程 `PATH` 里没有 `clang`）：
+
+```sh
+PATH=/usr/bin:/bin build/x64lang /tmp/bb/busybox -o /tmp/dynrt/bb-direct.wasm \
+     --soft-mmu --stats
+# stats backend=direct funcs=3921 blocks=75178 instructions=273379 syscalls=216
+#   bytes=43040512 structured=2751 dispatcher=1165 reachable=3916 plan=3932
+#   direct_functions=3916 direct_insns=273379 unsupported_insns=0
+# stats coverage=82 opcodes
+# stats soft_mmu=1 windows=7 mem_pages=484 mem_bytes=31719424
+
+PATH=/usr/bin:/bin build/x64lang /tmp/bb/busybox -o /tmp/dynrt/bb-echo.wasm \
+     --soft-mmu --argv busybox,echo,hello
+node tests/direct_host.mjs /tmp/dynrt/bb-echo.wasm --expect-exit 0 --save-out /tmp/dynrt/echo.out
+# hello
+```
+
+- 补丁**不改静态/动态 IR 产物**：它只动直出后端的系统调用指针表，`--backend=ir`
+  的字节一个不变。
+- 直出后端今天只吃单模块静态程序；动态镜像（`--lib`/`--rtld`）还是 D3，
+  见 `docs/x64lang-dynamic-linking.md` §12。

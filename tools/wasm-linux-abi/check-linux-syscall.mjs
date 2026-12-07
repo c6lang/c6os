@@ -3,7 +3,7 @@
  * M2 gate: drive c6os.wasm's canonical i64 syscall export **directly**
  * (no synthetic guest, no host bridge, no cross-memory copy).
  *
- * The contract under test is the one `docs/x64lang-c6os-integration.md` M2 and
+ * The contract under test is the one `docs/archive/x64lang-c6os-integration.md` M2 and
  * `docs/c6os-linux-abi.md` describe:
  *
  *   linux_syscall(i64 nr, i64 a0, i64 a1, i64 a2, i64 a3, i64 a4, i64 a5) -> i64

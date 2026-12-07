@@ -217,7 +217,7 @@ MAC 事件会来了、库会处理了、认证帧能收到并交给库了。**
 `S3_NO_PREEMPT=1` 退化成**协作式调度**（只在 sem/queue/delay 上切换），
 定时器抢占不可用。
 
-**已推进的**（详见 `docs/xtensa-preempt-refactor.md`，809 行）：
+**已推进的**（详见 `docs/archive/xtensa-preempt-refactor.md`，809 行）：
 
 | 指标 | 起点 | 现在 |
 |---|---|---|

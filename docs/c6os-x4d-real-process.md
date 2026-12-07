@@ -127,7 +127,7 @@ The x64lang-side patch is `tools/x64lang/x4d-process.patch` (baseline:
 - 页面路径仍为“每进程一个 `WebAssembly.Instance` + fork 全内存快照”：软
   MMU 的页表/权限/COW 在进程内生效，但页帧不跨实例共享，因此不宣称页面
   fork 已使用跨进程 COW（x64lang 运行时的 COW 核心已在
-  `docs/x64lang-wasm-mmu-opt.md` 的 W2/W2c 中验证）。
+  `docs/archive/x64lang-wasm-mmu-opt.md` 的 W2/W2c 中验证）。
 - `top`/`ifconfig` 已可用：`top -b -n 1` 输出真实 Mem/CPU/PID 表，交互
   `top` 可 `q`/Ctrl-C 退出；`ifconfig`/`ifconfig lo` 输出
   `lo 127.0.0.1 Mask:255.0.0.0`。需要三个 guest 侧修复（PANDN 操作数顺序、

@@ -3,7 +3,7 @@
 > 状态：已实现并通过 `tools/wasm-browser/check-load-progress.mjs` ·
 > 相关：[x64lang-alpine-on-c6os.md](x64lang-alpine-on-c6os.md)、
 > [x64lang-page-perf.md](x64lang-page-perf.md)、
-> [c6os-wasm-alpine-tty.md](c6os-wasm-alpine-tty.md)
+> [c6os-wasm-alpine-tty.md](archive/c6os-wasm-alpine-tty.md)（已归档的 wasm32 历史设计）
 
 页面 `/x64-alpine/index.html` 要下载并实例化约 35 MB 资源（内核 wasm、11 MB
 BusyBox wasm、15.8 MB gz 的 uya-agent、8.3 MB 磁盘镜像 + 清单）。在本机

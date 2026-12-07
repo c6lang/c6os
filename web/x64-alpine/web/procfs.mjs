@@ -111,13 +111,126 @@ function procIno(path) {
 	return (h >>> 0) & 0x7fffffff || 1;
 }
 
-function procMem(p) {
+/* ---- memory accounting ----------------------------------------------------
+ *
+ * THE definition this file uses, for /proc/meminfo, /proc/<pid>/stat,
+ * /proc/<pid>/status and sysinfo(2) alike (see
+ * docs/x64-proc-memory-accounting.md):
+ *
+ *   one process set  every number below is summed over liveProcs(), the very
+ *                    same list /proc lists.  (cpuSec()/statText() still walk
+ *                    `runtime.processes` for cumulative counters; memory does
+ *                    not, because a dead row must not pay for memory.)
+ *
+ *   address space    `p.memory.buffer.byteLength` -- the wasm linear memory
+ *                    the runtime backs for that process.  Reported as the
+ *                    process's vsize (stat field 23, status VmSize, maps) and
+ *                    deliberately NOT billed as memory: it is a reservation
+ *                    that only grows, and counting it is what made an idle
+ *                    guest look like it was about to OOM.
+ *
+ *   resident         the 4 KiB pages the process has actually taken out of
+ *                    the soft MMU's frame pool: x64_mmu_stat(23), "frames
+ *                    handed out" (wasm/x64_mmu.c in the pinned x64lang
+ *                    snapshot).  Frames are demand-paged guest memory, so an
+ *                    idle 24 MiB `sh` reads ~2.3 MiB of RSS, not 24 MiB.
+ *                    This is one number, served by /proc/<pid>/stat field 24
+ *                    (rss, in pages), /proc/<pid>/status VmRSS and `top`'s
+ *                    RSS column -- they are the same quantity now.
+ *
+ *   MemTotal         the frame pool of those same processes: x64_mmu_stat(28),
+ *                    "frame capacity", × 4 KiB.  resident ≤ MemTotal by
+ *                    construction (frameUsed cannot exceed the pool), and it
+ *                    is a real bound: the guest's own allocator refuses to
+ *                    hand out a frame it does not have.  Every guest process
+ *                    is its own WebAssembly.Instance with its own pool, so the
+ *                    machine total is the sum over the live set.
+ *
+ *   MemFree          MemTotal − resident, clamped at 0 (see info()).
+ *
+ * Per record, and a record that cannot run bills nothing:
+ *
+ *   reaped     the instance/linear memory was already dropped
+ *              (adapter `_retireProcessMemory`), so 0 bytes, and it is not
+ *              listed in /proc either.  This applies to any record whose
+ *              runtime is retired, whatever its state string says.
+ *   done       a `done` but un-reaped zombie: Linux tears the mm down at exit
+ *              and reports no VmRSS for a zombie, so this file bills 0
+ *              resident and 0 address space.  It stays listed in /proc -- a
+ *              zombie has to be visible until the parent reaps it -- and it
+ *              contributes 0 to resident and to MemTotal.
+ *   replaced   an execve swapped the process object; the successor row is the
+ *              live one.
+ *
+ * What is deliberately NOT counted: the wasm linear-memory reservation every
+ * instance owns (~19 MiB for a freshly forked child that has not run an
+ * instruction yet) and the module image, since neither is memory the process
+ * has used.  A never-scheduled child therefore bills 0 resident, and (its MMU
+ * not yet bootstrapped) 0 frame capacity.
+ *
+ * A guest built without the soft MMU has no frame counters to read: the honest
+ * fallback is the address space itself, as both its resident and its bound (an
+ * upper bound that never shrinks), so such a guest reports MemFree 0 -- this
+ * runtime cannot tell which of its pages are spare.  The shipped x64 guest
+ * always exports the MMU (`requireSoftMmu` can make a non-MMU artifact a boot
+ * failure instead). */
+
+/* x64_mmu_stat indices, from wasm/x64_mmu.c (the adapter's SOFT_MMU_STAT_INDEX
+ * carries the same numbers; only these two are memory accounting). */
+const MMU_STAT_FRAME_USED = 23;   /* frames handed out of the frame pool */
+const MMU_STAT_FRAME_CAP = 28;    /* frames the pool can hold */
+
+/* One `i64 x64_mmu_stat(i64)` counter for a process, or null when the instance
+ * is gone ("retired", see _retireProcessMemory) or the guest exports no soft
+ * MMU.  Read live on every accounting pass: `runtime.mmu.stats` is a snapshot
+ * taken when the process became current, so it cannot price a process that has
+ * been running since.  x64_mmu_stat is a pure switch over that instance's
+ * globals (no import, no allocation), so calling it from a host syscall --
+ * even re-entering the running instance -- cannot reorder or mutate guest
+ * state. */
+function procMmuStat(p, index) {
+	const ex = p && p.exports;
+	const stat = ex && ex.x64_mmu_stat;
+	if (typeof stat !== 'function') return null;
+	try {
+		const v = Number(stat(BigInt(index)));
+		return Number.isFinite(v) ? Math.max(0, v) : null;
+	} catch { return null; }
+}
+
+/* The address space the runtime currently backs for `p` (0 for a record that
+ * cannot run -- see the block above). */
+function procAddressSpace(p) {
+	if (!p || p.state === 'done' || p.reaped || p.state === 'replaced') return 0;
 	try { return p.memory ? p.memory.buffer.byteLength : 0; } catch { return 0; }
+}
+
+/* All three memory numbers for one record:
+ *
+ *   vsize     address space (VmSize / stat field 23), never billed
+ *   resident  demand-paged frames in use, else the address-space fallback
+ *   total     the frame pool that bounds it, else the address-space fallback
+ *
+ * `total >= resident` holds per record: cap is floored at used, so a build
+ * that reports one counter and not the other can never make the machine
+ * accounting negative (the two reads are microseconds apart, and frameUsed
+ * cannot legitimately exceed frameCap). */
+function procMemory(p) {
+	const vsize = procAddressSpace(p);
+	if (vsize === 0) return { vsize: 0, resident: 0, total: 0 };
+	const used = procMmuStat(p, MMU_STAT_FRAME_USED);
+	const cap = procMmuStat(p, MMU_STAT_FRAME_CAP);
+	if (used === null || cap === null) {
+		/* No soft MMU: the address space is the only honest number we have.
+		 * It is an upper bound, so this guest cannot report spare memory. */
+		return { vsize, resident: vsize, total: vsize };
+	}
+	const resident = used * PAGE_SIZE;
+	return { vsize, resident, total: Math.max(cap, used) * PAGE_SIZE };
 }
 
 export function createProcfs(runtime) {
 	const bootMs = runtime.bootMs ?? Date.now();
-	const memTotalBytes = runtime.memTotalBytes ?? 2 * 1024 * 1024 * 1024;
 	let loadAtMs = bootMs;
 	const load = [0, 0, 0];
 
@@ -178,18 +291,29 @@ export function createProcfs(runtime) {
 		load[2] = step(load[2], 900);
 		return load;
 	}
+	/* MemTotal/MemFree over the same live set /proc lists (see the "memory
+	 * accounting" block above): total is the frame pool the runtime holds for
+	 * those processes, resident is the pages they actually use, and free is
+	 * the difference with a documented clamp so a guest can never see a
+	 * negative MemFree (frameUsed/frameCap are read microseconds apart, and a
+	 * build that reports one without the other is floored per record, so the
+	 * clamp is a safety net, not the normal path). */
 	function info() {
 		const live = liveProcs();
-		let resident = 0;
-		for (const p of runtime.processes.values()) {
-			if (p.state !== 'replaced') resident += procMem(p);
+		let totalBytes = 0;
+		let residentBytes = 0;
+		for (const p of live) {
+			const m = procMemory(p);
+			totalBytes += m.total;
+			residentBytes += m.resident;
 		}
 		return {
 			uptimeSec: uptimeSec(),
 			cpuSec: cpuSec(),
 			loads: loadAverages(),
-			totalBytes: memTotalBytes,
-			freeBytes: Math.max(0, memTotalBytes - resident),
+			totalBytes,
+			residentBytes,
+			freeBytes: Math.max(0, totalBytes - residentBytes),
 			procs: live.length,
 			created: Math.max(0, (runtime.nextPid ?? 1) - 1),
 			lastPid: Math.max(0, (runtime.nextPid ?? 1) - 1),
@@ -287,9 +411,13 @@ export function createProcfs(runtime) {
 		].join('\n') + '\n';
 	}
 	function statLine(p) {
-		const mem = p.state === 'done' ? 0 : procMem(p);
+		/* Field 23 is vsize (address space, bytes) and field 24 is rss
+		 * (resident pages).  They used to be the same number -- the whole
+		 * linear memory -- which is why every process in `top` claimed to use
+		 * all of its reservation.  VmRSS/top are the RSS page count now. */
+		const m = procMemory(p);
 		const ticks = startTicks(p);
-		const rssPages = Math.ceil(mem / PAGE_SIZE);
+		const rssPages = Math.ceil(m.resident / PAGE_SIZE);
 		const utime = Math.floor((p.cpuNs || 0) / 1e7);
 		return [
 			`${p.pid} (${commOf(p)}) ${stateOf(p)} ${p.ppid || 0}`,
@@ -297,14 +425,18 @@ export function createProcfs(runtime) {
 			'0 0 0 0 0 0 0 0',
 			`20 0 1 0`,
 			ticks,
-			mem,
+			m.vsize,
 			rssPages,
 			`18446744073709551615 0 0 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0`,
 		].join(' ');
 	}
 	function statusText(p) {
-		const mem = p.state === 'done' ? 0 : procMem(p);
-		const kb = Math.floor(mem / 1024);
+		/* VmSize keeps its meaning (the address space) and VmRSS now has the
+		 * one every other file reports: demand-paged frames, not the whole
+		 * buffer.  Field names are unchanged on purpose. */
+		const m = procMemory(p);
+		const kb = Math.floor(m.resident / 1024);
+		const sizeKb = Math.floor(m.vsize / 1024);
 		let fds = 0;
 		try {
 			if (runtime.kernel && runtime.kernel.exports && typeof runtime.kernel.exports.wasm_proc_fd_count === 'function') {
@@ -324,7 +456,7 @@ export function createProcfs(runtime) {
 			'Gid:\t0\t0\t0\t0',
 			`FDSize:\t${fds}`,
 			'Groups:\t',
-			`VmSize:\t${kb} kB`,
+			`VmSize:\t${sizeKb} kB`,
 			`VmRSS:\t${kb} kB`,
 			'VmData:\t0 kB',
 			'VmStk:\t0 kB',
@@ -453,7 +585,7 @@ export function createProcfs(runtime) {
 			case 'status': return fileNode(path, statusText(p));
 			case 'cmdline': return fileNode(path, cmdlineOf(p));
 			case 'comm': return fileNode(path, commOf(p) + '\n');
-			case 'maps': return fileNode(path, `00000000-${procMem(p).toString(16).padStart(8, '0')} rw-p 00000000 00:00 0 [wasm-memory]\n`);
+			case 'maps': return fileNode(path, `00000000-${procAddressSpace(p).toString(16).padStart(8, '0')} rw-p 00000000 00:00 0 [wasm-memory]\n`);
 			case 'exe': {
 				const raw = p.execPath || p.argv?.[0] || '/bin/busybox';
 				const target = String(raw).startsWith('/') ? String(raw) : '/bin/busybox';

@@ -1,0 +1,914 @@
+# d3-s4c-fpatan.patch -- D3 S4c: `fpatan` (d9 f3), the second member of the
+# D9 F0..FF transcendental group to leave the refusal list. The arithmetic is
+# atan2(y, x) = the arctangent of the ratio of the smaller operand's magnitude
+# to the larger (so the kernel only ever sees |t| <= 1, with the exponent
+# difference carried separately), reduced by its nearest table centre from a
+# double-double tangent series, then folded into the quadrant and rounded once
+# to the 64-bit significand through the S4a split-and-round tail. `fpatan` is
+# the instruction every libm `atan`, `atan2`, `asin` and `acos` ends in, so it
+# is what the survey's `0x110541e7 [d9 f3]` refusal in the dynamic image is.
+# Every other member of the group stays a hard error: no --allow-* flag, no
+# warning path, no approximation.
+#
+# Baseline: lifter `main` `51efc9f` + d3-s1-libs.patch + d3-s2-modules.patch
+# + d3-s3-relocs.patch + d3-s4-xadd.patch + d3-s4a-f2xm1.patch
+# + d3-s4a-fix-tests.patch. Applies with `patch -p1` from the repo root,
+# immediately after d3-s4a-fix-tests.patch (paths below are a/ and b/ style,
+# one -p strip). The series' transcendental scanner in module.c6 now looks for
+# `d9 f0` or `d9 f3` and still confirms the pair with the decoder, so a module
+# that lowers neither is byte-identical to the static control.
+--- a/src/x64/wasm/lower.c6
++++ b/src/x64/wasm/lower.c6
+@@ -6188,15 +6188,16 @@
+     XF_COUNT,
+ };
+ 
+-/* The transcendental group's helpers (f2xm1 today, fyl2x/fpatan/fyl2xp1 when
+- * they land). They are deliberately outside XF_COUNT: a module that lowers no
++/* The transcendental group's helpers (f2xm1 and fpatan today, fyl2x/fyl2xp1
++ * when they land). They are deliberately outside XF_COUNT: a module that lowers no
+  * transcendental must emit the same bytes it did before this group existed,
+  * which is a byte-for-byte acceptance control on the static busybox artifact.
+  * Their declarations and bodies are emitted together, only when `uses_trans`
+  * is set, so their indices never move an existing function. */
+ enum XTransHelper {
+     XT_F2XM1 = 0,
+-    XT_NHELP = 1,
++    XT_FPATAN = 1,
++    XT_NHELP = 2,
+ };
+ 
+ /* How many transcendental helper functions the module reserves. */
+@@ -8645,26 +8646,43 @@
+         return xw_retag(m, l, WL_X1, WL_X5, WL_X6, WL_X7, WL_TMP3, WL_SSE,
+                        WL_SSE2);
+     }
+-    case (u32)WX87_TRANS_REG:
++    case (u32)WX87_TRANS_REG: {
+         /* d9 f0..ff: the transcendental group, with the member in the low
+-         * nibble of the ModRM byte the decoder kept. f2xm1 is modelled exactly
+-         * (S4a of the D3 plan: src/x64/wasm/lower.c6's xb_f2xm1). The rest stay
+-         * named refusals -- fyl2x, fpatan and fyl2xp1 are the S4b slice, and
+-         * fptan, fsin, fcos, fsincos, fxtract, fprem, fprem1, fsqrt, frndint,
+-         * fscale, fdecstp and fincstp are unmodelled, with no approximation and
+-         * no opt-in flag. */
+-        if ((u32)(aux & 0x0fu) != 0)
++         * nibble of the ModRM byte the decoder kept. f2xm1 (0) and fpatan (3)
++         * are modelled exactly (S4a and S4c of the D3 plan:
++         * src/x64/wasm/lower.c6's xb_f2xm1 and xb_fpatan). The rest stay named
++         * refusals -- fyl2x and fyl2xp1 are the S4b slice, and fptan, fsin,
++         * fcos, fsincos, fxtract, fprem, fprem1, fsqrt, frndint, fscale,
++         * fdecstp and fincstp are unmodelled, with no approximation and no
++         * opt-in flag. */
++        u32 member = (u32)(aux & 0x0fu);
++        if (member != 0 && member != 3)
+             return err(UNSUPPORTED, wl_unsupported(ins));
+-        /* ST(0) = 2^ST(0) - 1, in place: the helper takes the slot as both its
+-         * destination and its source, exactly like the arithmetic helpers, and
+-         * answers with the exception bits that fold into the status word. */
+         l->uses_trans = 1;
+-        try xw_physk(m, l, 0, WL_X0);
+-        try xw_i(m, (u32)WL_X0);
+-        try xw_i(m, (u32)WL_X0);
+-        try xw_callxt(m, l, (u32)XT_F2XM1);
+-        try xw_s(m, (u32)WL_X0);
+-        return xw_swfin(m, l, (u32)WL_X0);
++        if (member == 0) {
++            /* ST(0) = 2^ST(0) - 1, in place: the helper takes the slot as both
++             * its destination and its source, exactly like the arithmetic
++             * helpers, and answers with the exception bits that fold into the
++             * status word. */
++            try xw_physk(m, l, 0, WL_X0);
++            try xw_i(m, (u32)WL_X0);
++            try xw_i(m, (u32)WL_X0);
++            try xw_callxt(m, l, (u32)XT_F2XM1);
++            try xw_s(m, (u32)WL_X0);
++            return xw_swfin(m, l, (u32)WL_X0);
++        }
++        /* fpatan: ST(1) = atan2(ST(1), ST(0)) and then a pop, so the answer lands
++         * in the slot ST(1) occupied and ST(0) is only the second operand. The
++         * helper is given (dst, src) like every other x87 helper. */
++        try xw_physk(m, l, 0, WL_X1);
++        try xw_physk(m, l, 1, WL_X2);
++        try xw_i(m, (u32)WL_X2);
++        try xw_i(m, (u32)WL_X1);
++        try xw_callxt(m, l, (u32)XT_FPATAN);
++        try xw_s(m, (u32)WL_X2);
++        try xw_swfin(m, l, (u32)WL_X2);
++        return xw_pop(m, l);
++    }
+     case (u32)WX87_FXSAVE:
+     case (u32)WX87_FXRSTOR:
+         /* The named refusals (README.md, "Default backend: direct wasm32"):
+@@ -8753,7 +8771,8 @@
+  * move an existing function. */
+ enum XTransHelper {
+     XT_F2XM1 = 0,
+-    XT_NHELP = 1,
++    XT_FPATAN = 1,
++    XT_NHELP = 2,
+ };
+ 
+ /* The local frame shared by every transcendental helper: two i64 parameters
+@@ -8829,6 +8848,50 @@
+     XT_NLOCALS = 60,
+ };
+ 
++/* fpatan's own locals, above the frame it shares with f2xm1. The two operands
++ * need their fields separately -- y is ST(1) and the destination, x is ST(0) --
++ * and atan2 is the arctangent of a ratio plus a quadrant, so the kernel below
++ * reuses XT_T0..XT_T9 and XT_S0..XT_S7 through the double-double layer exactly
++ * like f2xm1 does. */
++enum XAFocal {
++    XA_YM = XT_NLOCALS, /* y: the 64-bit mantissa */
++    XA_YSE,             /* y: the sign/exponent word as stored */
++    XA_YSG,             /* y: its sign bit */
++    XA_YEF,             /* y: its biased exponent (a denormal's 0 reads as 1) */
++    XA_YCL,             /* y: its class */
++    XA_XM,              /* x: the same four, and its class */
++    XA_XSE,
++    XA_XSG,
++    XA_XEF,
++    XA_XCL,
++    XA_EY,              /* the two exponents, with a denormal's field 0 as 1 */
++    XA_EX,
++    XA_BIG,             /* |y| > |x|: the ratio is x/y and the answer flips */
++    XA_D,               /* the exponent difference the mantissa split leaves out */
++    XA_NM,              /* the numerator's and the denominator's mantissas */
++    XA_DM,
++    XA_NH, XA_NL,       /* the numerator as a double-double */
++    XA_DH, XA_DL,       /* the denominator */
++    XA_QH, XA_QL,       /* the quotient */
++    XA_DQ1,             /* xt_ddiv's temporaries */
++    XA_DPH, XA_DPL, XA_DRH, XA_DRL, XA_DVH, XA_DVL, XA_DZ,
++    XA_TH, XA_TL,       /* the reduced argument t = q * 2^d */
++    XA_K,               /* t's table index */
++    XA_CH, XA_CL,       /* the centre c_k; cl is always zero, c is exact */
++    XA_ACH, XA_ACL,     /* atan(c_k) */
++    XA_UH, XA_UL,       /* u = (t - c)/(1 + t c) */
++    XA_SUH, XA_SUL,     /* u^2 */
++    XA_PH, XA_PL,       /* the series' accumulator */
++    XA_ZH, XA_ZL,       /* scratch double-double words */
++    XA_NZH, XA_NZL,
++    XA_WH, XA_WL,
++    XA_AH, XA_AL,       /* the magnitude, before the quadrant and the sign */
++    XA_QC,              /* the quadrant flag: x negative, so the answer is pi-A */
++    XA_SGN,             /* the answer's sign */
++    XA_T0, XA_T1, XA_T2, XA_T3,   /* scratch scalars */
++    XA_NLOCALS,
++};
++
+ /* The double-double constants. The hi word is the nearest f64 and the lo word
+  * its exact remainder, so each pair carries ~106 bits: ln2 to 2^-107 relative,
+  * and 1/n! likewise, which is what makes the series' coefficients as accurate
+@@ -8990,6 +9053,204 @@
+     return xw_mov(m, rl, XT_T1);
+ }
+ 
++/* ---- XF_TRANS(FPATAN): dst = atan2(y, x) -------------------------------- */
++
++/* atan's reduction table: the eight centres c_k = (2k+1)/16 -- each is exact in
++ * f64, so only the high word is stored -- and the double-double of atan(c_k),
++ * 106 bits, so that the reduction itself cannot decide the answer's 64th bit. */
++static const u64 XT_ATAN_C[8] = {
++    0x3fb0000000000000ull, 0x3fc8000000000000ull, 0x3fd4000000000000ull,
++    0x3fdc000000000000ull, 0x3fe2000000000000ull, 0x3fe6000000000000ull,
++    0x3fea000000000000ull, 0x3fee000000000000ull,
++};
++static const u64 XT_ATAN_A_HI[8] = {
++    0x3faff55bb72cfdeaull, 0x3fc7b97b4bce5b02ull, 0x3fd362773707ebccull,
++    0x3fda64eec3cc23fdull, 0x3fe0657e94db30d0ull, 0x3fe345f01cce37bbull,
++    0x3fe5d58987169b18ull, 0x3fe819d0b7158a4dull,
++};
++static const u64 XT_ATAN_A_LO[8] = {
++    0xbc3c934d86d23f1dull, 0x3c5347b0b4f881caull, 0xbc6963a544b672d8ull,
++    0xbc724dec1b50b7ffull, 0xbc7d5b495f6349e6ull, 0x3c81021137c71102ull,
++    0x3c60028e4bc5e7caull, 0xbc7bf76229d3b917ull,
++};
++
++/* atan(u) = u * P(u^2) with P = sum p_n u^(2n), p_n = (-1)^n/(2n+1) as
++ * double-doubles. The reduction above keeps |u| <= 1/16, so the first omitted
++ * term is u^25/25: 2^-124 relative, far below the 2^-65 the final rounding
++ * resolves. */
++static const u64 XT_ATAN_P_HI[12] = {
++    0x3ff0000000000000ull, 0xbfd5555555555555ull, 0x3fc999999999999aull,
++    0xbfc2492492492492ull, 0x3fbc71c71c71c71cull, 0xbfb745d1745d1746ull,
++    0x3fb3b13b13b13b14ull, 0xbfb1111111111111ull, 0x3fae1e1e1e1e1e1eull,
++    0xbfaaf286bca1af28ull, 0x3fa8618618618618ull, 0xbfa642c8590b2164ull,
++};
++static const u64 XT_ATAN_P_LO[12] = {
++    0x0000000000000000ull, 0xbc75555555555555ull, 0xbc6999999999999aull,
++    0xbc62492492492492ull, 0x3c5c71c71c71c71cull, 0x3c4745d1745d1746ull,
++    0xbc53b13b13b13b14ull, 0xbc31111111111111ull, 0x3c2e1e1e1e1e1e1eull,
++    0xbc4af286bca1af28ull, 0x3c48618618618618ull, 0xbc3642c8590b2164ull,
++};
++
++/* pi, pi/2 and pi/4 as double-doubles: the low word is the exact remainder of
++ * the 120-digit value, so each pair is right to 2^-107 relative. */
++static const u64 XT_PI_HI = 0x400921fb54442d18ull;
++static const u64 XT_PI_LO = 0x3ca1a62633145c07ull;
++static const u64 XT_HALF_PI_HI = 0x3ff921fb54442d18ull;
++static const u64 XT_HALF_PI_LO = 0x3c91a62633145c07ull;
++static const u64 XT_QUARTER_PI_HI = 0x3fe921fb54442d18ull;
++static const u64 XT_QUARTER_PI_LO = 0x3c81a62633145c07ull;
++/* XF_ROUND's exponent argument is the 80-bit *biased* one (the helper hands it
++ * to XF_ROUND as the payload's exponent field, and a value below 1 makes it
++ * build a denormal), so a result with no scale of its own passes the bias. */
++static const u64 XT_EXPBIAS = 16383;
++static const u64 XT_FPATAN_2M16 = 0x3ef0000000000000ull;  /* 2^-16 */
++static const u64 XT_FPATAN_2M11 = 0x3f40000000000000ull;  /* 2^-11 */
++static const u64 XT_FPATAN_EIGHT = 0x4020000000000000ull; /* 8 */
++
++/* t = -a as an f64. The sign bit is the whole difference, so this is exact for
++ * every value, including the zeros the quadrant arithmetic builds. */
++static void!error xt_dneg(WModule *m, u32 t, u32 a)
++{
++    return xw_bink(m, WOP_I64_XOR, t, a, (i64)0x8000000000000000ull);
++}
++
++/* t = (f64)<the unsigned integer in `a`>, exactly (the caller keeps it below
++ * 2^53). */
++static void!error xt_fcvt(WModule *m, u32 t, u32 a)
++{
++    try xw_i(m, a);
++    try xw_o(m, WOP_F64_CONVERT_I64_U);
++    try xw_o(m, WOP_I64_REINTERPRET_F64);
++    return xw_s(m, t);
++}
++
++/* (rh, rl) = (xh, xl) - (yh, yl). */
++static void!error xt_dsub(WModule *m, u32 rh, u32 rl, u32 xh, u32 xl, u32 yh,
++                          u32 yl)
++{
++    try xt_dneg(m, XA_NZH, yh);
++    try xt_dneg(m, XA_NZL, yl);
++    return xt_dadd(m, rh, rl, xh, xl, XA_NZH, XA_NZL);
++}
++
++/* (rh, rl) = (ah, al) / (bh, bl). The leading quotient is one correctly rounded
++ * f64 division, the residual (ah - q*bh) is exact to the 106 bits xt_dmul
++ * carries, and its own division corrects the quotient's last bit; the pair is
++ * summed with a two-sum. The result is the quotient to 2^-105 relative, which is
++ * what the kernel's series needs. `xa`'s D* locals are the temporaries, so the
++ * four operand words may be the result slots. */
++static void!error xt_ddiv(WModule *m, u32 rh, u32 rl, u32 ah, u32 al, u32 bh,
++                          u32 bl)
++{
++    try xt_fb(m, WOP_F64_DIV, XA_DQ1, ah, bh);
++    try xw_zero(m, XA_DZ);
++    try xt_dmul(m, XA_DPH, XA_DPL, XA_DQ1, XA_DZ, bh, bl);
++    try xt_dneg(m, XA_DVH, XA_DPH);
++    try xt_dneg(m, XA_DVL, XA_DPL);
++    try xt_dadd(m, XA_DRH, XA_DRL, ah, al, XA_DVH, XA_DVL);
++    try xt_fb(m, WOP_F64_DIV, XA_T0, XA_DRH, bh);
++    return xt_tsum(m, rh, rl, XA_DQ1, XA_T0);
++}
++
++/* The one rounding every transcendental ends with: store the double-double
++ * (XT_RH, XT_RL) scaled by 2^XT_E into the slot at XT_DST, through XF_ROUND, so
++ * the payload, the tag and the exception bits all come out of the same place.
++ * Leaves the exception bits on the value stack. */
++static void!error xt_round128(WModule *m, WLower *l)
++{
++    /* |rh| * 2^(63-ea) is an integer in [2^63, 2^64), and rl * 2^(63-ea) is at
++     * most 2^10 in magnitude, so the result is (hia +- (hib + frac)) in units of
++     * 2^(ea-63): hia and hib are the two integer parts and frac -- the
++     * fractional part of the scaled low word -- is the guard/round/sticky word
++     * XF_ROUND takes, sixteen bits at a time exactly where they are. That is
++     * also why no 128-bit shift is needed: only the low word can carry a
++     * fraction, and the high word is already an integer. */
++    try xw_mov(m, XT_T0, XT_RH);
++    try xw_bink(m, WOP_I64_AND, XT_T0, XT_T0, (i64)0x7fffffffffffffff);
++    try xw_bink(m, WOP_I64_SHR_U, XT_EA, XT_T0, 52);
++    try xw_bink(m, WOP_I64_AND, XT_EA, XT_EA, 0x7ff);
++    try xw_addk(m, XT_EA, XT_EA, -1023);
++    try xw_k(m, 1086);
++    try xw_s(m, XT_T9);
++    try xw_bin(m, WOP_I64_SUB, XT_T1, XT_T9, XT_EA);   /* 63-ea */
++    try xw_bink(m, WOP_I64_SHL, XT_P2, XT_T1, 52);     /* 2^(63-ea) */
++    try xt_fb(m, WOP_F64_MUL, XT_T2, XT_T0, XT_P2);
++    try xt_f(m, XT_T2);
++    try xw_o(m, WOP_I64_TRUNC_F64_U);
++    try xw_s(m, XT_HIA);
++    try xt_fb(m, WOP_F64_MUL, XT_T3, XT_RL, XT_P2);
++    try xw_mov(m, XT_T4, XT_T3);
++    try xw_bink(m, WOP_I64_AND, XT_T4, XT_T4, (i64)0x7fffffffffffffff);
++    try xt_f(m, XT_T4);
++    try xw_o(m, WOP_I64_TRUNC_F64_U);
++    try xw_s(m, XT_HIB);
++    try xw_i(m, XT_HIB);
++    try xw_o(m, WOP_F64_CONVERT_I64_U);
++    try xw_o(m, WOP_I64_REINTERPRET_F64);
++    try xw_s(m, XT_T5);
++    try xt_fb(m, WOP_F64_SUB, XT_FRAC, XT_T4, XT_T5);  /* exact, in [0,1) */
++    try xt_fbk(m, WOP_F64_MUL, XT_T6, XT_FRAC, XT_2P64_BITS);
++    try xt_f(m, XT_T6);
++    try xw_o(m, WOP_I64_TRUNC_F64_U);
++    try xw_s(m, XT_LO);
++    try xt_fcmpk(m, WOP_F64_NE, XT_STK, XT_FRAC, 0);
++    try xw_k(m, -1);
++    try xw_s(m, XT_T8);
++    try xw_bink(m, WOP_I64_SHR_U, XT_T5, XT_RL, 63);
++    try xw_bink(m, WOP_I64_SHR_U, XT_T6, XT_RH, 63);
++    try xw_bin(m, WOP_I64_XOR, XT_T5, XT_T5, XT_T6);
++    try xw_cmpk(m, WOP_I64_EQ, XT_T6, XT_RL, 0);
++    try xw_cmpk(m, WOP_I64_EQ, XT_T7, XT_T5, 0);
++    try xw_bin(m, WOP_I64_OR, XT_T7, XT_T7, XT_T6);
++    try xw_ifc(m, XT_T7);
++    try xw_bin(m, WOP_I64_ADD, XT_HI, XT_HIA, XT_HIB);
++    try xw_cmp(m, WOP_I64_LT_U, XT_CARRY, XT_HI, XT_HIA);
++    try xw_else(m);
++    /* The tail is subtracted: hi loses one and the fraction becomes 1-frac,
++     * which is the one's complement of the word above -- exact, and it cannot
++     * overflow the way (1-frac)*2^64 could. */
++    /* The tail is subtracted: the high word borrows the unit the low word needs,
++     * and the low word becomes -(lo + stk). The sticky's own borrow matters: with
++     * lo zero and a non-zero remainder the low word must become all ones, or the
++     * discarded remainder would look like an exact zero and a high word of
++     * exactly 2^63 would round one ulp low. */
++    try xw_bin(m, WOP_I64_SUB, XT_HI, XT_HIA, XT_HIB);
++    try xw_bin(m, WOP_I64_SUB, XT_HI, XT_HI, XT_STK);
++    try xw_zero(m, XT_T8);
++    try xw_bin(m, WOP_I64_SUB, XT_LO, XT_T8, XT_LO);
++    try xw_bin(m, WOP_I64_SUB, XT_LO, XT_LO, XT_STK);
++    try xw_zero(m, XT_CARRY);
++    try xw_end(m);
++    /* A carry out of the 64-bit word means the sum was at least 2^64: the
++     * significand is exactly 2^63 and the fraction halves with it. A borrow can
++     * take the leading bit away instead, and then the whole 128-bit pair shifts
++     * up by one. Only one of the two can happen. */
++    try xw_bin(m, WOP_I64_ADD, XT_EA, XT_EA, XT_CARRY);
++    try xw_bink(m, WOP_I64_SHR_U, XT_T8, XT_LO, 1);
++    try xw_bink(m, WOP_I64_AND, XT_T9, XT_LO, 1);
++    try xw_bin(m, WOP_I64_OR, XT_T8, XT_T8, XT_T9);
++    try xw_sel(m, XT_LO, XT_CARRY, XT_T8, XT_LO);
++    try xw_selk(m, XT_HI, XT_CARRY, (i64)0x8000000000000000ull, XT_HI);
++    try xw_bink(m, WOP_I64_SHR_U, XT_T8, XT_HI, 63);
++    try xw_cmpk(m, WOP_I64_EQ, XT_T8, XT_T8, 0);
++    try xw_ifc(m, XT_T8);
++    try xw_bink(m, WOP_I64_SHR_U, XT_T9, XT_LO, 63);
++    try xw_bink(m, WOP_I64_SHL, XT_HI, XT_HI, 1);
++    try xw_bin(m, WOP_I64_OR, XT_HI, XT_HI, XT_T9);
++    try xw_bink(m, WOP_I64_SHL, XT_LO, XT_LO, 1);
++    try xw_addk(m, XT_EA, XT_EA, -1);
++    try xw_end(m);
++    try xw_bink(m, WOP_I64_SHR_U, XT_SGN, XT_RH, 63);
++    try xw_bin(m, WOP_I64_ADD, XT_EA, XT_EA, XT_E);
++    try xw_i(m, XT_DST);
++    try xw_i(m, XT_SGN);
++    try xw_i(m, XT_EA);
++    try xw_i(m, XT_HI);
++    try xw_i(m, XT_LO);
++    return xw_call(m, l, (u32)XF_ROUND);
++}
++
++
+ /* ---- XF_TRANS(F2XM1): dst = 2^x - 1 ------------------------------------- */
+ 
+ static void!error xb_f2xm1(WModule *m, WLower *l, u32 fn)
+@@ -9028,7 +9289,10 @@
+     try xw_bink(m, WOP_I64_OR, XT_T0, XT_MANT, 0x4000000000000000);
+     try xw_st(m, XT_DST, 0, XT_T0);
+     try xw_st(m, XT_DST, 8, XT_SE);
+-    try xw_selk(m, XT_T0, XT_T1, (i64)XS_IE, 0);
++    /* both operands are constants: xw_selk's last argument is a local, and a
++     * bare 0 there is local 0 -- the destination slot address -- not the constant
++     * zero, which is the trap S4a's section records. */
++    try xw_selkk(m, XT_T0, XT_T1, (i64)XS_IE, 0);
+     try xw_i(m, XT_T0);
+     try xw_ret(m);
+     try xw_end(m);
+@@ -9192,101 +9456,352 @@
+     try xw_s(m, XT_E);
+     try xw_end(m);
+     /* ---- one rounding to the 64-bit mantissa ---------------------------- */
+-    /* |rh| * 2^(63-ea) is an integer in [2^63, 2^64), and rl * 2^(63-ea) is at
+-     * most 2^10 in magnitude, so the result is (hia +- (hib + frac)) in units of
+-     * 2^(ea-63): hia and hib are the two integer parts and frac -- the
+-     * fractional part of the scaled low word -- is the guard/round/sticky word
+-     * XF_ROUND takes, sixteen bits at a time exactly where they are. That is
+-     * also why no 128-bit shift is needed: only the low word can carry a
+-     * fraction, and the high word is already an integer. */
+-    try xw_mov(m, XT_T0, XT_RH);
+-    try xw_bink(m, WOP_I64_AND, XT_T0, XT_T0, (i64)0x7fffffffffffffff);
+-    try xw_bink(m, WOP_I64_SHR_U, XT_EA, XT_T0, 52);
+-    try xw_bink(m, WOP_I64_AND, XT_EA, XT_EA, 0x7ff);
+-    try xw_addk(m, XT_EA, XT_EA, -1023);
+-    try xw_k(m, 1086);
+-    try xw_s(m, XT_T9);
+-    try xw_bin(m, WOP_I64_SUB, XT_T1, XT_T9, XT_EA);   /* 63-ea */
+-    try xw_bink(m, WOP_I64_SHL, XT_P2, XT_T1, 52);     /* 2^(63-ea) */
+-    try xt_fb(m, WOP_F64_MUL, XT_T2, XT_T0, XT_P2);
+-    try xt_f(m, XT_T2);
+-    try xw_o(m, WOP_I64_TRUNC_F64_U);
+-    try xw_s(m, XT_HIA);
+-    try xt_fb(m, WOP_F64_MUL, XT_T3, XT_RL, XT_P2);
+-    try xw_mov(m, XT_T4, XT_T3);
+-    try xw_bink(m, WOP_I64_AND, XT_T4, XT_T4, (i64)0x7fffffffffffffff);
+-    try xt_f(m, XT_T4);
+-    try xw_o(m, WOP_I64_TRUNC_F64_U);
+-    try xw_s(m, XT_HIB);
+-    try xw_i(m, XT_HIB);
+-    try xw_o(m, WOP_F64_CONVERT_I64_U);
+-    try xw_o(m, WOP_I64_REINTERPRET_F64);
+-    try xw_s(m, XT_T5);
+-    try xt_fb(m, WOP_F64_SUB, XT_FRAC, XT_T4, XT_T5);  /* exact, in [0,1) */
+-    try xt_fbk(m, WOP_F64_MUL, XT_T6, XT_FRAC, XT_2P64_BITS);
+-    try xt_f(m, XT_T6);
+-    try xw_o(m, WOP_I64_TRUNC_F64_U);
+-    try xw_s(m, XT_LO);
+-    try xt_fcmpk(m, WOP_F64_NE, XT_STK, XT_FRAC, 0);
+-    try xw_k(m, -1);
+-    try xw_s(m, XT_T8);
+-    try xw_bink(m, WOP_I64_SHR_U, XT_T5, XT_RL, 63);
+-    try xw_bink(m, WOP_I64_SHR_U, XT_T6, XT_RH, 63);
+-    try xw_bin(m, WOP_I64_XOR, XT_T5, XT_T5, XT_T6);
+-    try xw_cmpk(m, WOP_I64_EQ, XT_T6, XT_RL, 0);
+-    try xw_cmpk(m, WOP_I64_EQ, XT_T7, XT_T5, 0);
+-    try xw_bin(m, WOP_I64_OR, XT_T7, XT_T7, XT_T6);
+-    try xw_ifc(m, XT_T7);
+-    try xw_bin(m, WOP_I64_ADD, XT_HI, XT_HIA, XT_HIB);
+-    try xw_cmp(m, WOP_I64_LT_U, XT_CARRY, XT_HI, XT_HIA);
++    try xt_round128(m, l);
++    return w_end_body(m);
++}
++
++/* ---- the fpatan kernel --------------------------------------------------- */
++
++/* The answer's magnitude is in (XA_AH, XA_AL), the quadrant flag in XA_QC (x was
++ * negative, so the answer is pi - A) and the sign in XA_SGN. Fold the quadrant
++ * in, put the sign on, and round once. Leaves the exception bits on the value
++ * stack. */
++static void!error xa_finish(WModule *m, WLower *l)
++{
++    try xw_cmpk(m, WOP_I64_NE, XA_T0, XA_QC, 0);
++    try xw_ifc(m, XA_T0);
++    try xt_dneg(m, XA_NZH, XA_AH);
++    try xt_dneg(m, XA_NZL, XA_AL);
++    try xw_k(m, (i64)XT_PI_HI);
++    try xw_s(m, XA_ZH);
++    try xw_k(m, (i64)XT_PI_LO);
++    try xw_s(m, XA_ZL);
++    try xt_dadd(m, XA_AH, XA_AL, XA_ZH, XA_ZL, XA_NZH, XA_NZL);
++    try xw_k(m, (i64)XT_EXPBIAS);
++    try xw_s(m, XT_E);
++    try xw_end(m);
++    try xw_bink(m, WOP_I64_SHL, XA_T0, XA_SGN, 63);
++    try xw_bin(m, WOP_I64_XOR, XT_RH, XA_AH, XA_T0);
++    try xw_bin(m, WOP_I64_XOR, XT_RL, XA_AL, XA_T0);
++    return xt_round128(m, l);
++}
++
++/* The magnitude of the table entry for index k in XA_K: the centres are ordered,
++ * so straight-line selects from k = 7 down are the whole picker. */
++static void!error xa_pick(WModule *m)
++{
++    u32 j = 7;
++    try xw_k(m, (i64)XT_ATAN_C[7]);
++    try xw_s(m, XA_CH);
++    try xw_k(m, (i64)XT_ATAN_A_HI[7]);
++    try xw_s(m, XA_ACH);
++    try xw_k(m, (i64)XT_ATAN_A_LO[7]);
++    try xw_s(m, XA_ACL);
++    while (j > 0) {
++        j = j - 1;
++        try xw_cmpk(m, WOP_I64_LE_U, XA_T0, XA_K, (i64)j);
++        try xw_selk(m, XA_CH, XA_T0, (i64)XT_ATAN_C[j], XA_CH);
++        try xw_selk(m, XA_ACH, XA_T0, (i64)XT_ATAN_A_HI[j], XA_ACH);
++        try xw_selk(m, XA_ACL, XA_T0, (i64)XT_ATAN_A_LO[j], XA_ACL);
++    }
++    return 0;
++}
++
++static void!error xb_fpatan(WModule *m, WLower *l, u32 fn)
++{
++    u32 j = 0;
++    WLocal locs[1] = {0};
++    locs[0].count = (u32)XA_NLOCALS - 2;
++    locs[0].type = WT_I64;
++    try w_begin_body(m, fn, locs, 1);
++    /* An unbalanced stack is the underflow guard the arithmetic helpers run: the
++     * indefinite in the destination and IE. The answer lands in the slot ST(1)
++     * occupied, which is `dst`; `src` is ST(0), which is popped by the caller. */
++    /* xw_empty_guard reads the two operand addresses from locals 1 and 2 (a
++     * fixed pair, because the arithmetic helpers take them as their second and
++     * third parameters). Local 1 is this helper's source parameter, and local 2
++     * is XT_MANT -- the guard's documented "second operand" slot, unused by this
++     * body, which loads y into XA_YM instead -- so parking the destination slot
++     * there is what makes the guard check both registers fpatan reads. */
++    try xw_mov(m, XT_MANT, XT_DST);
++    try xw_empty_guard(m, l, XT_TW, XT_DST, XA_T0, XA_T1,
++                       XA_T2, XA_T3, XT_T0, XT_T1);
++    /* The two operands: y is ST(1) (the destination) and x is ST(0). */
++    try xw_ld(m, XT_DST, 0, XA_YM);
++    try xw_ldse(m, XT_DST, XA_YSE);
++    try xw_bink(m, WOP_I64_SHR_U, XA_YSG, XA_YSE, 15);
++    try xw_bink(m, WOP_I64_AND, XA_YSG, XA_YSG, 1);
++    try xw_bink(m, WOP_I64_AND, XA_YEF, XA_YSE, 0x7fff);
++    try xw_ld(m, XT_SRC, 0, XA_XM);
++    try xw_ldse(m, XT_SRC, XA_XSE);
++    try xw_bink(m, WOP_I64_SHR_U, XA_XSG, XA_XSE, 15);
++    try xw_bink(m, WOP_I64_AND, XA_XSG, XA_XSG, 1);
++    try xw_bink(m, WOP_I64_AND, XA_XEF, XA_XSE, 0x7fff);
++    try xw_class(m, l, XT_DST, XA_YCL);
++    try xw_class(m, l, XT_SRC, XA_XCL);
++    /* A NaN on either side answers with that operand's payload, quieted, and
++     * raises IE when it was signaling. An unnormal encoding is not a number at
++     * all -- the architecture turns it into the indefinite and raises IE -- and
++     * is handled by the same rule, because setting its quiet bit is exactly what
++     * produces the indefinite. */
++    try xw_cmpk(m, WOP_I64_EQ, XA_T0, XA_YCL, (i64)XC_NAN);
++    try xw_cmpk(m, WOP_I64_EQ, XA_T1, XA_YCL, (i64)XC_UNDEF);
++    try xw_bin(m, WOP_I64_OR, XA_T0, XA_T0, XA_T1);
++    try xw_cmpk(m, WOP_I64_EQ, XA_T1, XA_XCL, (i64)XC_NAN);
++    try xw_cmpk(m, WOP_I64_EQ, XA_T2, XA_XCL, (i64)XC_UNDEF);
++    try xw_bin(m, WOP_I64_OR, XA_T1, XA_T1, XA_T2);
++    try xw_bin(m, WOP_I64_OR, XA_T0, XA_T0, XA_T1);
++    try xw_ifc(m, XA_T0);
++    /* y's payload when y is the bad one (the architecture returns the first NaN
++     * operand), x's otherwise */
++    try xw_cmpk(m, WOP_I64_EQ, XA_T0, XA_YCL, (i64)XC_NAN);
++    try xw_cmpk(m, WOP_I64_EQ, XA_T1, XA_YCL, (i64)XC_UNDEF);
++    try xw_bin(m, WOP_I64_OR, XA_T0, XA_T0, XA_T1);
++    try xw_sel(m, XA_ZH, XA_T0, XA_YM, XA_XM);
++    try xw_sel(m, XA_ZL, XA_T0, XA_YSE, XA_XSE);
++    try xw_bink(m, WOP_I64_AND, XA_T1, XA_ZH, 0x4000000000000000);
++    try xw_cmpk(m, WOP_I64_EQ, XA_T1, XA_T1, 0);
++    try xw_bink(m, WOP_I64_OR, XA_ZH, XA_ZH, 0x4000000000000000);
++    try xw_st(m, XT_DST, 0, XA_ZH);
++    try xw_st(m, XT_DST, 8, XA_ZL);
++    /* the destination held y, which may have been a number: retag it */
++    try xw_retag(m, l, XT_DST, XA_T2, XA_T3, XT_TW, XT_T0, XT_T1, XT_T2);
++    try xw_selkk(m, XA_T0, XA_T1, (i64)XS_IE, 0);
++    try xw_i(m, XA_T0);
++    try xw_ret(m);
++    try xw_end(m);
++    /* y a zero, or x infinite with y finite: the answer is a zero or pi, and only
++     * the sign of y survives. */
++    try xw_cmpk(m, WOP_I64_EQ, XA_T0, XA_YCL, (i64)XC_ZERO);
++    try xw_cmpk(m, WOP_I64_EQ, XA_T1, XA_XCL, (i64)XC_INF);
++    try xw_cmpk(m, WOP_I64_EQ, XA_T2, XA_YCL, (i64)XC_INF);
++    try xw_bink(m, WOP_I64_XOR, XA_T2, XA_T2, 1);
++    try xw_bin(m, WOP_I64_AND, XA_T1, XA_T1, XA_T2);
++    try xw_bin(m, WOP_I64_OR, XA_T0, XA_T0, XA_T1);
++    try xw_ifc(m, XA_T0);
++    try xw_cmpk(m, WOP_I64_NE, XA_T0, XA_XSG, 0);
++    try xw_ifc(m, XA_T0);
++    /* x negative: pi, with the sign of y */
++    try xw_k(m, (i64)XT_PI_HI);
++    try xw_s(m, XA_AH);
++    try xw_k(m, (i64)XT_PI_LO);
++    try xw_s(m, XA_AL);
++    try xw_zero(m, XA_QC);
++    try xw_mov(m, XA_SGN, XA_YSG);
++    try xw_k(m, (i64)XT_EXPBIAS);
++    try xw_s(m, XT_E);
++    try xa_finish(m, l);
++    try xw_ret(m);
+     try xw_else(m);
+-    /* The tail is subtracted: hi loses one and the fraction becomes 1-frac,
+-     * which is the one's complement of the word above -- exact, and it cannot
+-     * overflow the way (1-frac)*2^64 could. */
+-    try xw_bin(m, WOP_I64_SUB, XT_HI, XT_HIA, XT_HIB);
+-    try xw_bin(m, WOP_I64_SUB, XT_HI, XT_HI, XT_STK);
+-    try xw_zero(m, XT_T8);
+-    try xw_bin(m, WOP_I64_SUB, XT_LO, XT_T8, XT_LO);
+-    try xw_zero(m, XT_CARRY);
++    /* x positive: a zero with the sign of y. The destination slot holds y, which
++     * is already that zero, so neither the payload nor the tag needs work. */
++    try xw_zero(m, XA_T0);
++    try xw_st(m, XT_DST, 0, XA_T0);
++    try xw_bink(m, WOP_I64_SHL, XA_T1, XA_YSG, 15);
++    try xw_st(m, XT_DST, 8, XA_T1);
++    try xw_zero(m, XA_T0);
++    try xw_i(m, XA_T0);
++    try xw_ret(m);
+     try xw_end(m);
+-    /* A carry out of the 64-bit word means the sum was at least 2^64: the
+-     * significand is exactly 2^63 and the fraction halves with it. A borrow can
+-     * take the leading bit away instead, and then the whole 128-bit pair shifts
+-     * up by one. Only one of the two can happen. */
+-    try xw_bin(m, WOP_I64_ADD, XT_EA, XT_EA, XT_CARRY);
+-    try xw_bink(m, WOP_I64_SHR_U, XT_T8, XT_LO, 1);
+-    try xw_bink(m, WOP_I64_AND, XT_T9, XT_LO, 1);
+-    try xw_bin(m, WOP_I64_OR, XT_T8, XT_T8, XT_T9);
+-    try xw_sel(m, XT_LO, XT_CARRY, XT_T8, XT_LO);
+-    try xw_selk(m, XT_HI, XT_CARRY, (i64)0x8000000000000000ull, XT_HI);
+-    try xw_bink(m, WOP_I64_SHR_U, XT_T8, XT_HI, 63);
+-    try xw_cmpk(m, WOP_I64_EQ, XT_T8, XT_T8, 0);
+-    try xw_ifc(m, XT_T8);
+-    try xw_bink(m, WOP_I64_SHR_U, XT_T9, XT_LO, 63);
+-    try xw_bink(m, WOP_I64_SHL, XT_HI, XT_HI, 1);
+-    try xw_bin(m, WOP_I64_OR, XT_HI, XT_HI, XT_T9);
+-    try xw_bink(m, WOP_I64_SHL, XT_LO, XT_LO, 1);
+-    try xw_addk(m, XT_EA, XT_EA, -1);
+     try xw_end(m);
+-    try xw_bink(m, WOP_I64_SHR_U, XT_SGN, XT_RH, 63);
+-    try xw_bin(m, WOP_I64_ADD, XT_EA, XT_EA, XT_E);
+-    try xw_i(m, XT_DST);
+-    try xw_i(m, XT_SGN);
+-    try xw_i(m, XT_EA);
+-    try xw_i(m, XT_HI);
+-    try xw_i(m, XT_LO);
+-    try xw_call(m, l, (u32)XF_ROUND);
++    /* y infinite: pi/2, or pi/4 when x is infinite too. x's sign then supplies
++     * the quadrant through the shared tail, which is what makes 3pi/4. */
++    try xw_cmpk(m, WOP_I64_EQ, XA_T0, XA_YCL, (i64)XC_INF);
++    try xw_ifc(m, XA_T0);
++    try xw_cmpk(m, WOP_I64_EQ, XA_T1, XA_XCL, (i64)XC_INF);
++    try xw_selkk(m, XA_AH, XA_T1, (i64)XT_QUARTER_PI_HI, (i64)XT_HALF_PI_HI);
++    try xw_selkk(m, XA_AL, XA_T1, (i64)XT_QUARTER_PI_LO, (i64)XT_HALF_PI_LO);
++    try xw_mov(m, XA_QC, XA_XSG);
++    try xw_mov(m, XA_SGN, XA_YSG);
++    try xw_k(m, (i64)XT_EXPBIAS);
++    try xw_s(m, XT_E);
++    try xa_finish(m, l);
++    try xw_ret(m);
++    try xw_end(m);
++    /* x a zero with y finite and non-zero: pi/2 with the sign of y, and x's own
++     * sign plays no part. */
++    try xw_cmpk(m, WOP_I64_EQ, XA_T0, XA_XCL, (i64)XC_ZERO);
++    try xw_ifc(m, XA_T0);
++    try xw_k(m, (i64)XT_HALF_PI_HI);
++    try xw_s(m, XA_AH);
++    try xw_k(m, (i64)XT_HALF_PI_LO);
++    try xw_s(m, XA_AL);
++    try xw_zero(m, XA_QC);
++    try xw_mov(m, XA_SGN, XA_YSG);
++    try xw_k(m, (i64)XT_EXPBIAS);
++    try xw_s(m, XT_E);
++    try xa_finish(m, l);
++    try xw_ret(m);
++    try xw_end(m);
++    /* Both operands are finite and non-zero. atan2 is the arctangent of the ratio
++     * of the smaller magnitude to the larger, so the kernel only ever sees
++     * |t| <= 1; the exponents are folded in separately as the power of two the
++     * split below leaves out. */
++    try xw_cmpk(m, WOP_I64_EQ, XA_T0, XA_YEF, 0);
++    try xw_selk(m, XA_EY, XA_T0, 1, XA_YEF);
++    try xw_cmpk(m, WOP_I64_EQ, XA_T0, XA_XEF, 0);
++    try xw_selk(m, XA_EX, XA_T0, 1, XA_XEF);
++    try xw_cmp(m, WOP_I64_GT_U, XA_T0, XA_EY, XA_EX);
++    try xw_cmp(m, WOP_I64_EQ, XA_T1, XA_EY, XA_EX);
++    try xw_cmp(m, WOP_I64_GT_U, XA_T2, XA_YM, XA_XM);
++    try xw_bin(m, WOP_I64_AND, XA_T1, XA_T1, XA_T2);
++    try xw_bin(m, WOP_I64_OR, XA_BIG, XA_T0, XA_T1);
++    try xw_cmpk(m, WOP_I64_EQ, XA_T0, XA_BIG, 0);
++    try xw_ifc(m, XA_T0);
++    try xw_bin(m, WOP_I64_SUB, XA_D, XA_EY, XA_EX);
++    try xw_mov(m, XA_NM, XA_YM);
++    try xw_mov(m, XA_DM, XA_XM);
++    try xw_else(m);
++    try xw_bin(m, WOP_I64_SUB, XA_D, XA_EX, XA_EY);
++    try xw_mov(m, XA_NM, XA_XM);
++    try xw_mov(m, XA_DM, XA_YM);
++    try xw_end(m);
++    /* Split each mantissa into the 53-bit leading word and the exact 11-bit
++     * remainder, so that (mh + ml * 2^-11) is the whole 64-bit integer: both
++     * conversions are exact and the leading word dominates by 2^-53. */
++    try xw_bink(m, WOP_I64_SHR_U, XA_T0, XA_NM, 11);
++    try xw_bink(m, WOP_I64_AND, XA_T1, XA_NM, 0x7ff);
++    try xt_fcvt(m, XA_NH, XA_T0);
++    try xw_k(m, (i64)XT_FPATAN_2M11);
++    try xw_s(m, XA_T3);
++    try xt_scale(m, XA_NL, XA_T1, 0, XA_T3);
++    try xw_bink(m, WOP_I64_SHR_U, XA_T0, XA_DM, 11);
++    try xw_bink(m, WOP_I64_AND, XA_T1, XA_DM, 0x7ff);
++    try xt_fcvt(m, XA_DH, XA_T0);
++    try xt_scale(m, XA_DL, XA_T1, 0, XA_T3);
++    /* A mantissa below 2^11 leaves the leading word zero; the pair is then the
++     * remainder alone, which is still exact. */
++    try xw_cmpk(m, WOP_I64_EQ, XA_T0, XA_NH, 0);
++    try xw_cmpk(m, WOP_I64_NE, XA_T1, XA_NL, 0);
++    try xw_bin(m, WOP_I64_AND, XA_T0, XA_T0, XA_T1);
++    try xw_sel(m, XA_NH, XA_T0, XA_NL, XA_NH);
++    try xw_selk(m, XA_NL, XA_T0, 0, XA_NL);
++    try xw_cmpk(m, WOP_I64_EQ, XA_T0, XA_DH, 0);
++    try xw_cmpk(m, WOP_I64_NE, XA_T1, XA_DL, 0);
++    try xw_bin(m, WOP_I64_AND, XA_T0, XA_T0, XA_T1);
++    try xw_sel(m, XA_DH, XA_T0, XA_DL, XA_DH);
++    try xw_selk(m, XA_DL, XA_T0, 0, XA_DL);
++    try xt_ddiv(m, XA_QH, XA_QL, XA_NH, XA_NL, XA_DH, XA_DL);
++    try xw_k(m, (i64)XT_EXPBIAS);
++    try xw_s(m, XT_E);
++    try xw_zero(m, XA_CL);
++    try xw_cmpk(m, WOP_I64_LT_S, XA_T0, XA_D, -900);
++    try xw_ifc(m, XA_T0);
++    /* The ratio is below 2^-899, and atan(t) = t to 2^-1798 relative: the answer
++     * is pi/2 when |y| > |x|, pi when x is negative, and t itself -- at the scale
++     * d, which the split removed -- when |y| <= |x| and x is positive. */
++    try xw_cmpk(m, WOP_I64_NE, XA_T1, XA_BIG, 0);
++    try xw_ifc(m, XA_T1);
++    /* |y| > |x|: the ratio is past every bound, so the answer is pi/2. x's sign
++     * still supplies the quadrant -- pi - pi/2 is pi/2 -- so the answer goes
++     * through the same fold as the kernel's. */
++    try xw_k(m, (i64)XT_HALF_PI_HI);
++    try xw_s(m, XA_AH);
++    try xw_k(m, (i64)XT_HALF_PI_LO);
++    try xw_s(m, XA_AL);
++    try xw_mov(m, XA_QC, XA_XSG);
++    try xw_k(m, (i64)XT_EXPBIAS);
++    try xw_s(m, XT_E);
++    try xw_else(m);
++    try xw_cmpk(m, WOP_I64_NE, XA_T2, XA_XSG, 0);
++    try xw_ifc(m, XA_T2);
++    /* x negative and |y| <= |x|: the ratio is below 2^-899 towards zero from the
++     * negative side, so the answer is pi itself. */
++    try xw_k(m, (i64)XT_PI_HI);
++    try xw_s(m, XA_AH);
++    try xw_k(m, (i64)XT_PI_LO);
++    try xw_s(m, XA_AL);
++    try xw_zero(m, XA_QC);
++    try xw_k(m, (i64)XT_EXPBIAS);
++    try xw_s(m, XT_E);
++    try xw_else(m);
++    /* x positive: atan(t) = t to 2^-1798 relative, so the answer is the ratio
++     * itself, at the scale the split removed. */
++    try xw_mov(m, XA_AH, XA_QH);
++    try xw_mov(m, XA_AL, XA_QL);
++    try xw_addk(m, XT_E, XA_D, (i64)XT_EXPBIAS);
++    try xw_zero(m, XA_QC);
++    try xw_end(m);
++    try xw_end(m);
++    try xw_mov(m, XA_SGN, XA_YSG);
++    try xa_finish(m, l);
++    try xw_ret(m);
++    try xw_end(m);
++    /* Fold 2^d into the ratio. d is in [-900, 0] here, so d+1023 is a normal
++     * biased exponent and both scalings are exact. */
++    try xw_addk(m, XA_T1, XA_D, 1023);
++    try xw_bink(m, WOP_I64_SHL, XA_T2, XA_T1, 52);
++    try xt_fb(m, WOP_F64_MUL, XA_TH, XA_QH, XA_T2);
++    try xt_fb(m, WOP_F64_MUL, XA_TL, XA_QL, XA_T2);
++    /* t above 2^-16 is reduced by its nearest centre: u = (t-c)/(1+t*c) is at
++     * most 1/16 in magnitude, and the series starts from atan(c). */
++    try xw_zero(m, XA_ACH);
++    try xw_zero(m, XA_ACL);
++    try xt_fcmpk(m, WOP_F64_GT, XA_T0, XA_TH, XT_FPATAN_2M16);
++    try xw_ifc(m, XA_T0);
++    /* k = min(7, trunc(8t)), which is the centre nearest below t */
++    try xt_fbk(m, WOP_F64_MUL, XA_T1, XA_TH, XT_FPATAN_EIGHT);
++    try xt_f(m, XA_T1);
++    try xw_o(m, WOP_I64_TRUNC_F64_U);
++    try xw_s(m, XA_K);
++    try xw_cmpk(m, WOP_I64_GT_U, XA_T0, XA_K, 7);
++    try xw_selk(m, XA_K, XA_T0, 7, XA_K);
++    try xa_pick(m);
++    /* u = (t - c) / (1 + t*c) */
++    try xt_dmul(m, XA_ZH, XA_ZL, XA_TH, XA_TL, XA_CH, XA_CL);
++    try xw_k(m, (i64)XT_ONE_BITS);
++    try xw_s(m, XA_NZH);
++    try xw_zero(m, XA_NZL);
++    try xt_dadd(m, XA_WH, XA_WL, XA_NZH, XA_NZL, XA_ZH, XA_ZL);
++    try xt_dsub(m, XA_NZH, XA_NZL, XA_TH, XA_TL, XA_CH, XA_CL);
++    try xt_ddiv(m, XA_UH, XA_UL, XA_NZH, XA_NZL, XA_WH, XA_WL);
++    try xw_else(m);
++    try xw_mov(m, XA_UH, XA_TH);
++    try xw_mov(m, XA_UL, XA_TL);
++    try xw_end(m);
++    /* atan(u) = u * P(u^2), Horner over the double-double coefficients */
++    try xt_dmul(m, XA_SUH, XA_SUL, XA_UH, XA_UL, XA_UH, XA_UL);
++    try xw_k(m, (i64)XT_ATAN_P_HI[11]);
++    try xw_s(m, XA_PH);
++    try xw_k(m, (i64)XT_ATAN_P_LO[11]);
++    try xw_s(m, XA_PL);
++    j = 11;
++    while (j > 0) {
++        j = j - 1;
++        try xt_dmul(m, XA_PH, XA_PL, XA_PH, XA_PL, XA_SUH, XA_SUL);
++        try xw_k(m, (i64)XT_ATAN_P_HI[j]);
++        try xw_s(m, XA_ZH);
++        try xw_k(m, (i64)XT_ATAN_P_LO[j]);
++        try xw_s(m, XA_ZL);
++        try xt_dadd(m, XA_PH, XA_PL, XA_PH, XA_PL, XA_ZH, XA_ZL);
++    }
++    try xt_dmul(m, XA_AH, XA_AL, XA_UH, XA_UL, XA_PH, XA_PL);
++    try xt_dadd(m, XA_AH, XA_AL, XA_AH, XA_AL, XA_ACH, XA_ACL);
++    /* |y| > |x| turned the ratio upside down: the answer is pi/2 minus it. */
++    try xw_cmpk(m, WOP_I64_NE, XA_T0, XA_BIG, 0);
++    try xw_ifc(m, XA_T0);
++    try xt_dneg(m, XA_NZH, XA_AH);
++    try xt_dneg(m, XA_NZL, XA_AL);
++    try xw_k(m, (i64)XT_HALF_PI_HI);
++    try xw_s(m, XA_ZH);
++    try xw_k(m, (i64)XT_HALF_PI_LO);
++    try xw_s(m, XA_ZL);
++    try xt_dadd(m, XA_AH, XA_AL, XA_ZH, XA_ZL, XA_NZH, XA_NZL);
++    try xw_end(m);
++    try xw_mov(m, XA_QC, XA_XSG);
++    try xw_mov(m, XA_SGN, XA_YSG);
++    try xa_finish(m, l);
+     return w_end_body(m);
+ }
+-
+ /* Emit the transcendental helpers' bodies, in declaration order. module.c6
+  * declares the functions (and fixes l->trans_fn) only when the image contains
+- * f2xm1, and calls this right after the x87 helpers' bodies -- so the code
++ * one of them, and calls this right after the x87 helpers' bodies -- so the code
+  * section order matches the declarations, and a module with no transcendental
+  * is byte-identical to one built before this section existed. */
+ void!error wl_xt_helpers(WModule *m, WLower *l)
+ {
+     try xb_f2xm1(m, l, l->trans_fn + (u32)XT_F2XM1);
++    try xb_fpatan(m, l, l->trans_fn + (u32)XT_FPATAN);
+     return 0;
+ }
+ 
+--- a/src/x64/wasm/module.c6
++++ b/src/x64/wasm/module.c6
+@@ -738,30 +738,34 @@
+     return 0;
+ }
+ 
+-/* Does the image contain an f2xm1 anywhere in a function that will get a body?
++/* Does the image contain an fpatan or an f2xm1 anywhere in a function that will
++ * get a body?
+  * The transcendental helpers' indices are fixed before the first body is
+  * emitted (a call site cannot be retracted once it is encoded), and a module
+  * that lowers none of them has to emit exactly the bytes it did before that
+  * group existed -- the static artifact's sha256 is a byte-for-byte control --
+  * so the question has to be answered up front.
+  *
+- * The scan is over the raw bytes and looks for the `d9 f0` opcode pair. f2xm1
+- * has no other encoding (a redundant prefix leaves the pair in place), and a
++ * The scan is over the raw bytes and looks for the `d9 f0` and `d9 f3` opcode
++ * pairs. Neither mnemonic has another encoding (a redundant prefix leaves the
++ * pair in place), and a
+  * false positive -- a data byte that happens to be the pair -- only declares one
+  * more function and gives it an `unreachable` body: it can cost bytes, never a
+  * wrong answer. A function without a readable extent is skipped: wm_decode
+  * refuses it, so it never gets a body and can never contain a call. */
+-static bool wm_scan_f2xm1_fn(WImage *img, WFnState *f)
++static bool wm_scan_trans_fn(WImage *img, WFnState *f)
+ {
+     u8[:] code = {0};
+     wm_bytes(img, f->mod, f->addr, f->size, &code) catch ex {
+         return 0;
+     };
+-    /* The cheap filter first: f2xm1 is `d9 f0` and no other instruction is. */
++    /* The cheap filter first: `d9 f0` is f2xm1 and `d9 f3` is fpatan, and no
++     * other instruction is either pair. */
+     bool maybe = 0;
+     u64 k = 0;
+     while (k + 1 < (u64)code.len) {
+-        if (code.data[k] == 0xd9 && code.data[k + 1] == 0xf0) {
++        if (code.data[k] == 0xd9
++                && (code.data[k + 1] == 0xf0 || code.data[k + 1] == 0xf3)) {
+             maybe = 1;
+             break;
+         }
+@@ -771,8 +775,8 @@
+         return 0;
+     /* The pair can also be data inside the function, so confirm it with the
+      * decoder: only a real instruction of the transcendental group with member 0
+-     * counts. A function the decoder refuses has no body, so it cannot contain a
+-     * call either. */
++     * or 3 counts. A function the decoder refuses has no body, so it cannot
++     * contain a call either. */
+     char msg[192] = {0};
+     if (wm_try_decode(img, f, msg, sizeof(msg)) != 0)
+         return 0;
+@@ -781,9 +785,11 @@
+     while (i < f->ninsn) {
+         Insn *in = &f->insn[i];
+         i++;
+-        if ((u32)in->x87_op == (u32)WX87_TRANS_REG
+-                && ((u32)in->aux.imm & 0x0fu) == 0)
+-            found = 1;
++        if ((u32)in->x87_op == (u32)WX87_TRANS_REG) {
++            u32 member = (u32)in->aux.imm & 0x0fu;
++            if (member == 0 || member == 3)
++                found = 1;
++        }
+     }
+     free(f->insn);
+     f->insn = 0;
+@@ -791,7 +797,7 @@
+     return found;
+ }
+ 
+-static bool wm_scan_f2xm1(WImage *img, WFnState *fns, u32 n)
++static bool wm_scan_trans(WImage *img, WFnState *fns, u32 n)
+ {
+     u32 i = 0;
+     while (i < n) {
+@@ -799,7 +805,7 @@
+         i++;
+         if (f->idx == 0 || f->skip || f->size < 2)
+             continue;
+-        if (wm_scan_f2xm1_fn(img, f))
++        if (wm_scan_trans_fn(img, f))
+             return 1;
+     }
+     return 0;
+@@ -2315,8 +2321,8 @@
+     try w_export(m, "_start", WK_FUNC, wrapper);
+     try w_name_func(m, wrapper, "_start");
+     /* One question, asked once, before any body is emitted: does the image
+-     * contain f2xm1? See wm_scan_f2xm1. */
+-    bool has_trans = wm_scan_f2xm1(img, stt, nfn);
++     * contain f2xm1 or fpatan? See wm_scan_trans. */
++    bool has_trans = wm_scan_trans(img, stt, nfn);
+     /* The x87 model's helpers (src/x64/wasm/lower.c6's wl_x87_helpers). Their
+      * indices are wrapper+1..wrapper+XF_COUNT and are fixed here, before the
+      * first body is emitted, because a call site cannot be retracted once it is

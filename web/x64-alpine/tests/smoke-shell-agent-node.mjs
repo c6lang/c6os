@@ -146,6 +146,19 @@ try {
 	await waitForText('bin', 10000, 'ls / bin');
 	console.log('ls / -> real Alpine listing');
 
+	/* The TUI needs *some* configured endpoint to start.  The page no longer
+	 * injects the dead loopback triple: a bare `uya-agent` now runs on the
+	 * agent's own https://api.deepseek.com/v1 with no API key, so the
+	 * committed agent prints `error: no API key…` instead of the TUI.  This
+	 * suite proves the shell/TUI plumbing, not the network, so it opts into
+	 * the documented offline default exactly as a page user can:
+	 * UYA_AGENT_OFFLINE=1 makes the launch line inject
+	 * http://127.0.0.1:9/v1 + sk-c6os-x4b-offline, and the submitted turn
+	 * below is then a deterministic offline failure. */
+	const optInStart = transcript.length;
+	push('export UYA_AGENT_OFFLINE=1\r');
+	await waitForText('# ', 10000, 'shell prompt after offline opt-in', optInStart);
+
 	const tuiStart = transcript.length;
 	push('uya-agent\r');
 	await waitForText('Ask anything', 120000, 'TUI prompt', tuiStart);
@@ -202,6 +215,15 @@ try {
 		ttyEchoBytes: Atomics.load(ctrl, I.TTY_ECHO_BYTES),
 	};
 	console.log('counters=' + JSON.stringify(counters));
+
+	/* The opt-in really reached the launch policy: stats().agent must report
+	 * the dead endpoint as the offline source, not "no endpoint configured"
+	 * (which is what makes the agent refuse to start without a key). */
+	const launch = stats.agent || {};
+	if (launch.offline !== true || launch.endpointSource !== 'offline') {
+		failures.push('agent launch did not use UYA_AGENT_OFFLINE=1: ' +
+			JSON.stringify(launch));
+	}
 
 	/* Accepted agent shapes: the old baked-argv artifact imports only
 	 * linux.syscall, the host-argv build adds the four process-string

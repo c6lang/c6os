@@ -88,35 +88,95 @@ POSIX sh 兼容层，把 `-s/-S/-L/-k/-o/-O/--version/--help/URL` 映射到真�
 只显示 guest 虚拟回环 `127.0.0.1/8`，`ping` 在 relay 提供 `/icmp` 时发真实
 ICMP、否则明确报不可用，不伪造 RTT。`busybox --list`（或
 `ls /bin; ls /usr/bin`）是 guest 自己的清单；页面不会把缺失命令伪装成可用。
+`jobs`/`fg`/`bg`/`set -m`/`kill %1` 也不可用：它们不是 applet，这个镜像的
+ash 也没编 job control builtin，只有按 pid 的 `kill` 和 `cmd &` + `wait` 是真的
+（见“后台任务与信号”）。
 
 ## 进程生命周期与内存
 
 `linux-host.mjs` 里每个 guest 进程都有自己的 `WebAssembly.Instance` 和线性内存：
 可 fork 的 BusyBox 一启动就预留 `ASYNCIFY_SCRATCH`（32 MiB）+ 堆 headroom
 （64 MiB）+ 2 MiB 镜像 = **102,760,448 B**。这块运行时只在进程**被 `wait4`
-回收**时释放，不是在它退出时：
+回收**时释放，不是在它退出时；回收之后连记录本身也会被丢弃：
 
-- 子进程退出后仍是 zombie 记录：`host.processes` 不删记录，`pid`/`exitCode`/
-  `termSignal`/`comm`/`argv` 和父进程 `children` 里的那一项都保留，所以
-  `wait4(-1)`、`wait4(pid)`、`ps`/`top` 与 `/proc/<pid>` 的判定与之前完全一致
-  （已回收的 pid 再 `wait4` 返回 `ECHILD`，`/proc/<pid>` 从列表里消失，
-  `kill(pid, 0)` 仍是本 host 既有的 ESRCH：它只支持给自身投递信号）。
-- 但记录里的 `instance`/`ex`/`start`/`guestMaps`/`memoryExport` 以及
-  fork/wait/pipe 的内存快照会在回收点被丢弃（`retireProcessRuntime()`），这才是
+- 子进程退出后先成为 zombie 记录：`pid`/`exitCode`/`termSignal`/`comm`/`argv`
+  和父进程 `children` 里的那一项都保留，所以 `wait4(-1)`、`wait4(pid)`、
+  `ps`/`top` 与 `/proc/<pid>` 的判定与之前完全一致。**被 `wait4` 回收的那一刻**
+  （`pruneReapedProcess()`）该记录从 `host.processes` 和父进程 `children` 里删除：
+  此后 `wait4` 仍返回 `ECHILD`（没有可报告的子进程），`/proc/<pid>` 早已不在
+  列表里，`kill(pid, 0)` 仍是 ESRCH——guest 可见语义没有变化，只是表不再随命令数
+  增长（每个已结束记录回收后仍占 ~1 KB，一个交互会话里曾经只增不减）。
+- 记录的 `instance`/`ex`/`start`/`guestMaps`/`memoryExport`、fork/wait/pipe 的
+  内存快照以及本节的用量计数会在回收点被丢弃（`retireProcessRuntime()`），这才是
   释放那 ~98 MiB 的时机。vfs 的 cwd 相对路径包装函数刻意放在模块作用域：若它由
   每个进程自己创建，僵尸记录会通过 `vfs.resolve` 的闭包把整个进程上下文（含
-  `WebAssembly.Instance` 和线性内存）一直挂住。
+  `WebAssembly.Instance` 和线性内存）一直挂住。这个栈里 cwd 是每个进程自己
+  `Vfs` 上的字符串，没有 `cwdByPid` 之类的全局表，回收记录就把它一起释放了。
 - 未回收的 zombie 仍然可解析：`runWasm()` 返回时 pid 1 就是这种"已退出、未被
   wait"的记录，它保留完整运行时，所以 `wait4` 还能取到状态。
-- 结果：执行过的命令不再永久占住 102,760,448 B，浏览器 tab / Worker 的宿主内存
-  不再随命令数线性增长（修复前 20 条命令后进程表 Σ 达 21×102,760,448 B，
-  修复后每次都回到 pid 1 的 1×）。guest 内 `free`/`top` 的读数本来就只统计活
-  进程（zombie 的 `VmRSS` 按 0 报），所以它们的行为不变；真正的诊断量是
-  `Σ procfsMemoryBytes(host.processes)`。`node tools/wasm-linux/check-mem-steady.mjs`
-  是这条约定的回归门：20 条 `sh -c true`，每次回收后 Σ
-  `procfsMemoryBytes(host.processes)` 必须等于 pid1（+64 KiB 余量），
-  `process.memoryUsage().external` 从第一条命令回收后的稳态基线算起（末值和峰值）
-  增长 ≤ 3 × 102,760,448 B，并覆盖上面的 zombie/`wait4`/`/proc`/`kill` 契约。
+
+**内存怎么算（`/proc/meminfo`、`free`、`top`、`sysinfo(2)` 的定义）**：不再把
+98 MiB 预留当成已用内存，也不再写死 2 GiB 总量（那会让 `free` 报
+`used = 100,352 kB × 活进程数`，且总量可能小于已用）：
+
+- 每个活进程**实际占用**（`procfsMemoryBytes()`）= 镜像字节数（`imageBytes`，
+  宿主为它加载的 wasm 模块）+ 链接器配置的栈（`stackBytes`，实例的初始
+  `__stack_pointer`）+ 堆高水位 `max(brk 已服务跨度 + mmap arena 高水位,
+  超出预留的线性内存页数)`。musl wasm32 的 malloc 用
+  `__builtin_wasm_memory_grow` 自己扩堆而不走 `brk(2)`，所以最后一项目的是
+  真实 malloc 流量；取 max 是为了不把同一页算两次。一个刚启动的 BusyBox 约
+  **2.7 MB**，而不是 98 MiB。
+- `MemTotal` = 活进程**真实预留**的线性内存之和（`procfsReservedBytes()` =
+  该实例 `WebAssembly.Memory.buffer.byteLength`，即镜像页 + 64 MiB headroom +
+  32 MiB Asyncify spill，可因 brk/mmap 继续增长）。这是宿主的真实上界，所以
+  `MemTotal` 永远 ≥ 其余字段之和；`MemFree` = `MemTotal` − 实际占用，也就是
+  **没人碰过的那部分预留**；`MemAvailable` = `MemFree`（这个内核没有可回收页，
+  `Buffers`/`Cached`/`Swap` 都诚实地为 0）。观测上：一个进程的会话里 `free`
+  显示 total ≈ 98 MiB（100,352 kB）、used ≈ 2.5–2.7 MB、free ≈ 95 MiB，
+  `free` 自己作为 fork 出来的子进程会让 total 再叠加一份。
+- `/proc/<pid>/status` 的 `VmSize` = 该进程的预留，`VmRSS` = 实际占用；
+  `/proc/<pid>/stat` 字段 23（vsize）与 `VmSize` 一致、字段 24（rss 页数）来自
+  `VmRSS`，所以 `ps` 的 `VSZ`/`RSS` 两列与 `/proc` 一致；zombie 两者都报 0。
+
+回归门 `node tools/wasm-linux/check-mem-steady.mjs`（`PASS <n> checks`）覆盖：
+200 条 `sh -c true` 后每次 `wait4` 回收都把运行时释放回 pid1 基线，且
+`host.processes.size` 最终 ≤ 8（实测 1）、回收的记录不在表里、回环 socket
+表为 0、可运行队列为 0；`process.memoryUsage().external` 从第一条命令
+回收后的稳态基线算起（末值和峰值）增长 ≤ 3 × 102,760,448 B；以及
+`MemTotal`/`MemFree`/`MemAvailable` 与上面的定义逐 kB 一致、活进程计费
+< 2 MiB 量级。zombie/`wait4`/`$?`/`/proc`/`kill(pid,0)` 契约同时被覆盖。
+
+## 后台任务与信号
+
+`cmd &` 加 `wait` 真的能跑完，不再把会话卡死：
+
+- `sleep 1 & wait` / `true & wait` / 两条后台任务同时存在，`wait` 都返回，
+  `$?` 是 0；`wait $!` 返回的正是那个子进程自己的退出码（`sh -c 'exit 7' &`
+  + `wait $!` → 7），`$!` 就是 fork 出来的真实 pid（活着时 `/proc/$!` 存在、
+  `kill -0 $!` 为 0；被 `wait` 回收后 `kill -0` 报 ESRCH、`/proc/$!` 消失）。
+- 曾经的死锁根因有两个，都在 host 侧：ash 的 `waitproc()` 会反复用
+  `wait4(-1, WNOHANG)` 轮询，而 host 在"已经没有未回收子进程"的那次调用上返回
+  了 0（"有子进程但状态没变"）而不是 `-ECHILD`，于是 ash 认为还有任务在等一个
+  永远不会来的 SIGCHLD，在 `wait4` 与 `rt_sigsuspend` 之间空转；
+  `rt_sigsuspend` 当时还返回 `-ENOSYS`。现在 `wait4` 无子进程可报告时返回
+  `ECHILD`，`rt_sigsuspend` 真正挂起并在信号到达时恢复。
+- 跨进程信号投递：`kill <pid> [0|SIGTERM|SIGKILL|...]` 对同会话里活着的其他
+  guest 进程是真的（sig 0 只做存在性/权限探测，成功为 0），目标必须是
+  `blocked` 状态才可被唤醒投递（`running` 返回 `EPERM`，与"不能在别人执行到
+  一半时插入"一致）；`kill -9` 得到 137、`kill`（SIGTERM）得到 143，走的是
+  `terminateProcess()` 而不是伪造退出码。
+- **没有 shell 的 job control**：这个镜像的 ash 没编译 job control builtin，
+  也没有 `jobs` applet，所以 `jobs` 是 `sh: jobs: not found`（127），`kill %1`
+  由外部 `kill` applet 处理、无法解析 `%1`（`invalid number`，1）。也没有
+  `fg`/`bg`/进程组/`set -m`；需要按 pid 操作。
+- 后台任务活得比 shell 久时不会被"顺手杀掉"：父 shell 退出后该记录留在
+  `host.processes`（无人 `wait`，所以不被回收），`runWasm()` 立刻返回 shell 的
+  退出码、不阻塞会话；此后没有 pump 再推进它，所以它的输出不会出现。页面如实
+  呈现这一点（不伪造它的结束状态），下次会话是全新的 guest。
+- 回归门 `node tools/wasm-linux/check-job-control.mjs`（`PASS <n> checks`，每个
+  场景单独一个子进程，卡死即判 FAIL 而不是挂住整轮）：覆盖 `&`+`wait`、
+  `&`+`wait $!`、两条后台任务、嵌套 shell 带后台任务退出、`jobs`/`kill %1`
+  的显式失败，以及"后台任务活过 shell"不阻塞且不再运行。
 
 ## 网络（仅客户端）
 
@@ -210,9 +270,15 @@ node tools/wasm-alpine-pages/browser/build.mjs
 # 3) 用生成脚本把 site/ 资产同步到本目录（不要手工复制）
 node tools/wasm-alpine-pages/browser/install-web.mjs
 
-# 3b) 进程内存回归门（纯 Node，不需要浏览器）：20 条 sh -c true 之后
-#     每次 wait4 回收都必须把该进程的运行时释放回 pid1 基线
+# 3b) 进程/内存回归门（纯 Node，不需要浏览器）：200 条 sh -c true 之后
+#     每次 wait4 回收都必须把该进程的运行时释放回 pid1 基线，进程表/回环
+#     socket 表不得继续增长，/proc/meminfo 的 MemTotal/MemFree 必须等于
+#     上面「进程生命周期与内存」里的定义
 node tools/wasm-linux/check-mem-steady.mjs
+
+# 3c) 后台任务回归门（纯 Node）：`cmd &` + wait / wait $! / 两条后台任务 /
+#     jobs 与 kill %1 的显式失败 / 后台任务活过 shell；卡死即 FAIL
+node tools/wasm-linux/check-job-control.mjs
 
 # 4) 真机（headless Chromium）验收：本地命令行回显 + 真实 guest 输出 +
 #    48 applet help + Tab 补全 + 原始字节彩色 ls + ifconfig lo +
@@ -232,7 +298,8 @@ PAGES_URL=https://c6lang.github.io/c6os/ \
 ```
 
 `check-image.mjs` 末行是 `PASS: wasm-linux Alpine image`；
-`check-mem-steady.mjs` 末行是 `PASS <n> checks`（进程回收后内存不增长）；
+`check-mem-steady.mjs` 末行是 `PASS <n> checks`（进程回收后内存与表都不增长）；
+`check-job-control.mjs` 末行也是 `PASS <n> checks`（`&`+`wait` 不再卡死）；
 `check-browser-tty.mjs` 末行是 `PASS: wasm-alpine 48-applet apk userland`；
 `check-browser-wget.mjs` 末行是
 `PASS: wasm-alpine browser wget+curl http+https+dns`（HTTP、HTTPS、curl 和
@@ -286,7 +353,7 @@ Pages 对同名静态资源默认缓存 10 分钟。页面、`tty-layout.mjs` �
 bundle 必须**同版本**，否则新页面可能配到浏览器缓存的旧 Worker，出现“命令
 能输入但根目录为空 / 切换目录失败”这类假故障。
 
-- `alpine-page.js` 顶部的 `ASSET_VERSION` 是唯一版本号（当前 **`13`**）：
+- `alpine-page.js` 顶部的 `ASSET_VERSION` 是唯一版本号（当前 **`17`**）：
   `index.html` 用 `alpine-page.js?v=<版本>`，页面 import
   `tty-layout.mjs?v=<版本>`，Worker 用
   `alpine-worker.bundle.js?v=<版本>`，嵌套 `net-worker.bundle.js?v=<版本>`
@@ -334,7 +401,9 @@ release），与 Alpine Linux 项目无隶属或背书关系。
   `/usr/bin/curl`（wget 兼容子集）和本地 `/repo/wasm`；没有官方 Alpine 包集
   或动态链接器。guest 的网络只是客户端
   （relay + DoH），`apk` 只能管理 wasm32 本地仓库中的包。
-- 没有 PTY/job control，终端三个 std fd 由 `process.stdin/stdout/stderr.isTTY`
+- 没有 PTY，也没有 shell 的 job control（没有 `jobs`/`fg`/`bg`/进程组/
+  `kill %1`）；`cmd &` + `wait`、`wait $!` 和按 pid 的 `kill` 是真的，见
+  「后台任务与信号」。终端三个 std fd 由 `process.stdin/stdout/stderr.isTTY`
   + `TCGETS/TIOCGWINSZ` 模拟，`tcsetattr` 返回 `ENOTTY`（所以回显在页面侧）。
 - `/dev/null`、`/dev/urandom`、`/dev/random` 在镜像里只是占位文件；VFS 按
   `DEVICE_NODES` 把它们当字符设备（EOF/丢弃、真实随机字节），不是 memfs 的

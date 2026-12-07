@@ -1,0 +1,424 @@
+# d3-s5c-loader-seed.patch -- S5c: publish the one word of loader bookkeeping
+# that is on the mandatory path from _start to main
+# (docs/x64lang-s5-tcb-argv-plan.md §4.3, measured in §4.3b).
+#
+# Baseline: lifter `main` `51efc9f` + d3-s1-libs.patch + d3-s2-modules.patch +
+# d3-s3-relocs.patch + d3-s4-xadd.patch + d3-s4a-f2xm1.patch +
+# d3-s4a-fix-tests.patch + d5-s0-data-carve.patch + d5-s1-memory.patch +
+# d5-s2-code-chunks.patch + d5-s2-block-pool.patch + d5-s3-plan.patch +
+# d3-s5a-tcb.patch + d3-s4c-fpatan.patch + d5-s5-heap-ownership.patch +
+# d3-s4a2-frndint.patch + d3-s5b-lea-reach.patch.
+# Applies with `patch -p1` from the repo root. Touches
+# src/x64/wasm/module.c6 only (+325/-0); no file under src/x64/lift/, and not
+# lower.c6, blocks.c6, encode.c6, link/, main.c6, any tool or other document.
+#
+# WHAT WAS WRONG
+#   S5b moved the wall to the loader's pending-initialiser list. `_start`'s
+#   `lea __cstart(%rip),%rax; jmp *%rax` now reaches libc+0x4142b, whose first
+#   act is `call libc+0x6acac`; that function does
+#
+#       mov rdi, 0xa4f08(%rip)   # the list head, zero in the image
+#       call libc+0x37c20        # the walk
+#       ...
+#   and the walk's first instruction dereferences %rdi:
+#       x64lang: bad guest address 0x0000000000000000 width 8   (exit 134)
+#   A real ld.so has already stored &builtin_dsos = libc+0xa4800 into that head
+#   from __dls3, with every entry marked initialised because it ran each dso's
+#   DT_INIT/DT_INIT_ARRAY itself. The lift substitutes its own loader and never
+#   runs that code, so the word stayed 0.
+#
+# WHAT IT DOES  (details and the rejected alternative in §4.3b)
+#   1. wm_seed_dso() derives the (slot, value) pair by reading the module's own
+#      bytes at emission time -- no offset is a constant and no address is
+#      baked in. It looks for three things in the image's executable PT_LOADs,
+#      all of which musl 1.2's own code contains exactly once:
+#        - the walk invocation  `mov disp32(%rip),%rdi; call rel32` whose target
+#          is a zero-filled word (a writable PT_LOAD's tail, past p_filesz),
+#        - the loader's publish   `mov disp32(%rip),%rax` into that same word,
+#        - the value: the lea the same code compares the head against before it
+#          would free it, `lea disp32(%rip),%rax; cmp %rdi,%rax`, naming a
+#          zero-tail word below the head.
+#      Exactly one candidate has to survive; zero or several means this is not
+#      the shape the model knows, and nothing is written.
+#   2. The gate is fail-closed: the module must be ET_DYN, carry a DT_SONAME
+#      containing "musl", and hold both words in its own zero-filled tail.
+#   3. wm_body_loader_seed() emits one store in the exported `_start` wrapper,
+#      after the plan's rows and before the guest entry: `i32.const host;
+#      i64.const base+value; i64.store`. `wm_body_wrapper` calls it only when
+#      the program has more than one module, so every static artifact emits no
+#      byte and is unchanged.
+#
+# WHAT IT DELIBERATELY DOES NOT DO
+#   - It does not run DT_INIT/DT_INIT_ARRAY from the wrapper. The direct path
+#     runs no initialiser yet; publishing the empty builtin list makes the
+#     walk a no-op instead of a fault. Running them is S5e's/D3's slot, not a
+#     side effect of this store.
+#   - It adds no row to Plan.reloc_rows, so `--stats` `relocs=` stays 1540: the
+#     seed is emitted, not tabled. (The IR-side patch
+#     loader-seed-musl-dso-list.patch does table it and does go to 1541; that
+#     shape was rejected here because `src/x64/lift/relocs.c6` belongs to
+#     another worker this round and because the word is the loader's, not the
+#     linker's.)
+#   - It still models nothing else of the loader: the `struct dso` objects, the
+#     fini list at libc+0xa4f60, the dlopen/dl_iterate_phdr state.
+#
+# ACCEPTANCE (measured on this chain; §4.3b has the table)
+#   - probe pair (`--lib /tmp/s5probe/libc.musl-x86_64.so.1 --soft-mmu`, the 24
+#     x87 sites neutralised, sha256 d30843e0...): 9,615,015 -> 9,615,029 B
+#     (+14 B); `soft_mmu=1 windows=8 mem_pages=489 mem_bytes=32047104` and
+#     `relocs=1540 copies=7 plts=7` unchanged; run:
+#     `bad guest address 0x0000000000000000 width 8` (134) ->
+#     `guest trap at 0x0000000011041453 reason 4 (unknown control-flow target)`
+#     (132), i.e. the walk returned and `call *%r12` (= main) is the new wall.
+#   - the emitted body: `i32.const 5816072 (0x58bf08); i64.const 285886464
+#     (0x110a4800); i64.store` -- module1 host 0x4e7000+0xa4f08, guest
+#     0x11000000+0xa4800, both derived from the image (see §4.3b).
+#   - poison A/B: emitting the derived value + 8 instead makes the guest take
+#     musl's `cmp rdi, &builtin_dsos; jne` branch and die in free() at
+#     `guest trap at 0x11045a51 reason 5 (privileged instruction)` (musl's
+#     a_crash `hlt`), so the guest provably reads the word this patch writes.
+#   - static single-module guard (`/tmp/bb/busybox --argv busybox,--list
+#     --soft-mmu`): 42,202,113 B, sha256 fb2f5fa3... before and after.
+#   - unit tests: wasm/module 186/0, lift 512/0, link 52/0, decode 129/0,
+#     elf 20/0, wasm/blocks 13/0, wasm/lower 4/0, wasm/encode 4/0.
+--- base/src/x64/wasm/module.c6
++++ fixed/src/x64/wasm/module.c6
+@@ -1591,6 +1591,322 @@
+     return 0;
+ }
+ 
++/* ---- the loader-domain seed (D3 S5c) ------------------------------------
++ *
++ * A dynamic loader writes a handful of words into the images it loads that no
++ * relocation describes, because they are the loader's *own* bookkeeping: its
++ * bootstrap computes them, its libc reads them. The direct backend replaces
++ * that bootstrap with a static model -- load the image, apply the plan's rows,
++ * publish the TCB -- so a word of that kind is left at the zero the image
++ * carries, and the first guest read of it hands address 0 to the soft MMU.
++ *
++ * The first one on the startup path is musl's pending-initialiser list head.
++ * When the module is musl's libc/loader, `__libc_start_main`'s entry shim
++ * (libc+0x4142b, the target of `_start`'s `lea __cstart(%rip),%rax; jmp *%rax`)
++ * calls libc+0x6acac before `main`, and that function contains the whole shape
++ * this seed is derived from:
++ *
++ *     mov rdi, LIST(%rip)       # 48 8b 3d d32 -- the head, zero in the image
++ *     call WALK                 # e8 rel32      -- libc+0x37c20
++ *     ...
++ *     mov rdi, LIST(%rip)
++ *     lea rax, ARRAY(%rip)      # 48 8d 05 d32 -- &builtin_dsos
++ *     cmp rdi, rax              # 48 39 c7      -- "did the walk replace it?"
++ *     je  keep
++ *     call free                 # only for a head the loader allocated
++ *
++ * and, in the loader's own bootstrap (`__dls3`), the publish that fills it:
++ * `mov LIST(%rip), %rax` (48 89 05) with the array address in %rax. A real
++ * ld.so has done that by the time the program's first instruction runs, with
++ * every entry already marked initialised because it ran each dso's DT_INIT and
++ * DT_INIT_ARRAY itself. The direct path runs no initialiser today (that is
++ * S5e's and D3's open item, not this slice's), so the faithful thing this model
++ * can publish is exactly ARRAY: the walk then finds an empty list and returns,
++ * and the `cmp` above keeps the head instead of freeing it. Leaving the head at
++ * 0 is what faults; publishing anything else would make the guest free a word
++ * the loader never allocated.
++ *
++ * Both numbers are read out of the image at emission time. Nothing below is a
++ * hardcoded offset: the module's own code names the slot (the load that hands
++ * the head to the walk, plus the store that publishes it) and the value (the
++ * lea the same code compares the head against before deciding to free it). The
++ * consequences are deliberate:
++ *
++ *   - A different musl build that keeps the shape is seeded correctly even when
++ *     its layout moved; one that does not match yields no candidate at all.
++ *   - The gate is fail-closed and by name. The module has to be ET_DYN, carry a
++ *     DT_SONAME containing "musl", and hold both words in the zero-filled tail
++ *     of one of its own writable PT_LOADs (a word no file byte describes and
++ *     only a loader ever writes). Another libc, a static image or a DSO with no
++ *     soname gets no seed instead of a corrupt one: the pointer stays 0 and the
++ *     guest's own diagnostic path reports it, i.e. the pre-S5c behaviour.
++ *   - Exactly one slot has to survive the scan. Two candidates mean the shape
++ *     is not the one this model knows, and nothing is written.
++ *
++ * Emission is one store -- `i32.const host; i64.const base+ARRAY; i64.store` --
++ * in the exported `_start` wrapper, after the plan's rows and before the guest
++ * entry. It is not a row of Plan.reloc_rows on purpose: that table is the
++ * linker's (the IR chain applies the same rows), and this word is not one of
++ * them. A program with one module emits no byte here, which is what keeps every
++ * static artifact identical. */
++
++/* ELF gABI program-header flags, kept numeric the way src/x64/elf.c6 keeps
++ * PT_LOAD: only the two bits this scan tests are named. */
++#define W_SEED_PF_X 1
++#define W_SEED_PF_W 2
++/* How far on either side of the walk invocation the loader's own `lea ARRAY;
++ * cmp` may sit. musl 1.2's is 29 bytes after it; the window exists because the
++ * compare is a different statement of the same function, not an adjacency. */
++#define W_SEED_WINDOW ((u64)64)
++/* More walk-shaped loads than this means the scan is looking at something other
++ * than the loader model, so the seed is refused rather than guessed. */
++#define W_SEED_MAX ((u32)8)
++
++/* One little-endian 32-bit field of the image, read straight from the file
++ * bytes: this scan walks instructions, not parsed ELF fields, so it cannot use
++ * x64.elf's private readers. */
++static u32 wm_seed_u32(u8 *p)
++{
++    return (u32)p[0] | ((u32)p[1] << 8) | ((u32)p[2] << 16) | ((u32)p[3] << 24);
++}
++
++/* The RIP-relative target of a 7-byte `48 xx 05 disp32` instruction that starts
++ * at `at`: `at + 7 + sext(disp32)`, the sum wm_rip_addr computes for the
++ * lowerer and x64.elf uses for its own disp32 fixups. */
++static u64 wm_seed_riprel(u64 at, u8 *p)
++{
++    i32 d = (i32)wm_seed_u32(p + 3);
++    return at + 7 + (u64)(i64)d;
++}
++
++/* True when [addr, addr+size) sits in the zero-filled tail of a writable,
++ * non-executable PT_LOAD of `e`: past that segment's file bytes but inside its
++ * memory image. That is where a loader-only word lives -- an image byte cannot
++ * describe it, and no relocation row names it either. */
++static bool wm_seed_in_bss(Elf *e, u64 addr, u64 size)
++{
++    u32 i = 0;
++    while (i < e->nseg) {
++        Segment *s = &e->segs[i];
++        i++;
++        if (s->type != (u32)x64.elf.PT_LOAD
++                || (s->flags & (u32)W_SEED_PF_W) == 0
++                || (s->flags & (u32)W_SEED_PF_X) != 0)
++            continue;
++        if (addr < s->vaddr || size > s->memsz)
++            continue;
++        u64 off = addr - s->vaddr;
++        if (off > s->memsz - size)
++            continue;
++        if (off >= s->filesz)
++            return 1;
++    }
++    return 0;
++}
++
++/* The executable PT_LOADs' file bytes are what every scan below walks; `raw_ok`
++ * keeps a malformed p_offset/p_filesz out of the read (the ELF parser already
++ * refuses one, so this is the belt to that braces: a seed is never worth a read
++ * past the file). */
++static bool wm_seed_raw_ok(Elf *e, Segment *s)
++{
++    if (s->off > e->raw_len)
++        return 0;
++    return s->filesz <= e->raw_len - s->off;
++}
++
++/* True when some instruction of the module stores into `slot`:
++ * `mov disp32(%rip), %rax` (48 89 05) -- the loader's publish of its own list
++ * head, the shape __dls3 ends with. Without it the load the walk makes is just
++ * some global read, and the seed would be compensating for the wrong thing. */
++static bool wm_seed_published(Elf *e, u64 slot)
++{
++    u32 i = 0;
++    while (i < e->nseg) {
++        Segment *s = &e->segs[i];
++        i++;
++        if (s->type != (u32)x64.elf.PT_LOAD
++                || (s->flags & (u32)W_SEED_PF_X) == 0)
++            continue;
++        if (!wm_seed_raw_ok(e, s))
++            continue;
++        u64 k = 0;
++        while (k + 7 <= s->filesz) {
++            u8 *p = e->raw + s->off + k;
++            if (p[0] == 0x48 && p[1] == 0x89 && p[2] == 0x05
++                    && wm_seed_riprel(s->vaddr + k, p) == slot)
++                return 1;
++            k++;
++        }
++    }
++    return 0;
++}
++
++/* The walk invocations of the module: `mov disp32(%rip), %rdi; call rel32`
++ * (48 8b 3d d32 e8), the load that hands the loader's list head to the routine
++ * that walks it. Up to `cap` candidates are recorded and the count returned;
++ * the caller requires exactly one to survive the rest of the scan. */
++static u32 wm_seed_walks(Elf *e, u64 *at, u64 *slot, u32 cap)
++{
++    u32 n = 0;
++    u32 i = 0;
++    while (i < e->nseg) {
++        Segment *s = &e->segs[i];
++        i++;
++        if (s->type != (u32)x64.elf.PT_LOAD
++                || (s->flags & (u32)W_SEED_PF_X) == 0)
++            continue;
++        if (!wm_seed_raw_ok(e, s))
++            continue;
++        u64 k = 0;
++        while (k + 8 <= s->filesz) {
++            u8 *p = e->raw + s->off + k;
++            if (p[0] == 0x48 && p[1] == 0x8b && p[2] == 0x3d && p[7] == 0xe8) {
++                u64 here = s->vaddr + k;
++                u64 head = wm_seed_riprel(here, p);
++                if (wm_seed_in_bss(e, head, 8)) {
++                    if (n < cap) {
++                        at[n] = here;
++                        slot[n] = head;
++                    }
++                    n++;
++                }
++            }
++            k++;
++        }
++    }
++    return n;
++}
++
++/* The address the loader's own code compares the published head against before
++ * it frees it: `lea disp32(%rip), %rax; cmp %rdi, %rax` (48 8d 05 d32 48 39 c7)
++ * within W_SEED_WINDOW of `at`, naming a zero-tail word below the slot. Exactly
++ * one such lea has to exist; that is ARRAY, i.e. the value a real ld.so leaves
++ * in the head. */
++static bool wm_seed_array(Elf *e, u64 at, u64 slot, u64 *array)
++{
++    u32 i = 0;
++    u32 hits = 0;
++    while (i < e->nseg) {
++        Segment *s = &e->segs[i];
++        i++;
++        if (s->type != (u32)x64.elf.PT_LOAD
++                || (s->flags & (u32)W_SEED_PF_X) == 0)
++            continue;
++        if (!wm_seed_raw_ok(e, s))
++            continue;
++        if (at < s->vaddr || at - s->vaddr >= s->filesz)
++            continue;
++        u64 here = at - s->vaddr;
++        u64 lo = here > W_SEED_WINDOW ? here - W_SEED_WINDOW : 0;
++        u64 hi = lo + 2 * W_SEED_WINDOW;
++        if (hi > s->filesz)
++            hi = s->filesz;
++        u64 k = lo;
++        while (k + 11 <= hi) {
++            u8 *p = e->raw + s->off + k;
++            if (p[0] == 0x48 && p[1] == 0x8d && p[2] == 0x05 && p[7] == 0x48
++                    && p[8] == 0x39 && p[9] == 0xc7) {
++                u64 cand = wm_seed_riprel(s->vaddr + k, p);
++                if (cand < slot && wm_seed_in_bss(e, cand, 8)) {
++                    *array = cand;
++                    hits++;
++                }
++            }
++            k++;
++        }
++    }
++    return hits == 1;
++}
++
++/* True when the module calls itself musl: DT_SONAME is the one name an image
++ * carries about itself, and every musl libc and loader has "musl" in it while
++ * no other libc does (libc.musl-x86_64.so.1, ld-musl-aarch64.so.1, ...). An
++ * image with no DT_SONAME is not one of them: busybox, the program, has none. */
++static bool wm_seed_is_musl(Elf *e)
++{
++    if (e == 0 || !e->has_dyn || e->dyn.soname == 0)
++        return 0;
++    char *s = x64.elf.dynstr_at(e, e->dyn.soname) catch ex {
++        return 0;
++    };
++    if (s == 0)
++        return 0;
++    /* The length first: dynstr_at bounds the string by .dynstr, but reading
++     * four bytes at a time from the last characters of it would touch bytes the
++     * string does not own. */
++    u32 len = 0;
++    while (s[len] != 0)
++        len++;
++    u32 i = 0;
++    while (i + 4 <= len) {
++        if (s[i] == 'm' && s[i + 1] == 'u' && s[i + 2] == 's' && s[i + 3] == 'l')
++            return 1;
++        i++;
++    }
++    return 0;
++}
++
++/* The (slot, value) pair of one module's loader-domain seed, or false when this
++ * module has none. `slot` and `value` are module-relative (ELF vaddrs): the
++ * caller adds the module's guest base, which is the linker's, not this file's. */
++static bool wm_seed_dso(Elf *e, u64 *slot, u64 *value)
++{
++    if (e == 0 || e->type != (u16)x64.elf.ET_DYN)
++        return 0;
++    if (!wm_seed_is_musl(e))
++        return 0;
++    u64 at[W_SEED_MAX] = {0};
++    u64 heads[W_SEED_MAX] = {0};
++    u32 n = wm_seed_walks(e, at, heads, W_SEED_MAX);
++    if (n == 0 || n > W_SEED_MAX)
++        return 0;
++    u32 i = 0;
++    u32 hits = 0;
++    u64 want_slot = 0;
++    u64 want_value = 0;
++    while (i < n) {
++        u64 arr = 0;
++        if (wm_seed_published(e, heads[i]) && wm_seed_array(e, at[i], heads[i], &arr)) {
++            want_slot = heads[i];
++            want_value = arr;
++            hits++;
++        }
++        i++;
++    }
++    if (hits != 1)
++        return 0;
++    *slot = want_slot;
++    *value = want_value;
++    return 1;
++}
++
++/* Publish every module's loader-domain seed. `img`/`mem` carry the guest base
++ * and the linear offset the store addresses; both numbers come from the image
++ * and the layout, so this is the same `const; const; store` shape
++ * wm_body_load_time emits for a plan row. Only a multi-module program has a
++ * loader, and the caller gates on that, so a static artifact emits no byte
++ * here. */
++static void!error wm_body_loader_seed(WModule *m, WImage *img, WMem *mem)
++{
++    u32 mod = 0;
++    while (mod < wm_nmod(img)) {
++        Elf *e = wm_mod_elf(img, mod);
++        u64 slot = 0;
++        u64 value = 0;
++        if (wm_seed_dso(e, &slot, &value)) {
++            u64 base = wm_mod_base(img, mod);
++            u64 host = 0;
++            try wm_slot_host(img, mem, mod, base + slot, 8, &host);
++            try w_op_i32_const(m, (i32)host);
++            try w_op_i64_const(m, (i64)(base + value));
++            try w_op_store(m, (u32)WOP_I64_STORE, 3, 0);
++        }
++        mod++;
++    }
++    return 0;
++}
++
+ /* The start-section wrapper. A wasm start function is ()->(), and it must
+  * *call* the guest entry rather than be it: keeping them separate leaves the
+  * exported `_start` with its own prologue, so a host that calls it explicitly
+@@ -1643,6 +1959,15 @@
+         try w_op_global_set(m, (u32)WG_FS_BASE);
+     }
+     try wm_body_load_time(m, img, mem, load);
++    /* S5c: the loader-domain seed. It runs after the plan's rows (they are the
++     * linker's, this word is the loader's) and before the guest entry, which is
++     * what "the loader had already written it" means for the first guest
++     * instruction. Only a multi-module program has a loader to model; the
++     * emitter itself still refuses per module, so a DSO named anything but musl
++     * adds no byte. */
++    if (wm_nmod(img) > 1) {
++        try wm_body_loader_seed(m, img, mem);
++    }
+     try w_op_call(m, entry_fn);
+     if (l->reentry != 0) {
+         /* The process entry is the root of the wasm frame chain, so a resume

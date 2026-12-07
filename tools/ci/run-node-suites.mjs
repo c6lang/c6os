@@ -71,10 +71,116 @@ const SUITES = [
 		why: '/proc text files (cpuinfo/meminfo/stat/uptime) are byte-exact and the cpuinfo model is not host-probed',
 	},
 	{
+		id: 'proc-mem',
+		file: 'web/x64-alpine/tests/check-proc-mem-node.mjs',
+		args: [],
+		env: { GUEST },
+		why: 'memory accounting is one definition on the real guest: resident is soft-MMU ' +
+			'frames (not the linear-memory reservation), MemTotal is the live frame pools ' +
+			'(not a hard-coded 2 GiB), MemFree stays positive on an idle guest / after 20 ' +
+			'reaped children / with 3 co-resident children, a reaped child bills 0 and is ' +
+			'gone from /proc, and repeated top -b -n 2 does not drift',
+	},
+	{
 		id: 'net-host',
 		file: 'web/x64-alpine/tests/test-net-host.mjs',
 		args: [],
 		why: 'adapter net imports: sockaddr encode/decode and the fd allocator contract',
+	},
+	{
+		id: 'wasm-size-report',
+		file: 'tools/x64lang/check-wasm-size-report.mjs',
+		args: [],
+		why: 'the D5 size KPI is measured, not estimated: a synthesized module\'s wasm ' +
+			'section table is hand-walked and must account for every byte (header + ids + ' +
+			'size fields + payloads == file size) while raw/gz agree with independent zlib ' +
+			'calls, and the shipped guest must report code at > 80% of the file, a data ' +
+			'section, 0 < gz < raw, known section ids, and the same numbers through ' +
+			'--json / --compare / --insns (offline, no lift, no wasm toolchain)',
+	},
+	{
+		id: 'x87-golden',
+		file: 'tools/x64lang/check-x87-golden.mjs',
+		args: [],
+		why: 'the §S4 x87 conformance corpus cannot rot: `gen --n 200` must reproduce the ' +
+			'committed 800-row tools/x64lang/x87-golden.json byte for byte (sha256 in the ' +
+			'log), so a hand-edited vector, a moved seed, a changed input set or a reference ' +
+			'change that moves a single result fails; the file must keep its shape ' +
+			'(800 rows, 200 per op, 20-hex-digit 80-bit values, finite inputs, a note per ' +
+			'row, the 4 overflow and 8 -0 policy rows), the harness selftest must stay ' +
+			'green with >= 72 assertions, the comparison must stay bit-exact (one 1-ULP ' +
+			'change -> mismatches=1, ulp 1, exit 1, invisible to a double), and six rows ' +
+			'plus the full 800-row sweep are re-derived with an independent BigInt ' +
+			'exp/ln/atan reference (no bc, no floats, nothing imported from the tool)',
+	},
+	{
+		id: 'x87-exact-golden',
+		file: 'tools/x64lang/check-x87-exact-golden.mjs',
+		args: [],
+		why: 'the exact x87 d9 f0..ff corpus cannot rot: gen must reproduce the committed ' +
+			'1216-row x87-exact-golden.json byte for byte (sha256 e0f072ed...), the shape ' +
+			'and the edge rows (151 C2=1 rows, frndint ties in all four rounding modes, ' +
+			'signed zeros, min-subnormal square roots, fxtract zero/denormal split, the ' +
+			'fdecstp/fincstp TOP transitions) must stay, the harness selftest must stay ' +
+			'green at 147 assertions, and the comparison must stay bit-identical to 64-bit ' +
+			'significands with RNE - 0 ULP, no tolerance - so a tampered row or a reference ' +
+			'change that moves one result fails',
+	},
+	{
+		id: 'x87-group-audit',
+		file: 'tools/x64lang/check-x87-group-audit.mjs',
+		args: [],
+		why: 'the §8.4 x87 measurement that orders S4a\'/S4b/S4c/S4d is pinned: the image\'s ' +
+			'own musl libc is taken out of the committed image.bin at the offset its manifest ' +
+			'records (nothing downloaded, sha256 6600020a… checked), and the audit must still ' +
+			'say 24 sites / 17 bodies / 9 mnemonics present / the same 7 absent / ' +
+			'exact_sites=11 / transcendental_sites=13 with the per-mnemonic and per-body counts ' +
+			'of the plan; --verify must pass its 13 self-checks, --json and --md must be ' +
+			'byte-identical across two runs, and an independent section-header scan must ' +
+			'still find 84 `d9 f0..ff` byte pairs (24 instruction starts, 60 bytes inside an ' +
+			'instruction, 0 data) — a decoder change, a new libc in the image or a drifted ' +
+			'opcode table all fail here (host objdump only for the libc leg; a synthesized ' +
+			'fixture covering the --listing offline mode always runs)',
+	},
+	{
+		id: 'direct-coverage-inventory',
+		file: 'tools/x64lang/check-direct-coverage-inventory.mjs',
+		args: [],
+		why: 'the S4 burn-down table cannot rot into a hand-edited number: on a synthesized ' +
+			'3-ELF/2-unique/1-alias rootfs the inventory must still report the pinned shape ' +
+			'(corpus "3 ELF files, 2 unique (1 aliases), 1 survey(s), 0 error(s)", refused=18 ' +
+			'= x87 13 + xadd 5 with no unclassified sites), recover the refusal site back to ' +
+			'the ELF vaddr by searching the bytes, write byte-identical JSON+MD on two ' +
+			'--replay runs of the same transcript, treat a program the transcript does not ' +
+			'cover as a survey error instead of 0 refusals, and reject a non-ELF --libs input ' +
+			'by name (exit 2) — no x64lang build, no toolchain, no docker',
+	},
+	{
+		id: 'goal-acceptance',
+		file: 'tools/x64lang/goal-acceptance.mjs',
+		args: ['--self-test'],
+		why: 'the goal as one command cannot rot into a green-looking report: the five-row ' +
+			'stage/verdict machinery must keep every row reportable when a later stage dies ' +
+			'(an unrecorded row is BLOCKED, never a silent PASS) and exit 0 only when all five ' +
+			'PASS; stage 3 must drive exactly the goal\'s four --argv/--label pairs in the goal\'s ' +
+			'order (echo hello / --list / sh -c \'echo hi\' / df -h), and of those the df -h row is ' +
+			'decided by the §5.3.2 channel (s5-df-columns), not by the gate\'s byte-only row — a raw ' +
+			'df FAIL printed alongside a channel PASS is stage PASS with the row marked ' +
+			'via-exclusion (the raw 67 B vs 6023 B numbers still printed in every case), a channel ' +
+			'FAIL is stage FAIL, a channel BLOCKED is stage BLOCKED with its cause, a BLOCKED row ' +
+			'makes the stage BLOCKED with the trap address / -ENOSYS named, a FAIL row makes it FAIL ' +
+			'with the byte mismatch named, and a green verdict on the plan §5 four is refused by ' +
+			'row; stage 2 must lift with --lift-all (the product path tools/x64-docker-guest.mjs ' +
+			'uses for the page) and its row detail must name that product artifact, while the ' +
+			'default walk must still be measured and printed as an informational line (its size, ' +
+			'reachable= and the applet-dispatch sh -c trap) that never decides the stage — and a ' +
+			'stage-3 PASS must be impossible from a guest lifted without --lift-all (the guard ' +
+			'names the flag and the tool); the "from the image, not from source" guard must accept the ' +
+			'image-shaped musl pair and refuse — by name — a glibc interpreter, a glibc NEEDED, a static ELF, ' +
+			'aarch64, ELF32, a non-ELF, a truncated file, DWARF, .symtab, a wrong libc SONAME, a ' +
+			'non-DYN libc and a byte mismatch; the /1 container plan, its reader and the ' +
+			'--stats/--survey parsers (refused=, unsupported_insns= read from the lifter\'s own ' +
+			'line shapes, null when absent) stay exact — no docker, no guest, no network',
 	},
 	{
 		id: 'cpuinfo',
@@ -119,6 +225,16 @@ const SUITES = [
 		 * `x64lang-parity.mjs run --image ...` by hand) for full coverage. */
 		env: { X64LANG_PARITY_NO_IMAGE: '1' },
 		why: 'native-vs-wasm byte parity (stdout/stderr/rc) for the §6.4 corpus: corpus schema, first-diff formatting, normalization policy, the fixture legs, the default direct backend with its window-table host, and per-case backend declarations',
+	},
+	{
+		id: 'df-columns',
+		file: 'tools/x64lang/s5-df-columns.test.mjs',
+		args: [],
+		why: 'the §5.3.2 exclusion for `df -h` (§5.3 item 5): the 67-byte header is compared ' +
+			'byte-for-byte while the statfs value columns and the mount-namespace row set are ' +
+			'excluded with a reason, every guest row must be backed by the guest\'s own ' +
+			'/proc/mounts (a row no mount declares FAILS, it is never waived), and the verdict ' +
+			'line always says "PASS via §5.3.2" (no docker, no guest)',
 	},
 	{
 		id: 'shell-netfs',
@@ -185,11 +301,33 @@ const SUITES = [
 		why: 'recycled 256-slot host fd pool under fd churn (the `top: no process info` class of bug)',
 	},
 	{
+		id: 'writev',
+		file: 'web/x64-alpine/tests/check-writev-node.mjs',
+		args: [],
+		env: { GUEST },
+		why: 'writev(2) (nr 20), the syscall musl stdio writes through: every iovec is ' +
+			'written in order through write(2)\'s own console-tagging path, -EBADF before ' +
+			'any byte, -EINVAL/-EFAULT like Linux, and the df guest gets its header back ' +
+			'(0 B with exit 0 before this)',
+	},
+	{
 		id: 'ping',
 		file: 'web/x64-alpine/tests/check-ping-node.mjs',
 		args: [],
 		env: { GUEST },
 		why: 'raw ICMP through the relay, real RTT, honest errno, DNS via the relay answer',
+	},
+	{
+		id: 'ping-interrupt',
+		file: 'web/x64-alpine/tests/check-ping-interrupt-node.mjs',
+		args: [],
+		env: { GUEST },
+		why: '`ping qq.com` + ^C against the page\'s own liveness rule (guest in a ' +
+			'Worker, decideInterrupt() on the main thread): the 5 s blocking ICMP ' +
+			'recvfrom is spent in 100 ms poll slices, so no queued ^C ever reaches ' +
+			'the 1 s grace -- statistics print, prompt returns, no interrupt-undeliverable ' +
+			'restart; $? is the guest\'s own status (0 with replies, 1 without, 130 for ' +
+			'sleep) and a frozen guest thread still escalates, so the rule is intact',
 	},
 	{
 		id: 'shell-agent',
@@ -239,6 +377,18 @@ const SUITES = [
 			'"certificate problem" report is diagnosed instead of guessed',
 	},
 	{
+		id: 'agent-net',
+		file: 'web/x64-alpine/tests/check-agent-net-node.mjs',
+		args: [],
+		env: { GUEST },
+		why: 'the shipped uya-agent\'s whole network chain from inside the x64 guest against ' +
+			'local mocks: guest DNS through the page UDP/53 relay contract -> guest TCP -> ' +
+			'in-guest TLS with TOFU pinning the mock leaf -> POST /v1/responses HTTP 200, ' +
+			'with stats().syscalls proving socket(41)/connect(42)/sendto(44)/recvfrom(45)/' +
+			'setsockopt(54) and no -ENOSYS/-EINVAL/-EFAULT on that path — so ' +
+			'"网络或 TLS 校验" is never again guessed from a single page screenshot',
+	},
+	{
 		id: 'parity-applets',
 		file: 'tools/x64lang-parity-applets.test.mjs',
 		args: [],
@@ -267,6 +417,40 @@ const SUITES = [
 			'$X64LANG_BACKEND > direct precedence, no auto, and the failure-hint classes ' +
 			'(stripped-entry, unsupported instruction, dynamic ELF, stale-x64lang, none) ' +
 			'from stderr fixtures (no docker, no x64lang, no wasm toolchain)',
+	},
+	{
+		id: 'dynamic-resolver',
+		file: 'tools/x64-docker-dynamic.test.mjs',
+		args: [],
+		why: 'the dynamic-image resolver (stage D2): ELF64 PT_INTERP/DT_NEEDED/SONAME/' +
+			'RUNPATH parsing, in-memory rootfs SONAME index (musl path file included), and a ' +
+			'refused-not-partial module plan for a missing NEEDED (the zig libc.so vs musl ' +
+			'SONAME near-miss stays an error), >16 modules, a >16 MiB module and a glibc ' +
+			'loader — the four hard limits a lifter must never discover at lift time ' +
+			'(synthesized ELFs, no docker, no x64lang, no network)',
+	},
+	{
+		id: 'linux-syscall-errors',
+		file: 'tools/wasm-linux-abi/check-linux-syscall-errors.mjs',
+		args: ['web/x64-alpine/c6os/build/wasm-load/c6os.wasm'],
+		why: 'the design\'s 620-probe number matrix as an enforced gate on the committed ' +
+			'kernel: all 78 handled x86-64 numbers keep a proven error path (66 ' +
+			'success+errno; 12 named success-only allowlist entries, each with the reason it ' +
+			'has no error path), 0 errno-only / 0 zero-hit / 0 generic probes, and the 12 ' +
+			'honest refusals (12/43/46/47/48/49/50/51/52/53/288/299) stay -ENOSYS at the ' +
+			'source, runtime and corpus level — a half-implemented number, a legacy rewire or ' +
+			'an implemented brk/accept/bind turns it red',
+	},
+	{
+		id: 'page-syscalls',
+		file: 'tools/wasm-linux-abi/check-page-syscalls.mjs',
+		args: ['--dist', 'web/x64-alpine'],
+		why: 'freezes what the real page workload reaches: the 50 shell commands and the 27 ' +
+			'syscall numbers they hit (26/78 handled, 49:bind served above linux_syscall) are ' +
+			'a baseline, so a broken applet/VFS path or a syscall that stops being dispatched ' +
+			'cannot silently narrow coverage — the 52 handled-but-unreached numbers stay as an ' +
+			'explicit pending list and any new number is reported as progress (offline, no ' +
+			'docker, no kernel build)',
 	},
 	{
 		id: 'c6app-sign',

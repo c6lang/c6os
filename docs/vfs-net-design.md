@@ -6,6 +6,10 @@
 >
 > 范围：只补 **c6OS 内核侧缺的子系统**，API 面**按 OpenHarmony LiteOS-M 的兼容层来
 > 对齐**（`LOS_Fs*` 一族 + `sal_*` 一族），不追求 POSIX/Linux 全兼容。
+>
+> 2026-12-07 校：§M9 里的 `tools/mkfs.py` 与 `tests/interface.c6`、
+> `tests/tu/interface.c6` 都已不在本树，对应句子已按当前树改（嵌 FAT 的那一步现在
+> 在 `Makefile:3425`）。
 
 ## 0. 先说清楚：这是不是"硬缺口"
 
@@ -370,7 +374,8 @@ romfs/ramfs 各自实现同名方法。结论是**这个 c6 版本上跨 TU 分�
    `v6 #UD` 死循环（qemu `-d int` 里 RIP 落在 `__bss_start` 之后的数据区）；
 3. 单 TU 内（探针、c6 自带 `tests/interface.c6`）是好的；`tests/tu/interface.c6`
    也只演示了"每个 TU 自己转换、自己调用"，没有演示"一个 TU 生成 vtable、另一个
-   TU 调用"。
+   TU 调用"。（`tests/interface.c6` 与 `tests/tu/interface.c6` **都已不在本树**，
+   这里保留当时的探针结论。）
 
 顺带两个已经落地的副产品：
 - `interface` 的转换会调编译器运行时 `__tcc_iface_init(&self, &vt, &dst)`，
@@ -406,7 +411,9 @@ root_ents、totsec16/32）→ 首簇（FAT16 取目录项 +26 的 16 位；FAT32
 stat/readdir；写/删/改名/截断一律 `-EROFS`。
 
 镜像：`tools/mkfat.py` 生成 4MB FAT16（1 个文件 `HELLO.TXT` + 1 个子目录 `SUB`），
-`tools/mkfs.py` 在 LBA 16384 处把它嵌进 `vfs-disk.img`（磁盘 32MB）。
+嵌进 `vfs-disk.img` 的那一步现在由 `Makefile` 做：
+`dd if=$(FAT_IMG) of=$@ bs=512 seek=16384`（`Makefile:3425`，磁盘 32MB）。
+原来提到的 `tools/mkfs.py` **已不在本树**。
 `tests/t_vfs.c6` 的 M9-3 段覆盖 stat/read/readdir 与三条错误路径
 （写被拒 `-EROFS`、目录当文件打开 `-EISDIR`、不存在的名字 `-ENOENT`）。
 

@@ -1,0 +1,508 @@
+# x64lang S5f: value-named entries (docs/x64lang-s5-tcb-argv-plan.md 4.2c)
+#
+# Apply with -p1 after d3-s4b2-fyl2xp1-singular (chain piece 25). Files: 6,
+# none of them touches
+# lower.c6 or src/x64/lift/ (the plan already carries every entry; what is
+# missing is the body emission decision).
+#   src/x64/wasm/module.c6             the reachability walk, +147
+#   tests/run.sh                       the M2 L15 legs, +106
+#   tests/fixtures/s5f/vn_lib.c        new, the DSO's value-named callback, +33
+#   tests/fixtures/s5f/vn_main.c       new, the positive leg (exit 42), +28
+#   tests/fixtures/s5f/vn_main_data.c  new, the data-address negative (132), +28
+#   tests/fixtures/s5f/vn_main_mid.c   new, the mid-instruction negative (132), +27
+#
+# What it changes: a planned function whose address only ever travels as a
+# *value* gets a body in a multi-module program. Three forms are followed --
+# (b) still live in an ABI argument register at a transfer, (c) written to
+# memory or pushed, (d) carried by a plain 64-bit register copy -- each matched
+# against the plan's own entry list and nothing else.
+#
+# The wall it moves is libc+0x41453, the `call *%r12` in __cstart whose target
+# is busybox `main` (materialised by `_start`'s `lea 0x600(%rip),%rdi`, carried
+# across the image boundary as the first argument):
+#
+#   before  reachable=3860 plan=4192 direct_functions=3860  bytes=30,370,505
+#           -> guest trap at 0x11041453 reason 4 (unknown control-flow target)
+#   after   reachable=4159 plan=4192 direct_functions=4159  bytes=32,640,342
+#           -> the guest runs main and exits 127 with "prog: applet not found",
+#              which is what the native binary does when argv[0] is not an
+#              applet (the direct host's argv[0] is "prog").
+#
+# The widening is on the default --backend=direct path (not --lift-all) because
+# the wall is on that path. Guard counters from the instrumented run: form (b)
+# 16,586 values seen / 157 newly reachable / 15,834 rejected because the value
+# is not the exact start of a planned function / 0 rejected by the `skip` rule;
+# form (c) 581 / 64 / 476 / 0; form (d) 1,364 copies carried a value and names
+# nothing by itself. 221 new names + 78 bodies pulled in by their own direct
+# calls = reachable 3860 -> 4159.
+#
+# What it deliberately does not follow: a relocation row's value (the emitter
+# already shifts every pointer-sized word of every PT_LOAD, and every row that
+# names a planned entry already names a reachable one), conditional moves,
+# non-argument registers, and 32-bit LEAs. The 33 entries still unreached are
+# named by those excluded forms only (examples in 4.2c).
+#
+# Gates: the static single-module artifact is byte-identical (42,203,967 B, sha
+# 45e9b643...) because wm_value_entry answers WBN_NONE when wm_nmod(img) <= 1;
+# unsupported_insns=0; 405 applets byte-identical; wasm/module 186/0, lift
+# 512/0, link 52/0, decode 129/0, elf 20/0, blocks 13/0, lower 4/0, encode 4/0.
+# The fixtures are the same shape at fixture scale: vn_main exits 42, and the
+# two negative legs (a .data address, and a real function's address + 1) hand
+# their value over exactly like the positive one and still trap reason 4 --
+# plan=6 and direct_functions=6 in all three, so no data got a body.
+#
+diff -Naur base/src/x64/wasm/module.c6 fixed/src/x64/wasm/module.c6
+--- base/src/x64/wasm/module.c6	2026-12-07 22:21:45.111490993 +0800
++++ fixed/src/x64/wasm/module.c6	2026-12-07 22:21:45.112490988 +0800
+@@ -2956,6 +2956,144 @@
+     return 1;
+ }
+ 
++/* ---------------------------------------------------------------------
++ * S5f: a planned entry named only by a *value*.
++ *
++ * S5b/S5c/S5d name an entry from an immediate, from a RIP-relative LEA that an
++ * indirect transfer in the same function consumes, or from a relocation row.
++ * A value handed across an image boundary has none of those records: busybox's
++ * `_start` materialises `main` with `lea 0x600(%rip),%rdi` and jumps to
++ * __libc_start_main@plt, libc copies `%rdi` into `%r12` twice and finally runs
++ * `call *%r12` -- the address is never an immediate (it is a displacement), is
++ * never the operand of a transfer in the function that LEA'd it, and no
++ * relocation names it. Discovery planned `main` (the LEA's target is in
++ * .text), but no body was emitted, so the first cross-image call traps
++ * reason 4. Three forms cover the ways such a value can still be *observed*
++ * while it is being handed over; all three are matched against the plan's own
++ * entry list and nothing else:
++ *
++ *   (b) still live in an ABI argument register at a transfer -- the value is
++ *       an argument of the callee (`_start`'s `%rdi` at the PLT jump);
++ *   (c) written to memory or pushed -- the value is being handed to whoever
++ *       reads that slot (a callback table, a spilled argument);
++ *   (d) copied to another register -- not a hand-off by itself, but it is how
++ *       the value survives a shuffle (`mov %rdi,%r12`), so the copy propagates
++ *       the tracked value and the transfer that finally consumes it is seen.
++ *
++ * The three guards are the same ones S5b relies on, plus one of their own:
++ * wm_fn_slot requires the *exact start* of a planned function, the plan's
++ * `skip` rule rejects an entry it already excluded, and the whole widening is
++ * off for a one-module program (wm_value_entry), so the D5 static artifact
++ * cannot move. A value that is a data address, a mid-instruction address or an
++ * entry another window owns matches nothing and is dropped.
++ *
++ * Forms (a) (a relocation row's value) is deliberately absent: the emitter
++ * already shifts every pointer-sized word of every PT_LOAD by the module base
++ * (wm_mark_data_ptrs), and that already names every entry such a row names
++ * (measured: 835 rows name a planned entry, 0 of them are new).
++ * See docs/x64lang-s5-tcb-argv-plan.md 4.2c. */
++
++/* The SysV argument registers in transfer order: rdi, rsi, rdx, rcx, r8, r9.
++ * A value still in one of these at a transfer is an argument of the callee,
++ * which is how a CRT hands `main` to __libc_start_main and how a program hands
++ * a callback to a helper. Any other register holds a local: following those
++ * would turn every array base and every string base in a function into a
++ * name, which is a fan-out nobody asked for. */
++#define WM_ARG_REGS 6
++static const u8 WM_ARG_REG[WM_ARG_REGS] = {7, 6, 2, 1, 8, 9};
++
++/* The function entry a value *names*, or WBN_NONE.
++ *
++ * Off for a one-module program on purpose: a static binary has no cross-image
++ * hand-off, and the D5 static artifact (42,203,967 B) is a pinned value -- the
++ * widening would move it (24 more entries on the static busybox), so it stays
++ * a decision for a slice that also re-pins the artifact. Measured and stated
++ * in 4.2c, not an accident. */
++static u32 wm_value_entry(WImage *img, WFnState *fns, u32 n, u64 addr)
++{
++    if (addr == 0)
++        return (u32)WBN_NONE;
++    if (wm_nmod(img) <= 1)
++        return (u32)WBN_NONE;
++    u32 slot = wm_fn_slot(fns, n, addr);
++    /* A slot the plan marked `skip` is not a function start: it has no body to
++     * lift, so it must never become reachable. */
++    if (slot != (u32)WBN_NONE && fns[slot].skip)
++        return (u32)WBN_NONE;
++    return slot;
++}
++
++/* Mark a slot reachable once. Every name goes through here: the stack is
++ * sized n + 1 and a slot is pushed at most once, because `reach` is set before
++ * the push. */
++static void wm_reach_slot(WFnState *fns, u32 slot, u32 *stack, u32 *sp)
++{
++    if (slot == (u32)WBN_NONE || fns[slot].reach)
++        return;
++    fns[slot].reach = 1;
++    stack[(*sp)++] = slot;
++}
++
++/* Form (b): at a transfer out of this function, every argument register that
++ * still holds a materialised address names a function. */
++static void wm_value_args(WImage *img, WFnState *fns, u32 n, u64 *mat,
++                          u32 *stack, u32 *sp)
++{
++    u32 i = 0;
++    while (i < (u32)WM_ARG_REGS) {
++        u8 r = WM_ARG_REG[i];
++        i++;
++        if (mat[r] != 0)
++            wm_reach_slot(fns, wm_value_entry(img, fns, n, mat[r]), stack, sp);
++    }
++}
++
++/* Form (c): the value is written somewhere -- `mov %rax,cell(%rip)`/`(%rsp)`
++ * stores it, `push %rax` puts it on the stack. The consumer is not visible
++ * from here (that is the point of handing it over), so the store itself is the
++ * record. A store of something that is not a materialised address, or of a
++ * narrower width (which cannot hold one), is not a record. */
++static void wm_value_stored(WImage *img, WFnState *fns, u32 n, Insn *in,
++                            u64 *mat, u32 *stack, u32 *sp)
++{
++    if (in->mnem == (int)M_PUSH || in->mnem == (int)M_PUSH_RM) {
++        /* `push r64`: the decoder puts the pushed register in dst. */
++        if (in->dst.kind == (int)K_REG && in->dst.file == 0
++                && in->dst.size == 8 && in->dst.reg < 16
++                && mat[in->dst.reg] != 0)
++            wm_reach_slot(fns, wm_value_entry(img, fns, n, mat[in->dst.reg]),
++                          stack, sp);
++        return;
++    }
++    if (in->dst.kind != (int)K_MEM || in->dst.size != 8)
++        return;
++    if (in->src.kind != (int)K_REG || in->src.file != 0
++            || in->src.size != 8 || in->src.reg >= 16)
++        return;
++    if (mat[in->src.reg] != 0)
++        wm_reach_slot(fns, wm_value_entry(img, fns, n, mat[in->src.reg]),
++                      stack, sp);
++}
++
++/* Form (d): a plain 64-bit register-to-register copy moves the tracked value.
++ * `mov %rdi,%r12` is the shape a CRT uses to park the entry point across a
++ * call; the copy is not a hand-off (nothing is named here), it only has to
++ * keep the value alive so the transfer that consumes it is seen. */
++static bool wm_reg_copy(Insn *in, u8 *dst, u8 *src)
++{
++    if (in->mnem != (int)M_MOV)
++        return 0;
++    if (in->dst.kind != (int)K_REG || in->dst.file != 0 || in->dst.size != 8
++            || in->dst.reg >= 16)
++        return 0;
++    if (in->src.kind != (int)K_REG || in->src.file != 0 || in->src.size != 8
++            || in->src.reg >= 16)
++        return 0;
++    *dst = in->dst.reg;
++    *src = in->src.reg;
++    return 1;
++}
++
+ /* Mark every function whose address occurs as a pointer-sized word in a
+  * loadable segment: a static binary's function-pointer tables (`{f, g}`,
+  * op-structs, ifunc resolvers) live in .data/.rodata as absolute addresses and
+@@ -3035,7 +3173,16 @@
+             i++;
+             u32 target = (u32)WBN_NONE;
+             u8 reg = 0;
++            u8 addr8 = 0;
+             u64 addr = 0;
++            /* Form (b): the transfer is leaving, so every argument register
++             * that still holds a materialised address is an argument of the
++             * callee -- the only record there is of `main` on the way to
++             * __libc_start_main. Conditional branches are not transfers of an
++             * argument list and are not scanned. */
++            if (in->mnem == (int)M_CALL || in->mnem == (int)M_JMP
++                    || in->mnem == (int)M_CALL_IND || in->mnem == (int)M_JMP_IND)
++                wm_value_args(img, fns, n, mat, stack, &sp);
+             if ((in->mnem == (int)M_CALL || in->mnem == (int)M_JMP
+                     || in->mnem == (int)M_JCC) && in->dst.kind == (int)K_REL) {
+                 /* A relative conditional branch that leaves its function is a
+@@ -3057,7 +3204,14 @@
+                 if (mat[reg] != 0)
+                     target = wm_fn_slot(fns, n, mat[reg]);
+                 mat[reg] = 0;
++            } else if (wm_reg_copy(in, &reg, &addr8)) {
++                /* Form (d): the copy carries the value, and overwrites what the
++                 * destination held (a zero source clears it, which is exactly
++                 * what a copy does). */
++                mat[reg] = mat[addr8];
+             } else {
++                /* Form (c): a store or a push hands the value to memory. */
++                wm_value_stored(img, fns, n, in, mat, stack, &sp);
+                 /* An immediate materialisation is already an absolute address
+                  * (wm_operand_fn). A write to a GPR invalidates what that
+                  * register held. */
+diff -Naur base/tests/fixtures/s5f/vn_lib.c fixed/tests/fixtures/s5f/vn_lib.c
+--- base/tests/fixtures/s5f/vn_lib.c	1970-01-01 08:00:00.000000000 +0800
++++ fixed/tests/fixtures/s5f/vn_lib.c	2026-12-07 22:21:45.118490963 +0800
+@@ -0,0 +1,39 @@
++/* S5f fixture, module 1: a callback that only a value names.
++ *
++ * vn_slot_cb is static and nothing in this image spells its address: the slot
++ * below holds it, and the DSO is linked -s (stripped), so the only record of
++ * the value is the relocation row that fills the slot -- S5d's seed is what
++ * puts it in the plan, and only a body emission can make the call work.
++ *
++ * vn_call_arg and vn_call_slot call through a register. That is the shape the
++ * widening has to see: the caller hands the address over as an argument, and
++ * by the time the callee calls it the value is in a register no LEA in this
++ * function ever wrote.
++ *
++ * docs/x64lang-s5-tcb-argv-plan.md 4.2c. */
++
++static long vn_slot_cb(long x)
++{
++    return x - 1;
++}
++
++/* volatile keeps the slot a slot: the load in vn_call_slot may not be
++ * constant-folded away, and the row that fills it stays in .rela.dyn. */
++static long (*const volatile vn_slot)(long) = vn_slot_cb;
++
++long vn_take(long p)
++{
++    return p;
++}
++
++long vn_call_arg(long (*fn)(long), long x)
++{
++    return fn(x);
++}
++
++long vn_call_slot(long x)
++{
++    long (*fn)(long) = vn_slot;
++
++    return fn(x);
++}
+\ 文件末尾没有换行符
+diff -Naur base/tests/fixtures/s5f/vn_main.c fixed/tests/fixtures/s5f/vn_main.c
+--- base/tests/fixtures/s5f/vn_main.c	1970-01-01 08:00:00.000000000 +0800
++++ fixed/tests/fixtures/s5f/vn_main.c	2026-12-07 22:21:45.118490963 +0800
+@@ -0,0 +1,32 @@
++/* S5f fixture, module 0 (positive leg): a function whose address only ever
++ * travels as a value.
++ *
++ * _start materialises cb_value with a RIP-relative LEA and hands it to module
++ * 1 as the first argument; module 1 calls it through a register. Nothing in
++ * either image branches at cb_value and no relocation names it, so it is in
++ * the plan (the LEA's target is in .text) but only the S5f walk can emit its
++ * body.
++ *
++ * The DSO's own table slot (vn_call_slot -> vn_slot_cb) is the second shape:
++ * that image cannot spell the address at all, only its relocation row can.
++ *
++ * Exit status 42 = cb_value(43), plus zero from the slot leg when vn_slot_cb
++ * was emitted; a missing body traps reason 4 instead of running.
++ *
++ * docs/x64lang-s5-tcb-argv-plan.md 4.2c. */
++
++long vn_call_arg(long (*fn)(long), long x);
++long vn_call_slot(long x);
++
++static long cb_value(long x)
++{
++    return x - 1;
++}
++
++void _start(void)
++{
++    long r = vn_call_arg(cb_value, 43);     /* 42 */
++
++    r += vn_call_slot(7) - 6;               /* +0 when vn_slot_cb has a body */
++    __asm__ volatile("syscall" : : "a"(60), "D"(r));
++}
+\ 文件末尾没有换行符
+diff -Naur base/tests/fixtures/s5f/vn_main_data.c fixed/tests/fixtures/s5f/vn_main_data.c
+--- base/tests/fixtures/s5f/vn_main_data.c	1970-01-01 08:00:00.000000000 +0800
++++ fixed/tests/fixtures/s5f/vn_main_data.c	2026-12-07 22:21:45.118490963 +0800
+@@ -0,0 +1,33 @@
++/* S5f fixture, module 0 (negative leg): a *data* address handed over exactly
++ * like a function pointer.
++ *
++ * The positive path runs first, so plan= and direct_functions= are the same as
++ * vn_main's: only then is vn_blob -- a .data object, not a function start --
++ * passed to module 1 and called. If the widening named any value that merely
++ * lands inside a planned function's extent (or in the same image), this call
++ * would get a body and run; it must stay an unknown control-flow target
++ * (reason 4, exit 132) instead.
++ *
++ * docs/x64lang-s5-tcb-argv-plan.md 4.2c. */
++
++long vn_call_arg(long (*fn)(long), long x);
++long vn_call_slot(long x);
++long vn_take(long p);
++
++static long cb_value(long x)
++{
++    return x - 1;
++}
++
++/* Written, so it is not .bss and its address is a .data address. */
++static long vn_blob[4] = {1, 2, 3, 4};
++
++void _start(void)
++{
++    long r = vn_call_arg(cb_value, 43);
++
++    r += vn_call_slot(7) - 6;
++    vn_take((long)vn_blob);                 /* the same hand-off shape */
++    vn_call_arg((long (*)(long))vn_blob, r);/* must stay unnamed: reason 4 */
++    __asm__ volatile("syscall" : : "a"(60), "D"(1));
++}
+\ 文件末尾没有换行符
+diff -Naur base/tests/fixtures/s5f/vn_main_mid.c fixed/tests/fixtures/s5f/vn_main_mid.c
+--- base/tests/fixtures/s5f/vn_main_mid.c	1970-01-01 08:00:00.000000000 +0800
++++ fixed/tests/fixtures/s5f/vn_main_mid.c	2026-12-07 22:21:45.118490963 +0800
+@@ -0,0 +1,31 @@
++/* S5f fixture, module 0 (negative leg): a mid-instruction address -- the real
++ * function's address plus one.
++ *
++ * Same shape as vn_main_data: the positive path runs first so the plan and the
++ * emitted-function count match vn_main's, then cb_value+1 is handed to module
++ * 1 and called. It is inside a planned function's extent, which is exactly the
++ * "be generous, round the value down" rule that must not exist: the address is
++ * not a function start, so the call stays an unknown control-flow target
++ * (reason 4, exit 132).
++ *
++ * docs/x64lang-s5-tcb-argv-plan.md 4.2c. */
++
++long vn_call_arg(long (*fn)(long), long x);
++long vn_call_slot(long x);
++long vn_take(long p);
++
++static long cb_value(long x)
++{
++    return x - 1;
++}
++
++void _start(void)
++{
++    long r = vn_call_arg(cb_value, 43);
++    long mid = (long)((char *)cb_value + 1);
++
++    r += vn_call_slot(7) - 6;
++    vn_take(mid);                           /* the same hand-off shape */
++    vn_call_arg((long (*)(long))mid, r);    /* mid-instruction: reason 4 */
++    __asm__ volatile("syscall" : : "a"(60), "D"(1));
++}
+\ 文件末尾没有换行符
+diff -Naur base/tests/run.sh fixed/tests/run.sh
+--- base/tests/run.sh	2026-12-07 22:21:45.114490980 +0800
++++ fixed/tests/run.sh	2026-12-07 22:21:45.116490971 +0800
+@@ -6080,6 +6080,116 @@
+     bad "wasm/module's -test run has an unexpected failure: $d2_other"
+ fi
+ # ===========================================================================
++# --- M2 L15 (S5f): a planned function named only by a value -----------------
++# docs/x64lang-s5-tcb-argv-plan.md 4.2c. The wall this pins is libc+0x41453, a
++# `call *%r12` inside __cstart whose target is the host program's `main`: the
++# address is materialised by busybox's `_start` (`lea 0x600(%rip),%rdi`), rides
++# across the image boundary as an *argument*, and no branch in either module
++# points at it, so the S5b walk cannot reach it and its body was never emitted.
++# This fixture is that shape at fixture scale.
++#
++# `vn_main` materialises cb_value in %rdi and hands it to module 1, which calls
++# it through a register; module 1's own table slot names a static callback of
++# its own that nothing else names (S5d seeds a stripped image's RELATIVE
++# addend, and a distro DSO is stripped). The DSO is linked -s for that reason.
++# The two negative legs hand a .data object and a mid-instruction address over
++# the same way and then call them: both must stay unnamed, so each call is the
++# reason-4 trap and no body may appear for either.
++#
++# The assertion that matters is plan= and direct_functions=: the plan already
++# named all six entries in every leg, and only the value walk may turn the
++# fifth and sixth into bodies.
++say "M2 L15: a planned function named only by a value is lifted (S5f)"
++VNSRC="tests/fixtures/s5f"
++VNFIX="$FIXTURES/s5f"
++lock rm -rf "$VNFIX"
++lock mkdir -p "$VNFIX"
++
++if lock "$GCC" -shared -fPIC -O1 -nostdlib -Wl,-z,nopack-relative-relocs -Wl,-s \
++        "$VNSRC/vn_lib.c" -o "$VNFIX/libvn.so" -Wl,-soname,libvn.so; then
++    ok "s5f: built $VNFIX/libvn.so (stripped: its slot's name is the row only)"
++else
++    bad "s5f: cannot build the DSO fixture"
++fi
++# The main flags keep vn_call_arg/vn_call_slot/vn_take undefined for the PLT and
++# make $ORIGIN (expanded by the loader, not by this shell) find libvn.so.
++VNF="-pie -O1 -nostdlib -Wl,-e,_start -Wl,-z,nopack-relative-relocs"
++VNF="$VNF -Wl,--unresolved-symbols=ignore-all -Wl,-rpath,\$ORIGIN -L$VNFIX"
++for vn_m in vn_main vn_main_data vn_main_mid; do
++    if lock "$GCC" $VNF "$VNSRC/$vn_m.c" -o "$VNFIX/$vn_m" -Wl,--emit-relocs -lvn; then
++        ok "s5f: built $VNFIX/$vn_m"
++    else
++        bad "s5f: cannot build $vn_m"
++    fi
++done
++
++# vn_field <file> <key>: the value of one field of the stats/survey line.
++vn_field() {
++    sed -n 's/.*'"$2"'=\([0-9][0-9]*\).*/\1/p' "$1" | tail -1
++}
++
++# vn_leg <fixture> <exit the guest must reach> <plan value> <direct value>
++vn_leg() {
++    local name=$1 want=$2 want_plan=$3 want_direct=$4
++    local out="$D2OUT/s5f.$name"
++    if ! lock ./"$BUILD/x64lang" "$VNFIX/$name" --lib "$VNFIX/libvn.so" \
++            --soft-mmu --backend=direct -o "$out.wasm" --stats \
++            >"$out.emit.out" 2>"$out.emit.err"; then
++        cat "$out.emit.err"
++        bad "s5f $name: --backend=direct failed"
++        return 1
++    fi
++    if grep -qE "$d2_stats_re" "$out.emit.err"; then
++        local plan direct reach
++        plan=$(vn_field "$out.emit.err" plan)
++        direct=$(vn_field "$out.emit.err" direct_functions)
++        reach=$(vn_field "$out.emit.err" reachable)
++        if [ "$plan" = "$want_plan" ] && [ "$direct" = "$want_direct" ]; then
++            ok "s5f $name: plan=$plan reachable=$reach direct_functions=$direct"
++        else
++            bad "s5f $name: plan=$plan direct_functions=$direct, want" \
++                "$want_plan/$want_direct"
++        fi
++    else
++        cat "$out.emit.err"
++        bad "s5f $name: no unsupported_insns=0 stats line"
++    fi
++    if lock "$NODE" tests/direct_host.mjs "$out.wasm" --expect-exit "$want" \
++            --save-out "$out.direct.out" >"$out.host.log" 2>&1; then
++        ok "s5f $name: the direct module exited $want"
++    else
++        cat "$out.host.log"
++        bad "s5f $name: the direct module did not exit $want"
++    fi
++}
++
++# The native run is the oracle for the positive leg only: the two negative legs
++# call into the middle of a function, which faults on one host and returns on
++# another, so their native status is not a fixture property.
++if lock env LD_LIBRARY_PATH="$VNFIX" "$VNFIX/vn_main" >/dev/null 2>&1; then
++    vn_native=0
++else
++    vn_native=$?
++fi
++if [ "$vn_native" -eq 42 ]; then
++    ok "s5f: the native vn_main exits 42 (cb_value(43), the DSO slot returns 6)"
++else
++    bad "s5f: the native vn_main exits $vn_native, want 42"
++fi
++vn_leg vn_main 42 6 6
++vn_leg vn_main_data 132 6 6
++vn_leg vn_main_mid 132 6 6
++# The two negatives must fail for the documented reason, not by accident: the
++# address was handed over exactly like the positive one and the call still has
++# no target.
++for vn_m in vn_main_data vn_main_mid; do
++    if grep -q 'reason 4 (unknown control-flow target)' "$D2OUT/s5f.$vn_m.host.log"; then
++        ok "s5f $vn_m: the call stayed an unknown control-flow target"
++    else
++        cat "$D2OUT/s5f.$vn_m.host.log"
++        bad "s5f $vn_m: no reason-4 trap in the host log"
++    fi
++done
+ # M3 legs (docs/m3-design.md §8.1-§8.6, §10 M3-A). The M1 legs above are
+ # unchanged and the M2 legs above are unchanged: every new failure also sets
+ # FAILED=1, so M3 cannot pass while M1 or M2 is red.

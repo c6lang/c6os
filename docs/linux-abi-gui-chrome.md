@@ -4,7 +4,7 @@
 > 支持 GUI，最终让 Chrome 跑起来"拆成可验收的 G0–G8 里程碑，并给出测试先行
 > （TDD）的施工顺序。评审记录见附录 C。
 > 关联：[linux-abi.md](linux-abi.md)、[linux-abi-complete.md](linux-abi-complete.md)、
-> [linux-abi-portable.md](linux-abi-portable.md)、[maixcam-bringup.md](maixcam-bringup.md)、
+> [linux-abi-portable.md](archive/linux-abi-portable.md)（已归档；§6 设备对象设计仍是本线的依据）、[maixcam-bringup.md](archive/maixcam-bringup.md)、
 > [todo.md](todo.md)。
 
 > 施工方式：独立分支 `feat/linux-abi-gui-chrome`（从 `main` 切出），
@@ -122,7 +122,7 @@ TCP/UDP 全链路；见 `docs/linux-abi.md`、`docs/linux-abi-complete.md`。
 | 显示服务器 | 无 X11、无 Wayland、无 DRM | 无 |
 | x86 帧缓冲 | `boot16.S`/`cd0.S` 只有 E820 + int13 读盘，**从未设置 VBE/GOP 模式**；所有 QEMU 目标都是 `-nographic -serial stdio` | 无 |
 | x86 MMIO 访问 | `port/x86_64/mmu.c:450 build_dmap` 把物理 1–4 GB 按 2 MB UC 页映射到 `0xFFFF8000_00000000`；e1000 的 BAR 就这么访问 | 有基础，可直接映射 VBE LFB |
-| S3 图形 | `rt/gfx.c OsGfx` + `port/s3/panel.c` 240×240 RGB565、SPI/GDMA；`port/s3` 的 `port_caps()=0`，Linux ABI 解析期直接拒绝（`linux-abi-portable.md` §4.2） | 只能复用驱动，不能直接跑 Chrome |
+| S3 图形 | `rt/gfx.c OsGfx` + `port/s3/panel.c` 240×240 RGB565、SPI/GDMA；`port/s3` 的 `port_caps()=0`，Linux ABI 解析期直接拒绝（`docs/archive/linux-abi-portable.md` §4.2） | 只能复用驱动，不能直接跑 Chrome |
 
 ### 1.4 人为资源上限（G 线要拆掉的）
 
@@ -199,7 +199,7 @@ G8 S3/MaixCam 复用（可选，前置 V3/V4）
 ### 3.1 设备对象模型
 
 现状 `OsFile` 只有 `void *fh`，没有 ops；`linux/fs.c` 按 `kind` 硬编码。
-引入与平台无关的 `OsFileOps`（形状沿用 `linux-abi-portable.md` §6）：
+引入与平台无关的 `OsFileOps`（形状沿用 `docs/archive/linux-abi-portable.md` §6）：
 
 ```c
 typedef struct OsFileOps {
@@ -491,7 +491,7 @@ typedef struct LxShm {
 
 - 新增 `x86-chrome-rootfs` 目标：`ALPINE_EXTRA_PKGS="chromium ..."` 生成
   `full.cpio`；文件数预计 10k+，大小 300–400 MB；
-- 新增 `os_blkdev` 抽象（`linux-abi-portable.md` §6 已有设计）：x86 ATA 主/从盘；
+- 新增 `os_blkdev` 抽象（`docs/archive/linux-abi-portable.md` §6 已有设计）：x86 ATA 主/从盘；
   rootfs 作为第二块 **raw cpio** 盘（`-drive file=rootfs.img,format=raw,if=ide,index=1`），
   `/data` 为第三块 FAT 盘（`if=ide,index=3`；`-cdrom` 占 `index=2` 的 secondary
   master），启动时内核用 ATA PIO 顺序读入高地址物理区（`0x10000000` 起，避开
@@ -695,6 +695,12 @@ chromium --ozone-platform=wayland --no-sandbox --disable-gpu \
 
 > 每个里程碑的"测试先行"是第一个提交，必须先在当前树跑出该里程碑的 FAIL；
 > "实现"提交让测试转 PASS；"验收"是最终 `make check-linuxabi-gN` 的 PASS 串。
+>
+> 2026-12-07 校：G 线的测试文件是按里程碑合并的，本树里**现存**的只有
+> `tests/linux/{g0nodes,g0sysinfo,g1core,g1futex,g2dev}.c` 与
+> `tests/{g5shot,g5spawn,g6bench,g7drm,g8probe}.c`；G 线脚本从
+> `tools/check-linuxabi-g1-chrome.sh` 起（没有 `check-linuxabi-g0.sh`）。下面两张
+> 表里标「未创建」的文件在树里没有，§7.2 的目录树是计划布局，不是现状。
 
 ### G0 运行底座（rootfs / 内存 / procfs）
 
@@ -705,9 +711,9 @@ chromium --ozone-platform=wayland --no-sandbox --disable-gpu \
 | 测试 | 文件 | 当前预期失败 |
 |---|---|---|
 | G0-1 sysinfo 真实内存 | `tests/linux/g0sysinfo.c` | `sysinfo.totalram` 只有 24 MB（现状） |
-| G0-2 `/proc/meminfo`/`/proc/cpuinfo` | `tests/linux/g0proc.c` | 固定 24576 kB / 2 CPU（现状） |
-| G0-3 动态 initramfs 节点 >1024 | `tests/host/t_fs_nodes.c` + `tests/linux/g0nodes.c` | 第 1025 个条目被丢弃 |
-| G0-4 rootfs 加载 | `tools/check-linuxabi-g0.sh` | rootfs 里没有 chromium（现状） |
+| G0-2 `/proc/meminfo`/`/proc/cpuinfo` | `tests/linux/g0sysinfo.c`（同一支测试同时断言两条） | 固定 24576 kB / 2 CPU（现状） |
+| G0-3 动态 initramfs 节点 >1024 | `tests/linux/g0nodes.c`（`tests/host/t_fs_nodes.c` 未创建） | 第 1025 个条目被丢弃 |
+| G0-4 rootfs 加载 | `tools/check-linuxabi-g0.sh`（**未创建**；同用途的是 `make check-linuxabi-g0-rootfs`，`Makefile:2966`） | rootfs 里没有 chromium（现状） |
 
 **实现任务**
 
@@ -749,12 +755,12 @@ PASS: linuxabi-g0（rootfs 内 chromium --version = 131.x；sysinfo ≥ 2.9 GB�
 | 测试 | 文件 | 失败点 |
 |---|---|---|
 | G1-1 futex 按地址 + 超时 | `tests/linux/g1futex.c` | WAKE 唤醒无关线程；超时忽略 |
-| G1-2 memfd + MAP_SHARED + fork | `tests/linux/g1shm.c` | `memfd_create` ENOSYS；mmap 私有拷贝 |
-| G1-3 mremap/madvise | `tests/linux/g1mremap.c` | ENOSYS / 不释放页 |
-| G1-4 文件 mmap 零拷贝 | `tests/host/t_filemap.c` + `tests/linux/g1filemap.c` | 逐页分配+拷页 |
-| G1-5 大虚拟保留/共享匿名 | `tests/linux/g1map.c` | 1 TB `PROT_NONE` 保留失败；`MAP_SHARED` + `MAP_ANON` 不共享 |
-| G1-6 TCP/SAL 扩容 | `tests/linux/g1sock.c` | 第 5 条 TCP 连接 `EMFILE` |
-| G1-7 POSIX 记录锁 | `tests/linux/g1fcntl.c` | `F_SETLK` 返回 `EINVAL`；SQLite 初始化失败 |
+| G1-2 memfd + MAP_SHARED + fork | `tests/linux/g1core.c`（`g1shm.c` 未创建） | `memfd_create` ENOSYS；mmap 私有拷贝 |
+| G1-3 mremap/madvise | `tests/linux/g1core.c`（`g1mremap.c` 未创建） | ENOSYS / 不释放页 |
+| G1-4 文件 mmap 零拷贝 | `tests/linux/g1core.c`（`tests/host/t_filemap.c`、`g1filemap.c` 未创建） | 逐页分配+拷页 |
+| G1-5 大虚拟保留/共享匿名 | `tests/linux/g1core.c`（`g1map.c` 未创建） | 1 TB `PROT_NONE` 保留失败；`MAP_SHARED` + `MAP_ANON` 不共享 |
+| G1-6 TCP/SAL 扩容 | `tests/linux/g1sock.c`（**未创建**） | 第 5 条 TCP 连接 `EMFILE` |
+| G1-7 POSIX 记录锁 | `tests/linux/g1fcntl.c`（**未创建**） | `F_SETLK` 返回 `EINVAL`；SQLite 初始化失败 |
 | G1-8 Chrome headless | `tools/check-linuxabi-g1-chrome.sh` | Chrome 启动即 ENOSYS/崩溃 |
 
 **实现任务**
@@ -1198,7 +1204,7 @@ QEMU 屏幕校验约定：
 | S3 面板/RGB565 | `port/s3/panel.c:114-115,1077-1140` |
 | `OsGfx` | `rt/gfx.c`、`include/c6os/gfx.h` |
 | SAL/TCP 上限 | `include/los/sal.h:28`、`kernel/net/tcp.c6:20` |
-| 设备对象设计 | `docs/linux-abi-portable.md` §6 |
+| 设备对象设计 | `docs/archive/linux-abi-portable.md` §6 |
 | 里程碑表 | `docs/linux-abi-complete.md` §4 |
 
 ## 附录 B：Chrome 启动/调试命令速查

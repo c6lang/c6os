@@ -1,0 +1,408 @@
+# d5-s0-data-carve.patch -- D5 step 0: stop re-emitting the guest's executable
+# segment as a wasm data segment.
+#
+# Baseline: lifter `main` `51efc9f` + d3-s1-libs.patch + d3-s2-modules.patch +
+# d3-s3-relocs.patch. Applies with `patch -p1` from the repo root (paths below
+# are d5s0-base/ and d5s0/ style, one -p strip).
+#
+# WHAT WAS WRONG
+#   wm_data_image emitted every PT_LOAD's whole p_filesz, so the first PT_LOAD's
+#   `.init`/`.text`/`.fini` shipped a second time as raw file bytes on top of
+#   the wasm code the builder had just emitted for the same instructions. The
+#   static busybox module carried 1,135,242 B of data for a 1,145,088 B ELF, of
+#   which 897,342 B was the executable segment and only 11.4% of the data was
+#   zero. The IR chain's data section is 650,209 B and carries no `.text`.
+#
+# WHAT IT DOES NOW
+#   The builder keeps, per module, a bitmap of the guest bytes it reproduces as
+#   code and wm_data_image emits the complement of that set, cut into active
+#   segments (a covered hole shorter than W_DATA_MIN_GAP is absorbed, because a
+#   segment header costs ~10 B). Linear memory starts zeroed, so a byte that is
+#   not emitted has the value the guest expects unless a *reachable* decoded
+#   instruction covers it.
+#
+#   A byte is marked only when BOTH hold:
+#     1. a decoded instruction of a body this module emitted covers it, and
+#     2. that instruction belongs to a block the function's own CFG reaches
+#        from its entry (wm_cover_body walks the same successor edges
+#        x64.wasm.blocks' wb_rpo does).
+#   Condition 2 is what keeps the data inside `.text`: a switch table follows
+#   the indirect jump that reads it, so its bytes decode as instructions the
+#   entry cannot reach and stay in the image. Alignment fill, unreachable
+#   tails, `.rodata`, `.eh_frame`, `.data` and `.bss` never match either.
+#
+# MEASURED (static /tmp/bb/busybox, `--argv busybox,--list --soft-mmu`, Node
+# wasm-size-report.mjs, zlib level 9)
+#   before  43,040,452 B  code 41,893,222  data 1,135,242  gz 3,504,901
+#   after   42,202,113 B  code 41,893,222  data   296,903  gz 2,953,936
+#   counters: data_bytes=294227 dropped_code_bytes=840248 data_segments=264,
+#   i.e. 93.6% of `.text` (840,248 of 897,296 B) is no longer in the file.
+#
+# CORRECTNESS GATE
+#   applets 405, cases 405, byte-identical 405, mismatched 0 (jobs=8, 66.3 s)
+#   with tools/parity/all-applets.mjs --backend direct; D2 subset 32 ok; S3
+#   fixture modules=2 relocs=3 plts=1, stdout "42\n", exit 7. Details in
+#   docs/x64lang-direct-d3-plan.md §10.
+diff -Naur d5s0base/src/main.c6 d5s0/src/main.c6
+--- d5s0base/src/main.c6	2026-12-07 16:41:38.531881318 +0800
++++ d5s0/src/main.c6	2026-12-07 16:40:11.723992568 +0800
+@@ -1756,6 +1756,18 @@
+                     "mem_bytes=%llu\n", (unsigned)st.windows,
+                     (unsigned)st.mem_pages,
+                     (unsigned long long)st.mem_pages * 65536ull);
++        /* D5 step 0: the guest image the data section carries and the bytes it
++         * no longer carries because the module reproduces them as code. Its own
++         * line for the same reason as the two above -- the frozen line is a
++         * contract -- and it prints for the default shape too, because the carve
++         * applies to every shape: `dropped_code_bytes` is 0 only for an image
++         * whose functions cover no byte of it (the unit tests' code blob). */
++        fprintf(stderr,
++                "x64lang: stats data_bytes=%llu dropped_code_bytes=%llu "
++                "data_segments=%u\n",
++                (unsigned long long)st.data_bytes,
++                (unsigned long long)st.dropped_code_bytes,
++                (unsigned)st.data_segments);
+         /* The program model, on its own line for the same reason: modules= is
+          * the plan's module count and relocs= the load-time relocation rows the
+          * lifter counted (Plan.relocs), so a one-module program says
+diff -Naur d5s0base/src/x64/wasm/module.c6 d5s0/src/x64/wasm/module.c6
+--- d5s0base/src/x64/wasm/module.c6	2026-12-07 16:41:38.533881316 +0800
++++ d5s0/src/x64/wasm/module.c6	2026-12-07 16:40:03.646002559 +0800
+@@ -329,6 +329,15 @@
+     u32 mod_emitted[W_MAX_MODULES];
+     u32 mod_refused[W_MAX_MODULES];
+     u32 nmod;
++    /* D5 step 0: what the guest images cost the data section, and what the
++     * carve-out saved. `data_bytes` counts the image payload the module
++     * carries (every PT_LOAD byte it still has to write) and
++     * `dropped_code_bytes` the bytes it no longer carries because the module
++     * reproduces them as code; `data_segments` is how many active segments
++     * those bytes are cut into, i.e. the cost side of the carve. */
++    u64 data_bytes;
++    u64 dropped_code_bytes;
++    u32 data_segments;
+ };
+ 
+ /* The lowering's unsupported-instruction diagnostic for the instruction that
+@@ -1628,8 +1637,222 @@
+     return w_data(m, rnd_off, rbytes);
+ }
+ 
+-/* Add one active data segment per PT_LOAD of module `mod`, at the segment's own
+- * vaddr. The
++/* ---- which guest bytes the module already reproduces as code ------------- *
++ *
++ * D5 step 0 (docs/x64lang-direct-d3-plan.md §2.2, item 0). The data image used
++ * to be every PT_LOAD's whole p_filesz, so the guest's entire executable segment
++ * -- the instructions this module *also* emits as wasm code -- shipped a second
++ * time as raw file bytes: the static busybox module carried 1,135,242 B of data
++ * for a 1,145,088 B ELF. The bitmap below is the set of guest bytes the module
++ * provably reproduces as code, so the image emitter can leave them out: wasm
++ * linear memory starts zeroed, and a byte no instruction needs is a byte the
++ * artifact does not have to carry.
++ *
++ * The set is deliberately narrow, because over-marking is the only way this can
++ * break a guest. A byte is marked only when both hold:
++ *
++ *   1. a decoded instruction of a body this module emitted covers it, and
++ *   2. that instruction belongs to a block the function's own CFG reaches from
++ *      its entry.
++ *
++ * Condition 2 is what keeps the data that lives *inside* `.text`. A switch table
++ * follows the indirect jump that reads it, so its bytes decode as instructions
++ * the entry cannot reach -- the jump's successors are unknown at compile time --
++ * and they stay in the image, where the guest's `movslq table(,%rax,4)` finds
++ * them. Alignment fill, an unreachable tail, `.rodata`, `.eh_frame`, `.data` and
++ * `.bss` never match either, because no reachable instruction covers them.
++ * Everything doubtful is kept.
++ *
++ * The executable segment is not guest-readable state in this backend: an
++ * instruction's *effect* is what the emitted body executes, and the only
++ * run-time readers of those bytes are the tables carved out above. That is the
++ * same contract the IR chain ships (its data section is 650,209 B and carries no
++ * `.text` either), and the parity corpus over all 405 applets is what pins it.
++ */
++enum WCoverC {
++    /* A covered gap smaller than this is cheaper to re-emit than to cut: one more
++     * active data segment costs 1 flags byte + `i32.const <offset>` (2..6) + 1
++     * end byte + the length's uleb128 (1..3), i.e. ~9-11 bytes of header. Below
++     * that break-even the carve would grow the file, so the run absorbs the hole. */
++    W_DATA_MIN_GAP = 12,
++    /* Largest image whose coverage is worth a bitmap: x64.elf's IMAGE_MAX already
++     * bounds image_size, and a module past this bound simply keeps every byte
++     * (a null bitmap keeps everything, it never drops anything). */
++    W_COVER_MAX = 0x2000000ull,
++};
++
++struct WCover {
++    u64 base;       /* guest address of the byte `bits` describes */
++    u64 len;        /* bytes the bitmap spans: the module's image extent */
++    u8 *bits;       /* one bit per byte: 1 = reproduced as code */
++};
++
++/* Mark [addr, addr+len) as reproduced; clipped to the module's image, so a
++ * function that runs past it can never set a bit outside the bitmap. */
++static void wc_mark(WCover *c, u64 addr, u64 len)
++{
++    if (c->bits == 0 || len == 0 || addr < c->base)
++        return;
++    u64 off = addr - c->base;
++    if (off >= c->len)
++        return;
++    if (len > c->len - off)
++        len = c->len - off;
++    u64 i = 0;
++    while (i < len) {
++        u64 b = off + i;
++        c->bits[b >> 3] = (u8)(c->bits[b >> 3] | (u8)(1u << (b & 7ull)));
++        i++;
++    }
++}
++
++static bool wc_has(WCover *c, u64 addr)
++{
++    if (c->bits == 0 || addr < c->base)
++        return 0;
++    u64 off = addr - c->base;
++    if (off >= c->len)
++        return 0;
++    return (c->bits[off >> 3] & (u8)(1u << (off & 7ull))) != 0;
++}
++
++/* The program's bitmaps: one per module, over one shared allocation so the whole
++ * set has one lifetime. A module the set does not cover keeps a null bitmap,
++ * i.e. every one of its bytes is kept. */
++struct WCoverSet {
++    WCover mod[W_MAX_MODULES];
++    u8 *mem;
++};
++
++/* Hand every module an empty bitmap over its own image extent. */
++static void!error wm_cover_setup(WImage *img, WCoverSet *set)
++{
++    u32 nmod = wm_nmod(img);
++    if (nmod > (u32)W_MAX_MODULES)
++        nmod = (u32)W_MAX_MODULES;
++    u64 need = 0;
++    u32 i = 0;
++    while (i < nmod) {
++        Elf *e = wm_mod_elf(img, i);
++        if (e != 0 && e->image_size != 0 && e->image_size <= (u64)W_COVER_MAX)
++            need += (e->image_size + 7ull) / 8ull;
++        i++;
++    }
++    if (need == 0)
++        return 0;
++    set->mem = calloc((usize)need, 1);
++    if (set->mem == 0)
++        return err(OOM, "out of memory for the code-coverage bitmap");
++    u64 off = 0;
++    i = 0;
++    while (i < nmod) {
++        Elf *e = wm_mod_elf(img, i);
++        if (e != 0 && e->image_size != 0 && e->image_size <= (u64)W_COVER_MAX) {
++            set->mod[i].base = wm_mod_base(img, i);
++            set->mod[i].len = e->image_size;
++            set->mod[i].bits = set->mem + off;
++            off += (e->image_size + 7ull) / 8ull;
++        }
++        i++;
++    }
++    return 0;
++}
++
++/* Mark the instructions of every block this function's own CFG reaches from its
++ * entry. The walk uses the same successor edges the emitter walks (x64.wasm.
++ * blocks' wb_rpo builds them), so "reachable" means the same thing in both
++ * places; a block whose only entry is a run-time indirect transfer is not
++ * marked, and its bytes stay in the image. Called only after the body is
++ * committed, so a refused or retried body marks nothing. */
++static void!error wm_cover_body(WCover *cov, WBlocks *wb, WInsn *ins)
++{
++    if (cov == 0 || cov->bits == 0 || wb->n == 0)
++        return 0;
++    bool *seen = calloc((usize)wb->n, sizeof(bool));
++    if (seen == 0)
++        return err(OOM, "out of memory for the code-coverage walk");
++    defer free(seen);
++    u32 *stk = calloc((usize)wb->n, sizeof(u32));
++    if (stk == 0)
++        return err(OOM, "out of memory for the code-coverage walk");
++    defer free(stk);
++    u32 sp = 0;
++    seen[0] = 1;
++    stk[sp] = 0;
++    sp++;
++    while (sp > 0) {
++        sp--;
++        u32 b = stk[sp];
++        WBlock *blk = &wb->b[b];
++        u32 i = blk->start;
++        while (i < blk->end) {
++            wc_mark(cov, ins[i].addr, (u64)ins[i].len);
++            i++;
++        }
++        u32 k = 0;
++        while (k < (u32)blk->nsucc) {
++            u32 v = blk->succ[k];
++            if (v < wb->n && !seen[v]) {
++                seen[v] = 1;
++                stk[sp] = v;
++                sp++;
++            }
++            k++;
++        }
++    }
++    return 0;
++}
++
++/* Emit `bytes` at linear offset `at`, leaving out the bytes `cov` proves this
++ * module reproduces as code. `guest0` is the guest address of bytes[0].
++ *
++ * The output is the complement of the covered set, cut into active segments: a
++ * covered run separates two segments only when it is at least W_DATA_MIN_GAP
++ * bytes long, because below that the extra segment header costs more than the
++ * bytes it saves. Bytes absorbed that way are re-emitted unchanged, which is
++ * harmless -- the module's own code never fetches an instruction's bytes -- and
++ * every byte that is not emitted keeps the value a linear-memory byte starts
++ * with, zero. */
++static void!error wm_data_carve(WModule *m, u64 at, u8[:] bytes, WCover *cov,
++                                u64 guest0, WDirectStats *st)
++{
++    u64 n = bytes.len;
++    u64 a = 0;
++    while (a < n) {
++        while (a < n && wc_has(cov, guest0 + a)) {
++            st->dropped_code_bytes++;
++            a++;
++        }
++        if (a >= n)
++            break;
++        u64 b = a;
++        while (b < n) {
++            if (!wc_has(cov, guest0 + b)) {
++                b++;
++                continue;
++            }
++            /* A covered hole: leave it out of this run unless the next kept byte
++             * is close enough that a second segment header would cost more. */
++            u64 h = b;
++            while (h < n && wc_has(cov, guest0 + h))
++                h++;
++            if (h >= n)
++                break;
++            if (h - b >= (u64)W_DATA_MIN_GAP)
++                break;
++            b = h;
++        }
++        u8[:] run = {bytes.data + a, b - a};
++        try w_data(m, at + a, run);
++        st->data_bytes += b - a;
++        st->data_segments++;
++        a = b;
++    }
++    return 0;
++}
++
++/* Add one active data segment per run of PT_LOAD bytes that this module does not
++ * reproduce as code, for module `mod`, at the segment's own vaddr. The
+  * zero-filled tail (p_memsz > p_filesz) needs no bytes: linear memory starts
+  * zeroed, and a data segment only writes what the file actually carries.
+  *
+@@ -1638,12 +1861,17 @@
+  * displacement inside its own image. The 1:1 shape has exactly one module: a
+  * second one is placed at MODULE_BASE (0x10000000), outside the 453 pages the
+  * 1:1 shape backs, and wm_program_into refuses it before this runs. */
+-static void!error wm_data_image(WModule *m, WImage *img, u32 mod, WMem *mem)
++static void!error wm_data_image(WModule *m, WImage *img, u32 mod, WMem *mem,
++                                WCover *cov, WDirectStats *st)
+ {
+     Elf *e = wm_mod_elf(img, mod);
+     if (e == 0)
+         return err(SHAPE, "a module has no ELF to place a data image from");
+     u64 limit = mem->bytes;
++    /* The guest address of a segment's first byte is the module's base plus the
++     * segment's displacement inside its own image; the coverage bitmap is keyed
++     * by guest address, because that is the space the plan's functions live in. */
++    u64 base = wm_mod_base(img, mod);
+     u32 i = 0;
+     while (i < e->nseg) {
+         Segment *s = &e->segs[i];
+@@ -1660,7 +1888,8 @@
+             if (at >= limit || s->filesz > limit - at)
+                 return err(RANGE, "a PT_LOAD segment does not fit the module's memory");
+             u8[:] bytes = {e->raw + s->off, s->filesz};
+-            try w_data(m, at, bytes);
++            u64 guest0 = base + (s->vaddr - e->image_base);
++            try wm_data_carve(m, at, bytes, cov, guest0, st);
+         }
+         i++;
+     }
+@@ -1772,7 +2001,7 @@
+  * honest reason-4 trap, and the lifter's own answer (a continuation in _start)
+  * does not occur in any image this backend is verified against. */
+ static void!error wm_emit_fn(WModule *m, WLower *l, WFnState *f, bool is_entry,
+-                             WDirectStats *st)
++                             WCover *cov, WDirectStats *st)
+ {
+     WInsn *views = 0;
+     try wm_views(f, &views);
+@@ -1866,13 +2095,17 @@
+         st->nfn_structured++;
+     st->blocks += wb.n;
+     st->nblocks_model += wb.n;
+-    return w_end_body(m);
++    try w_end_body(m);
++    /* The body is committed and the block model is still live: every instruction
++     * of a block this function's CFG can enter is now reproduced as code, so the
++     * data image does not have to carry those bytes a second time (D5 step 0). */
++    return wm_cover_body(cov, &wb, views);
+ }
+ 
+ static int wm_try_emit_fn(WModule *m, WLower *l, WFnState *f, bool is_entry,
+-                          WDirectStats *st, char *msg, usize nmsg)
++                          WCover *cov, WDirectStats *st, char *msg, usize nmsg)
+ {
+-    wm_emit_fn(m, l, f, is_entry, st) catch ex {
++    wm_emit_fn(m, l, f, is_entry, cov, st) catch ex {
+         if (msg != 0 && ex.msg != 0)
+             snprintf(msg, nmsg, "%s", ex.msg);
+         return (int)ex.id;
+@@ -2355,6 +2588,16 @@
+     try wm_body_syscall_helper(m, (u32)W_FN_SYSCALL_HELPER, soft.on,
+                                (u32)W_FN_XLATE);
+     try wm_body_flags_helper(m, (u32)W_FN_FLAGS_HELPER);
++    /* D5 step 0: the bitmaps the bodies fill as they are emitted and the data
++     * image consults below. One allocation for the whole program; a program the
++     * set does not cover (the unit tests' code blob) keeps every byte, which is
++     * exactly the image the backend emitted before the carve-out existed. */
++    WCoverSet cover = {0};
++    try wm_cover_setup(img, &cover);
++    defer free(cover.mem);
++    st->data_bytes = 0;
++    st->dropped_code_bytes = 0;
++    st->data_segments = 0;
+     /* Bodies go out in declaration order: __w_xlate is declared at index 5,
+      * after the two helpers and before the guest functions. */
+     if (soft.on)
+@@ -2398,7 +2641,9 @@
+         }
+         bool bad = 0;
+         char emsg[192] = {0};
+-        int erc = wm_try_emit_fn(m, &l, f, is_entry, st, emsg, sizeof(emsg));
++        /* A body only ever marks coverage in the bitmap of its own module. */
++        WCover *cov = f->mod < (u32)W_MAX_MODULES ? &cover.mod[f->mod] : 0;
++        int erc = wm_try_emit_fn(m, &l, f, is_entry, cov, st, emsg, sizeof(emsg));
+         if (erc != 0) {
+             bad = 1;
+             st->nfn_refused++;
+@@ -2489,7 +2734,8 @@
+      * program's segment list is exactly the list it always had. */
+     u32 dm = 0;
+     while (dm < wm_nmod(img)) {
+-        try wm_data_image(m, img, dm, &mem);
++        WCover *dc = dm < (u32)W_MAX_MODULES ? &cover.mod[dm] : 0;
++        try wm_data_image(m, img, dm, &mem, dc, st);
+         dm++;
+     }
+     /* The initial stack belongs to the process, i.e. to the main program: its

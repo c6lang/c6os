@@ -1,0 +1,900 @@
+# d3-s2-modules.patch -- D3 S2: the direct backend's wasm image holds more than
+# one module, and every module's functions/data are emitted at the base the
+# linker assigned them.
+#
+# Baseline: lifter `main` `51efc9f` + d3-s1-libs.patch. Applies with `patch -p1`
+# from the repo root, after d3-s1-libs.patch (paths below are <dir>/src/... style,
+# one -p strip).
+#
+# Failing stop this removes (the same input with S1 only):
+#   x64lang: stats backend=direct modules=2 relocs=1540
+#   x64lang: d3: multi-module emission not implemented (needs the guest-addr resolver)
+#   x64lang: d3: multi-module survey not implemented (needs the per-module image)
+# i.e. a dynamic program (alpine:3.22's /bin/busybox + libc.musl-x86_64.so.1) was
+# planned but refused, because WImage was keyed by one Elf.
+#
+# What it changes (2 files, +402/-102):
+#
+#   src/x64/wasm/module.c6
+#     struct WImage gains Elf *mod[W_MAX_MODULES], u64 modbase[..] and nmod: one
+#     row per module of the plan, indexed by PlanFunc.mod, holding the module's
+#     ELF and the guest base link_assign_bases gave it. wm_nmod/wm_mod_elf/
+#     wm_mod_base/wm_mod_vaddr are the accessors; the module id is threaded
+#     through wm_layout, wm_exec_section_at, wm_bytes, wm_decode,
+#     wm_mark_data_ptrs, wm_mark_reachable, wm_data_image and wm_program_into.
+#     The address translation is `elf_vaddr = image_base + (guest_addr - base)`,
+#     which is the inverse of lift/discover.c6's `base + (vaddr - image_base)`;
+#     for an ET_EXEC main module (the only shape a one-module build has) the two
+#     bases are equal, the shift is 0 and the artifact is unchanged.
+#     wm_layout adds one W_WIN_KIND_IMAGE row per module at its assigned base
+#     (scratch + nmod + the CLI's process rows, and the W_WIN_MAX_ROWS check now
+#     counts nmod instead of the hard-coded 2), and WMem carries mod_host[] so
+#     each module's data image lands in its own row.
+#     WFunc/WFnState carry `mod`; the emitter reads each body's bytes out of its
+#     own ELF instead of assuming module 0.
+#     wm_data_image is per module and per row; wm_mark_data_ptrs scans every
+#     module's PT_LOAD words, shifting them from ELF vaddr space into the plan's
+#     guest-address space by the same base shift the loader applies to an
+#     R_X86_64_RELATIVE slot (S3 owns the rest of the relocation classes).
+#     The 1:1 shape keeps its single-module contract by name, in
+#     wm_program_into: "a multi-module program needs --soft-mmu" (module 1 is at
+#     MODULE_BASE 0x10000000, outside the 453 pages the 1:1 shape backs).
+#     WDirectStats gains per-module plan/reached/emitted/refused counters and
+#     refuse_mod, and the emit path now records refuse_first/refuse_msg too (a
+#     multi-module failure has to name the image it stopped in).
+#     The two soft-MMU layout unit tests pass &WImage (an empty one) instead of
+#     the null first argument the Elf-keyed wm_layout used to take.
+#
+#   src/main.c6      run_direct(): both multi-module refusals are gone. The plan
+#                    fills WFunc.mod (PlanFunc.mod), the per-module image table
+#                    is filled from lk->mods[i].elf / .base, a one-module program
+#                    keeps the single-ELF wm_build call unchanged, and a
+#                    multi-module one goes through wm_build_program. The emit
+#                    failure diagnostic is factored into direct_fail() and, for a
+#                    multi-module program, names the module, its name and the
+#                    address ("emission stopped in module 0 'busybox' at
+#                    0x10006ed1: ..."). `--survey` prints one
+#                    `survey module=<i> name=<name> plan= reached= emitted=
+#                    refused=` line per module after the pinned aggregate line
+#                    (which is byte-identical to S1's for a static program).
+#                    --stats still prints `stats backend=direct modules=2
+#                    relocs=1540` on the refusal path.
+#
+# What S2 does *not* do, by design (S3/S4 own it): no relocation row is applied,
+# and no cross-module call target is invented. A dynamic program therefore still
+# stops before an artifact, at the first place the plan has no lifted body for a
+# branch target:
+#
+#   x64lang: /tmp/dyn/busybox: emission stopped in module 0 'busybox' at
+#   0x0000000010006ed1: jump target is neither a block of this function nor a
+#   lifted function
+#   x64lang: d3: the remaining gap is the .plt alias: a branch into a .plt stub
+#   names no lifted body (src/x64/wasm/blocks.c6:843 wb_tail). The lifter's alias
+#   (src/x64/lift/plt.c6:60 lf_plt_alias_add, consumed at
+#   src/x64/lift/dispatch.c6:393 lf_emit_plt_aliases) fills an IR dispatcher row
+#   and never reaches lift/dispatch.c6's Plan, so S3/S4 must carry it -- with the
+#   JUMP_SLOT/GLOB_DAT row that fills the stub's GOT slot -- before a dynamic
+#   program can boot.
+#   exit 1, no output file, no partial write.
+#
+# Verification (all of it measured, PATH=/usr/bin:/bin so clang is unreachable;
+# the D2 subset needs clang for its IR reference, so that one ran with clang on
+# PATH):
+#
+#   static busybox (`--argv busybox,--list --soft-mmu`), S1 vs S2:
+#     sha256 94dce2347b03dac75e3c05f8152c2b4789dabc9b2d77fc4359a3f26f50e15f7f
+#     both, 43,040,452 B, unsupported_insns=0, windows=7, modules=1 relocs=0.
+#
+#   the four D2 fixtures (hello, sumloop, aluops, callind), S1 vs S2: 32 ok, and
+#   the four .wasm are byte-identical (afc1e0ed2d67a18e, b86f3f634558a2ee,
+#   260d487fbe7fd76f, 8e54788fa062f0b6).
+#
+#   --survey on the dynamic pair now reports per module:
+#     x64lang: survey backend=direct plan=1916 reached=1813 emitted=1916 ... refused=30 ...
+#     x64lang: survey module=0 name=busybox plan=78 reached=34 emitted=78 refused=2
+#     x64lang: survey module=1 name=libc.musl-x86_64.so.1 plan=1838 reached=1779 emitted=1838 refused=28
+#     x64lang: survey refusal x87=13
+#     x64lang: survey refusal xadd=5
+#   and the static program's aggregate survey line is byte-identical to S1's
+#   (plan=3932 reached=3916 emitted=3930 ... first_refusal=0x0000000000000000).
+#
+#   x64.wasm.module unit tests: 186 test(s), the same set S1 passes;
+#   x64.lift unit tests: 512 test(s), 0 failure(s).
+
+diff -Naur d3s2-s1ref/src/main.c6 d3s2/src/main.c6
+--- d3s2-s1ref/src/main.c6	2026-12-07 15:42:56.961620759 +0800
++++ d3s2/src/main.c6	2026-12-07 15:40:12.509014635 +0800
+@@ -1418,6 +1418,49 @@
+  * emitter writes is one self-contained module, and turning a two-module program
+  * into it silently would be a lie about the program.
+  */
++/* The direct backend's failure diagnostic, printed once per run: the lowering's
++ * own "<input>: <addr> [<bytes>] <insn> unsupported by the direct backend" line
++ * when it produced one, the generic message otherwise. It is one function
++ * because D3 S2 has two emit call sites (the one-image entry point and the
++ * per-module program build) and they must not drift apart.
++ *
++ * A program with DSOs adds the two facts a multi-module failure has to carry:
++ * which module and address the emitter stopped at, and -- for the one refusal
++ * class this stage can already name -- where the remaining gap is. That second
++ * line is a claim about the code, not a guess: it is printed only when the
++ * lowering's own text says a branch target is not a lifted function, which is
++ * what a tail jump into a .plt stub produces (measured on the alpine:3.22
++ * busybox + libc pair, docs/x64lang-direct-d3-plan.md §6). */
++static int direct_fail(Cli *c, Linker *lk, WDirectStats *st, const char *msg)
++{
++    const char *line = wm_unsupported_line();
++    if (line[0] != 0) {
++        fprintf(stderr, "%s: %s\n", c->input, line);
++        return 1;
++    }
++    if (st->nmod > 1) {
++        const char *mname = st->refuse_mod < lk->nmod ? lk->mods[st->refuse_mod].name : "?";
++        fprintf(stderr,
++                "x64lang: %s: emission stopped in module %u '%s' at "
++                "0x%016llx: %s\n", c->input, (unsigned)st->refuse_mod, mname,
++                (unsigned long long)st->refuse_first,
++                msg == 0 ? "the lowering refused a function" : msg);
++        if (msg != 0 && strstr(msg, "jump target is neither") != 0)
++            fprintf(stderr,
++                    "x64lang: d3: the remaining gap is the .plt alias: a branch "
++                    "into a .plt stub names no lifted body "
++                    "(src/x64/wasm/blocks.c6:843 wb_tail). The lifter's alias "
++                    "(src/x64/lift/plt.c6:60 lf_plt_alias_add, consumed at "
++                    "src/x64/lift/dispatch.c6:393 lf_emit_plt_aliases) fills an "
++                    "IR dispatcher row and never reaches lift/dispatch.c6's "
++                    "Plan, so S3/S4 must carry it -- with the JUMP_SLOT/GLOB_DAT "
++                    "row that fills the stub's GOT slot -- before a dynamic "
++                    "program can boot.\n");
++        return 1;
++    }
++    return fail_input(c->input, "cannot emit wasm directly", msg);
++}
++
+ static int run_direct(Cli *c, Linker *lk, Elf *e)
+ {
+     if (c->output == 0 && !c->survey)
+@@ -1443,42 +1486,30 @@
+     if (plan.nfunc == 0)
+         return fail_input(c->input, "cannot emit wasm directly",
+                           "the program has no functions");
+-    /* D3 S1: a multi-module program is now *accepted and planned* -- the DSOs
+-     * are loaded, DT_NEEDED resolved, every module's functions and blocks are
+-     * in the plan -- but nothing here can emit it yet, and the gap is named
+-     * rather than papered over:
+-     *
+-     *   - WImage is keyed by one Elf (x64/wasm/module.c6:299), and the data
+-     *     image, the exec-section lookup and the window rows all read that one
+-     *     ELF, so a second module's bytes have nowhere to go (S2);
+-     *   - a cross-module call needs the guest-address resolver, i.e. PLT/JUMP_SLOT
+-     *     and GLOB_DAT rows landing in a shared table (S3), and
+-     *   - the loader metadata a second module implies (S4).
+-     *
+-     * Emitting the main module and dropping the other one would be a valid
+-     * .wasm of the wrong program, so this exits 1 before anything is lowered
+-     * and before -o is opened: no output file, no partial write. --stats still
+-     * prints the model summary, because those two numbers are what the refusal
+-     * is about and what S2/S3 have to move.
++    /* D3 S2 removed both multi-module refusals S1 put here: x64/wasm/module.c6's
++     * WImage is per-module now, so a program with DSOs is emitted (and surveyed)
++     * instead of refused. What is left is the one *shape* that genuinely cannot
++     * address a second image yet, and it is named at the flag rather than
++     * discovered later: the 1:1 backend maps guest address == linear-memory
++     * offset over W_GUEST_PAGES = 453 pages (x64/wasm/module.c6:W_GUEST_PAGES,
++     * 29,687,808 B), while link_assign_bases puts module 1 at
++     * MODULE_BASE = 0x10000000 (src/x64/link.c6:65). --soft-mmu's compacted
++     * window rows are what makes the second image addressable.
+      *
+-     * --survey is refused here too, and for the same reason: it decodes each
+-     * planned function out of one image (WImage.e, the main ELF), so a DSO's
+-     * functions land outside every executable section it knows. Measured, not
+-     * guessed: letting it through gives "a function is outside every executable
+-     * section" -- a message about sections, for a program whose real problem is
+-     * that S2 has not landed -- so it gets a d3 name instead. */
+-    if (plan.nmod > 1) {
++     * What a multi-module build does *not* do yet is S3/S4's half: this
++     * emitter's __w_slot / funcref table only name the bodies it emitted, and a
++     * relocation row is still planned but not applied. A guest call into a
++     * function of a module this build did not lift is therefore still the
++     * reason-4 trap -- but the artifact is the program's own images, not the
++     * main module with the rest silently dropped. */
++    if (plan.nmod > 1 && !c->soft_mmu) {
+         if (c->stats)
+             print_model_stats(&plan);
+-        if (c->survey) {
+-            fprintf(stderr,
+-                    "x64lang: d3: multi-module survey not implemented "
+-                    "(needs the per-module image)\n");
+-            return 1;
+-        }
+         fprintf(stderr,
+-                "x64lang: d3: multi-module emission not implemented "
+-                "(needs the guest-addr resolver)\n");
++                "x64lang: d3: a multi-module program needs --soft-mmu: module 1 "
++                "is placed at MODULE_BASE 0x10000000 (src/x64/link.c6:65), "
++                "outside the 1:1 shape's 453 pages (src/x64/wasm/module.c6:"
++                "W_GUEST_PAGES)\n");
+         return 1;
+     }
+     /* The plan crosses into x64.wasm.module as plain arrays: no lifter type is
+@@ -1497,6 +1528,10 @@
+         fns[i].addr = plan.funcs[i].addr;
+         fns[i].size = plan.funcs[i].size;
+         fns[i].skip = plan.funcs[i].skip ? 1u : 0u;
++        /* D3 S2: the module a body belongs to. The lifter already filled
++         * PlanFunc.mod (lift/dispatch.c6's concatenation loop), so the backend
++         * reads each body out of its own ELF instead of assuming module 0. */
++        fns[i].mod = plan.funcs[i].mod;
+         i++;
+     }
+     WBlk *blks = 0;
+@@ -1528,33 +1563,52 @@
+         wm_set_proc(c->program_argv, c->program_argc) catch ex {
+             return fail_input(c->input, "cannot set --argv", ex.msg);
+         };
++    /* D3 S2: the image is per-module, so the plan's module id indexes a table of
++     * ELFs and the guest base the linker assigned each of them
++     * (link_assign_bases, called above at the same place the IR path calls it).
++     * `e` stays module 0's image, so the initial stack and a one-module build
++     * read exactly what they read before. */
++    WImage img = {0};
++    img.e = e;
++    {
++        u32 mi = 0;
++        while (mi < lk->nmod && mi < (u32)W_MAX_MODULES) {
++            img.mod[mi] = lk->mods[mi].elf;
++            img.modbase[mi] = lk->mods[mi].base;
++            mi++;
++        }
++        img.nmod = plan.nmod;
++    }
+     if (c->survey) {
+         /* Survey: every function, refusals counted instead of fatal, no
+          * artifact. The module is built and thrown away, so the numbers come
+          * from the real lowering and not from a separate checker. */
+-        WImage img = {0};
+-        img.e = e;
+         wm_build_program(&img, fns, plan.nfunc, blks, plan.nblocks,
+                          plan.entry, soft, 1, &st, &wasm) catch ex {
+             return fail_input(c->input, "cannot survey the program", ex.msg);
+         };
+     } else {
+-        wm_build(e, fns, plan.nfunc, blks, plan.nblocks, plan.entry, soft, &st,
+-                 &wasm) catch ex {
+-            /* An instruction the direct backend cannot encode is the expected
+-             * failure mode of the default path, and it has its own one-line
+-             * format: "<input>: <addr> [<bytes>] <insn> unsupported by the
+-             * direct backend". The lowering built that text, wm_build carried
+-             * it across the backend boundary, and this is the only place it is
+-             * printed -- once per run, not once per function. Everything else
+-             * keeps the generic diagnostic. */
+-            const char *line = wm_unsupported_line();
+-            if (line[0] != 0) {
+-                fprintf(stderr, "%s: %s\n", c->input, line);
+-                return 1;
+-            }
+-            return fail_input(c->input, "cannot emit wasm directly", ex.msg);
+-        };
++        /* Two emit entry points, one artifact: a one-module program keeps the
++         * single-ELF wm_build (its ET_EXEC guard and its exact bytes), and a
++         * program with DSOs goes through wm_build_program with the per-module
++         * table. The diagnostic is direct_fail either way, so an unsupported
++         * instruction still prints "<input>: <addr> [<bytes>] <insn> ..." once
++         * per run and not once per function. */
++        if (plan.nmod <= 1) {
++            wm_build(e, fns, plan.nfunc, blks, plan.nblocks, plan.entry, soft,
++                     &st, &wasm) catch ex {
++                if (c->stats)
++                    print_model_stats(&plan);
++                return direct_fail(c, lk, &st, ex.msg);
++            };
++        } else {
++            wm_build_program(&img, fns, plan.nfunc, blks, plan.nblocks,
++                             plan.entry, soft, 0, &st, &wasm) catch ex {
++                if (c->stats)
++                    print_model_stats(&plan);
++                return direct_fail(c, lk, &st, ex.msg);
++            };
++        }
+         defer wm_free(wasm);
+         if (write_direct_path(c->output, wasm.data, wasm.len) != 0)
+             return 1;
+@@ -1578,6 +1632,21 @@
+                 (unsigned long long)st.refuse_first);
+         if (st.refuse_msg[0] != 0)
+             fprintf(stderr, "x64lang: survey refusal_first %s\n", st.refuse_msg);
++        /* D3 S2: one row per module, because "the program refused 400
++         * functions" says nothing about *which* image this backend cannot lower.
++         * module=0 is the main program, module=1.. the DSOs in the order the
++         * linker added them (the DT_NEEDED closure's order), and the numbers are
++         * the plan's, the reachability walk's and the emitter's own. */
++        u32 sm = 0;
++        while (sm < st.nmod) {
++            fprintf(stderr,
++                    "x64lang: survey module=%u name=%s plan=%u reached=%u "
++                    "emitted=%u refused=%u\n", (unsigned)sm,
++                    sm < lk->nmod ? lk->mods[sm].name : "?",
++                    (unsigned)st.mod_plan[sm], (unsigned)st.mod_reached[sm],
++                    (unsigned)st.mod_emitted[sm], (unsigned)st.mod_refused[sm]);
++            sm++;
++        }
+         /* Top refusals, highest count first, ties by mnemonic index so the
+          * report is deterministic. */
+         u32 shown = 0;
+diff -Naur d3s2-s1ref/src/x64/wasm/module.c6 d3s2/src/x64/wasm/module.c6
+--- d3s2-s1ref/src/x64/wasm/module.c6	2026-12-07 05:29:07.000000000 +0800
++++ d3s2/src/x64/wasm/module.c6	2026-12-07 15:42:31.513681731 +0800
+@@ -177,6 +177,13 @@
+     /* The largest row count the emitted table can hold (x64.wasm.lower's
+      * WX_MAX_ROWS; the two must agree or wl_emit_xlate refuses). */
+     W_WIN_MAX_ROWS = 16,
++    /* The module table's capacity: one row per ELF of the program, i.e.
++     * x64.link's MODULE_MAX (src/x64/link.c6:64). This module deliberately
++     * imports no linker type -- it is unit-testable on its own -- so the two
++     * numbers agree by convention, exactly like W_WIN_MAX_ROWS above; a
++     * program with more modules than this is refused by name in
++     * wm_program_into instead of being truncated. */
++    W_MAX_MODULES = 16,
+ };
+ 
+ /* The caller's build options: --soft-mmu, --lift-all, and the process windows
+@@ -193,14 +200,18 @@
+ };
+ 
+ /* One resolved layout: the rows in guest-base order with their host offsets,
+- * the image row, and the memory size they need. */
++ * the image rows, and the memory size they need. */
+ struct WMem {
+     bool soft;
+     u32 nwin;
+     WWinRow win[W_WIN_MAX];
+     u64 bytes;
+     u32 pages;
++    /* The host offset of the image row of module `i` (D3 S2). `image_host` is
++     * module 0's, kept because that is the only image a one-module program
++     * has and every existing reader names it. */
+     u64 image_host;
++    u64 mod_host[W_MAX_MODULES];
+     u64 stack_host;
+     u64 stack_top;                  /* guest rsp of the entry frame */
+     u32 table_host;
+@@ -210,6 +221,10 @@
+     u64 addr;
+     u64 size;
+     u32 skip;
++    /* Which module of the program this function belongs to (PlanFunc.mod):
++     * an index into WImage.mod, i.e. the linker's module id. 0 is the main
++     * program, so a one-module plan sets 0 in every row. */
++    u32 mod;
+ };
+ 
+ /* One of the lifter's block-level entries (PlanBlock), as the builder consumes
+@@ -243,12 +258,23 @@
+     u32 coverage;       /* decoder mnemonics the lowering dispatches on */
+     u32 unsupported;    /* instructions refused; a build that returns 0 has none */
+     u32 refuse_mnem[WL_MNEM_COUNT];  /* survey only: per-mnemonic refusals */
+-    u64 refuse_first;   /* survey only: address of the first refusal */
++    u64 refuse_first;   /* address of the first refusal (survey and emit) */
++    u32 refuse_mod;     /* its module id, so the CLI can name the image */
+     char refuse_msg[192];
+     /* --soft-mmu: the window table this build emitted, for the stats line. */
+     u32 soft_mmu;
+     u32 windows;
+     u32 mem_pages;
++    /* Per-module coverage (D3 S2): the plan's functions, the ones reachable
++     * from the entry, the ones this build emitted and the ones the lowering
++     * refused, indexed by the linker's module id. The totals above are the sum
++     * of these rows, and --survey prints one line per module so a program with
++     * a DSO says which of the two is the one it cannot lower. */
++    u32 mod_plan[W_MAX_MODULES];
++    u32 mod_reached[W_MAX_MODULES];
++    u32 mod_emitted[W_MAX_MODULES];
++    u32 mod_refused[W_MAX_MODULES];
++    u32 nmod;
+ };
+ 
+ /* The lowering's unsupported-instruction diagnostic for the instruction that
+@@ -269,6 +295,10 @@
+     u64 addr;
+     u64 size;
+     u32 skip;
++    /* The module this function's bytes come from (WFunc.mod). wm_bytes reads
++     * them out of that module's ELF, so a two-module program decodes each body
++     * from its own image. */
++    u32 mod;
+     bool reach;
+     u8 shape;       /* 0 = structured, 1 = dispatcher */
+     u32 idx;        /* wasm function index */
+@@ -292,16 +322,92 @@
+     u32 ninsn;
+ };
+ 
+-/* One program's code, as the builder needs it: either an ELF (bytes come from
+- * the section that contains the address) or one contiguous blob (the unit
+- * tests' hand-written instruction bytes). Keeping both in one struct lets the
+- * tests drive the whole pipeline without an ELF file. */
++/* One program's code, as the builder needs it: either a set of ELFs (bytes come
++ * from the executable section that contains the address, in the module the plan
++ * says the function belongs to) or one contiguous blob (the unit tests'
++ * hand-written instruction bytes). Keeping both in one struct lets the tests
++ * drive the whole pipeline without an ELF file.
++ *
++ * D3 S2 made the image per-module. `nmod` is the program's module count
++ * (Plan.nmod, i.e. the linker's Linker.nmod); `mod[i]` is module i's ELF and
++ * `modbase[i]` the guest base link_assign_bases gave it. Module 0 is always the
++ * main program, and for an ET_EXEC -- the only shape the one-module builds
++ * produce -- modbase[0] == e->image_base, so every address shift below is 0 and
++ * a single-module artifact is byte-identical to what it was before the array
++ * existed. `nmod == 0` is the blob shape: it has no ELF and no guest base of its
++ * own, and `blob`/`base` are what its bytes are read from. `e` stays module 0's
++ * ELF because that is what the initial stack and the survey of a one-module
++ * program read. */
+ struct WImage {
+     Elf *e;
+     u8[:] blob;
+     u64 base;
++    Elf *mod[W_MAX_MODULES];
++    u64 modbase[W_MAX_MODULES];
++    u32 nmod;
+ };
+ 
++/* The program's module count as this file reads it. `nmod == 0` with an `e` set
++ * is the single-image shape the one-module callers use (wm_build, the survey
++ * before D3 S2): it is one module, module 0, and reads exactly the bytes and the
++ * base it always did. */
++static u32 wm_nmod(WImage *img)
++{
++    if (img->nmod != 0)
++        return img->nmod;
++    return img->e != 0 ? 1u : 0u;
++}
++
++/* Module `mod`'s ELF, or 0: the blob program, or an id the CLI never filled in.
++ * A function whose module has no ELF is a refused build, never a read out of
++ * another module's bytes (see wm_bytes). */
++static Elf *wm_mod_elf(WImage *img, u32 mod)
++{
++    if (img->nmod == 0)
++        return img->e != 0 && mod == 0 ? img->e : 0;
++    if (mod >= img->nmod)
++        return 0;
++    return img->mod[mod];
++}
++
++/* The guest base module `mod` was placed at. The single-image shape's one
++ * module sits at its ELF's own link-time base, which is what the linker's
++ * link_assign_bases gives an ET_EXEC; the blob shape has `base`, the unit
++ * tests' hand-written code address. */
++static u64 wm_mod_base(WImage *img, u32 mod)
++{
++    if (img->nmod == 0) {
++        Elf *e = wm_mod_elf(img, mod);
++        if (e != 0)
++            return e->image_base;
++        return img->base;
++    }
++    if (mod >= img->nmod)
++        return 0;
++    return img->modbase[mod];
++}
++
++/* Translate a guest address of module `mod` into that module's ELF vaddr. The
++ * plan's addresses are guest addresses: lift/discover.c6 builds them as
++ * `mod->base + (vaddr - elf->image_base)`, so the two spaces differ by exactly
++ * the base shift the linker applied. For an ET_EXEC main module the linker
++ * keeps the link-time base (link_assign_bases), the shift is 0, and this is the
++ * identity every D2 artifact was emitted with. */
++static void!error wm_mod_vaddr(WImage *img, u32 mod, u64 addr, u64 *out)
++{
++    Elf *e = wm_mod_elf(img, mod);
++    if (e == 0)
++        return err(SHAPE, "a function names a module the image does not carry");
++    u64 base = wm_mod_base(img, mod);
++    if (addr < base)
++        return err(RANGE, "a function address is below its module's base");
++    u64 off = addr - base;
++    if (off > ~e->image_base)
++        return err(RANGE, "a function address wraps the module's image");
++    *out = e->image_base + off;
++    return 0;
++}
++
+ static u64 wm_stack_top(void)
+ {
+     return (u64)W_GUEST_PAGES * 65536ull - (u64)W_STACK_TOP_BIAS;
+@@ -331,14 +437,17 @@
+  * the lookup's "greatest base <= addr" rule needs), each with its compact host
+  * offset, plus the memory size they need.
+  *
+- * The image row is added here (only this module holds the ELF), the scratch row
++ * The image rows are added here (only this module holds the ELFs): one per
++ * module of the program, at the guest base link_assign_bases gave that module,
++ * so a DSO's data image and its bodies are reachable at the addresses the plan
++ * reports for them. The scratch row
+  * is always first (host offset 0: the state block at 0x100, the argv strings at
+  * 0x200 and the XMM file at 0x800 are linear-memory offsets, not guest bases, so
+  * a zero host offset is what makes them land where the lowerings write them; a
+  * guest pointer into that block is the linear offset plus the row's base, see
+  * wm_initial_stack), and the process windows come from the CLI in WSoft.rows. An
+  * overlap is a refused build, never a silently shadowed row. */
+-static void!error wm_layout(Elf *e, WSoft *soft, WMem *mem)
++static void!error wm_layout(WImage *img, WSoft *soft, WMem *mem)
+ {
+     mem->soft = soft->on;
+     mem->nwin = 0;
+@@ -346,17 +455,27 @@
+     mem->pages = (u32)W_GUEST_PAGES;
+     mem->stack_top = wm_stack_top();
+     mem->image_host = 0;
++    u32 k = 0;
++    while (k < (u32)W_MAX_MODULES) {
++        mem->mod_host[k] = 0;
++        k++;
++    }
+     mem->stack_host = 0;
+     mem->table_host = 0;
+     if (!soft->on)
+         return 0;
+-    if (soft->nrows + 2u > (u32)W_WIN_MAX_ROWS)
++    if (soft->nrows + 1u + wm_nmod(img) > (u32)W_WIN_MAX_ROWS)
+         return err(RANGE, "more guest windows than the soft-MMU table can hold");
+     wm_win_add(mem, (u64)W_WIN_SCRATCH_BASE, (u64)W_WIN_SCRATCH_SIZE, 0ull,
+                (u32)W_WIN_KIND_SCRATCH);
+-    if (e != 0)
+-        wm_win_add(mem, e->image_base, e->image_size, 0ull,
+-                   (u32)W_WIN_KIND_IMAGE);
++    u32 mi = 0;
++    while (mi < wm_nmod(img)) {
++        Elf *e = wm_mod_elf(img, mi);
++        if (e != 0)
++            wm_win_add(mem, wm_mod_base(img, mi), e->image_size, 0ull,
++                       (u32)W_WIN_KIND_IMAGE);
++        mi++;
++    }
+     u32 i = 0;
+     while (i < soft->nrows) {
+         wm_win_add(mem, soft->rows[i].base, soft->rows[i].size, 0ull,
+@@ -403,8 +522,20 @@
+             mem->stack_top = mem->win[i].base + mem->win[i].size
+                              - (u64)W_STACK_TOP_BIAS;
+         }
+-        if (mem->win[i].kind == (u32)W_WIN_KIND_IMAGE)
+-            mem->image_host = mem->win[i].host;
++        if (mem->win[i].kind == (u32)W_WIN_KIND_IMAGE) {
++            /* Which module's image row this is: matched by base, not by
++             * position, because the sort above put the rows in guest-base
++             * order and the module ids are not that order in general. */
++            u32 mj = 0;
++            while (mj < wm_nmod(img)) {
++                if (wm_mod_base(img, mj) == mem->win[i].base) {
++                    mem->mod_host[mj] = mem->win[i].host;
++                    if (mj == 0)
++                        mem->image_host = mem->win[i].host;
++                }
++                mj++;
++            }
++        }
+         i++;
+     }
+     mem->table_host = (u32)W_WIN_TABLE_HOST;
+@@ -419,32 +550,44 @@
+     return 0;
+ }
+ 
+-/* The executable section that contains `addr`, or 0. Not x64.elf.text_section:
+- * a sized entry may live in .init/.fini and a direct module must name the
+- * section its bytes are really in. */
+-static Section *wm_exec_section_at(Elf *e, u64 addr)
+-{
++/* The executable section of module `mod`'s ELF that contains `addr` (a guest
++ * address of that module), or 0. Not x64.elf.text_section: a sized entry may
++ * live in .init/.fini and a direct module must name the section its bytes are
++ * really in. */
++static void!error wm_exec_section_at(WImage *img, u32 mod, u64 addr,
++                                     Section **out, u64 *vaddr)
++{
++    Elf *e = wm_mod_elf(img, mod);
++    if (e == 0)
++        return err(SHAPE, "a function names a module the image does not carry");
++    u64 v = 0;
++    try wm_mod_vaddr(img, mod, addr, &v);
+     u32 i = 0;
+     while (i < e->nsec) {
+         Section *s = &e->secs[i];
+         if (s->type == (u32)W_SHT_PROGBITS && (s->flags & (u64)W_SHF_EXEC) != 0
+-                && addr >= s->addr && addr < s->addr + s->size
+-                && x64.elf.has_bytes(e, s))
+-            return s;
++                && v >= s->addr && v < s->addr + s->size
++                && x64.elf.has_bytes(e, s)) {
++            *out = s;
++            *vaddr = v;
++            return 0;
++        }
+         i++;
+     }
+-    return 0;
++    return err(SHAPE, "a function is outside every executable section");
+ }
+ 
+-/* The bytes of [addr, addr+size) as a view. */
+-static void!error wm_bytes(WImage *img, u64 addr, u64 size, u8[:] *out)
++/* The bytes of [addr, addr+size) as a view, read from the module the function
++ * belongs to. */
++static void!error wm_bytes(WImage *img, u32 mod, u64 addr, u64 size, u8[:] *out)
+ {
+-    if (img->e != 0) {
+-        Section *sec = wm_exec_section_at(img->e, addr);
+-        if (sec == 0)
+-            return err(SHAPE, "a function is outside every executable section");
+-        u8[:] all = x64.elf.bytes_of(img->e, sec);
+-        u64 off = addr - sec->addr;
++    Elf *e = wm_mod_elf(img, mod);
++    if (e != 0) {
++        Section *sec = 0;
++        u64 v = 0;
++        try wm_exec_section_at(img, mod, addr, &sec, &v);
++        u8[:] all = x64.elf.bytes_of(e, sec);
++        u64 off = v - sec->addr;
+         if (off > all.len || size > all.len - off)
+             return err(RANGE, "a function does not fit its executable section");
+         out->data = all.data + off;
+@@ -502,7 +645,7 @@
+     if (size == 0)
+         return err(SHAPE, "a function of this program has no bytes");
+     u8[:] code = {0};
+-    try wm_bytes(img, f->addr, size, &code);
++    try wm_bytes(img, f->mod, f->addr, size, &code);
+     Insn *insns = calloc((usize)size + 1, sizeof(Insn));
+     if (insns == 0)
+         return err(OOM, "out of memory for the decode buffer");
+@@ -1318,14 +1461,21 @@
+     return w_data(m, rnd_off, rbytes);
+ }
+ 
+-/* Add one active data segment per PT_LOAD, at the segment's own vaddr. The
++/* Add one active data segment per PT_LOAD of module `mod`, at the segment's own
++ * vaddr. The
+  * zero-filled tail (p_memsz > p_filesz) needs no bytes: linear memory starts
+  * zeroed, and a data segment only writes what the file actually carries.
+  *
+- * In --soft-mmu the image is one window like any other, so the bytes go to the
+- * row's host offset plus the segment's displacement inside the image. */
+-static void!error wm_data_image(WModule *m, Elf *e, WMem *mem)
+-{
++ * In --soft-mmu each module's image is one window like any other, so the bytes
++ * go to *that module's* row host offset (mem->mod_host) plus the segment's
++ * displacement inside its own image. The 1:1 shape has exactly one module: a
++ * second one is placed at MODULE_BASE (0x10000000), outside the 453 pages the
++ * 1:1 shape backs, and wm_program_into refuses it before this runs. */
++static void!error wm_data_image(WModule *m, WImage *img, u32 mod, WMem *mem)
++{
++    Elf *e = wm_mod_elf(img, mod);
++    if (e == 0)
++        return err(SHAPE, "a module has no ELF to place a data image from");
+     u64 limit = mem->bytes;
+     u32 i = 0;
+     while (i < e->nseg) {
+@@ -1336,7 +1486,7 @@
+                 if (s->vaddr < e->image_base
+                         || s->vaddr - e->image_base > mem->bytes)
+                     return err(RANGE, "a PT_LOAD segment is outside the image window");
+-                at = mem->image_host + (s->vaddr - e->image_base);
++                at = mem->mod_host[mod] + (s->vaddr - e->image_base);
+             } else if (s->vaddr < (u64)W_LOW_LIMIT) {
+                 return err(RANGE, "a PT_LOAD segment overlaps the backend's low-memory state");
+             }
+@@ -1594,9 +1744,23 @@
+  * op-structs, ifunc resolvers) live in .data/.rodata as absolute addresses and
+  * are the only record that those functions exist. A word that merely happens to
+  * equal a function entry only lifts a function the guest really has, so a false
+- * positive costs code size, never correctness. */
+-static void!error wm_mark_data_ptrs(Elf *e, WFnState *fns, u32 n, u32 *stack, u32 *sp)
++ * positive costs code size, never correctness.
++ *
++ * D3 S2 scans module `mod`'s segments and shifts each word from that module's
++ * ELF vaddr space into the plan's guest-address space by the same base shift the
++ * loader applies to an R_X86_64_RELATIVE slot (modbase - image_base). For the
++ * main module of an ET_EXEC the shift is 0, so a one-module program marks
++ * exactly the words it always did. A DSO word that a *non*-RELATIVE relocation
++ * owns (a symbol address, a JUMP_SLOT slot) is not meaningful before S3 lands
++ * those rows, and is simply a word that matches no function. */
++static void!error wm_mark_data_ptrs(WImage *img, u32 mod, WFnState *fns, u32 n,
++                                    u32 *stack, u32 *sp)
+ {
++    Elf *e = wm_mod_elf(img, mod);
++    if (e == 0)
++        return 0;
++    u64 shift = wm_mod_base(img, mod) > e->image_base
++                ? wm_mod_base(img, mod) - e->image_base : 0ull;
+     u32 s = 0;
+     while (s < e->nseg) {
+         Segment *seg = &e->segs[s];
+@@ -1608,7 +1772,7 @@
+         while (off + 8 <= (u64)bytes.len) {
+             u64 v = 0;
+             memcpy(&v, bytes.data + off, 8);
+-            u32 slot = wm_fn_slot(fns, n, v);
++            u32 slot = wm_fn_slot(fns, n, v + shift);
+             if (slot != (u32)WBN_NONE && fns[slot].skip)
+                 slot = (u32)WBN_NONE;
+             if (slot != (u32)WBN_NONE && !fns[slot].reach) {
+@@ -1630,8 +1794,13 @@
+     u32 sp = 0;
+     fns[entry_slot].reach = 1;
+     stack[sp++] = entry_slot;
+-    if (img->e != 0 && !img->blob.data)
+-        try wm_mark_data_ptrs(img->e, fns, n, stack, &sp);
++    /* Every module's pointer words, because a DSO's own tables name its own
++     * functions. Module 0 is the program's main image. */
++    u32 mi = 0;
++    while (img->blob.data == 0 && mi < wm_nmod(img)) {
++        try wm_mark_data_ptrs(img, mi, fns, n, stack, &sp);
++        mi++;
++    }
+     while (sp > 0) {
+         u32 slot = stack[--sp];
+         WFnState *f = &fns[slot];
+@@ -1696,10 +1865,22 @@
+         stt[i].addr = fns[i].addr;
+         stt[i].size = fns[i].size;
+         stt[i].skip = fns[i].skip;
++        stt[i].mod = fns[i].mod;
+         i++;
+     }
+     st->nfn_total = nfn;
+     st->nblocks_lift = nblks;
++    /* Per-module coverage (the survey's own numbers, and the answer to "which
++     * module can this build not lower"). Every function counts against the
++     * module the plan says it belongs to, so the rows add up to the totals. */
++    st->nmod = wm_nmod(img);
++    i = 0;
++    while (i < nfn) {
++        u32 m2 = stt[i].mod;
++        if (m2 < (u32)W_MAX_MODULES)
++            st->mod_plan[m2]++;
++        i++;
++    }
+     /* Interior re-entry points: the lifter's block records that a run-time
+      * transfer can name (`named`), grouped by the function that owns them. They
+      * are the only leaders a body cannot reach through its own branches, so they
+@@ -1764,8 +1945,22 @@
+     /* The layout: the window table's rows, their host offsets and the memory
+      * size. In the default (1:1) shape this resolves to exactly the old
+      * numbers, W_GUEST_PAGES pages and the guest address as the offset. */
++    /* D3 S2: the image is per-module, so the module count is checked here --
++     * the one place that knows both the plan and the table sizes -- and the 1:1
++     * shape keeps its single-module contract by name instead of emitting a
++     * module whose second image has nowhere to go. In the 1:1 shape a guest
++     * address *is* a linear-memory offset and the memory is W_GUEST_PAGES pages
++     * (29,687,808 B); link_assign_bases places every further module at
++     * MODULE_BASE + id*MODULE_SLOT (0x10000000 and up, src/x64/link.c6:65), so
++     * nothing of it can be addressed. --soft-mmu compacts the rows and is the
++     * shape a multi-module program is emitted in. */
++    u32 nm = wm_nmod(img);
++    if (nm > (u32)W_MAX_MODULES)
++        return err(RANGE, "the program has more modules than the image table holds");
++    if (!soft.on && nm > 1u)
++        return err(RANGE, "a multi-module program needs --soft-mmu (module 1 is placed at MODULE_BASE 0x10000000, outside the 1:1 shape's 453 pages)");
+     WMem mem = {0};
+-    wm_layout(img->e, &soft, &mem) catch ex {
++    wm_layout(img, &soft, &mem) catch ex {
+         return err(ex.id, ex.msg);
+     };
+     /* Index assignment: the three imports and two helpers occupy 0..4, then
+@@ -1793,8 +1988,13 @@
+     u32 nreach = 0;
+     i = 0;
+     while (i < nfn) {
+-        if (stt[i].reach)
++        if (stt[i].reach) {
+             nreach++;
++            if (stt[i].mod < (u32)W_MAX_MODULES)
++                st->mod_reached[stt[i].mod]++;
++        }
++        if (stt[i].idx != 0 && stt[i].mod < (u32)W_MAX_MODULES)
++            st->mod_emitted[stt[i].mod]++;
+         i++;
+     }
+     st->nfn_reachable = nreach;
+@@ -2003,6 +2203,8 @@
+                 return err((u32)drc, dmsg[0] == 0 ? "decode failed" : dmsg);
+             }
+             st->nfn_refused++;
++            if (f->mod < (u32)W_MAX_MODULES)
++                st->mod_refused[f->mod]++;
+             if (st->refuse_first == 0)
+                 st->refuse_first = f->addr;
+             snprintf(st->refuse_msg, sizeof(st->refuse_msg), "%s",
+@@ -2026,6 +2228,8 @@
+         if (erc != 0) {
+             bad = 1;
+             st->nfn_refused++;
++            if (f->mod < (u32)W_MAX_MODULES)
++                st->mod_refused[f->mod]++;
+             if (st->refuse_first == 0)
+                 st->refuse_first = f->addr;
+             if (emsg[0] != 0)
+@@ -2039,6 +2243,16 @@
+                 st->unsupported++;
+                 g_unsupported = refused;
+             }
++            /* The address and the module are recorded for the same reason the
++             * survey records them: a refusal that says only "the lowering
++             * refused a function" cannot be acted on, and a multi-module build
++             * has to say *which* image it stopped in (the CLI prints it). */
++            if (st->refuse_first == 0) {
++                st->refuse_first = f->addr;
++                st->refuse_mod = f->mod;
++            }
++            if (emsg[0] != 0)
++                snprintf(st->refuse_msg, sizeof(st->refuse_msg), "%s", emsg);
+             if (!survey)
+                 return err((u32)erc, emsg[0] == 0 ? "the lowering refused a function" : emsg);
+         }
+@@ -2095,9 +2309,19 @@
+     }
+     if (soft.on)
+         try wm_window_table(m, &mem);
+-    if (img->e != 0)
+-        try wm_data_image(m, img->e, &mem);
+-    try wm_initial_stack(m, &mem, &soft, img->e);
++    /* One data segment per PT_LOAD of every module, each at its own row's host
++     * offset: that is the direct backend's equivalent of the IR chain's
++     * @x64_mod_<i> image blocks. Module 0 goes out first, so a one-module
++     * program's segment list is exactly the list it always had. */
++    u32 dm = 0;
++    while (dm < wm_nmod(img)) {
++        try wm_data_image(m, img, dm, &mem);
++        dm++;
++    }
++    /* The initial stack belongs to the process, i.e. to the main program: its
++     * AT_PHDR/AT_PHNUM/AT_ENTRY name module 0's program header table and entry,
++     * which is what the kernel hands the interpreter on the real system too. */
++    try wm_initial_stack(m, &mem, &soft, wm_mod_elf(img, 0));
+     st->insns = l.insns;
+     st->syscalls = l.syscalls;
+     st->funcs = nemit + 4 + (soft.on ? 1 : 0); /* guest + helpers + wrapper */
+@@ -2135,8 +2359,10 @@
+     return 0;
+ }
+ 
+-/* The ELF -> wasm entry point the CLI uses: one ET_EXEC image whose function
+- * table the lifter already produced. */
++/* The ELF -> wasm entry point the CLI uses for a one-image program: one ET_EXEC
++ * image whose function table the lifter already produced. A program with DSOs
++ * goes through wm_build_program with the per-module table filled in, because
++ * this wrapper deliberately describes exactly one image. */
+ int!error wm_build(Elf *e, WFunc *fns, u32 nfn, WBlk *blks, u32 nblks, u64 entry,
+                    WSoft soft, WDirectStats *st, WBytes *out)
+ {
+@@ -2144,6 +2370,9 @@
+         return err(SHAPE, "the direct backend lowers ET_EXEC images only");
+     WImage img = {0};
+     img.e = e;
++    img.mod[0] = e;
++    img.modbase[0] = e->image_base;
++    img.nmod = 1;
+     return wm_build_program(&img, fns, nfn, blks, nblks, entry, soft, 0, st, out);
+ }
+ 
+@@ -2297,7 +2526,8 @@
+     soft.rows[2].size = 0x1000000ull;
+     soft.rows[2].kind = (u32)W_WIN_KIND_MMAP;
+     WMem mem = {0};
+-    wm_layout(0, &soft, &mem) catch ex {
++    WImage img = {0};   /* no ELF: the layout of the process windows alone */
++    wm_layout(&img, &soft, &mem) catch ex {
+         return err(1, ex.msg);
+     };
+     if (mem.nwin != 4)
+@@ -2349,7 +2579,8 @@
+     soft.rows[1].size = 0x2000ull;
+     soft.rows[1].kind = (u32)W_WIN_KIND_RAM;
+     WMem mem = {0};
+-    wm_layout(0, &soft, &mem) catch ex {
++    WImage img = {0};   /* no ELF: the layout of the process windows alone */
++    wm_layout(&img, &soft, &mem) catch ex {
+         if (ex.id != (u32)RANGE)
+             return err(1, "overlapping windows did not fail with RANGE");
+         return 0;

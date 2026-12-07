@@ -1,0 +1,284 @@
+# d5-s4-s5a-tcb.patch -- S5a: publish the thread control block for a
+# directly-emitted multi-module program (docs/x64lang-s5-tcb-argv-plan.md §4.1).
+#
+# Baseline: lifter `main` `51efc9f` + d3-s1-libs.patch + d3-s2-modules.patch +
+# d3-s3-relocs.patch + d3-s4-xadd.patch + d3-s4a-f2xm1.patch +
+# d3-s4a-fix-tests.patch + d5-s0-data-carve.patch + d5-s1-memory.patch +
+# d5-s2-code-chunks.patch + d5-s2-block-pool.patch + d5-s3-plan.patch.
+# Applies with `patch -p1` from the repo root. Touches src/x64/link/tls.c6,
+# src/x64/link.c6, src/main.c6 and src/x64/wasm/module.c6 only (+117/-4);
+# nothing under src/x64/lift/ and no other file under src/x64/wasm/.
+#
+# WHAT WAS WRONG
+#   Neither image of the alpine:3.22 dynamic pair (busybox + libc.musl-x86_64.
+#   so.1) has a PT_TLS, so link_assign_tls returned at its `if (!lk->tls_any)`
+#   early-out with tls_used = tls_tp = 0 and no module block. Consequences on
+#   the direct backend, in order:
+#     - main.c6::direct_soft_windows never added the TLS row, so the artifact
+#       had no window over 0x20000000 at all;
+#     - nothing wrote %fs:0 (the TCB self pointer) or the FS-base global, so
+#       musl's __init_ssp (`mov %fs:0x0,%rax` at libc+0x41523) resolved guest
+#       address 0 and the run died with
+#       `x64lang: bad guest address 0x0000000000000000 width 8` (exit 134).
+#   A real ld.so creates that TCB before the first guest instruction even when
+#   no module carries a PT_TLS: %fs:0 and %fs:0x28 (the canary __init_ssp
+#   writes through it) live in the TCB, not in a module's TLS block. The IR
+#   chain got the same fix in tools/x64lang/patches/tls-tcb.patch; the direct
+#   backend has no counterpart because it goes through lift_plan and not
+#   through dispatch.c6::lift_program, so tls-tcb.patch's two dispatch hunks
+#   cannot be reused.
+#
+# WHAT IT DOES
+#   1. x64.link gains set_force_tcb()/force_tcb() (a process-wide mode, same
+#      shape as module_mode()/program_module()), and link_assign_tls treats a
+#      program with no PT_TLS as the loader model when it is on: tls_any = 1
+#      while every module's tls_size stays 0, which publishes the TCB-only
+#      layout (tls_used = TLS_TCB_SIZE, tls_tp = TLS_BASE (src/x64/link/tls.c6:145-146, `at` is still 0)).
+#   2. main.c6::run_direct sets it from `lk->nmod > 1` *before* lift_plan --
+#      lift_plan is what calls link_assign_tls. A one-module program never
+#      turns it on, which is the byte-identity guard for every static artifact.
+#   3. main.c6::direct_soft_windows copies lk->tls_tp into the new
+#      WSoft.tls_base (0 when the program publishes no TCB), and module.c6
+#      carries it into WMem. wm_layout finds the TLS row by base == tls_tp and
+#      records its host offset in WMem.tls_host; wm_body_wrapper emits two
+#      instructions between w_begin_body and wm_body_load_time when that host
+#      offset exists: `i64.store(tls_host, TP)` (musl's td->self = td) and
+#      `global.set WG_FS_BASE, TP`. The rest of the TCB stays zero, which is
+#      exactly a thread whose startup has not run yet; the other fields
+#      (0x20/0x30/0x38/0x88/0xa8) are S5e's.
+#
+# ACCEPTANCE (measured on this chain; see §4.1b of the plan for the full table)
+#   - dynamic pair, `--lib /tmp/s5probe/libc.musl-x86_64.so.1 --soft-mmu`:
+#     `soft_mmu=1 windows=7 mem_pages=473 mem_bytes=30998528` ->
+#     `soft_mmu=1 windows=8 mem_pages=489 mem_bytes=32047104`, artifact
+#     9,609,555 -> 9,609,601 B (+46 B: the two stores plus the row).
+#   - run: `bad guest address 0x0000000000000000 width 8` (134) ->
+#     `guest trap at 0x000000001104142b reason 4 (unknown control-flow target)`
+#     (132) -- S5b's wall, i.e. __cstart is only named by `lea`, not called.
+#   - TCB content after the trap: host 0x58d000 = 0x0000000020000000 (%fs:0)
+#     and host 0x58d028 = 0x9e3779b97f4a0015 (the canary __init_ssp stored
+#     through it, i.e. the guest really used the self pointer).
+#   - static single-module guard `/tmp/bb/busybox --argv busybox,--list
+#     --soft-mmu`: 42,202,113 B, sha256 `fb2f5fa33b1fd79e0e181c15371109a57f12c
+#     087dbc82aa82077ee7cdd1549b7` both before and after this patch; its 1:1
+#     shape (no --soft-mmu) is byte-identical too (38,910,334 B, sha256
+#     `7ab969b6a5b7ceb1582a8704f936c009c93dc8cc17240a18d71d81f732128b26`), and
+#     `--survey` on the dynamic pair keeps `refused=0 plan=1916 reached=1813`.
+#   - S3 fixture (fixmain + libdso.so): modules=2 relocs=3 copies=0 plts=1,
+#     exit 7, stdout `42\n`; it does gain the TLS row (windows=7 -> 8,
+#     7,312 -> 7,358 B), so only its behaviour is an assertion.
+#   - unit tests: module 186/0, wasm/blocks 13/0, wasm/lower 4/0,
+#     wasm/encode 4/0, lift 512/0, link 52/0.
+#
+# KNOWN LIMITATION (deliberate, fail-closed): the TLS row is matched by
+# `base == tls_tp`, i.e. the TCB-only layout, where TP *is* the window base.
+# A direct build of a module that really carries a PT_TLS would place blocks
+# under TP and match no row, so the wrapper would store nothing -- exactly the
+# pre-patch behaviour for such a program (which also never had a segment base
+# set). No such program exists on this path today; S5e owns widening it.
+diff -Naur cbase/src/main.c6 cfixed/src/main.c6
+--- base/src/main.c6	2026-12-07 18:28:59.143420533 +0800
++++ fixed/src/main.c6	2026-12-07 18:27:39.999583717 +0800
+@@ -1354,6 +1354,11 @@
+     u32 n = 0;
+     soft->on = 1;
+     soft->stack_base = x64.machine.stack_base();
++    /* S5a: the thread pointer the emitted wrapper stores into the TCB and into
++     * the FS-base global. It is link_assign_tls' answer, not a second opinion:
++     * 0 when this build publishes no TCB (every one-module program), which is
++     * what keeps a static artifact byte-identical. */
++    soft->tls_base = (lk != 0 && lk->tls_any) ? lk->tls_tp : 0;
+     soft->rows[n].base = x64.machine.stack_base();
+     soft->rows[n].size = (u64)STACK_SIZE + 4096ull;
+     soft->rows[n].host = 0;
+@@ -1479,6 +1484,14 @@
+     if (c->cache_dir != 0 || c->no_cache)
+         return cli_error("the lift cache stores LLVM IR, not wasm");
+     Plan plan = {0};
++    /* S5a: the loader-model TCB. A program this backend is handed more than one
++     * module for is a program a loader had to start, so the TLS layout has to
++     * carry a TCB even though neither image has a PT_TLS -- musl's __init_ssp
++     * reads %fs:0 and writes %fs:0x28, and both slots are in the TCB. Set here,
++     * before lift_plan, because lift_plan calls link_assign_tls itself; the
++     * lift_program hunks the IR-side tls-tcb patch adds cannot be reused, as
++     * the direct backend never goes through lift_program. */
++    x64.link.set_force_tcb(lk->nmod > 1);
+     lift_plan(lk, c->input, 0, &plan) catch ex {
+         return fail_input(c->input, "cannot plan the program", ex.msg);
+     };
+diff -Naur cbase/src/x64/link/tls.c6 cfixed/src/x64/link/tls.c6
+--- base/src/x64/link/tls.c6	2026-12-06 10:07:15.521379719 +0800
++++ fixed/src/x64/link/tls.c6	2026-12-07 18:27:26.789611236 +0800
+@@ -58,8 +58,10 @@
+  * Called once, after link_assign_bases: the blocks do not depend on the
+  * module bases (they all live in the TLS window), so the order between the two
+  * is only "bases first" so a TOO_BIG/OVERLAP error names a placed program.
+- * A program with no PT_TLS at all leaves tls_any == 0 and every module's
+- * tls_size == 0; nothing is emitted for it. */
++ * A program with no PT_TLS at all normally leaves tls_any == 0 and every
++ * module's tls_size == 0, and nothing is emitted for it. The one exception is
++ * the loader model (force_tcb(), src/x64/link.c6): a program a loader started
++ * still gets a TCB, so tls_any becomes 1 while every tls_size stays 0. */
+ void!error link_assign_tls(Linker *lk)
+ {
+     u64 at = 0;
+@@ -118,8 +120,19 @@
+         m->tls_id = id;
+         lk->tls_any = 1;
+     }
+-    if (!lk->tls_any)
+-        return 0;
++    if (!lk->tls_any) {
++        if (!force_tcb())
++            return 0;
++        /* The loader model (x64.link's set_force_tcb, set by the direct
++         * backend for a program with more than one module) is the half of a
++         * dynamic link an ld.so would have finished, and an ld.so creates a
++         * thread control block even when no module carries a PT_TLS: musl's
++         * __init_ssp writes %fs:0x28 and __init_tp writes %fs:0, and both
++         * slots are in the TCB. No block is placed (every module's tls_size
++         * stays 0), so `at` is still 0 here and TP is the window base -- the
++         * TCB is the TLS_TCB_SIZE bytes at TLS_BASE. */
++        lk->tls_any = 1;
++    }
+     /* TP is 16-byte aligned so the TCB (and therefore every %fs:0x?? slot a
+      * libc reads) shares the alignment a real thread pointer has. */
+     at = lk_align_up(at, 16);
+diff -Naur cbase/src/x64/link.c6 cfixed/src/x64/link.c6
+--- base/src/x64/link.c6	2026-12-06 16:07:56.626240315 +0800
++++ fixed/src/x64/link.c6	2026-12-07 18:27:16.877631942 +0800
+@@ -325,6 +325,36 @@
+     return (lk_module_mode || lk_program_module) ? 1 : 0;
+ }
+ 
++/* The loader-model thread control block. A real ld.so creates a TCB even when
++ * *no* module in the program carries a PT_TLS, because musl's __init_ssp writes
++ * the stack canary to %fs:0x28 and __init_tp writes the self pointer to %fs:0 --
++ * both live in the TCB, not in a module's TLS block. link_assign_tls therefore
++ * publishes a TCB-only layout for such a program when force_tcb() is on (see
++ * src/x64/link/tls.c6); without it the first %fs:0 access of a dynamic
++ * program's libc resolves to guest address 0 and traps.
++ *
++ * Who turns it on: src/main.c6::run_direct with `nmod > 1`, i.e. exactly the
++ * programs a loader had to start. The direct backend shares lift_plan with the
++ * IR path but does not go through lift_program, so the two dispatch.c6 hunks
++ * the IR-side tls-tcb patch adds have no counterpart here. A one-module program
++ * never sets it, so a TLS-free static artifact emits no TLS row and keeps its
++ * bytes byte-identical.
++ *
++ * Process-wide and off by default, for the same reason module_mode() and
++ * program_module() are: the CLI decides it once, before any layout is built,
++ * and links/tls.c6 reads it from inside link_assign_tls. */
++static bool lk_force_tcb;
++
++void set_force_tcb(bool enabled)
++{
++    lk_force_tcb = enabled ? 1 : 0;
++}
++
++bool force_tcb(void)
++{
++    return lk_force_tcb;
++}
++
+ /* --rtld is the dispatch half of the B route (docs/x64lang-runtime-loader.md
+  * item 2): a guest control-flow target this module does not lift itself is
+  * resolved through the one shared, imported `WebAssembly.Table` instead of
+diff -Naur cbase/src/x64/wasm/module.c6 cfixed/src/x64/wasm/module.c6
+--- base/src/x64/wasm/module.c6	2026-12-07 18:28:59.146420527 +0800
++++ fixed/src/x64/wasm/module.c6	2026-12-07 18:28:20.988498854 +0800
+@@ -195,6 +195,13 @@
+     bool on;
+     bool lift_all;
+     u64 stack_base;
++    /* The thread pointer x64.link published (link_tls_tp), or 0 when the
++     * program has no static TLS layout at all. The CLI copies it from
++     * Linker.tls_tp, so this module still imports no linker type. It is the
++     * *guest* address of the TCB: the emitted wrapper stores it into %fs:0
++     * (musl's td->self) and into the FS-base global, and `tls_host` below is
++     * where it lands in linear memory. */
++    u64 tls_base;
+     u32 nrows;
+     WWinRow rows[W_WIN_MAX];        /* host filled by wm_layout */
+ };
+@@ -214,6 +221,15 @@
+     u64 mod_host[W_MAX_MODULES];
+     u64 stack_host;
+     u64 stack_top;                  /* guest rsp of the entry frame */
++    /* S5a: the TLS window, found by guest base rather than by position (the
++     * rows are sorted by base, so nothing else tells it apart from the other
++     * kind-2 rows). `tls_base` is WSoft's thread pointer and 0 means this build
++     * publishes no TCB, which is the one-module case; `tls_host` is the linear-
++     * memory offset of the row the wrapper writes %fs:0 and the FS-base global
++     * from, and 0 (never a valid host offset, W_WIN_IMAGE_HOST starts above it)
++     * means "emit neither store". */
++    u64 tls_base;
++    u64 tls_host;
+     u32 table_host;
+ };
+ 
+@@ -524,6 +540,8 @@
+         k++;
+     }
+     mem->stack_host = 0;
++    mem->tls_base = soft->tls_base;
++    mem->tls_host = 0;
+     mem->table_host = 0;
+     if (!soft->on)
+         return 0;
+@@ -599,6 +617,17 @@
+                 mj++;
+             }
+         }
++        /* S5a: the TLS row, matched by the thread pointer the CLI passed in
++         * WSoft.tls_base -- the row's base *is* TP for a TCB-only layout (no
++         * module carries a PT_TLS, so no block is placed below it). Not "the
++         * row whose kind is 2": the stack and the reserved runtime window share
++         * that kind. A build with no TCB (tls_base == 0) matches nothing and
++         * the wrapper emits no store, which is the byte-identity guard for
++         * every one-module artifact. */
++        if (soft->tls_base != 0 && mem->win[i].base == soft->tls_base) {
++            mem->tls_host = mem->win[i].host;
++            mem->tls_base = mem->win[i].base;
++        }
+         i++;
+     }
+     mem->table_host = (u32)W_WIN_TABLE_HOST;
+@@ -1572,6 +1601,37 @@
+                                   WLower *l, u32 fn, u32 entry_fn, u64 entry_end)
+ {
+     try w_begin_body(m, fn, 0, 0);
++    /* S5a: the TCB, before anything else this body does. A loader that starts a
++     * dynamically linked program has already written two cells by the time the
++     * first guest instruction runs, and musl reads both of them in __init_ssp
++     * (libc's very first %fs access, libc+0x41523): `%fs:0` is the TCB self
++     * pointer (`td->self`) and `%fs:0x28` the stack canary it stores through it.
++     * Nobody on this side wrote either, so the FS base was 0 and the first
++     * access resolved guest address 0.
++     *
++     * Only two instructions are needed, because TP is a link-time constant
++     * (link_assign_tls publishes it, the CLI copies it into WSoft.tls_base) and
++     * the whole TCB is zero here: a real ld.so's TCB-only startup state. The
++     * rest of the fields (0x20/0x30/0x38/0x88/0xa8) are S5e's.
++     *
++     * They go before wm_body_load_time and not after: the TCB must hold the
++     * self pointer before a relocation row or a COPY can point at it, and the
++     * order matches the IR chain's (x64_tls_setup runs before @x64_apply_relocs).
++     * A build with no TCB (mem->tls_host == 0, i.e. every one-module program)
++     * emits no byte here. */
++    if (mem->tls_host != 0) {
++        /* [TP] = TP, `td->self = td`. i64.store takes [addr: i32, value: i64],
++         * and align=3 is the natural alignment of an 8-byte store; TP is
++         * 16-byte aligned by link_assign_tls, so it holds. */
++        try w_op_i32_const(m, (i32)mem->tls_host);
++        try w_op_i64_const(m, (i64)mem->tls_base);
++        try w_op_store(m, (u32)WOP_I64_STORE, 3, 0);
++        /* %fs = TP: the FS-base global the segment-override lowering adds to
++         * every %fs:0x?? displacement (wl_addr), which is also what
++         * arch_prctl(ARCH_SET_FS) writes if the guest asks again. */
++        try w_op_i64_const(m, (i64)mem->tls_base);
++        try w_op_global_set(m, (u32)WG_FS_BASE);
++    }
+     try wm_body_load_time(m, img, mem, load);
+     try w_op_call(m, entry_fn);
+     if (l->reentry != 0) {

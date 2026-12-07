@@ -72,6 +72,15 @@ browser WebSocket relay, but is not the x64lang guest.
   `docs/x64lang-soft-mmu-page.md` and `docs/c6os-x4d-real-process.md`.
 - The x64lang full-applet build now ships as the x64 guest (47 applets,
   9,308,932 B soft-MMU build). Shell/TUI/pipe2/Chromium smoke pass.
+- **2026-12-07 resolved (uya-agent reachability)**: with a working relay the
+  agent's whole chain runs — /etc/resolv.conf → UDP/53 DNS → TCP → in-guest
+  TLS (TOFU) → HTTP — so the "网络或 TLS 校验" report was configuration, not a
+  missing stack. Two adapter bugs were the cause: schemeless `--base-url`
+  (`160.202.238.28:7866/v1` → `HcBadUrl`, zero sockets) and the baked dead
+  loopback default (`connect(127.0.0.1,9) = -ECONNREFUSED`). Both are fixed at
+  the launch line (normalization + no injected endpoint + a visible notice);
+  acceptance: `web/x64-alpine/tests/check-agent-net-node.mjs` (new required
+  suite `agent-net`) and `web/x64-alpine/tests/check-agent-argv.mjs`.
 
 ## Phase 2 (in progress)
 
@@ -96,9 +105,58 @@ The committed `build/uya-agent-tui.wasm.gz` is the full agent, TUI included,
 and it also implements `--probe` (HTTP status + observed leaf SHA-256 + body
 head). The shell builtin launches it with `--tui --no-save --no-dsh-config
 --no-mcp --no-sandbox --no-worktree --agent-home /root/.uya-agent
---tls-verify=tofu` plus an offline `http://127.0.0.1:9/v1` endpoint; a user
-`--base-url` / `UYA_AGENT_BASE_URL` replaces that endpoint group, and user argv
-is appended last (so it can also override the TLS policy).
+--tls-verify=tofu` and **no injected endpoint**: a bare `uya-agent` uses the
+agent's own default `https://api.deepseek.com/v1`. The page no longer bakes a
+dead loopback endpoint (that was the "网络还不通" false alarm); the old
+`http://127.0.0.1:9/v1` + `sk-c6os-x4b-offline` + `--model deepseek-chat`
+triple is now the documented opt-in `UYA_AGENT_OFFLINE=1` path only.
+
+### Configuring an endpoint (the page's launch line)
+
+`--base-url VALUE`, `--base-url=VALUE` and `UYA_AGENT_BASE_URL` are all
+accepted, and user argv is appended last (so it also overrides the TLS policy).
+A value **without a scheme is what users type**, and the agent's URL parser
+rejects it as `HcBadUrl` *before opening a socket*; the adapter therefore
+normalizes a schemeless value to `https://…` and leaves an explicit `http://…`
+/ `https://…` byte-identical:
+
+| what the user types | what reaches the agent |
+| --- | --- |
+| `uya-agent --base-url 160.202.238.28:7866/v1` | `https://160.202.238.28:7866/v1` |
+| `uya-agent --base-url=host.example/v1` | `https://host.example/v1` |
+| `UYA_AGENT_BASE_URL=127.0.0.1:8080/v1 uya-agent` | `https://127.0.0.1:8080/v1` |
+| `uya-agent --base-url http://127.0.0.1:8080/v1` | unchanged |
+| `uya-agent` (no endpoint) | agent default, plus one `[agent] …` notice |
+
+Every launch reports its endpoint decision in exactly one `[agent] …` line:
+`endpoint=https://host/v1 (source: argv|env)` when one was configured, or the
+no-endpoint notice below. The bare-launch notice is user-facing, not debug:
+the page writes one
+`[c6os] [agent] uya-agent: no endpoint configured …` line to the terminal and
+keeps `agent: no endpoint` in the HUD (a later launch with an endpoint clears
+that marker). It says what to set
+(`UYA_AGENT_BASE_URL`, or `--base-url https://host/v1`) instead of letting the
+agent's generic 「请求失败（网络或 TLS 校验）」 suggest a broken network.
+`UYA_AGENT_OFFLINE=1` is the explicit opt-in for the dead loopback default (a
+user endpoint always wins over it).
+
+Gates:
+
+- `node web/x64-alpine/tests/check-agent-argv.mjs` — the launch plan
+  (normalization of every shape, no dead endpoint next to a user endpoint,
+  opt-in offline, one bare-launch notice) plus the real agent's
+  `--print-config` for the default/env/argv cases.
+- `node web/x64-alpine/tests/check-agent-net-node.mjs` — the whole chain from
+  inside the guest against local mocks: DNS through the page UDP/53 relay
+  contract, guest TCP, in-guest TLS with TOFU pinning the mock leaf, HTTP 200.
+  It asserts the adapter's own counters for
+  `socket(41) / connect(42) / sendto(44) / recvfrom(45) / setsockopt(54)` and
+  no `-ENOSYS`/`-EINVAL`/`-EFAULT` on that path.
+
+That chain is what the live diagnosis measured (with a real endpoint:
+`https://example.com` 405 and `https://160.202.238.28:7866/v1` 401 + JSON
+body); syscalls 46/47/53 never occur because the guest runtime folds
+`sendmsg`/`recvmsg` onto 44/45 and `socketpair` is adapter-owned.
 
 ### TLS trust model (measured through the guest, 2026-12-07)
 
@@ -132,7 +190,10 @@ Two consequences for the reported `160.202.238.28:7866` case:
   (`HcIoFailed`/`HcTimeout`/`HcBadResponse`); neither is a certificate
   problem, and `--tls-verify=none` cannot change either. `--probe` names the
   exact error (`probe: request failed, error name = …`), which is what the
-  hint should be read as telling you to run.
+  hint should be read as telling you to run. The no-scheme trigger is now
+  fixed at the launch line: `planAgentModuleArgv()` prepends `https://` to
+  `--base-url`/`UYA_AGENT_BASE_URL` values, so `160.202.238.28:7866/v1`
+  reaches the agent as `https://160.202.238.28:7866/v1` (see the table above).
 
 Working argv (verified end-to-end through the guest; a real completion came
 back from the real endpoint):

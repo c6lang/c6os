@@ -3,7 +3,7 @@
 > 状态：评审稿（P1 施工中）· 目标：`rtos-c6`（c6os）· 关联：
 > [architecture.md](../architecture.md) §4、[perf.md](../perf.md)、[todo.md](../todo.md)、
 > [liteos-comparison.md](../liteos-comparison.md)
-> 配套：[rt-o1-latency-todo.md](rt-o1-latency-todo.md)（施工清单）、[rt-o1-latency-review.md](rt-o1-latency-review.md)（评审记录）
+> 配套：[rt-o1-latency-todo.md](../archive/rt-o1-latency-todo.md)（施工清单，已归档）、[rt-o1-latency-review.md](../archive/rt-o1-latency-review.md)（评审记录，已归档）
 
 ---
 
@@ -462,7 +462,7 @@ void os_rt_enable(u32 on);
 - 评审轮次：1 轮独立只读评审（子代理），对象为本设计与施工清单。
 - 结论：**go with fixes**；5 条阻塞项全部处置（B4 改为「S3 默认关闭 + P2 真板验证」），
   重要项逐条处置，建议项部分采纳。
-- 完整逐条意见与处置见 [rt-o1-latency-review.md](rt-o1-latency-review.md)。
+- 完整逐条意见与处置见 [rt-o1-latency-review.md](../archive/rt-o1-latency-review.md)。
 
 §9.1 阻塞项汇总：
 

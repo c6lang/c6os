@@ -16,7 +16,7 @@
  *   `busybox` applet itself is callable (`busybox --help`) but is not listed.
  *   404 + 1 = 405, which is also the number of entries generated here.
  *
- * POLICY (documented in docs/parity-applets.md)
+ * POLICY (documented in docs/parity.md §3)
  *   Every applet gets exactly one deterministic case, in this order:
  *     1. a curated functional invocation from CURATED (real work, no help);
  *     2. `--help`, when the native probe accepted it ("Usage:" or
@@ -26,6 +26,12 @@
  *   reboot/poweroff, the process table or an interactive tty are listed in
  *   EXCLUDED: they still get their `--help` case (so nothing is skipped) and
  *   the entry carries `reason: "excluded: ..."`.
+ *   When a *flag* is the behaviour under test (`df -h`, `du -h`, `ls -lh`,
+ *   `free -m`, docs/parity.md §3.1) the curated case runs that flag and, if
+ *   the printed numbers are machine state, declares one of the registered
+ *   normalizers from all-applets.mjs NORMALIZERS (`df-table`, `free-table`,
+ *   `du-size`) plus a `reason`.  `--help` is not a substitute: a binary with
+ *   the feature compiled out still prints help, it just rejects the flag.
  *
  * USAGE
  *   node tools/parity/gen-applets.mjs                # regenerate from the
@@ -101,10 +107,25 @@ const CURATED = {
 	'date': { argv: ['date', '-d', '@0', '-u'] },
 	'dc': { argv: ['dc'], stdinFile: STDIN('stdin-dc.txt') },
 	'dd': { argv: ['sh', '-c', 'dd if=/fixture/bin.dat of=/tmp/d bs=4 count=2 2>/dev/null && cat /tmp/d'], files: F(['bin.dat']) },
+	/* `df -h` is the reported regression class: a busybox built without
+	 * CONFIG_FEATURE_HUMAN_READABLE rejects -h ("unrecognized option: h") and
+	 * prints usage text, so the case must be the real -h run, not --help.  The
+	 * body (capacity, mount list) is host state; see the `df-table` rule. */
+	'df': {
+		argv: ['df', '-h'],
+		normalize: ['df-table'],
+		reason: 'normalized: the table body is host capacity and mount state; the -h ' +
+			'header and the exit code are the program behaviour',
+	},
 	'diff': { argv: ['diff', '/fixture/a.txt', '/fixture/b.txt'], files: F(['a.txt', 'b.txt']) },
 	'dirname': { argv: ['dirname', '/fixture/a.txt'], files: F(['a.txt']) },
 	'dos2unix': { argv: ['dos2unix'], stdinFile: STDIN('stdin-dos.txt') },
-	'du': { argv: ['du', '-b', '/fixture/a.txt'], files: F(['a.txt']) },
+	'du': {
+		argv: ['du', '-h', '/fixture/a.txt'], files: F(['a.txt']),
+		normalize: ['du-size'],
+		reason: 'normalized: the allocated-size token is filesystem block accounting ' +
+			'(ImageFs vs overlayfs); -h must be accepted and the path printed',
+	},
 	'echo': { argv: ['echo', 'hello'] },
 	'egrep': { argv: ['egrep', 'a|b', '/fixture/a.txt'], files: F(['a.txt']) },
 	'env': { argv: ['env', '-i'] },
@@ -114,6 +135,16 @@ const CURATED = {
 	'fgrep': { argv: ['fgrep', 'beta', '/fixture/a.txt'], files: F(['a.txt']) },
 	'find': { argv: ['find', '/fixture', '-maxdepth', '1', '-name', 'a.txt'], files: F(['a.txt', 'b.txt']) },
 	'fold': { argv: ['fold', '-w', '3', '/fixture/a.txt'], files: F(['a.txt']) },
+	/* `free -m`: the -m flag is the point (block-unit selection, which the
+	 * shipped guest does honour -- it is not gated by FEATURE_HUMAN_READABLE
+	 * the way df/du/ls -h are, measured on busybox 1.38.0); the numbers are
+	 * host memory, see the `free-table` rule. */
+	'free': {
+		argv: ['free', '-m'],
+		normalize: ['free-table'],
+		reason: 'normalized: the byte counts are host memory state; the -m labels and ' +
+			'column layout are the program behaviour',
+	},
 	'fsync': { argv: ['sh', '-c', 'cp /fixture/a.txt /tmp/f && fsync /tmp/f && echo ok'], files: F(['a.txt']) },
 	'getopt': { argv: ['getopt', 'ab:c', '-a', '-b', 'v'] },
 	'grep': { argv: ['grep', 'beta', '/fixture/a.txt'], files: F(['a.txt']) },
@@ -128,7 +159,7 @@ const CURATED = {
 	'linux32': { argv: ['linux32', 'uname', '-m'] },
 	'ln': { argv: ['sh', '-c', 'ln -s /fixture/a.txt /tmp/h && readlink /tmp/h'], files: F(['a.txt']) },
 	'ls': {
-		argv: ['ls', '-l', '/fixture'],
+		argv: ['ls', '-lh', '/fixture'],
 		files: F(['a.txt', 'b.txt', 'nums.txt', 'unsorted.txt', 'dup.txt', 'colon.txt', 'bin.dat',
 			'empty.txt', 'tiny.awk', 'tiny.sh', 'tiny.c', 'link', 'hard1.txt', 'hard2.txt',
 			'a.txt.gz', 'fixture.tar']),
@@ -237,7 +268,6 @@ const EXCLUDED = {
 	'deluser': 'rewrites /etc/passwd',
 	'depmod': 'writes kernel module dependency maps',
 	'devmem': 'reads/writes physical memory',
-	'df': 'reports host filesystem capacity, not program behaviour',
 	'dmesg': 'reads the host kernel log',
 	'dnsdomainname': 'resolves the host DNS domain',
 	'dumpkmap': 'reads the host keyboard map',
@@ -254,7 +284,6 @@ const EXCLUDED = {
 	'flash_lock': 'locks a real MTD device',
 	'flash_unlock': 'unlocks a real MTD device',
 	'flashcp': 'writes a real MTD device',
-	'free': 'reports host memory, not program behaviour',
 	'freeramdisk': 'frees a real ramdisk',
 	'fsck': 'checks a real filesystem',
 	'fsfreeze': 'freezes a real filesystem',

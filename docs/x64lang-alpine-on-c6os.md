@@ -1,7 +1,7 @@
 # x86_64 Alpine on c6os via x64lang
 
 Status: active design, 2026-12-03; **implemented as X4d on 2026-12-04**.
-Supersedes the wasm32 BusyBox-on-c6os MVP (`docs/c6os-wasm-alpine-tty.md`);
+Supersedes the wasm32 BusyBox-on-c6os MVP (`docs/archive/c6os-wasm-alpine-tty.md`);
 the wasm32 evidence is kept as a regression path, not the final architecture.
 Current implementation and evidence: `docs/c6os-x4d-real-process.md`.
 

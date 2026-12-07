@@ -182,6 +182,7 @@ const SA_SIGINFO = 0x00000004;
 const SA_RESTORER = 0x04000000;
 const SI_USER = 0;
 const SIGALRM = 14; // the one signal an ITIMER_REAL expiry raises
+const SIGCHLD = 17; // queued to the parent when a guest child exits
 /* SA_RESTART/SA_NODEFER/SA_RESETHAND are harmless for synchronous delivery;
  * SA_ONSTACK/SA_SIGINFO-without-table etc. are validated where relevant.
  * SA_RESTORER is set by musl itself and is required for the wasm32 restorer. */
@@ -475,16 +476,18 @@ function clockNow(clk) {
  * Every number is measured or derived, never scripted:
  *   - pids, ppid, state, argv and cwd come from host.processes;
  *   - starttime/utime are guest-relative clocks and the accounted CPU time;
- *   - vsize/rss are the process's actual wasm linear-memory size;
- *   - MemTotal is the 2 GiB address-space budget advertised to the guest and
- *     MemFree is that budget minus the live linear memories (this kernel has
+ *   - VmSize is the linear memory the host has reserved for the process and
+ *     VmRSS is what that process has actually taken out of it (see
+ *     procfsMemoryBytes);
+ *   - MemTotal is the sum of those real reservations over the live processes
+ *     and MemFree is the part of it no guest has taken yet (this kernel has
  *     no page cache, so Buffers/Cached/Swap are honestly zero);
  *   - loadavg is an EWMA of the real runnable guest count, sampled when read.
  *
- * Functions that have no backing here (e.g. cross-process signal delivery)
- * stay unsupported; nothing is papered over.
+ * Functions that have no backing here stay unsupported; nothing is papered
+ * over.  A signal for another guest process is delivered by terminateProcess/
+ * signalOtherProcess below (cooperative, at syscall boundaries).
  */
-const GUEST_MEM_TOTAL = 2 * 1024 * 1024 * 1024; // advertised wasm32 guest budget
 const USER_HZ = 100;
 const SYSINFO_SIZE = 312;
 const KERNEL_VERSION = '6.0.0-wasm32';
@@ -502,14 +505,65 @@ function procIno(guestPath) {
 }
 
 /*
- * Resident bytes billed for one guest process: its actual wasm linear memory.
+ * Bytes one guest process has *actually taken* out of its linear memory.
+ *
+ * The host reserves more than a command uses: ASYNCIFY_SCRATCH (32 MiB spill
+ * area) + 64 MiB heap headroom on top of the image = 102,760,448 B for this
+ * BusyBox build.  Reporting that whole reservation as resident memory billed
+ * ~98 MiB per live process against a hard-coded 2 GiB budget, so `free`,
+ * `top`, /proc/meminfo and sysinfo(2) all lied by two orders of magnitude.
+ * What is billed here is the part the guest really owns:
+ *
+ *   imageBytes  the wasm module bytes the host loaded for this process
+ *               (proc.bytes, shared by every fork of the same image);
+ *   stackBytes  the linker-configured stack: the initial __stack_pointer of
+ *               this instance, i.e. the address the stack grows down from;
+ *   brkBytes    the highest brk address above __heap_base served so far --
+ *               malloc never returns memory, so the high-water low bound is
+ *               the footprint (bridging the gap to the break would bill the
+ *               untouched pages in between, so this is the served span);
+ *   mmapBytes   the highest end of the anonymous mmap arena handed out so far
+ *               (wasm pages cannot be returned to the host, so again a
+ *               high-water mark).
+ *
+ * musl's wasm32 malloc grows the heap itself instead of calling brk(2), so the
+ * pages a process caused past its boot reservation (proc.reservedBaseBytes)
+ * are billed too, via max(brk + mmap, grown) so a page is never counted twice.
+ *
  * A reaped child has already had its runtime released (retireProcessRuntime in
- * sysWaitStatus), so `ex` is gone and it bills nothing -- the same as a zombie
- * that has been waited for.  The null checks are deliberate: if the runtime
- * were ever left behind, this still returns its real size, so a gate that sums
- * it over host.processes catches the leak.  Exported for those gates.
+ * sysWaitStatus), so `ex` is gone and it bills 0.  A zombie that has not been
+ * waited for yet still pins its linear memory, so it still bills -- the same
+ * reason retireProcessRuntime exists.  The Asyncify spill area is a
+ * reservation the guest never owns; it is part of MemTotal (see
+ * procfsReservedBytes) and therefore shows up as MemFree, never as used.
+ * Exported for tools/wasm-linux/check-mem-steady.mjs.
  */
 export function procfsMemoryBytes(p) {
+	try {
+		if (!p || !p.ex) return 0;
+		/* Pages the guest grew past the boot reservation are taken by
+		 * definition: memory.grow() only ever runs because the guest (or the
+		 * host on its behalf) asked for them.  musl's wasm32 malloc grows the
+		 * heap with __builtin_wasm_memory_grow instead of brk(2), so this term
+		 * is how real malloc traffic shows up; taking the max keeps the brk /
+		 * mmap spans from being counted twice when they grew the memory. */
+		const grown = Math.max(0, procfsReservedBytes(p) - (p.reservedBaseBytes ?? 0));
+		const heap = Math.max((p.brkBytes ?? 0) + (p.mmapBytes ?? 0), grown);
+		return (p.imageBytes ?? 0) + (p.stackBytes ?? 0) + heap;
+	} catch {
+		return 0;
+	}
+}
+
+/*
+ * The linear memory the host has really reserved for one guest process: the
+ * byte length of its `WebAssembly.Memory` (image pages + 64 MiB heap headroom
+ * + 32 MiB Asyncify spill, grown further by brk/mmap).  MemTotal is derived
+ * from this and not from a hard-coded address-space constant, so MemFree is
+ * exactly the part of the reservation no guest has touched and MemTotal can
+ * never fall below MemFree + used.  Exported for the gates.
+ */
+export function procfsReservedBytes(p) {
 	try {
 		if (!p || !p.ex || !p.memoryExport) return 0;
 		const mem = p.ex[p.memoryExport.name];
@@ -593,14 +647,20 @@ function createProcfs(host) {
 		const live = liveProcs();
 		let used = 0;
 		for (const p of live) used += procfsMemoryBytes(p);
-		const totalKb = Math.floor(GUEST_MEM_TOTAL / 1024);
+		let reserved = 0;
+		for (const p of live) reserved += procfsReservedBytes(p);
+		// `used` can only exceed `reserved` if a process grew linear memory
+		// without the host bumping its reservation; keep free non-negative so
+		// no reader has to defend against a negative field.
+		const totalKb = Math.floor(reserved / 1024);
 		const freeKb = Math.max(0, totalKb - Math.floor(used / 1024));
 		return {
 			uptimeSec: uptimeSec(),
 			cpuSec: cpuSec(),
 			loads: loadAverages(),
-			totalBytes: GUEST_MEM_TOTAL,
+			totalBytes: totalKb * 1024,
 			freeBytes: freeKb * 1024,
+			usedBytes: used,
 			procs: live.length,
 			created: host.sched.created,
 			syscalls: host.sched.syscalls,
@@ -667,8 +727,12 @@ function createProcfs(host) {
 	}
 
 	function statusText(p) {
-		const mem = p.state === 'done' ? 0 : procfsMemoryBytes(p);
-		const kb = Math.floor(mem / 1024);
+		// VmSize is the address space the host reserved for this image,
+		// VmRSS the part the guest has actually taken (procfsMemoryBytes).
+		// A zombie reports 0 for both, like Linux.
+		const dead = p.state === 'done';
+		const sizeKb = dead ? 0 : Math.floor(procfsReservedBytes(p) / 1024);
+		const rssKb = dead ? 0 : Math.floor(procfsMemoryBytes(p) / 1024);
 		return [
 			`Name:\t${commOf(p)}`,
 			'Umask:\t0022',
@@ -682,8 +746,8 @@ function createProcfs(host) {
 			'Gid:\t0\t0\t0\t0',
 			`FDSize:\t${p.vfs.fds.filter(Boolean).length}`,
 			'Groups:\t',
-			`VmSize:\t${p.state === 'done' ? 0 : kb} kB`,
-			`VmRSS:\t${p.state === 'done' ? 0 : kb} kB`,
+			`VmSize:\t${sizeKb} kB`,
+			`VmRSS:\t${rssKb} kB`,
 			'VmData:\t0 kB',
 			'VmStk:\t0 kB',
 			'VmExe:\t0 kB',
@@ -708,7 +772,12 @@ function createProcfs(host) {
 	}
 
 	function statLine(p) {
-		const mem = p.state === 'done' ? 0 : procfsMemoryBytes(p);
+		/* Field 23 is vsize (the reserved linear memory, matching
+		 * /proc/<pid>/status VmSize and BusyBox ps's VSZ column); field 24 is
+		 * the resident set, i.e. the part the guest has taken. */
+		const dead = p.state === 'done';
+		const vsize = dead ? 0 : procfsReservedBytes(p);
+		const mem = dead ? 0 : procfsMemoryBytes(p);
 		const ticks = startTicks(p);
 		// proc(5) expresses rss in system pages.  musl wasm32 reports a 64 KiB
 		// page size (the WebAssembly page), and BusyBox multiplies by it.
@@ -719,7 +788,7 @@ function createProcfs(host) {
 			'0 0 0 0 0 0 0 0', // minflt..cstime (fields 10-17)
 			'20 0 1 0', // priority, nice, num_threads, itrealvalue
 			ticks,
-			mem,
+			vsize,
 			rssPages,
 			'18446744073709551615 0 0 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0',
 		].join(' ') + '\n';
@@ -733,7 +802,8 @@ function createProcfs(host) {
 
 	function mapsText(p) {
 		if (typeof p.guestMaps === 'function') return p.guestMaps();
-		const size = Math.max(0, procfsMemoryBytes(p));
+		// One contiguous mapping: the whole linear memory the host reserved.
+		const size = Math.max(0, procfsReservedBytes(p));
 		return `00000000-${size.toString(16).padStart(8, '0')} rw-p 00000000 00:00 0 [wasm-memory]\n`;
 	}
 
@@ -867,7 +937,7 @@ function createProcfs(host) {
 		}
 	}
 
-	return { lookup, info, GUEST_MEM_TOTAL };
+	return { lookup, info };
 }
 
 /*
@@ -1114,6 +1184,14 @@ export function runWasm(wasmPath, options = {}) {
 		 * returns *now*.  Call it only for an already-reaped pid -- a live
 		 * child would run the pump/unwind path. */
 		hostSink.probeWait4 = (waiter, pid) => sysWaitStatus(waiter, pid, 0, 0);
+		/* Table sizes the gates measure.  The loopback port namespace and the
+		 * runnable queue live in this closure, so a gate cannot read them
+		 * from `host` alone; these stay read-only views. */
+		hostSink.tables = {
+			processes: () => host.processes.size,
+			inetSockets: () => inetSockets.size,
+			runnable: () => host.runnable.length,
+		};
 	}
 
 	/* ---- optional network bridge ----------------------------------------- */
@@ -1234,7 +1312,8 @@ export function runWasm(wasmPath, options = {}) {
 	klogAppend(`Linux version ${KERNEL_VERSION} (wasm32-linux) #1 SMP`);
 	klogAppend(`Host runtime: Node ${process.version} ${process.platform}/${process.arch}`);
 	klogAppend(`Loaded ${bytes.length}-byte wasm image for ${path.basename(wasmPath)}`);
-	klogAppend(`Memory: ${Math.floor(GUEST_MEM_TOTAL / 1024)}K available (wasm32 guest budget)`);
+	klogAppend('Memory: wasm32 guest linear memory, one private address space ' +
+		'per process (see /proc/meminfo)');
 	klogAppend('wasm32-linux: linux.syscall bridge + Asyncify fork/exec');
 	klogAppend(`Run ${argv[0] ?? path.basename(wasmPath)} as init`);
 
@@ -1287,9 +1366,7 @@ export function runWasm(wasmPath, options = {}) {
 			if (desc.kind === 'ninet') releaseNetFd(desc);
 			else table._release(desc);
 		}
-		for (const sk of socks) {
-			if (inetFdCount(sk) === 0) wakeInetReaders(sk);
-		}
+		for (const sk of socks) retireInetSocket(sk);
 	}
 
 	/** Process exit really closes its fds, which can be a pipe's last writer. */
@@ -1313,9 +1390,7 @@ export function runWasm(wasmPath, options = {}) {
 		}
 		// A process exit may have dropped the last writer of a pipe.
 		for (const pipe of pipes) wakePipeReaders(pipe);
-		for (const sk of socks) {
-			if (inetFdCount(sk) === 0) wakeInetReaders(sk);
-		}
+		for (const sk of socks) retireInetSocket(sk);
 	}
 
 	function queueProcess(proc) {
@@ -1341,6 +1416,38 @@ export function runWasm(wasmPath, options = {}) {
 			queueProcess(proc);
 		}
 		pipe.blocked.clear();
+	}
+
+	/*
+	 * Guests suspended in rt_sigsuspend(2).  A real kernel wakes them when a
+	 * signal becomes deliverable; here that state is host-side (pendingSignals)
+	 * so the process is queued and re-enters the syscall, which either delivers
+	 * the signal and returns -EINTR or suspends again.
+	 */
+	const sigSuspendWaiters = new Set();
+
+	function wakeSignalWaiters() {
+		for (const proc of [...sigSuspendWaiters]) {
+			if (!proc.sigSuspendSnapshot) continue;
+			sigSuspendWaiters.delete(proc);
+			proc.snapshot = proc.sigSuspendSnapshot;
+			proc.sigSuspendSnapshot = null;
+			queueProcess(proc);
+		}
+	}
+
+	/*
+	 * A finished child is a SIGCHLD to its parent, like a real kernel.  The
+	 * signal is only *queued*: this host has no asynchronous signal delivery,
+	 * so it is handed over at the next rt_sigprocmask unmask or rt_sigsuspend
+	 * (deliverPending), which is where BusyBox ash's handler expects it.
+	 */
+	function notifyParentExited(child) {
+		const parent = host.processes.get(child.parentPid);
+		if (!parent || parent === child) return;
+		if (parent.state === 'done' || parent.state === 'replaced') return;
+		parent.pendingSignals.add(SIGCHLD);
+		wakeSignalWaiters();
 	}
 
 	/*
@@ -1392,6 +1499,20 @@ export function runWasm(wasmPath, options = {}) {
 			if (sk.addr === IN_ADDR_ANY) wildcard = sk;
 		}
 		return wildcard;
+	}
+
+	/*
+	 * Drop a loopback socket from the port namespace once no live fd refers to
+	 * it.  inetSockets used to be append-only: every socket a session ever
+	 * created (nc, nslookup, wget, ...) stayed in the Set forever, even though
+	 * portInUse()/inetReceiver() already skip entries whose inetFdCount() is 0.
+	 * Closing the last fd is the real end of the socket, so that is where it
+	 * leaves the table (a blocked recvfrom is woken first, as before).
+	 */
+	function retireInetSocket(sk) {
+		if (inetFdCount(sk) !== 0) return;
+		inetSockets.delete(sk);
+		wakeInetReaders(sk);
 	}
 
 	function wakeInetReaders(sk) {
@@ -1510,6 +1631,42 @@ export function runWasm(wasmPath, options = {}) {
 		child.waitSnapshot = null;
 		child.pipeBlockSnapshot = null;
 		child.inetBlockSnapshot = null;
+		child.sigSuspend = null;
+		child.sigSuspendSnapshot = null;
+		// The memory accounting dies with the runtime: procfsMemoryBytes()
+		// bills 0 from here on, and a reaped record is dropped entirely
+		// (pruneReapedProcess), so no number survives the process.
+		child.imageBytes = 0;
+		child.stackBytes = 0;
+		child.brkBytes = 0;
+		child.mmapBytes = 0;
+		child.reservedBaseBytes = 0;
+		child.blockedOn = null;
+	}
+
+	/*
+	 * POSIX: a child that has been waited for leaves no trace.  The record is
+	 * kept only while it is a *zombie* -- "a done child that has not been
+	 * waited for yet must stay resolvable for wait4".  After the reap nothing
+	 * live references it any more: wait4's scan already skipped reaped
+	 * records, /proc/<pid> was already absent (findProc/liveProcs skip them)
+	 * and kill(pid, 0) already answered ESRCH, so dropping the record here is
+	 * not a semantic change -- it is the difference between one ~1 KB record
+	 * per command for the whole session and a table that stays at the live
+	 * process count.  A second wait4 on the pid still takes the no-candidate
+	 * branch and reports -ECHILD, exactly as before.
+	 */
+	function pruneReapedProcess(child) {
+		for (const p of host.processes.values()) {
+			let index = p.children.indexOf(child);
+			while (index >= 0) {
+				p.children.splice(index, 1);
+				index = p.children.indexOf(child);
+			}
+		}
+		const queued = host.runnable.indexOf(child);
+		if (queued >= 0) host.runnable.splice(queued, 1);
+		if (host.processes.get(child.pid) === child) host.processes.delete(child.pid);
 	}
 
 	/** Reap a finished child and write the Linux wait status into guest memory. */
@@ -1522,7 +1679,15 @@ export function runWasm(wasmPath, options = {}) {
 			if (pid <= 0 || candidate.pid === pid) { child = candidate; break; }
 		}
 		if (!child) {
-			if (options & 1) return 0; // WNOHANG: nothing to report yet
+			/*
+			 * Linux fails wait4() with ECHILD as soon as the caller has no
+			 * child left to report, WNOHANG or not (WNOHANG only means
+			 * "return 0 if children exist but none changed state").  This
+			 * used to return 0 here, which made BusyBox ash's `wait` builtin
+			 * believe a background job was still pending: waitproc() saw 0,
+			 * skipped its break, and fell into rt_sigsuspend waiting for a
+			 * SIGCHLD that could never arrive -- the `cmd & wait` wedge.
+			 */
 			return -E.ECHILD;
 		}
 		if (child.exitCode === null) {
@@ -1550,8 +1715,10 @@ export function runWasm(wasmPath, options = {}) {
 		child.reaped = true;
 		/* Reap is the only point where the runtime is released: the child
 		 * exited earlier (runProcess marked it 'done'), and a zombie that has
-		 * not been waited yet must stay resolvable for wait4. */
+		 * not been waited yet must stay resolvable for wait4.  Right after
+		 * that the record itself is dropped -- nothing can reference it now. */
 		retireProcessRuntime(child);
+		pruneReapedProcess(child);
 		if (hostSink && typeof hostSink.onReap === 'function') {
 			try { hostSink.onReap(child, proc); } catch { /* diagnostics */ }
 		}
@@ -1711,6 +1878,7 @@ export function runWasm(wasmPath, options = {}) {
 				proc.pipeBlockSnapshot = snapshotProcess(proc);
 				proc.ex.asyncify_stop_unwind();
 				proc.blockedPipe.blocked.add(proc);
+				proc.blockedOn = proc.blockedPipe;
 				proc.blockedPipe = null;
 				proc.state = 'blocked';
 				proc.startMode = 'rewind';
@@ -1723,6 +1891,7 @@ export function runWasm(wasmPath, options = {}) {
 				proc.inetBlockSnapshot = snapshotProcess(proc);
 				proc.ex.asyncify_stop_unwind();
 				proc.blockedInet.blocked.add(proc);
+				proc.blockedOn = proc.blockedInet;
 				proc.blockedInet = null;
 				proc.state = 'blocked';
 				proc.startMode = 'rewind';
@@ -1736,7 +1905,20 @@ export function runWasm(wasmPath, options = {}) {
 				proc.waitSnapshot = snapshotProcess(proc);
 				proc.ex.asyncify_stop_unwind();
 				proc.waitingFor.waiters.add(proc);
+				proc.blockedOn = proc.waitingFor;
 				proc.waitingFor = null;
+				proc.state = 'blocked';
+				proc.startMode = 'rewind';
+				return undefined;
+			}
+
+			if (proc.sigSuspend) {
+				// rt_sigsuspend(2) unwound: the guest is waiting for a signal
+				// that only this host can queue.  Keep the Asyncify spill
+				// state; wakeSignalWaiters() rewinds it when one arrives.
+				proc.sigSuspendSnapshot = snapshotProcess(proc);
+				proc.ex.asyncify_stop_unwind();
+				sigSuspendWaiters.add(proc);
 				proc.state = 'blocked';
 				proc.startMode = 'rewind';
 				return undefined;
@@ -1754,6 +1936,10 @@ export function runWasm(wasmPath, options = {}) {
 					argv: proc.argv,
 					env: proc.env,
 					parentPid: proc.pid,
+					// fork(2) copies the address space: the child inherits the
+					// heap/mmap pages the parent had already taken.
+					brkBytes: proc.brkBytes,
+					mmapBytes: proc.mmapBytes,
 					snapshot: snap,
 					startMode: 'rewind',
 					forkReturn: 0,
@@ -1780,6 +1966,7 @@ export function runWasm(wasmPath, options = {}) {
 			proc.termSignal = signal;
 			proc.state = 'done';
 			wakeWaiters(proc);
+			notifyParentExited(proc);
 			clearProcessFds(proc.vfs);
 			// Shell convention for signal termination; wait4 uses termSignal.
 			return signal ? 128 + signal : code;
@@ -1845,6 +2032,12 @@ export function runWasm(wasmPath, options = {}) {
 			forkRequests: [],
 			children: [],
 			waiters: new Set(),
+			// rt_sigsuspend(2) bookkeeping (see sysRtSigsuspend): non-null
+			// while the guest is unwound inside a signal wait, with the mask
+			// to restore when the wait ends.  The snapshot is the exact
+			// Asyncify spill state at that point, like pipeBlockSnapshot.
+			sigSuspend: null,
+			sigSuspendSnapshot: null,
 			exitCode: null,
 			reaped: false,
 			// H1 budget state.  Per process: `edges` counts back edges since
@@ -1855,6 +2048,26 @@ export function runWasm(wasmPath, options = {}) {
 			killedByBudget: null,
 			instance: null,
 			ex: null,
+			/*
+			 * What this process has taken out of its linear memory, for
+			 * /proc/<pid>/{status,stat} and /proc/meminfo.  Plain numbers, not
+			 * accessors: a closure here would keep this process's instance and
+			 * linear memory reachable from its zombie record (the reason
+			 * installCwdRelativeResolve lives at module scope).  See
+			 * procfsMemoryBytes for the definition; retireProcessRuntime nulls
+			 * them together with the runtime.
+			 */
+			imageBytes: spec.imageBytes ?? (spec.bytes?.length ?? 0),
+			stackBytes: 0, // set from the instance's initial __stack_pointer
+			brkBytes: spec.brkBytes ?? 0, // fork inherits the parent's high-water
+			mmapBytes: spec.mmapBytes ?? 0,
+			// Byte length right after this instance's boot reservation was
+			// made; anything above it was grown on the guest's behalf.
+			reservedBaseBytes: 0,
+			// Container this process is parked on (pipe, loopback socket or
+			// the child it waits for).  Only signal delivery uses it: unpark()
+			// must take the process out of the right blocked set.
+			blockedOn: null,
 		};
 
 	let instance = null;
@@ -2903,8 +3116,9 @@ export function runWasm(wasmPath, options = {}) {
 		vfs.fds[asI32(fd)] = null;
 		if (desc.kind === 'inet') {
 			// A port stays bound only while an fd references the socket;
-			// dropping the last one also releases any blocked recvfrom.
-			if (inetFdCount(desc.sock) === 0) wakeInetReaders(desc.sock);
+			// dropping the last one also releases any blocked recvfrom and
+			// removes the socket from the port namespace.
+			retireInetSocket(desc.sock);
 			return true;
 		}
 		if (desc.kind === 'pty') {
@@ -4222,7 +4436,9 @@ export function runWasm(wasmPath, options = {}) {
 	 * required because musl's raise() blocks SIGUSR1 around tkill().
 	 *
 	 * Limitations, documented rather than faked:
-	 *   - no process groups / other threads: kill(pid != self) is -ESRCH;
+	 *   - no process groups (-1/-2) and no threads: those are -ESRCH, while a
+	 *     positive pid that names another live guest process (a child or a
+	 *     sibling) is a real target -- see signalOtherProcess below;
 	 *   - SIG_DFL terminates with WIFSIGNALED status; stop signals are
 	 *     -EINVAL (no stopped state on a single-threaded host);
 	 *   - ucontext is a structurally valid zeroed musl wasm32 ucontext (no
@@ -4300,6 +4516,58 @@ export function runWasm(wasmPath, options = {}) {
 		}
 	}
 
+	/** Is there a pending signal deliverable under the current mask? */
+	function pendingDeliverable() {
+		for (const sig of proc.pendingSignals) {
+			if ((proc.signalMask & (1n << BigInt(sig - 1))) === 0n) return true;
+		}
+		return false;
+	}
+
+	/*
+	 * rt_sigsuspend(2): atomically swap in `set`, wait for a signal, then
+	 * restore the previous mask and return -EINTR after the handler ran.
+	 *
+	 * This is what BusyBox ash's `wait` builtin does when a background child
+	 * has not finished yet (shell/ash.c waitproc(): wait4(WNOHANG) -> 0, then
+	 * sigsuspend until SIGCHLD).  Returning -ENOSYS here made that loop spin
+	 * forever: the guest called the syscall again and again, no signal could
+	 * ever be delivered, and the session wedged.  The syscall import is
+	 * Asyncify-instrumented, so an empty pending set unwinds the guest and
+	 * wakeSignalWaiters() rewinds it once notifyParentExited() has queued
+	 * SIGCHLD -- the same suspend/resume shape as a blocking pipe read.
+	 */
+	function sysRtSigsuspend(setPtr, sigsetSize) {
+		if (asU32(sigsetSize) !== SIGSET_KERNEL_SIZE) return -E.EINVAL;
+		if (!setPtr) return -E.EFAULT;
+		checkRange(setPtr, SIGSET_KERNEL_SIZE);
+		const dv = view();
+		const set = BigInt(dv.getUint32(asU32(setPtr), true)) |
+			(BigInt(dv.getUint32(asU32(setPtr) + 4, true)) << 32n);
+		if (!proc.sigSuspend) proc.sigSuspend = { restore: proc.signalMask };
+		proc.signalMask = set; // sigsuspend substitutes the mask while waiting
+		if (pendingDeliverable()) {
+			const restore = proc.sigSuspend.restore;
+			proc.sigSuspend = null;
+			proc.signalMask = restore;
+			deliverPending();
+			return -E.EINTR;
+		}
+		if (!asyncify) {
+			// No Asyncify: nothing can be suspended, so report the gap
+			// honestly instead of returning success and spinning the guest.
+			const restore = proc.sigSuspend.restore;
+			proc.sigSuspend = null;
+			proc.signalMask = restore;
+			return -E.ENOSYS;
+		}
+		// Unwind: runProcess() snapshots the spill state and marks this process
+		// blocked; a later signal rewinds it into this function.  A wakeup
+		// without a deliverable signal simply unwinds again.
+		proc.ex.asyncify_start_unwind(proc.asyncBuf);
+		return -E.EAGAIN; // discarded while unwinding
+	}
+
 	function sysRtSigprocmask(how, setPtr, oldPtr, sigsetSize) {
 		how = asI32(how);
 		if (how !== 0 && how !== 1 && how !== 2) return -E.EINVAL;
@@ -4321,14 +4589,25 @@ export function runWasm(wasmPath, options = {}) {
 		return 0;
 	}
 
-	/** SIG_DFL: terminate with the signal status, or ignore harmless ones. */
-	function defaultSignalAction(sig) {
+	/**
+	 * What SIG_DFL means for this signal on this host: 'terminate',
+	 * 'ignore' (harmless ones) or 'unsupported' (stop signals have no
+	 * representation on a single-threaded host).
+	 */
+	function defaultActionKind(sig) {
 		if (sig === 17 /* SIGCHLD */ || sig === 18 /* SIGCONT */ ||
-			sig === 23 /* SIGURG */ || sig === 28 /* SIGWINCH */) return 0;
-		// Stop signals have no representation on this single-threaded host.
+			sig === 23 /* SIGURG */ || sig === 28 /* SIGWINCH */) return 'ignore';
 		if (sig === 20 || sig === 21 || sig === 22 || sig === 24 || sig === 26) {
-			return -E.EINVAL;
+			return 'unsupported';
 		}
+		return 'terminate';
+	}
+
+	/** SIG_DFL for this process: terminate, ignore, or refuse a stop signal. */
+	function defaultSignalAction(sig) {
+		const kind = defaultActionKind(sig);
+		if (kind === 'ignore') return 0;
+		if (kind === 'unsupported') return -E.EINVAL;
 		// A signal death is distinct from exit_group(): wait4 reports
 		// WIFSIGNALED and the CLI uses the conventional 128 + signal status.
 		throw new SignalTermination(sig & 0x7f);
@@ -4418,18 +4697,130 @@ export function runWasm(wasmPath, options = {}) {
 		return 0;
 	}
 
+	/**
+	 * The live guest process a positive pid names, or null.  Every guest
+	 * process is a real record in host.processes, so kill(2) can address a
+	 * sibling: a pid that is unknown, already reaped or an image execve()
+	 * replaced answers ESRCH exactly like Linux.
+	 */
+	function liveProcessOf(pid) {
+		const target = host.processes.get(pid);
+		if (!target || target === proc) return null;
+		if (target.state === 'done' || target.state === 'replaced') return null;
+		if (target.exitCode !== null) return null;
+		return target;
+	}
+
+	/*
+	 * A signal for another guest process, delivered cooperatively:
+	 *
+	 *   - the default action (terminate / ignore / unsupported) is decided by
+	 *     defaultActionKind, exactly as for a self-sent signal;
+	 *   - a guest handler is *queued* in the target's pendingSignals and runs
+	 *     at its next signal-mask boundary (sigprocmask/sigsuspend), which is
+	 *     where this host delivers every pending signal.  A parked target is
+	 *     resumed so it can reach that boundary; there is no asynchronous
+	 *     interruption of a blocking read, so a handler does not arrive while
+	 *     the target sits in one -- honest limitation, documented in the page
+	 *     README;
+	 *   - a target that is *running* is refused with -EPERM: it is an ancestor
+	 *     on the JS stack, and tearing its instance down under a live frame
+	 *     would corrupt both processes.
+	 */
+	function signalOtherProcess(target, sig) {
+		if (target.state === 'running') return -E.EPERM;
+		const entry = target.signalTable.get(sig);
+		if (sig !== 9 /* SIGKILL is never catchable or ignorable */
+			&& entry && entry.kind === 1) return 0; // SIG_IGN
+		if (sig !== 9 && entry && entry.kind === 2) {
+			target.pendingSignals.add(sig);
+			unparkForSignal(target);
+			return 0;
+		}
+		const kind = defaultActionKind(sig);
+		if (kind === 'ignore') return 0;
+		if (kind === 'unsupported') return -E.EINVAL;
+		// terminateProcess() unwires a parked target as well: it can die
+		// without ever being resumed.
+		return terminateProcess(target, sig) ? 0 : -E.ESRCH;
+	}
+
+	/**
+	 * End another guest process the way SIG_DFL would: record the signal as
+	 * the status now, so wait4()/the shell see WIFSIGNALED and 128+signal.
+	 * Every host-side reference to the process is unwired; the record itself
+	 * stays a zombie until its parent reaps it (pruneReapedProcess).
+	 */
+	function terminateProcess(target, signal) {
+		if (!target || target.state === 'running') return false;
+		if (target.state === 'done' || target.state === 'replaced') return false;
+		target.exitCode = target.exitCode ?? 0;
+		target.termSignal = signal;
+		target.state = 'done';
+		target.pendingSignals.clear();
+		target.blockedOn = null;
+		sigSuspendWaiters.delete(target);
+		wakeWaiters(target);
+		notifyParentExited(target);
+		clearProcessFds(target.vfs);
+		return true;
+	}
+
+	/**
+	 * Resume a process parked on a pipe, a loopback socket or wait4() because a
+	 * signal for it arrived.  It is the same move wakePipeReaders()/
+	 * wakeInetReaders()/wakeWaiters() make: restore the Asyncify snapshot and
+	 * queue it.  blockedOn is the container the process was parked on.
+	 */
+	function unparkForSignal(target) {
+		if (target.state !== 'blocked') return false;
+		const snapshot = target.pipeBlockSnapshot ?? target.inetBlockSnapshot ??
+			target.waitSnapshot ?? target.sigSuspendSnapshot;
+		if (!snapshot) return false;
+		const on = target.blockedOn;
+		if (on && on.blocked instanceof Set) on.blocked.delete(target);
+		else if (on && on.waiters instanceof Set) on.waiters.delete(target);
+		sigSuspendWaiters.delete(target);
+		target.blockedOn = null;
+		target.pipeBlockSnapshot = null;
+		target.inetBlockSnapshot = null;
+		target.waitSnapshot = null;
+		target.sigSuspendSnapshot = null;
+		target.snapshot = snapshot;
+		queueProcess(target);
+		return true;
+	}
+
 	function sysSignalSend(sig, pid, targtid) {
 		sig = asI32(sig);
 		pid = asI32(pid);
 		targtid = asI32(targtid);
+		/*
+		 * Signal 0 is the null signal: kill(pid, 0) only asks whether the
+		 * target exists and may be signalled (same uid everywhere here).
+		 * BusyBox `kill -0 PID` and every "is it still alive" probe uses it,
+		 * so it must not be rejected as an invalid signal number.
+		 */
+		if (sig === 0) {
+			if (pid === KILL_PROCESS_GROUP || pid === KILL_PROCESS_GROUP_ALL) return -E.ESRCH;
+			if (targtid !== undefined && targtid !== 0 && targtid !== proc.pid) return -E.ESRCH;
+			if (pid === 0 || pid === proc.pid) return 0;
+			return liveProcessOf(pid) ? 0 : -E.ESRCH;
+		}
 		if (!sigNumberValid(sig)) return -E.EINVAL;
 
-		// This host has no process groups, other threads or other processes.
+		// No process groups and no threads exist here; a thread-directed
+		// signal that is not this tid is ESRCH, like an unknown pid.
 		const self = proc.pid; // gettid() == getpid() here
 		if (pid === KILL_PROCESS_GROUP || pid === KILL_PROCESS_GROUP_ALL ||
-			(pid !== 0 && pid !== self) ||
 			(targtid !== undefined && targtid !== 0 && targtid !== self)) {
 			return -E.ESRCH;
+		}
+		if (pid !== 0 && pid !== self) {
+			// A real other guest process (child, sibling, parent's sibling).
+			const target = liveProcessOf(pid);
+			if (!target) return -E.ESRCH;
+			return signalOtherProcess(target, sig);
 		}
 
 		// SIGKILL/SIGSTOP are never catchable or blockable.
@@ -4468,6 +4859,10 @@ export function runWasm(wasmPath, options = {}) {
 		}
 		brkPointer = addr;
 		brkCeiling = Math.max(brkCeiling, addr);
+		// Real footprint: the highest break above __heap_base this process has
+		// been served (malloc never gives memory back).  Billing the whole
+		// span from heapBase to the arena would count untouched pages.
+		if (addr > heapBase) proc.brkBytes = Math.max(proc.brkBytes, addr - heapBase);
 		// Raw Linux brk(2) returns the new program break; the libc wrapper
 		// turns that into 0/-1.  musl-wasm32 never issues this syscall.
 		return asI32(brkPointer);
@@ -4660,6 +5055,12 @@ export function runWasm(wasmPath, options = {}) {
 		// Fresh anonymous mappings are zero-filled, including on hole reuse.
 		new Uint8Array(memory().buffer, start, range.pages * PAGE_SIZE).fill(0);
 		mappings.set(start, { start, pages: range.pages, prot });
+		// Anonymous mappings can never be returned to the host (wasm pages do
+		// not shrink), so the arena high-water is this process's real mmap
+		// footprint.  Hole reuse does not move it.
+		if (mmapNext > mmapArena) {
+			proc.mmapBytes = Math.max(proc.mmapBytes, mmapNext - mmapArena);
+		}
 		return asI32(start);
 	}
 
@@ -4884,6 +5285,8 @@ export function runWasm(wasmPath, options = {}) {
 				return sysSignalSend(a3, a1, a2);
 			case 134: // rt_sigaction(sig, act, old, sigsetsize)
 				return sysRtSigaction(a1, a2, a3, a4);
+			case 133: // rt_sigsuspend(set, sigsetsize)
+				return sysRtSigsuspend(a1, a2);
 			case 135: // rt_sigprocmask(how, set, old, sigsetsize)
 				return sysRtSigprocmask(a1, a2, a3, a4);
 			case 160:
@@ -5218,6 +5621,7 @@ export function runWasm(wasmPath, options = {}) {
 				bytes, module, vfs: cloneVfs(vfs), argv, env: guestEnv,
 				parentPid: proc.pid, snapshot: snap, startMode: 'normal',
 				execPath: proc.execPath,
+				brkBytes: proc.brkBytes, mmapBytes: proc.mmapBytes,
 			});
 			child.signalTable = new Map(
 				[...proc.signalTable].map(([sig, act]) => [sig, { ...act }])
@@ -5258,6 +5662,16 @@ export function runWasm(wasmPath, options = {}) {
 	});
 	proc.instance = instance;
 	proc.ex = instance.exports;
+	/* The linker-configured stack: the stack grows down from the initial
+	 * __stack_pointer, so its value is the stack reservation this image
+	 * declared.  Captured before any guest code runs (deliverSignal and
+	 * restoreSnapshot move the pointer later). */
+	const initialSp = instance.exports.__stack_pointer;
+	proc.stackBytes = initialSp && typeof initialSp.value === 'number'
+		? asU32(initialSp.value) : 0;
+	/* Baseline for "grown past the boot reservation"; the Asyncify block below
+	 * raises it to the real reservation (image + heap headroom + spill). */
+	proc.reservedBaseBytes = instance.exports[memoryExport.name].buffer.byteLength;
 
 	const heap = instance.exports.__heap_base;
 	if (heap && typeof heap.value === 'number') {
@@ -5289,6 +5703,7 @@ export function runWasm(wasmPath, options = {}) {
 		brkLimit = buf;
 		mmapArena = Math.ceil((buf + ASYNCIFY_SCRATCH) / PAGE_SIZE) * PAGE_SIZE;
 		mmapNext = mmapArena;
+		proc.reservedBaseBytes = mem.buffer.byteLength;
 		initAsyncifyArea(proc);
 	}
 

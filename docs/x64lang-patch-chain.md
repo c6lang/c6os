@@ -1,0 +1,302 @@
+# x64lang patch chain — order, pinned outputs, verification
+
+本文件只记"怎么把这堆补丁变成一棵能验的树",目标是任何人照着跑都能得到同一串数字。
+补丁本体在 `tools/x64lang/patches/`,每个补丁的**为什么**写在
+`docs/x64lang-direct-d3-plan.md`(D3/D5)、`docs/x64lang-s5-tcb-argv-plan.md`(S5)、
+`docs/c6c-runtime-free.md`(c6c 分配器)里,这里不重复。
+
+## 1. 应用顺序（`patch -p1`，严格按此序）
+
+从 lifter `main` `51efc9f` 的全新副本开始：
+
+```
+d3-s1-libs            d3-s2-modules         d3-s3-relocs
+d3-s4-xadd            d3-s4a-f2xm1          d3-s4a-fix-tests
+d5-s0-data-carve      d5-s1-memory          d5-s2-code-chunks
+d5-s2-block-pool      d5-s3-plan            d3-s5a-tcb
+d3-s4c-fpatan         d5-s5-heap-ownership  d3-s4a2-frndint
+d3-s5b-lea-reach      d3-s5c-loader-seed    d3-s5d-relative-reach
+d3-s5e-tcb-rest       d3-s4b-fyl2x          d3-s5f-push-mem
+d3-s4a2-exact         d3-s5g-cmov-width     d3-s4b2-fyl2xp1-singular
+d3-s5f-value-names    d3-s5f2-setjmp-continuation
+```
+
+**这 26 片是一条链**；`patches/` 目录里另有 27 个更早的补丁（`tls.patch`、
+`signal-engine.patch`、`smp-threads.patch` 等），它们属于别的基线、**不在本链**，
+不要按文件名排序一股脑地贴。
+
+顺序不是审美：`d3-s4a-fix-tests` 依赖 `d3-s4a-f2xm1` 已经让 `d9 f0` 可 lift；
+`d3-s5f-push-mem` 必须在 `d3-s4b-fyl2x` 之后（两者都在 `lower.c6`，且 S5f 是
+`wl_push` 的语义修复，晚落能让 `--survey` 与语料对照更干净）；`d3-s4a2-exact` 原本
+是对着更早的树写的，与 `d3-s4b-fyl2x` 有 7/10 hunk 文本重叠（加法式），已重构成
+在 `d3-s5f-push-mem` **之后**干净应用的形式——它必须留在这个位置。新增补丁一律
+**追加在末尾**，并在这里加一行，不要插队。
+
+`d3-s5g-cmov-width` 曾在这个位置排队，已落库并进链；`d3-s4b2-fyl2xp1-singular`
+（`xb_fyl2xp1` 的 `x = -1` 奇异分支，语料第 847 行）也已按"追加"规则续在它之后，
+成为本链第 24 片——它**对静态产物不可见**（静态 busybox 里 0 个 `fyl2xp1` 站点，
+静态 sha 不变），能证明它的只有动态真实对与 876 行语料，见 §3 的注。
+
+第 25 片是 `d3-s5f-value-names`（S5f 的值命名发射，`module.c6` 的可达性走查 +
+`tests/run.sh` 的 `M2 L15`）：它接在 `d3-s4b2-fyl2xp1-singular` 之后零 offset、零 fuzz
+应用，碰的是多模块的可达性判定，与 `lower.c6` 上的 `d3-s5f-push-mem`/`d3-s4b-fyl2x`/
+`d3-s4b2-fyl2xp1-singular` 都不相交。它**只动多模块**：静态单模块走查在
+`wm_nmod(img) <= 1` 直接返回，静态产物/静态 `--stats`/`--list` 一个字节不变。
+
+第 26 片是 `d3-s5f2-setjmp-continuation`（S5f2：GOT 槽后面的 setjmp 续点，见
+`docs/x64lang-direct-d3-plan.md` 9f.5），同样零 offset、零 fuzz，碰 `src/x64/lift/scan.c6`
+（新规则 `lf_setjmp_slot`）、`src/x64/wasm/blocks.c6`（间接调用之后的续点守卫）与
+`tests/run.sh`（`M2 L16`）+ 三个新 fixture；`module.c6`/`lower.c6` 一行不动。它与第 25 片
+的分界很清楚：25 片**加体**（可达性 `3860 → 4159`），26 片**只命名块**（可达性一位不动，
+`reachable 4159 / plan 4192 / direct_functions 4159` 前后相同）。代价是那个守卫，所以
+**静态单模块产物这一片动了**（`+11,474 B`），见 §3。
+
+## 2. 构建
+
+```sh
+C6C=/tmp/c6v/superc/c6c/build/c6c-v2 PATH=/usr/bin:/bin sh build.sh
+```
+
+`C6C` 必须是带真实分配器的那版 c6c（`superc` 仓 `eae0b7d`，
+见 `docs/c6c-runtime-free.md`）；用旧 c6c 构建会把"峰值 RSS"这件事测成假的。
+
+## 3. 钉住的值（改了就说明有东西动了，必须解释）
+
+| 项 | 值 |
+|---|---|
+| 静态单模块产物 | `42,215,441` B（S5f2 之后；26 片之前是 `42,203,967` B） |
+| 静态产物 sha256 | `43f6c48a6fed283f89768528181c0bc7e06fd46bf43978cf114a86f66e94f631`（S5f2 之后，42,215,441 B）；沿革：S5f2 之前 `45e9b643…`（42,203,967 B），S5g 之前 42,202,113 B / `7a6530ed…`（S5f 的重排），再之前 42,202,113 B / `fb2f5fa3…`。`d3-s5f-value-names` 没有动它（单模块时值命名返回 NONE，见 `docs/x64lang-s5-tcb-argv-plan.md` 4.2c） |
+| `--stats` | 5 行，只有 `bytes=` 随产物大小走（`funcs=3921 … bytes=42215441 … unsupported_insns=0`；S5f2 之前 `bytes=42203967`） |
+| guest `busybox --list` | `2,777` B、exit 0、字节不变（S5f/S5g/S5f2 三次都验过） |
+| 峰值 RSS（静态 `--list`） | `98.7 MiB`（646.6 → 98.7 的收敛见 `docs/x64lang-lifter-memory.md`） |
+| S3 fixture | `7,358` B、exit 7、stdout `42\n` |
+| 动态真实对（镜像自带 busybox + libc） | `--survey refused=0`、`refused=0` 不变；lift `unsupported_insns=0`，产物 `32,640,342` B（S5f 值命名之后；之前 `30,370,505` B）。S5f2 之后同一 argv 再 +327,650 B：`busybox,echo,hello` `32,739,610 → 33,067,260` B、`busybox,--list` `32,739,598 → 33,067,248` B（两者的 guest 输出仍是 6 B / 2,031 B，逐字节不变） |
+
+产物 sha 变化不一律是回归，要按"谁动了什么"读：
+
+- **S5f**（`wl_push` 读序）只改语义，大小与 `--stats`/`--list` 不变 —— sha 变是重排。
+- **S5g**（`cmovcc` 两臂都写）是真改了发射：`+1,854` B，可以逐笔对上（526 个 cmov
+  站点：313 r32 / 213 r64、361 个函数、643 次调用、618 个 3 字节站点）。
+- **S4b2**（`fyl2xp1` 的 `x = -1` 分支）**静态侧一个字都不该变**：`objdump -d` 里静态
+  busybox 的 `fyl2xp1` 站点数为 0，所以静态产物仍是 `42,203,967` B / `45e9b643…`。
+  这一片若让静态 sha 动了，说明改到了别的路径，是真回归。
+- **S5f 值命名**（`d3-s5f-value-names`）只改**多模块**的可达性走查：动态真实对
+  `reachable 3860 → 4159`，产物 `30,370,505 → 32,640,342` B（+2,269,837，+7.47%），
+  而静态单模块那一列三位一体——产物、`--stats` 五行、`--list` 字节——全不变。
+- **S5f2 setjmp 续点**（`d3-s5f2-setjmp-continuation`）是**唯一一片让静态产物动了的**
+  （`+11,474` B，42,203,967 → 42,215,441，`45e9b643… → 43f6c48a…`），原因写得出来、
+  也对得上账：它给"间接调用之后"补上了 `wb_pending_guard`，而单模块程序同样有内部重入点
+  （静态 `--list` 是 `dispatcher=1165`），每一个间接调用点因此多一次 `global.get`+`if`
+  的检查。代价是 `+11,474` B（+0.027%），行为零变化（`--list` 仍 `2,777` B、静态
+  `sh -c 'echo hi'` 仍 exit 0 + `hi`），405/405 与十项单测都不动。动态真实对同理：
+  `+327,650 B`（+1.0%），换到的是 `--lift-all` 下 `sh -c 'echo hi'` 从
+  `0x10047ed9` reason 4 变成 exit 0 + `hi\n`（与原生逐字节相同）。
+
+产物大小只在**同一个 argv** 下可比：同一棵 25 片树，探针 argv 换成
+`busybox,echo,hello` 时是 `32,739,610` B，与上表的 `32,640,342` B 差约 99 KB，两个数
+都对，只是内嵌的初始进程镜像不同。跨 argv 比大小没有意义，要比就先固定 argv。
+
+更要紧的是这一片把**默认路径的墙**真正推过去了：24 片时默认产物（不带 `--lift-all`）
+跑 `busybox echo hello` 会在 `0x11041453` 撞 `reason 4`，25 片后同一对真实镜像
+（镜像自带 busybox + 自带 libc）输出 `hello`、exit 0，且与镜像自带 busybox 用自带
+`ld-musl` 原生跑出来的字节完全相同；`--list` 仍是 `2,031` B exit 0。
+
+26 片把**下一道墙**推在了 `--lift-all` 那一侧：S5f 之后 `--lift-all` 跑 `sh -c 'echo hi'`
+会打出 `hi` 再在 `0x10047ed9`（setjmp 续点）撞 reason 4；S5f2 之后同一 argv 是 exit 0 +
+`hi\n`，与原生逐字节相同。**默认路径的墙（`0x10046d9d`）没动**，它是 `call *%rax`，值来自
+非参数寄存器，属于 S5f 值命名明确不跟的形态（`docs/x64lang-direct-d3-plan.md` 9f.5）。
+
+另外，`/tmp` 曾在本会话中被整棵清空（`/tmp/bb`、`/tmp/dynroot`、`/tmp/s5probe` 与最早
+的构建树一起消失），所以 §3 里静态产物的钉值是**清空之前实测**的；之后只能用单模块
+结构闸（`wm_value_entry` 在 `wm_nmod(img) <= 1` 时返回 `WBN_NONE`）复核它不该动。
+要重测静态钉值，必须先把那个静态 busybox 重新取回来（`busybox:1.36.1-uclibc` 是本机
+已有的镜像，它是这条闸的输入），否则拿另一个 busybox 量出来的数没有可比性。
+
+## 4. 四条硬闸（每次落补丁都跑）
+
+```sh
+# 1) 静态产物 + 形状
+build/x64lang /tmp/bb/busybox --argv busybox,--list --soft-mmu -o /tmp/bb.wasm
+sha256sum /tmp/bb.wasm ; stat -c%s /tmp/bb.wasm
+
+# 2) 405 applet 逐字节
+X64LANG_BIN=build/x64lang node tools/x64lang-parity.mjs suite --all-applets --backend direct --jobs 8
+
+# 3) 单测（c6c -test）
+for m in wasm/module wasm/lower wasm/blocks wasm/encode wasm/flags wasm/alu lift link decode elf; do
+  $C6C -I src -test src/x64/$m.c6 | tail -1
+done
+
+# 4) 语料（x87 的 0-ULP oracle）
+node tools/x64lang/x87-golden.mjs check --vectors tools/x64lang/x87-golden.json --got <yours>
+node tools/x64lang/x87-exact-golden.mjs check --vectors tools/x64lang/x87-exact-golden.json --got <yours>
+```
+
+另外两个**不是**本链owner的既有红灯，不要追：`make check-wasm-provenance` 在 `main` 上就红；
+`check-pipe2` 需要 API key。
+
+## 5. 动态镜像这条线（目标本身）
+
+```sh
+# 真实镜像对：镜像自带 busybox + 镜像自带 libc，不重编任何源码
+build/x64lang /tmp/dynroot/bin/busybox \
+  --lib /tmp/dynroot/lib/libc.musl-x86_64.so.1 \
+  --backend=direct --soft-mmu -o /tmp/dyn.wasm --stats
+```
+
+`--survey` 的 `refusal x87=` 是这条线的进度表：`9`（S4a 之前）→ `7`（S4b 之后）→
+`2`（S4a′ 四条之后）→ `0`。每一步的"墙"记在 `docs/x64lang-s5-tcb-argv-plan.md` §3.4。
+
+四条命令的验收闸是 `tools/x64lang/s5-four-commands.mjs`（`--self-test` 不需要 guest，
+`--firmware <c6os-x64-alpine-image/1|/2>` + `--guest <wasm>` 需要）。它比较的是**镜像自己的
+busybox**，所以探针/静态产物只能拿到 `FAIL` 并说明原因，不是工具坏。
+
+页面侧同一份产物走 `c6os-x64-alpine-image/2`（`modules[]` + 条目），页面接受 `/1` 与 `/2`
+（`docs/x64lang-dynamic-linking.md` §12.5），上传入口是页面上的 firmware 框。
+
+### 5.1 任意命令（`--argv`，默认四条不变）
+
+闸能跑的不仅是 §5.2 那四条：`--argv <逗号分隔的 argv>` 按给出顺序追加一行，`--label <名字>`
+命名它在表里怎么显示（紧跟在它要命名的 `--argv` 后面；没有 `--argv` 的 `--label`、同一行第二个
+`--label`、空名字都是 usage error）。两条腿跑**同一个 argv 向量**——容器里是
+`/bin/busybox <argv...>`，guest 里是 `['/bin/busybox', ...argv]`——没有第二份映射可以走岔。
+
+```sh
+node tools/x64lang/s5-four-commands.mjs \
+  --guest /tmp/dg3-out \
+  --firmware /tmp/c6os-goal-acceptance/alpine_3.22/image.c6img.gz \
+  --image alpine:3.22 \
+  --argv busybox,echo,hello       --label 'echo hello' \
+  --argv busybox,--list           --label '--list' \
+  --argv 'busybox,sh,-c,echo hi'  --label "sh -c 'echo hi'" \
+  --argv busybox,df,-h            --label 'df -h'
+```
+
+**引号规则**：值按 `,` 切分，每段**原样**使用——空格保留、不 trim、不反转义。所以带空格的参数靠
+"把整个值交给 shell 引号"活下来：`--argv 'busybox,sh,-c,echo hi'` 切出来是 `busybox` `sh` `-c`
+`echo hi` 四段（`echo hi` 是**一个**参数，这正是两条腿上 execve 看到的东西）。`,` 永远是分隔符，
+所以参数本身含逗号时这个形式表达不了（§5.2 四条和目标四条都不需要）；空段（`a,,b`、尾逗号、
+空值）按名字+下标拒绝，不静默丢掉——丢掉一段等于比较一条谁都没被要求跑的 argv。
+
+不给 `--argv` 时就是 §5.2 那四条：向量、id、命令、表格形状都不变。显式行按原始合并字节比较
+（`compare=bytes`），§5.3.1 的字段豁免仍然只属于计划里的 `uname -a` 那一行（`--argv uname,-a`
+是字面比较，会如实因为宿主注入的字段而 `FAIL`）。显式行在 native 腿跑不起来（docker 自己拒绝、
+超时）时该行是 `BLOCKED` + 原因，不是跳过、也不是 `PASS`。
+
+## 6. 目标验收（一条命令）
+
+`tools/x64lang/goal-acceptance.mjs` 是**目标本身**作为一条命令：从 `alpine:3.22` 镜像里取
+它自带的 rootfs（镜像自己的 `/bin/busybox` 和 `/lib/libc.musl-x86_64.so.1`，不重编任何源码）
+→ lift 成一个 direct 多模块 c6os wasm guest → **目标的四条命令**（`echo hello`、`--list`、
+`sh -c 'echo hi'`、`df -h`）对 Docker 逐字节 → 页面路径（`/2`
+容器 + `ImageFs` + `createRuntime`）上传并真的跑起来。
+
+```sh
+node tools/x64lang/goal-acceptance.mjs --self-test                    # 不需要 docker / guest / 网络
+node tools/x64lang/goal-acceptance.mjs --image alpine:3.22 --dry-run   # 只打印计划与每条命令
+node tools/x64lang/goal-acceptance.mjs --image alpine:3.22             # 真跑
+```
+
+lifter 默认是**仓库根目录下的 `build/x64lang`**（按工具自身文件位置解析，与当前目录无关；
+§2 构建出来的就是它），可以用 `--x64lang <bin>` 或 `$X64LANG_BIN` 覆盖，优先级
+`--x64lang` > `$X64LANG_BIN` > 默认。解析到的 lifter 不存在或不可执行时，第 2 行是
+`BLOCKED` 并原样打出试过的路径和这两种覆盖方式，不是崩溃。镜像只用
+**本机已有**的（`--no-pull`，工具不联网）。`--work` 目录默认保留，所以每行打印的命令都能
+在仓库根目录直接复制重跑。
+
+### 6.1 五个阶段（每个一行 PASS / FAIL / BLOCKED）
+
+| 行 | 阶段 | 证什么 | 怎么证 |
+|---|---|---|---|
+| 1 | rootfs identity | rootfs 来自镜像，不是源码 | `tools/x64-docker-image.mjs` 打出 `/1` 容器；容器里的 `/bin/busybox`、`/lib/libc.musl-x86_64.so.1` 与**镜像自己**在容器里 `sha256sum` 出来的值逐字节相等（哈希每次运行现测，工具里没有常量） |
+| 1b | source-built guard | 这对 ELF 就是镜像那对已 strip 的动态 ELF | 本工具自己解析 ELF：ELF64/x86-64、`PT_INTERP = /lib/ld-musl-x86_64.so.1`、`DT_NEEDED = libc.musl-*`、无 DWARF、无 `.symtab`；源码树（Makefile/CMakeLists.txt/src/.git…）直接拒 |
+| 2 | lift | 真对能 lift，走**产品路径**（`--lift-all`），且不 refusal | `x64lang <rootfs>/bin/busybox --lib <rootfs>/lib/libc.musl-x86_64.so.1 --backend=direct --soft-mmu --lift-all --stats`，加同一行的 `--survey --stats`；打印 `refused=`、`unsupported_insns=`、产物大小与 sha256。`--lift-all` 不是额外开关，它就是**产品路径**：给页面打 guest 的 `tools/x64-docker-guest.mjs` 每个 lift 点都传 `--backend=direct --soft-mmu --lift-all`，所以用户从页面上启的就是这个产物；该行的原文点名这一点（`product path (--lift-all, the artifact tools/x64-docker-guest.mjs emits for the page)`），PASS 不会被读成对默认 walk 的断言。默认 walk（不带 `--lift-all`）仍会跑一遍并在同一段打印一行信息行（大小、`reachable=`、`sh -c 'echo hi'` 会在那里 trap），**不是**验收产物 |
+| 3 | four commands | **目标的四条**命令与 Docker 比较（`echo hello`、`--list`、`sh -c 'echo hi'`、`df -h`），不是计划 §5.2 那四条；其中 `df -h` 由 **§5.3.2 通道**判定 | 驱动 `tools/x64lang/s5-four-commands.mjs`（镜像全量 `/1` 容器 + 上面那个产物），把目标四条作为四个 `--argv`/`--label` 按目标的顺序传进去（§5.1）；它的判定表原样打印，随后逐条打出子行（命令 / 判定 / 字节 / 退出码 / 原因）。**`df -h` 这一行不取闸的原始字节行**：闸的显式 `--argv` 行按设计只有 `compare=bytes`，而 native 是容器挂载命名空间的 65 行 / 6023 B、guest 是固件 ImageFs 的 67 B 表头，逐字节永远 FAIL。所以该行的判定来自 `tools/x64lang/s5-df-columns.mjs`（§5.3.2：67 B 表头逐字节 + 数值列/行集合按名字排除并打印理由），**两件事实都打字出来**——原始字节比较（`byte-only FAIL`，wasm 67 B vs native 6023 B）与通道判定（`PASS via §5.3.2`）——并点名通道是该行的决定者，原始 FAIL 绝不静默吞掉。判定：`echo hello`/`--list`/`sh -c 'echo hi'` 逐字节 PASS **且** df 通道 PASS 才是 PASS；任一 BLOCKED（含通道 BLOCKED）即 BLOCKED 并点名原因；通道 FAIL 即 FAIL。计划 §5.2 那四条（`ls /`、`cat /etc/os-release`、`uname -a`、`busybox --list`）仍是该闸自己的默认，直接调用它即可跑到 |
+| 4 | page boot | 页面能上传并运行这个 guest | `tools/x64-docker-guest.mjs --firmware` 打出 `/2` 容器，再用页面自己的路径在 Node 里启动：`vfs.mjs` 的 `ImageFs` + `adapter.mjs` 的 `createRuntime({modules})`（与 `worker.js` 同一个调用），比较 stdout/exit |
+
+默认 walk（不带 `--lift-all`）只为省体积：它仍缺两个"按值命名"的形式（非参数寄存器），所以 applet
+dispatch 的 `sh -c 'echo hi'` 会在其中 trap；它由第 2 行作为信息行打印（大小 + `reachable=`），
+**永远不是验收产物**，第 3 行前会拒绝没有 `--lift-all` 的产物。lifter 侧的工作在
+`docs/x64lang-direct-d3-plan.md` 与 `docs/x64lang-s5-tcb-argv-plan.md`，本文不重述。
+
+### 6.2 怎么读 BLOCKED 和 FAIL
+
+- **BLOCKED = 这个阶段没跑成**：没有 docker、镜像不在本地、没有 x64lang、没有 c6os 内核
+  wasm、没有 native 参照、子进程超时，或者 guest 一跑就 trap（那就什么都没比较）。
+  它**不跳过硬塞成 PASS**，也不等于 FAIL。
+- **FAIL = 跑了，断言为假**：字节不同、`refused≠0`、`unsupported_insns≠0`、
+  stdout/exit 对不上、容器不是这个镜像、输入是源码树/本地编译的 ELF。lifter 的 refusal 是
+  FAIL，并且带**它自己那行原文**——不改输入、不加绕过 flag。
+
+最后一行是唯一退出码：**五行全 PASS 才是 0**，否则 1。
+
+### 6.3 现状（2026-12-07，`x64lang 0.4.0-m3` sha256 `206f0cc9…`，路径 `/tmp/ch27/build/x64lang`）
+
+`5/5 PASS，0 FAIL，0 BLOCKED，exit 0`——五行全绿，第 2 行 lift 的是**产品路径**的产物：
+
+```
+goal-acceptance: verdict — five rows, exit 0 only if all PASS
+  1   rootfs identity     PASS     alpine:3.22 sha256:0d7a267c3bfe: /bin/busybox 6dcd5f0190e8f4b0… (808712 B) and libc 6600020aec4ea506… are the image's own bytes
+  1b  source-built guard  PASS     busybox ELF64 x86-64, ET_DYN, interp /lib/ld-musl-x86_64.so.1, NEEDED [libc.musl-x86_64.so.1], build-id 34b42ef6…, stripped, 23 sections, no .debug_*; not a source tree
+  2   lift                PASS     refused=0 unsupported_insns=0; artifact 33377176 B sha256 7830ce563dc1fff0… — product path (--lift-all, the artifact tools/x64-docker-guest.mjs emits for the page)
+  3   four commands       PASS     3/4 PASS byte-for-byte vs alpine:3.22 (echo hello, --list, sh -c 'echo hi'); df -h PASS via §5.3.2 — decided by s5-df-columns (header identical; byte-only FAIL: wasm 67 B vs native 6023 B; value columns + row set excluded by §5.3.2)
+  4   page boot           PASS     /2 container + ImageFs + createRuntime (/bin/busybox 33377152 B, x64-docker-guest's --lift-all program image): `busybox --list` 2031 B exit 0, byte-identical to Docker
+goal-acceptance: exit 0 — 5/5 PASS: the goal is proven
+```
+
+第 2 行同一段里还打印了默认 walk 的信息行，它**不参与判定**、也不会消失：
+
+```
+  default walk (no --lift-all): 33067257 B reachable=4159 — informational only, NOT the acceptance artifact: it is a size optimization that still cannot name two value-only forms in applet dispatch, so `sh -c 'echo hi'` traps there (lifter-side work: docs/x64lang-direct-d3-plan.md, docs/x64lang-s5-tcb-argv-plan.md)
+```
+
+第 3 行跑的是**目标的四条**，按目标顺序作为四个 `--argv`/`--label` 传给闸（§5.1），子行原样：
+
+```
+#  command              verdict  bytes   exit  cause
+1  echo hello           PASS         6     0
+2  --list               PASS      2031     0
+3  sh -c 'echo hi'      PASS         3     0
+4  df -h                FAIL        67     0  byte mismatch: wasm 67 B vs native 6023 B  [raw byte row only — the §5.3.2 channel below decides this row]
+```
+
+同一段里紧接着是 df 那一行的**两件事实**与决定者：
+
+```
+  df -h — both facts (one row, one verdict; the channel decides, the raw row is not swallowed):
+    raw       byte-only FAIL: wasm 67 B vs native 6023 B   [s5-four-commands --argv busybox,df,-h]
+    channel   PASS via §5.3.2 (header byte-identical; value columns + row set excluded by name)   [tools/x64lang/s5-df-columns.mjs]
+    decider   PASS by s5-df-columns (§5.3.2) — the raw FAIL above is printed, never counted as this row's verdict
+```
+
+通道的证据（判定行 `PASS via §5.3.2: the header is identical and every difference is in the excluded
+columns`）：`ok header 67 B identical`、`ok header-labels`、`ok native-shape 65 row(s)`、
+`ok guest-row-provenance`；native 的 65 行是容器挂载命名空间 + 各挂载的 statfs(2)，guest 的
+`/proc/mounts` 只有一行 `rootfs /`（busybox df 按设计跳过），所以数值列/行集合按 §5.3.2 排除，
+表头逐字节比。
+
+native 腿 `4/4 PASS`（`echo hello` 6 B、`--list` 2031 B、`sh -c 'echo hi'` 3 B、`df -h` 6023 B），
+wasm 腿 `3/4` 逐字节 PASS，第四条 `df -h` 的原始字节行是 `byte-only FAIL`（67 B vs 6023 B），
+它的判定按 §5.3.2 由 `tools/x64lang/s5-df-columns.mjs` 给出 `PASS via §5.3.2`。所以第 3 行的
+`3/4 PASS` 是 **`echo hello` / `--list` / `sh -c 'echo hi'`** 三条逐字节行，df 由通道判定、
+不混进这个计数，摘要本身也点名这件事，`3/4` 不会被读成"df 也逐字节通过了"。
+
+第 4 行同样走 `--lift-all`（`x64-docker-guest.mjs` 打 `/2` 时传的就是
+`--backend=direct --soft-mmu --lift-all --argv busybox`），所以第 3、4 两行现在说的是同一件事：
+**产品产物**能跑目标的四条。两个数（第 2 行 33,377,176 B、第 4 行的 `/2` 模块 33,377,152 B）
+都是 `--lift-all` 的产物，但来自各自的 lift（第 4 行的是工具自己 lift 出来再打进 `/2` 的那个），
+字节数差 24 B，不能互相替代；第 4 行只证"页面能把 guest 上传并真的跑起来"，并拿第 3 行
+`--list` 那一行的 native 字节做参照。默认 walk 的差距（33,067,257 B、`reachable=4159`、
+`sh -c 'echo hi'` 在那里 trap）因此是唯一还留在产物规模优化上的账，而不是验收产物的一部分。
+
+### 6.4 反面用例（同一条命令，当场说清楚）
+
+- `--image busybox:1.36.1-uclibc`：第 1 行 `FAIL: /lib/libc.musl-x86_64.so.1 is absent from the
+  container`（静态 busybox 没有 musl DSO），其余四行 `BLOCKED`。
+- `--image nosuch/image:9`：第 1 行 `BLOCKED`（镜像不在本地，工具从不 pull），其余四行
+  `BLOCKED`；不会静默换成别的镜像。
+- `--firmware <从源码树打出来的容器>`：第 1 行 `PASS`（busybox 的字节确实就是镜像那 808712 B），
+  第 1b 行 `FAIL: the rootfs top level is a source tree (Makefile, src)`，第 2/3 行 `BLOCKED`，
+  exit 1——这正是"证明或精确证伪"。
+- `--firmware <busybox 被改了一个字节的容器>`：第 1 行 `FAIL`，两个 sha256 都打出来
+  （`ed41b62b…` 对镜像的 `6dcd5f01…`）。

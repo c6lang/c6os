@@ -16,9 +16,16 @@
  *   is only reachable when *no leaf was observed*; every certificate-verification
  *   failure has its own message and prints the observed leaf.  So "the cert is
  *   wrong" was a wrong reading, and `--tls-verify=none` cannot help.
- *   The exact trigger is reproducible: `--base-url 160.202.238.28:7866/v1`
- *   (no scheme) fails in the URL parser (HcBadUrl) and prints that same generic
- *   report with no leaf.  This test pins both facts (runs 3/4 of boot C).
+ *   The no-scheme trigger is now fixed at the launch line, not in the agent:
+ *   `planAgentModuleArgv()` prepends `https://` to a schemeless `--base-url`,
+ *   so `160.202.238.28:7866/v1` reaches the agent as
+ *   `https://160.202.238.28:7866/v1` (boot C proves it through the agent's own
+ *   `--print-config`).  Rejection is still real and still tested, with values
+ *   that are bad *after* normalization: an empty host and a non-http(s) scheme
+ *   still fail in the URL parser (HcBadUrl) and the one-shot turn still prints
+ *   that same generic report with no leaf.  (A space in the host is not used as
+ *   a parser case: measured, the agent parses it and fails in DNS with its own
+ *   honest message.)
  *
  * WHAT THIS TEST PINS (so the next report does not have to guess)
  *   1. The policy the page's own launch line runs with: `--print-config`
@@ -36,7 +43,13 @@
  *      at that path verifies the CA-signed leaf; `--ca-bundle` and
  *      `SSL_CERT_FILE` do NOT affect chain mode, and the test proves that by
  *      giving chain mode a *different* system bundle plus both inputs.
- *   5. `--tls-verify=none` reaches the endpoint (that is what makes it
+ *   5. Endpoint normalization and honest rejection: a schemeless
+ *      `--base-url` reaches the agent as `https://…` (the agent's own
+ *      `--print-config` prints the rewritten value), an explicit
+ *      `http://…`/`https://…` stays byte-identical, and values that are bad
+ *      *after* normalization (an empty host, a non-http(s) scheme) are still
+ *      rejected by the parser before any socket.
+ *   6. `--tls-verify=none` reaches the endpoint (that is what makes it
  *      tempting) and still prints the leaf, i.e. it is a downgrade, not a fix.
  *
  * NO PRIVATE KEY OR API KEY IS EMBEDDED OR PRINTED.  The throwaway CA keys and
@@ -451,16 +464,36 @@ async function main() {
 		'/etc/ssl/certs/c6os-test-ca.pem': pki.ca.text,
 	});
 
-	/* ---- boot C: chain mode with the right CA at the system path, and the
-	 * live report's *actual* trigger: a base-url the agent cannot parse. ---- */
-	const badUrl = '160.202.238.28:7866/v1';   /* no scheme: HcBadUrl */
+	/* ---- boot C: chain mode with the right CA at the system path, endpoint
+	 * normalization, and honest URL rejection. -----------------------------
+	 * A schemeless value is no longer a URL error: the launch line rewrites it
+	 * to https://… before the agent parses it (the live report's generic
+	 * "network or TLS" line was that gap, not a certificate problem).  What
+	 * this boot asserts is the new contract -- normalization through the real
+	 * launch path, an explicit scheme left byte-identical -- plus rejection of
+	 * values that are still bad after normalization. */
+	const schemeless = '160.202.238.28:7866/v1';   /* user shape: no scheme */
+	const explicitUrl = 'http://127.0.0.1:7866/v1'; /* explicit scheme: unchanged */
+	const badEmptyHost = 'https:///v1';            /* empty host: HcBadUrl */
+	const badScheme = 'ftp://example.com/v1';      /* not http(s): HcBadUrl */
+	/* A space in the host is *not* used as a parser-rejection case: measured,
+	 * the agent accepts it and fails in DNS with its own honest message
+	 * ("域名解析失败"), so it would pin the resolver, not the URL parser. */
 	const c = await boot('C', [
 		MARK(1), PROBE + ' --tls-verify=chain --base-url ' + urlA,
 		MARK(2), PROBE + ' --tls-verify=none --base-url ' + urlA,
-		MARK(3), 'uya-agent --chat --api=openai-completions ' + D +
-			" --base-url '" + badUrl + "' hi",
-		MARK(4), 'uya-agent --chat --api=openai-completions ' + D +
-			" --tls-verify=none --base-url '" + badUrl + "' hi",
+		/* `--print-config` prints what the agent itself received, so this is
+		 * the launch line's rewrite measured by the agent, not by the test. */
+		MARK(3), 'uya-agent --print-config --base-url ' + schemeless,
+		MARK(4), 'uya-agent --print-config --base-url ' + explicitUrl,
+		MARK(5), PROBE + " --base-url '" + badEmptyHost + "'",
+		MARK(6), PROBE + " --base-url '" + badScheme + "'",
+		/* The user-facing turn report for a value the parser still rejects:
+		 * the generic transport message with the certificate hint, no leaf. */
+		MARK(7), 'uya-agent --chat --api=openai-completions ' + D +
+			" --base-url '" + badEmptyHost + "' hi",
+		MARK(8), 'uya-agent --chat --api=openai-completions ' + D +
+			" --tls-verify=none --base-url '" + badEmptyHost + "' hi",
 	], {
 		'/etc/ssl/certs/ca-certificates.crt': pki.ca.text,
 	});
@@ -537,20 +570,54 @@ async function main() {
 	checkThat('chain.system-path.leaf-a', c.seg(1).includes('leaf_sha256 = ' + pki.leaves.a.sha256),
 		'chain-verified leaf A must be reported');
 
-	/* ---- 5. the live report's exact trigger: an unparseable base-url ----
-	 * `160.202.238.28:7866/v1` (no scheme) fails in the URL parser, so no
-	 * socket/TLS ever starts; the turn prints the generic transport message
-	 * with the certificate hint and no leaf.  This is the text in the live
-	 * report, and it is *not* a TLS failure. */
-	const bad = c.seg(3);
+	/* ---- 5. endpoint normalization + rejection that is still real --------
+	 * The launch line rewrites a schemeless value, and the agent's own
+	 * `--print-config` proves what it received.  An explicit scheme must stay
+	 * byte-identical (http:// must not be silently "upgraded"). */
+	const schemelessCfg = c.seg(3);
+	const cfgBaseUrl = (t) => (String(t).match(/base_url = [^\n]*/) || ['(no base_url line)'])[0];
+	checkThat('normalize.schemeless-to-https',
+		/base_url = https:\/\/160\.202\.238\.28:7866\/v1\s+\(source: cli\)/.test(schemelessCfg),
+		'a schemeless --base-url must reach the agent as https://160.202.238.28:7866/v1; saw ' +
+		cfgBaseUrl(schemelessCfg));
+	checkThat('normalize.schemeless.not-raw',
+		!/base_url = 160\.202\.238\.28:7866\/v1\s/.test(schemelessCfg),
+		'the raw schemeless value must not reach the agent (that was the HcBadUrl gap); saw ' +
+		cfgBaseUrl(schemelessCfg));
+	const explicitCfg = c.seg(4);
+	checkThat('normalize.explicit-scheme-unchanged',
+		/base_url = http:\/\/127\.0\.0\.1:7866\/v1\s+\(source: cli\)/.test(explicitCfg) &&
+		!/base_url = https:\/\/127\.0\.0\.1:7866/.test(explicitCfg),
+		'an explicit http:// scheme must stay byte-identical (no silent upgrade); saw ' +
+		cfgBaseUrl(explicitCfg));
+
+	/* Rejection coverage moved to values that are still bad *after*
+	 * normalization: the probe must name HcBadUrl and never report HTTP 200.
+	 * (A schemeless value is no longer one of these -- it is the normalized,
+	 * supported shape above.) */
+	const emptyHost = c.seg(5);
+	checkThat('bad-url.empty-host-rejected',
+		/probe: request failed, error name = HcBadUrl\b/.test(emptyHost) &&
+		!/probe: HTTP status = 200\b/.test(emptyHost),
+		'an empty host must be rejected by the parser (HcBadUrl), not attempted');
+	const nonHttp = c.seg(6);
+	checkThat('bad-url.non-http-scheme-rejected',
+		/probe: request failed, error name = HcBadUrl\b/.test(nonHttp) &&
+		!/probe: HTTP status = 200\b/.test(nonHttp),
+		'a non-http(s) scheme must be rejected by the parser (HcBadUrl), not attempted');
+
+	/* The user-facing turn report for a URL the agent still cannot parse: the
+	 * generic transport message with the certificate hint and no leaf.  It is
+	 * the text in the live report, and it is *not* a TLS failure. */
+	const bad = c.seg(7);
 	checkThat('bad-url.generic-report',
 		/请求失败（网络或 TLS 校验）/.test(bad) &&
 		/先用 --probe --tls-verify=none 看指纹/.test(bad),
-		'a base-url without a scheme must print the generic report + cert hint');
+		'a base-url that is still unparseable must print the generic report + cert hint');
 	checkThat('bad-url.not-a-tls-failure',
 		!/TLS 握手失败/.test(bad) && !/指纹与信任记录不符/.test(bad) && !/chain 档/.test(bad),
 		'the generic report must not be one of the specific TLS failures');
-	const badNone = c.seg(4);
+	const badNone = c.seg(8);
 	checkThat('bad-url.none-unchanged',
 		/请求失败（网络或 TLS 校验）/.test(badNone),
 		'--tls-verify=none must not change a URL error (it only skips verification)');
@@ -568,7 +635,7 @@ async function main() {
 	check('server.c-hits', hits('c'), 0);   /* refused leaves never send a request */
 
 	/* ---- 8. no regressions in the guest itself -------------------------- */
-	for (const [label, r, want] of [['A', a, 7], ['B', b, 2], ['C', c, 4]]) {
+	for (const [label, r, want] of [['A', a, 7], ['B', b, 2], ['C', c, 8]]) {
 		check('guest' + label + '.shell-rc', r.rc, 0);
 		checkThat('guest' + label + '.no-trap', !r.trap, r.trap ? r.trap.slice(0, 400) : 'none');
 		check('guest' + label + '.module-runs', r.runs.length, want);

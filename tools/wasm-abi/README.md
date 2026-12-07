@@ -64,7 +64,7 @@ MUSL_SYSCALL_H=/path/to/musl/arch/wasm32/bits/syscall.h.in \
 - `docs/wasm-linux-abi-coverage.md`：自动生成的完整清单，含
   name / x86_64 nr / asm-generic nr / c6os 状态 / L0-L4 优先级、
   按级别统计和漂移警告。
-- `docs/wasm-linux-abi-gaps.md`：手写的施工报告（≤100 行），
+- `docs/archive/wasm-linux-abi-gaps.md`：手写的施工报告（≤100 行），
   分层缺口、L1 依赖序、号表/结构双栈风险、明确不支持的边界。
 
 ## 改变判定或优先级

@@ -36,7 +36,7 @@ const RUNNER = path.join(PARITY, 'all-applets.mjs');
 
 const EXPECTED_APPLETS = 405;
 const SCHEMA_KEYS = new Set(['applet', 'argv', 'stdinFile', 'files', 'env', 'normalize', 'reason']);
-const NORMALIZERS = new Set(['total-line']);
+const NORMALIZERS = new Set(['total-line', 'df-table', 'free-table', 'du-size']);
 
 const corpus = JSON.parse(fs.readFileSync(CORPUS, 'utf8'));
 const list = fs.readFileSync(LIST, 'utf8').trim().split('\n');
@@ -104,11 +104,51 @@ test('every case is an acceptance-tested invocation or carries an exclusion reas
 		'awk', 'find', 'ls', 'md5sum', 'sha256sum', 'base64', 'xxd', 'hexdump', 'gunzip',
 		'gzip', 'tar', 'date', 'cal', 'id', 'whoami', 'uname', 'env', 'printenv',
 		'dirname', 'basename', 'readlink', 'realpath', 'stat', 'du', 'cmp', 'diff', 'od',
-		'strings', 'sh'];
+		'strings', 'sh', 'df', 'free'];
 	for (const name of required) {
 		const e = corpus.find((x) => x.applet === name);
 		assert.ok(e, 'missing required applet ' + name);
 		assert.notEqual(e.argv[1], '--help', name + ' must have a functional case');
+	}
+});
+
+/* The user-visible contract this pins: a lifted applet must accept the same
+ * flags as the binary in the image.  `df -h` printing usage text instead of a
+ * human-readable table is what a build without CONFIG_FEATURE_HUMAN_READABLE
+ * does, so the corpus has to run the flag, not just `--help`.  Every entry
+ * below is compared byte for byte after the listed normalizer; applets whose
+ * flag output is *entirely* host state (ps/top/uptime) keep their documented
+ * exclusion instead of a fake case. */
+const FLAG_CASES = {
+	'df': ['df', '-h'],
+	'free': ['free', '-m'],
+	'du': ['du', '-h', '/fixture/a.txt'],
+	'ls': ['ls', '-lh', '/fixture'],
+	'id': ['id', '-u'],
+	'uname': ['uname', '-s'],
+	'wc': ['wc', '-l', '/fixture/nums.txt'],
+	'stat': ['stat', '-c', '%n %s %a %Y', '/fixture/a.txt'],
+	'find': ['find', '/fixture', '-maxdepth', '1', '-name', 'a.txt'],
+};
+
+test('the flag-bearing invocations are the ones the corpus runs', () => {
+	for (const [applet, argv] of Object.entries(FLAG_CASES)) {
+		const e = corpus.find((x) => x.applet === applet);
+		assert.ok(e, 'missing applet ' + applet);
+		assert.deepEqual(e.argv, argv, applet + ': flag-bearing argv drifted');
+		assert.ok(!(e.reason || '').startsWith('excluded:'), applet + ' must not be a functional exclusion');
+	}
+	/* These flags are the reported failure mode; they must be real runs. */
+	for (const applet of ['df', 'du', 'ls', 'free']) {
+		const e = corpus.find((x) => x.applet === applet);
+		assert.ok(e.argv.slice(1).some((a) => a.startsWith('-') && a !== '--help'),
+			applet + ': expected a flag-bearing invocation, got ' + JSON.stringify(e.argv));
+	}
+	/* Applets whose output is the host's process/uptime state stay excluded. */
+	for (const applet of ['ps', 'top', 'uptime']) {
+		const e = corpus.find((x) => x.applet === applet);
+		if (!e) continue;
+		assert.ok((e.reason || '').startsWith('excluded:'), applet + ': must keep its exclusion reason');
 	}
 });
 
@@ -167,7 +207,7 @@ test('the runner dry-run + --filter selects by applet name', () => {
 	const all = runNode([RUNNER, '--dry-run']);
 	assert.equal(all.status, 0, all.stderr);
 	assert.match(all.stdout, /405 applets \(405 selected\)/);
-	assert.match(all.stdout, /186 functional exclusions/);
+	assert.match(all.stdout, /184 functional exclusions/);
 	const some = runNode([RUNNER, '--dry-run', '--filter', '^(echo|ls)$']);
 	assert.equal(some.status, 0, some.stderr);
 	assert.match(some.stdout, /405 applets \(2 selected\)/);

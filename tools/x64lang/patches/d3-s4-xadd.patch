@@ -1,0 +1,195 @@
+# d3-s4-xadd.patch -- D3 S4 (instruction coverage): the direct backend lowers
+# `xadd`, so the alpine:3.22 dynamic pair (busybox + libc.musl-x86_64.so.1) has
+# no xadd refusal left.
+#
+# Baseline: lifter `main` `51efc9f` + d3-s1-libs.patch + d3-s2-modules.patch +
+# d3-s3-relocs.patch. Applies with `patch -p1` from the repo root (paths below
+# are d3s4-base/ and d3s4/ style, one -p strip). One file, +105 lines.
+#
+# The stop this removes (the same input on the S3 tree):
+#   x64lang: /tmp/dynroot/bin/busybox --lib .../libc.musl-x86_64.so.1
+#            --soft-mmu --survey
+#   x64lang: survey refusal x87=13
+#   x64lang: survey refusal xadd=5
+# i.e. five refused bodies in libc, all of them the atomic helper family musl
+# compiles from `__atomic_fetch_add` -- every real site in the pair is a
+# *locked* `lock xadd %e**,(mem)`, e.g. 0x11068280 [f0 0f c1 05 38 cc 03 00].
+# After this patch the same survey reports `refused=13` with `survey refusal
+# x87=13` and no `xadd` row: D4's remaining instruction gap on this pair is the
+# x87 transcendental group only.
+#
+# What the patch changes (src/x64/wasm/lower.c6, the file that emits):
+#   - WM_XADD = 78 joins the WMnem mirror of x64.decode.M_XADD (the decoder
+#     already classifies 0f c0 / 0f c1 into dst = r/m, src = GPR, one width);
+#   - WD_XADD joins the WDKind dispatch and gets a WD_ROWS row, so wd_find no
+#     longer falls through to wl_unsupported (no warning, no skip, no fallback);
+#   - wl_xadd (after wl_xchg) emits the architectural TEMP = DEST + SRC,
+#     SRC = DEST, DEST = TEMP with add's lazy flags: a/b/r land in WL_FA/WL_FB/
+#     WL_FR under kind FK_ADD and the width in WL_FK, filled in with
+#     WL_FCF = 0, which is exactly the state wl_alu leaves for a plain `add`.
+#     Widths 8/16/32/64 all work (mask + merge/zero-extend policy unchanged),
+#     register and memory destinations both, and AH..BH sources.
+#
+# Evidence (all on the S1+S2+S3 tree plus this patch, PATH=/usr/bin:/bin):
+#   - dynamic pair --survey: refused=18 -> 13, `survey refusal xadd=5` gone,
+#     `survey refusal x87=13` unchanged;
+#   - static busybox --argv busybox,--list --soft-mmu: sha256
+#     94dce2347b03dac75e3c05f8152c2b4789dabc9b2d77fc4359a3f26f50e15f7f,
+#     43,040,452 B (unchanged), --stats coverage=82 -> 83 opcodes (the new row);
+#   - an 11-case fixture (memory 64/16/32/8-bit, register/register, CF, OF, ZF,
+#     `xadd %rax,%rax`, `lock xadd`, an %ah source, and two `add` controls with
+#     the same operands) prints 13 identical lines natively and from the lifted
+#     wasm, in both the 1:1 and the --soft-mmu shape, with exit code 87 in all
+#     three runs. On the S3 tree the same fixture is refused at
+#     0x000000000040138a [4c 0f c1 03] xadd unsupported by the direct backend.
+#
+# `lock xadd` policy: the 0xf0 prefix is accepted by the decoder
+# (x64.decode.lock_lowered names M_XADD) and is not modelled as an atomic here,
+# exactly like `lock add`/`lock or`/`lock xchg` -- this backend runs one guest
+# CPU, so the load/add/store pair is already the whole transaction, and a
+# *register* destination under 0xf0 stays the decoder's #UD refusal.
+#
+diff -Naur d3s4-base/src/x64/wasm/lower.c6 d3s4/src/x64/wasm/lower.c6
+--- d3s4-base/src/x64/wasm/lower.c6	2026-12-07 16:41:27.731895522 +0800
++++ d3s4/src/x64/wasm/lower.c6	2026-12-07 16:37:24.473184757 +0800
+@@ -212,6 +212,12 @@
+     WM_ROR = 73,
+     WM_ADC = 76,
+     WM_SBB = 77,
++    /* xadd r/m, r (x64.decode.M_XADD): dst is the r/m (memory or register) and
++     * src is the source GPR, both at one width -- 1 for 0f c0, 2/4/8 from
++     * 0x66 and REX.W for 0f c1. Unlike every other group-1 member the source
++     * register is a destination too (it receives the destination's old
++     * value), so this mnemonic writes two operands and its flags are add's. */
++    WM_XADD = 78,
+     WM_POP_RM = 79,
+     WM_CWDE = 80,
+     WM_CBW = 74,
+@@ -2659,6 +2665,99 @@
+     return wl_pop_gpr(m, src->reg, src->high != 0, size);
+ }
+ 
++/* xadd r/m, r (0f c0 byte, 0f c1 word/dword/qword): the sum *and* the exchange.
++ *
++ * Hardware computes TEMP = DEST + SRC, stores DEST's old value into SRC and then
++ * TEMP into DEST. The source register is therefore a second destination and the
++ * order of the two writes is observable: `xadd %rax,%rax` leaves 2*rax (SRC
++ * first, DEST last), which is the sequence below.
++ *
++ * The flags are add's, exactly: CF = the carry out of the width, OF = the
++ * signed overflow of a+b, ZF/SF/PF from the sum. The lazy state is recorded the
++ * way wl_alu records a plain `add` -- a in WL_FA, b in WL_FB, r in WL_FR, kind
++ * FK_ADD with the operand width in bits 8..15 of WL_FK -- so the flag helper
++ * derives the identical five flags and no second formula exists to drift from
++ * the one tests/alu.sh checks against the CPU.
++ *
++ * Two write orders, both architectural:
++ *   - register destination: SRC receives the old destination first, then DEST
++ *     the sum (see above). The sum stays on the operand stack while the source
++ *     register is written, so no extra scratch slot is borrowed.
++ *   - memory destination: the sum is stored first and the source register is
++ *     written second, because wl_put_gpr's byte/word merge path uses WL_TMP as
++ *     its scratch -- that is where the resolved host address of a --soft-mmu
++ *     store lives, so the store has to consume it before a 1/2-byte register
++ *     write can reuse the slot. The order is unobservable here: the effective
++ *     address was resolved before either write, so the source register's new
++ *     value cannot change which bytes are written.
++ *
++ * The 0xf0 LOCK prefix is legal on the memory form and the decoder accepts it
++ * (`x64.decode.lock_lowered` names xadd), which is the form both busybox and
++ * libc actually use. It is not modelled as an atomic here for the same reason
++ * `lock add`/`lock or`/`lock xchg` are not: this backend runs one guest CPU, so
++ * the load/modify/store pair already is the whole transaction. A locked
++ * *register* form is #UD and the decoder refuses it before this point. */
++static void!error wl_xadd(WModule *m, WLower *l, WInsn *ins)
++{
++    WOperand *dst = &ins->dst;
++    WOperand *src = &ins->src;
++    u8 size = dst->size;
++    u64 mask = wl_mask(size);
++    bool need_mask = size < 8;
++    bool mem = dst->kind == (int)WKO_MEM;
++    if (size == 0 || size != src->size)
++        return err(SHAPE, "xadd needs two operands of one width");
++    if (dst->kind == (int)WKO_REG) {
++        if (dst->file != 0)
++            return err(UNSUPPORTED, "xmm destination is not in the direct subset");
++        if (dst->high && size != 1)
++            return err(SHAPE, "AH/CH/DH/BH is a one-byte destination");
++    } else if (!mem) {
++        return err(SHAPE, wl_unsupported(ins));
++    }
++    if (src->kind != (int)WKO_REG || src->file != 0)
++        return err(SHAPE, "xadd's source operand must be a GPR");
++    if (src->high && size != 1)
++        return err(SHAPE, "AH/CH/DH/BH is a one-byte source");
++    /* a = the old destination. */
++    if (mem) {
++        try wl_set_rip(m, ins->addr);
++        try wl_addr_into_tmp(m, ins, dst, ins->seg);
++        try wl_mem_load_tmp(m, l, size, 0);
++    } else {
++        try wl_push_gpr(m, dst->reg, dst->high != 0);
++    }
++    if (need_mask) {
++        try w_op_i64_const(m, (i64)mask);
++        try w_op(m, WOP_I64_AND);
++    }
++    try w_op_local_tee(m, (u32)WL_FA);
++    /* b = the source, and the sum on the stack for the destination write. */
++    try wl_push_gpr(m, src->reg, src->high != 0);
++    if (need_mask) {
++        try w_op_i64_const(m, (i64)mask);
++        try w_op(m, WOP_I64_AND);
++    }
++    try w_op_local_tee(m, (u32)WL_FB);
++    try w_op(m, WOP_I64_ADD);
++    if (need_mask) {
++        try w_op_i64_const(m, (i64)mask);
++        try w_op(m, WOP_I64_AND);
++    }
++    try w_op_local_tee(m, (u32)WL_FR);
++    if (mem)
++        try wl_mem_store_tmp(m, l, size);
++    /* SRC <- the old destination. */
++    try w_op_local_get(m, (u32)WL_FA);
++    try wl_pop_gpr(m, src->reg, src->high != 0, size);
++    if (!mem)
++        try wl_pop_gpr(m, dst->reg, dst->high != 0, size);
++    try wl_flags_set(m, (u32)FK_ADD, size);
++    try w_op_i64_const(m, 0);
++    try w_op_local_set(m, (u32)WL_FCF);
++    return 0;
++}
++
+ /* ---- the multiply family (imul2/imul3/imul1/mul1) ----------------------- */
+ 
+ /* Sign-extend the i64 on top of the stack from `size` bytes to the full 64.
+@@ -8567,6 +8666,8 @@
+     WD_SETCC, WD_CMOVCC, WD_PUSH, WD_POP, WD_LEAVE, WD_CALL, WD_RET,
+     WD_SYSCALL, WD_CMC, WD_NOP, WD_TRAP_UD, WD_TRAP_PRIV, WD_CFLOW,
+     WD_SHIFT, WD_CARRY, WD_CALL_IND, WD_STR, WD_DF, WD_XCHG,
++    /* xadd: the exchange half of xchg welded to add's sum and add's flags. */
++    WD_XADD,
+     WD_SSE, WD_MXCSR,
+     /* The multiply/divide families, the bit-test group, cmpxchg, bswap and
+      * the bit scan. */
+@@ -8623,6 +8724,8 @@
+     /* add/sub with the incoming CF: `write` is 1 for sbb */
+     {WM_ADC, WD_CARRY, 0, 0, 0},
+     {WM_SBB, WD_CARRY, 0, 0, 1},
++    /* xadd r/m, r: the sum plus the exchange, and add's flags. */
++    {WM_XADD, WD_XADD, 0, 0, 0},
+     {WM_SETCC, WD_SETCC, 0, 0, 0},
+     {WM_CMOVCC, WD_CMOVCC, 0, 0, 0},
+     {WM_PUSH, WD_PUSH, 0, 0, 0},
+@@ -8822,6 +8925,9 @@
+     case WD_XCHG:
+         try wl_xchg(m, l, ins);
+         break;
++    case WD_XADD:
++        try wl_xadd(m, l, ins);
++        break;
+     case WD_SSE:
+         try wl_sse(m, l, ins);
+         break;

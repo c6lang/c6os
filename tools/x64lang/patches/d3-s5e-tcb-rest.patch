@@ -1,0 +1,329 @@
+# d3-s5e-tcb-rest.patch -- S5e: publish the rest of the musl TCB that this
+# image actually reads, and AT_BASE, for multi-module direct programs
+# (docs/x64lang-s5-tcb-argv-plan.md §4.5, measured in §4.5b).
+#
+# Baseline: lifter `main` `51efc9f` + d3-s1-libs.patch + d3-s2-modules.patch +
+# d3-s3-relocs.patch + d3-s4-xadd.patch + d3-s4a-f2xm1.patch +
+# d3-s4a-fix-tests.patch + d5-s0-data-carve.patch + d5-s1-memory.patch +
+# d5-s2-code-chunks.patch + d5-s2-block-pool.patch + d5-s3-plan.patch +
+# d3-s5a-tcb.patch + d3-s4c-fpatan.patch + d5-s5-heap-ownership.patch +
+# d3-s4a2-frndint.patch + d3-s5b-lea-reach.patch + d3-s5c-loader-seed.patch +
+# d3-s5d-relative-reach.patch.
+# Applies with `patch -p1` from the repo root. Touches
+# src/x64/wasm/module.c6 only (+199/-2); no file under src/x64/lift/, and not
+# lower.c6, blocks.c6, encode.c6, link/, main.c6, any tool or other document.
+#
+# WHAT WAS WRONG
+#   S5a published the TCB base and `td->self` (TCB+0x0), which covers
+#   `%fs:0x0` and `%fs:0x28`. Everything else in the block is written by musl's
+#   __init_tp, which the substituted loader replaces and therefore never calls,
+#   so those fields stay zero. Two of them have real readers in the image, and
+#   the start-up auxv announced AT_BASE = 0 although the program is linked
+#   against an interpreter that lives at 0x11000000 here.
+#
+# WHAT IT DOES (all gated on nmod > 1, so a static artifact emits no byte)
+#
+#   TCB+0xa8 = libc_base + 0xa28b8   musl's `global_locale` object.
+#     23 readers in the census below; the first is libc+0x16f34
+#     `mov %fs:0x0,%rdx` -> libc+0x16f3d `mov 0xa8(%rdx),%rdx` (mbsrtowcs).
+#     The offset and the target are both read out of the image, not a header:
+#     __init_tp at libc+0x4132a contains
+#         4136c: 48 8d 05 45 15 06 00   lea 0x61545(%rip),%rax  # a28b8
+#         41373: 66 0f 6f 0c 24         movdqa (%rsp),%xmm1
+#         41378: 48 89 83 a8 00 00 00   mov %rax,0xa8(%rbx)
+#     so the emitter scans each module's executable bytes for that lea (a
+#     short forward scan to the 7-byte disp32 store, because the movdqa sits
+#     between them) and only accepts a target that lands in a non-executable
+#     section. No musl module -> no store at all.
+#
+#   TCB+0x18 = TP (self)            the `next` half of __init_tp's
+#     `movups %xmm1,0x10(%rbx)`. Two readers: libc+0x2f7d9
+#     `mov 0x18(%rcx),%r13` (fork's thread-list walk) and libc+0x43652
+#     `mov 0x18(%r14),%rdx` (membarrier).
+#
+#   auxv AT_BASE = the first non-main module's guest base (0x11000000 here).
+#     WMem.at_base is filled in wm_layout from wm_mod_base(img, 1) and stays 0
+#     for a one-module program, so the initial-stack words are byte-identical
+#     for a static artifact. A guest-side reader is `getauxval(AT_BASE)`.
+#
+# WHAT IT DELIBERATELY DOES NOT WRITE, with the evidence (census of all 89
+# `%fs:0x0` loads in the probe libc, 75 of them reaching a TCB dereference):
+#
+#   0x10 prev        zero sites. Only __init_tp's own movups mentions it.
+#   0x20 sysinfo     one site and it is a *store*: libc+0x39288
+#                    `mov %rax,0x20(%rdx)` copies the `__sysinfo` global
+#                    (libc+0xa4d90), which is zero -- .bss, no relocation, no
+#                    vDSO behind it. A reader would get the same zero.
+#   0x30 tid         20 reads, all 32-bit scalars never dereferenced
+#                    (libc+0x34424 `movslq 0x30(%rax),%rcx`, libc+0x253ac
+#                    `mov 0x30(%rax),%eax`, several `cmp`), so zero is safe. A
+#                    real tid would need a set_tid_address syscall in this
+#                    wrapper and would change every dynamic artifact.
+#   0x38 detach_state zero sites.
+#   0x88 robust_list  zero read sites; the only mention is __init_tp's
+#                    self-chain, and the kernel would only walk it after a
+#                    set_robust_list(273) that neither image issues.
+#   0x08 dtv         three readers (dlopen, __libc_start_main, __tls_get_addr)
+#                    but a dtv points at a table of TLS block addresses and
+#                    neither ELF has a PT_TLS segment, so there is nothing
+#                    correct to point at yet.
+#   0x28 canary      already written by the guest's own __init_ssp; untouched.
+#
+# MEASURED (probe pair: /tmp/dynroot/bin/busybox + libc.musl-x86_64.so.1)
+#
+#   static artifact  busybox --argv busybox,--list --soft-mmu
+#                    42,202,113 B, sha256 fb2f5fa3...1549b7 -- byte-identical.
+#   dynamic default  30,368,515 -> 30,368,543 B (+28)
+#   dynamic --lift-all --argv busybox,echo,hello
+#                    32,920,211 -> 32,920,239 B (+28)
+#   TCB before/after +0x18 0x0 -> 0x20000000, +0xa8 0x0 -> 0x110a28b8,
+#                    +0x0 and +0x28 unchanged (S5a/S5c invariants).
+#   auxv AT_BASE     0 -> 0x11000000.
+#   wall             default `guest trap at 0x11041453 reason 4` and
+#                    --lift-all `bad guest address 0x1e8dd18 width 8`, both
+#                    unchanged: neither is a TCB field (see §4.4b/§4.5b).
+#   unit tests       wasm/module 186, lift 512, link 52, decode 129, elf 20,
+#                    wasm/blocks 13, wasm/lower 4, wasm/encode 4, 0 failures.
+--- base/src/x64/wasm/module.c6
++++ fixed/src/x64/wasm/module.c6
+@@ -230,6 +230,13 @@
+      * means "emit neither store". */
+     u64 tls_base;
+     u64 tls_host;
++    /* S5e: the AT_BASE word the initial stack publishes. A dynamically linked
++     * program's auxv names the interpreter's load base, and this link's
++     * interpreter is the first non-main module -- the musl libc that also
++     * carries the loader. 0 keeps the historic "no interpreter" value, which is
++     * what a one-module program must keep: the static artifact's bytes may not
++     * move. */
++    u64 at_base;
+     u32 table_host;
+ };
+ 
+@@ -542,6 +549,11 @@
+     mem->stack_host = 0;
+     mem->tls_base = soft->tls_base;
+     mem->tls_host = 0;
++    /* S5e: AT_BASE. Set before the `!soft->on` return so both layouts publish
++     * it, and only when the program really has a second module to name: a
++     * one-module build keeps 0 and its auxv bytes never move. */
++    Elf *interp = wm_nmod(img) > 1 ? wm_mod_elf(img, 1) : 0;
++    mem->at_base = interp != 0 ? wm_mod_base(img, 1) : 0;
+     mem->table_host = 0;
+     if (!soft->on)
+         return 0;
+@@ -1907,6 +1919,187 @@
+     return 0;
+ }
+ 
++/* ---- S5e: the rest of the musl TCB -------------------------------------- *
++ *
++ * S5a published `td->self` (TCB+0x0) and the FS base, which is everything
++ * `%fs:0x0` and `%fs:0x28` need. A real loader writes more than that before it
++ * calls the program: musl's __init_tp fills in the whole block, and the lifter
++ * substitutes the loader that would have called it, so every other field stays
++ * zero unless this emitter writes it.
++ *
++ * The offsets are read out of the image's own __init_tp rather than taken from
++ * a layout header. Measured stores (probe libc, `objdump -d`):
++ *
++ *   libc+0x4136c  48 8d 05 45 15 06 00  lea <libc+0xa28b8>,%rax   &global_locale
++ *   libc+0x41378  48 89 83 a8 00 00 00  mov %rax,0xa8(%rbx)       TCB+0xa8
++ *   libc+0x41394  0f 11 4b 10           movups %xmm1,0x10(%rbx)    prev/next
++ *   libc+0x41354  c7 43 38 02 00 00 00  movl $0x2,0x38(%rbx)      detach_state
++ *   libc+0x41369  89 43 30              mov %eax,0x30(%rbx)        tid
++ *
++ * The 0xa8 store is 7 bytes, not 4: 0xa8 is negative as a disp8, so the
++ * assembler takes the disp32 form. It is the only place in either module that
++ * writes TCB+0xa8, which is what the byte search below keys on.
++ *
++ * What gets published is only what this image *reads*. The census is every
++ * `%fs:0x0` load in libc (89 of them, 75 with a TCB dereference inside the next
++ * 13 instructions) followed to its first dereference, and both lists below are
++ * from that census:
++ *
++ *   0xa8 locale   23 readers, the largest group. libc+0x16f34
++ *                 `mov %fs:0x0,%rdx` -> libc+0x16f3d `mov 0xa8(%rdx),%rdx`
++ *                 (mbsrtowcs; the string/ctype users follow the same shape).
++ *                 The value written is the one __init_tp would have written:
++ *                 the address of musl's `global_locale` object,
++ *                 libc+0xa28b8 -- a .bss address inside the mapped libc, so it
++ *                 is readable the moment the module is.
++ *   0x18 next     2 readers: libc+0x2f7cb `mov %fs:0x0,%rcx` ->
++ *                 libc+0x2f7d9 `mov 0x18(%rcx),%r13` (fork's thread-list walk)
++ *                 and libc+0x43652 `mov 0x18(%r14),%rdx` (membarrier). It is
++ *                 written as self, the value __init_tp stores from the same
++ *                 `movups %xmm1,0x10(%rbx)`.
++ *
++ * Fields with no reader are deliberately NOT written -- a value the image never
++ * looks at is a claim, not a fix, and the bytes are not free:
++ *
++ *   0x10 prev     zero sites in the census: the only mention of 0x10 is
++ *                 __init_tp's own `movups` store above.
++ *   0x20 sysinfo  one site and it is a *store*: libc+0x39288
++ *                 `mov %rax,0x20(%rdx)` -- __init_tp copying the `__sysinfo`
++ *                 global at libc+0xa4d90, which is zero (`.bss`, no relocation
++ *                 covers it, and this runtime has no vDSO to point at). A
++ *                 reader would get the same zero.
++ *   0x30 tid      20 reads, all 32-bit scalars that are never dereferenced
++ *                 (libc+0x34424 `movslq 0x30(%rax),%rcx`, libc+0x253ac
++ *                 `mov 0x30(%rax),%eax`, `cmp 0x30(%rdx),%eax`, ...), so a zero
++ *                 cannot fault. A real tid costs a `set_tid_address` syscall in
++ *                 this wrapper and changes every dynamic artifact's syscall
++ *                 stream: a separate decision, not a field to guess at.
++ *   0x38 detach   zero sites.
++ *   0x88 robust   zero read sites. The only mention is __init_tp's self-chain
++ *                 (`lea 0x88(%rbx)` + `mov %rax,0x88(%rbx)`), and the kernel
++ *                 would only walk it after a set_robust_list(273) that neither
++ *                 image issues.
++ *   0x08 dtv      three readers (libc+0x25086 dlopen, libc+0x414a0
++ *                 __libc_start_main, libc+0x65376 __tls_get_addr), but a dtv
++ *                 points at a table of TLS block addresses and this link builds
++ *                 no PT_TLS -- neither ELF has one -- so there is nothing
++ *                 correct to point at yet.
++ */
++struct WMuslTcb {
++    bool locale;        /* TCB+0xa8 has a target address: `locale_vaddr` */
++    u64 locale_vaddr;
++};
++
++/* Is `addr` inside a section that is not executable -- the shape of a data
++ * object the loader can name? */
++static bool wm_tcb_target_is_data(Elf *e, u64 addr)
++{
++    u32 si = 0;
++    while (si < e->nsec) {
++        Section *s = &e->secs[si];
++        si++;
++        if (s->size == 0 || addr < s->addr || addr - s->addr >= s->size)
++            continue;
++        return (s->flags & (u64)W_SHF_EXEC) == 0;
++    }
++    return 0;
++}
++
++/* Find musl's locale store in one module's executable bytes. A build without it
++ * gets no store at all, the same "hit or skip, never guess" rule S5c's seed
++ * uses. */
++static bool wm_musl_tcb_sites(Elf *e, WMuslTcb *out)
++{
++    memset(out, 0, sizeof(*out));
++    if (e == 0 || !wm_seed_is_musl(e))
++        return 0;
++    u32 si = 0;
++    while (si < e->nsec) {
++        Section *s = &e->secs[si];
++        si++;
++        if (s->type != (u32)W_SHT_PROGBITS || (s->flags & (u64)W_SHF_EXEC) == 0
++                || !x64.elf.has_bytes(e, s))
++            continue;
++        u8[:] code = x64.elf.bytes_of(e, s);
++        u64 i = 0;
++        u64 n = (u64)code.len;
++        while (i + 7 <= n) {
++            /* `lea <target>(%rip),%rax` with `mov %rax,0xa8(%rbx)` a few
++             * bytes later -- __init_tp's pair (the probe libc has
++             * `movdqa (%rsp),%xmm1` between them, so "later" is a short scan,
++             * not a fixed offset). The pair, not the store alone, is the key:
++             * the store bytes also occur elsewhere and a backward search for
++             * any nearby `lea` picks up an unrelated one. */
++            u64 store_at = 0;
++            if (code[i] == 0x48u && code[i + 1] == 0x8du && code[i + 2] == 0x05u) {
++                u64 j = i + 7;
++                while (j < n && j - i < 32) {
++                    if (j + 7 <= n && code[j] == 0x48u && code[j + 1] == 0x89u
++                            && code[j + 2] == 0x83u && code[j + 3] == 0xa8u
++                            && code[j + 4] == 0x00u && code[j + 5] == 0x00u
++                            && code[j + 6] == 0x00u) {
++                        store_at = j;
++                        break;
++                    }
++                    j++;
++                }
++            }
++            if (store_at != 0) {
++                u32 raw = (u32)code[i + 3] | ((u32)code[i + 4] << 8)
++                          | ((u32)code[i + 5] << 16)
++                          | ((u32)code[i + 6] << 24);
++                u64 target = s->addr + i + 7ull + (u64)(i64)(i32)raw;
++                /* The lea must name a *data* address: musl's global_locale
++                 * lives in .bss, so an executable or out-of-image target is a
++                 * coincidence, not the locale store. */
++                if (wm_tcb_target_is_data(e, target)) {
++                    out->locale = 1;
++                    out->locale_vaddr = target;
++                    break;
++                }
++            }
++            i++;
++        }
++        if (out->locale)
++            break;
++    }
++    return out->locale;
++}
++
++/* Store one constant into the TCB at `off`. In --soft-mmu the TLS row is a
++ * kind-2 window mapped 1:1, so the host offset is the linear-memory address the
++ * store takes. */
++static void!error wm_tcb_store64(WModule *m, WMem *mem, u64 off, u64 value)
++{
++    try w_op_i32_const(m, (i32)(mem->tls_host + off));
++    try w_op_i64_const(m, (i64)value);
++    return w_op_store(m, (u32)WOP_I64_STORE, 3, 0);
++}
++
++/* Publish what the image's own __init_tp would have written. The first module
++ * whose bytes carry the shapes wins: the TCB is one process-wide resource and
++ * its writer is the loader, not the program. The caller gates this on a TCB row
++ * and on a multi-module program, so a static artifact emits no byte here. */
++static void!error wm_body_tcb_fields(WModule *m, WImage *img, WMem *mem)
++{
++    u32 mod = 0;
++    while (mod < wm_nmod(img)) {
++        Elf *e = wm_mod_elf(img, mod);
++        WMuslTcb tcb = {0};
++        if (!wm_musl_tcb_sites(e, &tcb)) {
++            mod++;
++            continue;
++        }
++        u64 base = wm_mod_base(img, mod);
++        /* td->next = td: musl's own invariant for a single-threaded process. */
++        try wm_tcb_store64(m, mem, 0x18ull, mem->tls_base);
++        if (tcb.locale)
++            try wm_tcb_store64(m, mem, 0xa8ull, base + tcb.locale_vaddr);
++        return 0;
++    }
++    return 0;
++}
++
+ /* The start-section wrapper. A wasm start function is ()->(), and it must
+  * *call* the guest entry rather than be it: keeping them separate leaves the
+  * exported `_start` with its own prologue, so a host that calls it explicitly
+@@ -1957,6 +2150,12 @@
+          * arch_prctl(ARCH_SET_FS) writes if the guest asks again. */
+         try w_op_i64_const(m, (i64)mem->tls_base);
+         try w_op_global_set(m, (u32)WG_FS_BASE);
++        /* S5e: the rest of the TCB, in the same place and for the same reason --
++         * a field reader needs the self pointer above in place first, and a
++         * one-module program publishes no TCB row at all. */
++        if (wm_nmod(img) > 1) {
++            try wm_body_tcb_fields(m, img, mem);
++        }
+     }
+     try wm_body_load_time(m, img, mem, load);
+     /* S5c: the loader-domain seed. It runs after the plan's rows (they are the
+@@ -2123,8 +2322,11 @@
+     words[n++] = phnum;
+     words[n++] = 6;                 /* AT_PAGESZ */
+     words[n++] = 4096;
+-    words[n++] = 7;                 /* AT_BASE: no interpreter */
+-    words[n++] = 0;
++    words[n++] = 7;                 /* AT_BASE */
++    /* S5e: the interpreter's load base. WMem.at_base is set from the first
++     * non-main module and stays 0 for a one-module program, whose auxv bytes
++     * therefore do not move. */
++    words[n++] = mem->at_base;
+     words[n++] = 9;                 /* AT_ENTRY */
+     words[n++] = entry;
+     words[n++] = 17;                /* AT_CLKTCK */

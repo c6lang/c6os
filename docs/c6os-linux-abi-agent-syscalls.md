@@ -1,9 +1,15 @@
 # c6os-linux-abi：uya-agent 全 syscall 覆盖
 
-状态：施工中。目标不是把 c6os-linux-abi 扩成完整 Linux ABI，而是让
+状态：施工中（**本文件是计划，不是完成记录** —— 见下方 2026-12-07 校）。目标不是
+把 c6os-linux-abi 扩成完整 Linux ABI，而是让
 **uya-agent 实际会执行到的每一个 x86_64 syscall** 都从规范的
 `linux.syscall(nr:i64, a1..a6:i64) -> i64` 入口得到真实语义，并经
 x64lang/c6os 桥用真实 agent 验证通过。
+
+> 2026-12-07 校：文中三处产物在仓库里都不存在 —— `/tmp/c6os-agent-syscall-matrix.tsv`
+> （临时目录原文已不在）、`tools/c6os-linux-abi/agent-syscall-matrix.tsv`、
+> `tests/c6os-agent-syscalls.sh`。已验收的覆盖记录是
+> `docs/c6os-linux-abi-agent-coverage.md`。
 
 ## 范围
 
@@ -50,7 +56,8 @@ x64lang/c6os 桥用真实 agent 验证通过。
 本身发出，26 个只来自它 fork 的 `bwrap`/`git` 子进程，31 个只在 selftest
 出现。规范入口现状：14 FORWARDED、8 SPECIAL、9 REJECTED、66 MISSING。
 矩阵原文在 `/tmp/c6os-agent-syscall-matrix.tsv`（97 行 + 表头）和
-`/tmp/c6os-agent-syscall-matrix.md`；独立核对命令见该报告 §8。
+`/tmp/c6os-agent-syscall-matrix.md`（两者都不在仓库里，`/tmp` 下现在也不存在）；
+独立核对命令见该报告 §8。
 
 本轮实现边界（诚实口径）：
 
@@ -68,11 +75,16 @@ x64lang/c6os 桥用真实 agent 验证通过。
 
 1. **M0 枚举矩阵**：strace 原始 native agent 的各路径，交叉检查 `.ll`
    中 `__x64_syscall` 站点，列出 (号, 名称, 路径, 当前规范入口状态,
-   所需语义)；写入 `tools/c6os-linux-abi/agent-syscall-matrix.tsv`。
+   所需语义)；写入 `tools/c6os-linux-abi/agent-syscall-matrix.tsv`（**该文件不在树里**；
+   `tools/c6os-linux-abi/` 现在只有 `check-probe.mjs`、`check-tables.mjs`、
+   `known-gaps.tsv`、`linux-x64-table.mjs`、`probe.c`）。
 2. **M1 启动/文件面**：`open`、`readlinkat`、`getcwd`、`fstat`、`poll`、
    `fcntl`、`dup*`、`gettimeofday` 等；启动不再依赖静默失败。
-3. **M2 网络面**：补 `setsockopt` 客户端 TCP 子集（以及 agent 实际用到
-   的 `getsockopt` 选项），保持 44/45 换号。
+3. **M2 网络面**：`socket(41)`/`connect(42)`/`sendto(44)`/`recvfrom(45)`/
+   `setsockopt(54)`/`getsockopt(55)` 都是真实宿主通道（TCP + 解析器用的
+   UDP/53）；`sendmsg(46)`/`recvmsg(47)` 由 x64lang 运行时经软 MMU 编组后
+   重新进入 44/45，不单独占 ABI 号；`socketpair(53)` 由 adapter 自己持有
+   两端对象与阻塞等待，不经过本 ABI 表。
 4. **M3 内存/进程面**：`brk`/`mmap`/`mprotect`/`munmap`、`arch_prctl`、
    `set_tid_address`、`set_robust_list`、`rseq`、`prlimit64`/`setrlimit`；
    明确哪些由 x64 运行时本地处理、哪些必须走规范桥。
@@ -111,6 +123,18 @@ x64lang/c6os 桥用真实 agent 验证通过。
 - 仍缺：服务端 socket 子集、文件变更类（unlink/rename/symlink/chmod/
   chdir/umask/pread64/statfs/statx）正在隔离副本实现；selftest-only 号、
   进程模型（fork/exec/wait/pipe2）单列，不能靠返回成功冒充。
+- **2026-12-07 校准（旧文曾把 53/46/47 列为未实现，已过时）**：
+  `socketpair(53)` 归 adapter 所有（两端对象、阻塞等待、poll 都在
+  `web/x64-alpine/web/adapter.mjs`），不经过本 ABI 表；`sendmsg(46)`/
+  `recvmsg(47)` 由 x64lang 运行时折叠进 44/45，真实 agent 的解析器读
+  走的就是这条路径。页面成品 agent 的完整链路已由
+  `web/x64-alpine/tests/check-agent-net-node.mjs` 固定：`open
+  /etc/resolv.conf` -> UDP/53 DNS -> `socket(41)`/`connect(42)`/
+  `sendto(44)`/`recvfrom(45)` -> TCP `connect(42)` -> 客机内 TLS（TOFU
+  固定叶子）-> `setsockopt(54)` -> `POST /v1/responses` HTTP 200。启动配置
+  侧（无 scheme 的 `--base-url`/`UYA_AGENT_BASE_URL` 归一化、agent 自带
+  默认端点、显式 `UYA_AGENT_OFFLINE=1`、无端点提示）由
+  `web/x64-alpine/tests/check-agent-argv.mjs` 固定。
 
 ## 验收命令
 
@@ -122,7 +146,7 @@ make check-wasm-linux-abi WASM_C6=/home/winger/.c6os/bin/c6.bak
 node tools/wasm-linux-abi/check-linux-syscall.mjs
 
 # 真实 agent 端到端（本地 mock）
-sh tests/c6os-agent-syscalls.sh
+sh tests/c6os-agent-syscalls.sh          # **该脚本不在树里**，这条验收命令现在跑不了
 ```
 
 最终必须出现 `PASS: c6os-linux-abi agent syscalls`，并保留每个路径的

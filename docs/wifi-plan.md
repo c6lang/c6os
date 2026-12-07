@@ -1,5 +1,9 @@
 
 
+> 2026-12-07 校：这是一份 48k 行的实验日志，按 § 编号检索，不要通读；下面「当前状态
+> 一览」第 1 条里的 I-cache 调用参数已按 `port/s3/flash.c:83` 与本文开头那个根因块
+> 改成 32768。
+
 > # ★★★ 2026：IROM 问题已解决 ★★★
 >
 > **根因**：I-cache 从来没有被正确配置 —— bootloader 留下的默认模式
@@ -22,7 +26,9 @@
 > **已解决**
 > 1. **IROM 取指（卡了 60+ 轮的根因）**：I-cache 从未被配置 —— bootloader 留的是
 >    4-way/16KB/16B，无法服务 IROM。必须调
->    `rom_config_instruction_cache_mode(16384, 8, 32)`（`ICACHE_CTRL=0x0b`）。
+>    `rom_config_instruction_cache_mode(32768, 8, 32)`（`ICACHE_CTRL=0x0b`；与本文
+>    开头根因块和 `port/s3/flash.c:83` 一致。注意 `port/s3/flash.c:91` 的实际调用
+>    目前传的是 `16384u`，代码与注释本身尚未统一）。
 > 2. **WiFi 闭源库链接进 flash**：645KB 镜像（之前 IRAM 溢出 421KB 链不出来）。
 > 3. **bootloader 接受带 WiFi 的镜像**：关键约束 —— IDF bootloader 只支持
 >    **一个 DROM + 一个 IROM 段**，且 DROM 必须正好 1 页（64KB）才不会抢走
@@ -48459,7 +48465,7 @@ EPC1     = 0x00000000     ← **返回地址被毁，跳到 0**
 ```
 
 **⇒ 崩溃性质变了，说明 spill 这一环已经打通。**
-**详细分析、接手清单与可回退基线见新文档 `docs/xtensa-preempt-refactor.md`。**
+**详细分析、接手清单与可回退基线见新文档 `docs/archive/xtensa-preempt-refactor.md`。**
 
 ## §2323 显式设置发射功率（`esp_wifi_set_max_tx_power`）—— 正确但非那块拼图
 

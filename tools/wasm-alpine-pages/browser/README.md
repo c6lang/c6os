@@ -363,7 +363,7 @@ require-corp`，所以 `crossOriginIsolated === true`、SAB 可用。
 Pages 对同名资源默认缓存 10 分钟，而页面（`alpine-page.js`）和 Worker
 （`alpine-worker.bundle.js`）是两个独立请求。新页面配到浏览器缓存的旧 Worker
 会让旧行为继续存在（例如旧 Worker 的根目录/切换目录问题），即使 echo/help 等
-页面本地 UI 已经更新。当前版本号是 **`13`**。因此 `alpine-page.js` 顶部的
+页面本地 UI 已经更新。当前版本号是 **`17`**。因此 `alpine-page.js` 顶部的
 `ASSET_VERSION` 同时用于：
 
 - `index.html` 的 `alpine-page.js?v=<版本>`；

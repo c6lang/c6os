@@ -55,7 +55,7 @@ import {
 	TTY_INDEX as I,
 	attachTtyViews,
 	createTtySab,
-} from './tty-layout.mjs?v=16';
+} from './tty-layout.mjs?v=17';
 
 (() => {
 	'use strict';
@@ -68,7 +68,7 @@ import {
 	 * tty-layout.mjs, starts the TTY Worker and the nested net Worker with
 	 * the same version.
 	 */
-	const ASSET_VERSION = '16';
+	const ASSET_VERSION = '17';
 
 	const enc = new TextEncoder();
 	const decoder = new TextDecoder('utf-8');

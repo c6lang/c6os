@@ -527,9 +527,12 @@
     "applet": "df",
     "argv": [
       "df",
-      "--help"
+      "-h"
     ],
-    "reason": "excluded: reports host filesystem capacity, not program behaviour"
+    "normalize": [
+      "df-table"
+    ],
+    "reason": "normalized: the table body is host capacity and mount state; the -h header and the exit code are the program behaviour"
   },
   {
     "applet": "dhcprelay",
@@ -608,12 +611,16 @@
     "applet": "du",
     "argv": [
       "du",
-      "-b",
+      "-h",
       "/fixture/a.txt"
     ],
     "files": {
       "/fixture/a.txt": "tools/parity/tree/a.txt"
-    }
+    },
+    "normalize": [
+      "du-size"
+    ],
+    "reason": "normalized: the allocated-size token is filesystem block accounting (ImageFs vs overlayfs); -h must be accepted and the path printed"
   },
   {
     "applet": "dumpkmap",
@@ -847,9 +854,12 @@
     "applet": "free",
     "argv": [
       "free",
-      "--help"
+      "-m"
     ],
-    "reason": "excluded: reports host memory, not program behaviour"
+    "normalize": [
+      "free-table"
+    ],
+    "reason": "normalized: the byte counts are host memory state; the -m labels and column layout are the program behaviour"
   },
   {
     "applet": "freeramdisk",
@@ -1481,7 +1491,7 @@
     "applet": "ls",
     "argv": [
       "ls",
-      "-l",
+      "-lh",
       "/fixture"
     ],
     "files": {

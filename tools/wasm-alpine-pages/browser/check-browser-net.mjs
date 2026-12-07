@@ -48,7 +48,7 @@ const NS_NAME = 'netcheck.wasm.test';
 const NS_ADDR = '203.0.113.7';
 const HTTP_PATH = '/from-guest';
 const HTTP_BODY = 'WASM-ALPINE-NET-OK';
-const EXPECTED_ASSET_VERSION = '16';
+const EXPECTED_ASSET_VERSION = '17';
 
 const PROMPT_LINE_RE = /^(?:\/|~)[^\n]* #\s*$/;
 const PROMPT_ANY_RE = /^(?:\/|~)[^\n]* #\s*$/m;

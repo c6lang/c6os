@@ -12,8 +12,11 @@
  *   3. `--firmware` produces a `.c6img.gz` that parses with
  *      web/x64-alpine/web/image-firmware.mjs and carries the expected
  *      /bin/busybox + /bin/sh entries;
- *   4. a dynamic image (alpine:3.22, musl busybox with PT_INTERP) is refused
- *      with the dynamic-ELF message, exit != 0 and NO output file;
+ *   4. a dynamic image (alpine:3.22, musl busybox with PT_INTERP) resolves a
+ *      module plan instead of being refused: --dry-run exits 0, the plan is
+ *      the two modules (entry + the symlinked musl libc, roles
+ *      interp+needed), and the printed argv is --program-module 4096 for the
+ *      entry and --module --rtld 8192 for the DSO (no compiler is run);
  *   5. a static but fully stripped image (busybox:1.36.1-uclibc, no .symtab
  *      and no .dynsym) BUILDS and BOOTS: x64lang synthesises the entry from
  *      the code (tools/x64lang/patches/stripped-entry.patch), the firmware
@@ -45,7 +48,7 @@
  *        /tmp/argv-env/bb/busybox_unstripped);
  *     or a prepared image: $C6X_TEST_IMAGE (default
  *     c6os/x64-docker-guest-test:static) that is already local.
- *   - alpine:3.22 (dynamic refusal) and busybox:1.36.1-uclibc (stripped
+ *   - alpine:3.22 (dynamic module plan) and busybox:1.36.1-uclibc (stripped
  *     build+boot) are used when local; those cases SKIP otherwise.  Nothing
  *     is pulled: this test is offline once the images exist.
  *
@@ -441,15 +444,20 @@ async function main() {
 	}
 	}
 
-	/* ---- 4. dynamic image is refused ---------------------------------- */
+	/* ---- 4. dynamic image resolves a module plan (no refusal) --------- */
+	/* The old behaviour (refuse anything with PT_INTERP) is gone.  A
+	 * --dry-run needs no toolchain, so this stays cheap and offline: it pins
+	 * the plan of the stock alpine pair and the exact per-module argv. */
 	const dynamicImage = process.env.C6X_TEST_DYNAMIC_IMAGE || 'alpine:3.22';
 	if (!dockerImageLocal(dynamicImage)) {
-		skipped('dynamic image rejection', `${dynamicImage} is not local (pull it once; this test never pulls)`);
+		skipped('dynamic module plan', `${dynamicImage} is not local (pull it once; this test never pulls)`);
 	} else {
-		const rejectOut = path.join(work, 'reject-dynamic.wasm');
-		const res = sh(process.execPath, [TOOL, dynamicImage, '--no-pull', '--exe', '/bin/busybox', '--out', rejectOut, '--json'], {
-			timeout: 300000,
-		});
+		const planOut = path.join(work, 'plan-dynamic.wasm');
+		const res = sh(
+			process.execPath,
+			[TOOL, dynamicImage, '--no-pull', '--exe', '/bin/busybox', '--out', planOut, '--dry-run', '--json'],
+			{ timeout: 300000 }
+		);
 		const text = `${res.stdout || ''}${res.stderr || ''}`;
 		let payload = null;
 		try {
@@ -457,15 +465,30 @@ async function main() {
 		} catch {
 			/* keep the text for the message */
 		}
-		const message = payload?.error ?? text;
+		const modules = payload?.plan?.modules ?? [];
+		const argv = payload?.argv ?? [];
+		const shas = modules.map((m) => m.elfSha256).join(',');
 		const good =
-			res.status !== 0 &&
-			!fs.existsSync(rejectOut) &&
-			/dynamic|PT_INTERP|interpreter/i.test(message) &&
-			/--allow-dynamic/.test(text);
+			res.status === 0 &&
+			!fs.existsSync(planOut) &&
+			payload?.dynamic === true &&
+			payload?.plan?.ok === true &&
+			modules.length === 2 &&
+			modules[0]?.guestPath === '/bin/busybox' &&
+			modules[1]?.guestPath === '/lib/ld-musl-x86_64.so.1' &&
+			modules[1]?.roles?.includes('interp') &&
+			modules[1]?.roles?.includes('needed') &&
+			modules[1]?.firmwarePath === '/lib/c6os/libc.musl-x86_64.so.1.c6wasm' &&
+			/--program-module/.test((argv[0]?.x64lang ?? []).join(' ')) &&
+			/--table-base/.test((argv[0]?.x64lang ?? []).join(' ')) &&
+			argv[1]?.x64lang?.includes('--module') &&
+			argv[1]?.x64lang?.includes('--rtld');
 		good
-			? ok('dynamic image refused', `exit ${res.status}, no output; ${message.slice(0, 90)}…`)
-			: bad('dynamic image refused', `exit ${res.status}, file=${fs.existsSync(rejectOut)}, msg=${message.slice(0, 600)}`);
+			? ok('dynamic image resolves a 2-module plan', `exit 0, ${modules.length} modules, shas ${shas.slice(0, 34)}…`)
+			: bad(
+					'dynamic image resolves a 2-module plan',
+					`exit ${res.status}, file=${fs.existsSync(planOut)}, plan=${JSON.stringify(payload?.plan?.modules?.map((m) => [m.guestPath, m.roles]))}, argv=${JSON.stringify(argv.map((a) => a.x64lang?.slice(1, 3)))}, text=${text.slice(-500)}`
+				);
 	}
 
 	/* ---- 5. static but fully stripped builds and boots ---------------- */

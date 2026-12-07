@@ -19,6 +19,16 @@
  *   type(text)   -> same bytes path as a keyboard onData event
  *   status()     -> SAB counters, worker stage, exit stats
  *   upload(input, name) -> boot from a local .c6img(.gz) firmware file
+ *   guest(input, name)  -> boot from a local guest .wasm module
+ *   bootSource()        -> which guest/firmware this tab booted, and why
+ *
+ * The bundled guest and image are the default; `?guest=<url>` /
+ * `?firmware=<url>` and the HUD upload boxes (also drag-drop) let a user boot
+ * their own artifacts, e.g. the dynamic guest of
+ * docs/x64lang-dynamic-linking.md §9.  The page fetches/validates them, then
+ * hands the Worker the same `guestUrl` / `imageFirmwareBytes` fields it
+ * already used: the Worker's single fetch->compile->createRuntime path and the
+ * firmware's `/lib/c6os/*.c6wasm` module store are unchanged.
  */
 import {
 	TTY_LAYOUT,
@@ -31,8 +41,13 @@ import {
 	LOAD_ASSETS,
 	LOAD_INTERRUPT_NOTICE,
 	LoadProgressUi,
+	chooseBootSource,
 	decideInterrupt,
+	firmwareNameWarning,
+	guestWasmNameWarning,
+	parseBootQuery,
 	streamFetchBytes,
+	validateGuestWasm,
 } from './load-progress.mjs';
 import { parseFirmwareContainerAny } from './image-firmware.mjs';
 import { createImageCache } from './image-cache.mjs';
@@ -132,6 +147,12 @@ import { HostFsExecutor } from './hostdir-executor.mjs';
 	if (bootBuildEl) bootBuildEl.textContent = buildText;
 	const countersEl = document.getElementById('counters');
 	const uploadStatusEl = document.getElementById('upload-status');
+	/* Which guest wasm this tab booted (bundled / ?guest= / uploaded), next to
+	 * the build id: the same line answers "which build?" and "which guest?".
+	 * #boot-guest-source is the same text on the boot overlay. */
+	const guestSourceEl = document.getElementById('guest-source');
+	const bootGuestSourceEl = document.getElementById('boot-guest-source');
+	const guestUploadInput = document.getElementById('guest-upload');
 	const hostdirOpenBtn = document.getElementById('hostdir-open');
 	const hostdirPointInput = document.getElementById('hostdir-point');
 	const hostdirRemountBtn = document.getElementById('hostdir-remount');
@@ -183,6 +204,20 @@ import { HostFsExecutor } from './hostdir-executor.mjs';
 		}
 		: null;
 
+	/* ---- user-supplied guest wasm / firmware ------------------------------
+	 * `?guest=<url>` and `?firmware=<url>` are parsed here (before anything
+	 * boots) and resolved against `document.baseURI`, exactly like the
+	 * configured asset URLs above, so a relative value means "next to this
+	 * page" and an absolute http(s) URL means itself.  The priority order
+	 * (?guest= / ?firmware=, then an upload in this tab, then the bundled
+	 * artifact) and every rejection code live in load-progress.mjs'
+	 * chooseBootSource()/validateGuestWasm(), which the Node gate pins. */
+	const bootQuery = parseBootQuery(location.search);
+	const DEFAULT_GUEST = Object.freeze({
+		url: LOAD_URLS.guest,
+		label: 'bundled busybox-sh-uya.wasm',
+	});
+
 	/* The overlay is part of index.html (visible at first paint); this object
 	 * only fills it in.  It must never be able to stop the boot, so a failure
 	 * to construct it is logged and ignored. */
@@ -215,7 +250,23 @@ import { HostFsExecutor } from './hostdir-executor.mjs';
 
 	function retryAsset(id) {
 		if (!worker) return { ok: false, error: 'worker not running' };
-		const url = LOAD_URLS[id] || null;
+		/* `guest` replays whatever this tab decided to boot (bundled URL or a
+		 * `?guest=`/upload blob: URL), not the configured default: the retry
+		 * belongs to the URL that failed. */
+		let url = id === 'guest' ? guestSource.url : (LOAD_URLS[id] || null);
+		if (id === 'guest') {
+			/* The first retry replays exactly the URL that failed (the honest
+			 * "try that again").  A *second* retry of an override falls back to
+			 * the original http(s) source: if a browser ever refuses a blob:
+			 * fetch from inside the Worker, the Worker can still fetch the
+			 * source itself (the page validated those same bytes). */
+			const source = guestSource.source;
+			const canFallBack = /^https?:/i.test(source) && source !== guestSource.url;
+			const fallBack = canFallBack && guestRetryCount >= 1;
+			url = fallBack ? source : guestSource.url;
+			guestRetryCount += 1;
+			if (fallBack) note('guest retry: falling back to the original URL ' + source);
+		}
 		worker.postMessage({ type: 'retry', id: String(id || ''), url });
 		return { ok: true, id, url };
 	}
@@ -279,6 +330,12 @@ import { HostFsExecutor } from './hostdir-executor.mjs';
 		upload: null,
 		uploadError: null,
 		uploadMaxBytes: MAX_UPLOAD_BYTES,
+		/* Which guest wasm this tab boots and the evidence for it: a copy of
+		 * the `guestSource` variable (kind/url/label/source/bytes/sha256/
+		 * error).  `guestSourceError` is the last rejected guest (upload or
+		 * ?guest=) while `guestSource` still describes what is running. */
+		guestSource: null,
+		guestSourceError: null,
 		/* Host directory mount ("打开本机目录…"): one local directory the user
 		 * grants with showDirectoryPicker(), mounted at /host in the guest.
 		 * `supported` is the File System Access API probe; `mounted` flips only
@@ -637,6 +694,45 @@ import { HostFsExecutor } from './hostdir-executor.mjs';
 	 * object is also what the OPFS cache stores, so a restart/reload reuses the
 	 * inflated bytes instead of copying-and-inflating the upload each time. */
 	let pendingImage = null;
+	/* The guest wasm this tab boots, and where it came from:
+	 *   kind    'default' (bundled build/busybox-sh-uya.wasm) | 'query'
+	 *           (?guest=) | 'upload' (a file picked/dropped in this tab)
+	 *   url     what the Worker is given as `guestUrl`: the bundled URL, or a
+	 *           `blob:` URL of the validated override bytes
+	 *   label   what the user calls it (file name / ?guest= value)
+	 *   source  the original URL or file name, for display and for the
+	 *           "is this really not the bundled guest?" question
+	 *   bytes / sha256 / validated  the evidence the validation ran
+	 *   error   { source, code, message, label } of the last REJECTED
+	 *           override, or null.  A rejected override never changes `url`:
+	 *           the bundled guest stays bootable.
+	 * A restart (firmware upload, wedge restart, liveness recovery) reuses
+	 * this object, so an override survives the boot that replaced the image. */
+	let guestSource = {
+		kind: 'default',
+		url: DEFAULT_GUEST.url,
+		label: DEFAULT_GUEST.label,
+		source: '',
+		bytes: 0,
+		sha256: '',
+		validated: false,
+		error: null,
+	};
+	/* The last `?guest=` fetch: { url, bytes, sha256, error }.  Fetched and
+	 * validated once per document, so a restart (or a rejected firmware
+	 * upload) never downloads 11 MB again. */
+	let queryGuest = null;
+	/* The last uploaded guest: { bytes, label }.  In memory only: a reload is
+	 * the way back to the bundled guest (nothing is persisted). */
+	let uploadedGuest = null;
+	/* `blob:` URLs created for override bytes.  Revoked only when a new
+	 * override replaces them, i.e. after the previous Worker was stopped, so a
+	 * Worker can never lose the URL it is still fetching. */
+	let guestBlobUrls = [];
+	/* How many times the guest row was retried since the last successful
+	 * prepare: the first retry replays the same URL, a second one of an
+	 * override falls back to the original http(s) source (see retryAsset). */
+	let guestRetryCount = 0;
 	/* Lazily created OPFS image cache handle (web/image-cache.mjs).  OPFS being
 	 * absent is not an error: every operation then returns null and the page
 	 * keeps the old in-memory behaviour. */
@@ -697,10 +793,59 @@ import { HostFsExecutor } from './hostdir-executor.mjs';
 		if (DEBUG) console.log('[c6os-page] ' + text);
 	}
 
+	/* The guest this tab booted, next to the build id.  `status.guestSourceError`
+	 * (a just-rejected upload) and `guestSource.error` (a rejected ?guest=) are
+	 * both shown in the warning colour *while the active guest is still
+	 * listed*: "guest: bundled … · rejected x.wasm: EBADMAGIC …" is the honest
+	 * sentence for "your file did not boot, the default did". */
+	function renderGuestSource() {
+		const g = guestSource;
+		status.guestSource = {
+			kind: g.kind,
+			label: g.label,
+			source: g.source,
+			url: g.url,
+			bytes: g.bytes,
+			sha256: g.sha256,
+			validated: g.validated,
+			error: g.error ? { ...g.error } : null,
+		};
+		const parts = ['guest: ' + (g.kind === 'default'
+			? DEFAULT_GUEST.label
+			: (g.kind === 'query' ? '?guest=' + g.label : 'uploaded ' + g.label))];
+		if (g.bytes) parts.push(g.bytes + ' B');
+		if (g.sha256) parts.push('sha256 ' + g.sha256.slice(0, 12) + '…');
+		const rejection = status.guestSourceError || g.error;
+		if (rejection) {
+			parts.push('rejected ' + (rejection.label ? rejection.label + ': ' : '') +
+				rejection.code + ' ' + String(rejection.message || '').slice(0, 90));
+		}
+		const text = parts.join(' · ');
+		const short = text.length > 120 ? text.slice(0, 119) + '…' : text;
+		const title = text + (g.source && g.kind !== 'default'
+			? '\nsource: ' + g.source + '\nworker guestUrl: ' + g.url
+			: '\nworker guestUrl: ' + g.url);
+		if (guestSourceEl) {
+			guestSourceEl.textContent = short;
+			guestSourceEl.title = title;
+			guestSourceEl.dataset.bad = rejection ? '1' : '0';
+		}
+		if (bootGuestSourceEl) {
+			bootGuestSourceEl.textContent = short;
+			bootGuestSourceEl.title = title;
+			bootGuestSourceEl.dataset.bad = rejection ? '1' : '0';
+		}
+	}
+
 	function renderHud() {
 		stateEl.textContent = status.state;
 		stateEl.className = status.state === 'DONE' ? 'ok' : status.state === 'FAILED' ? 'bad' : '';
 		stageEl.textContent = status.stage ? '/ ' + status.stage : '';
+		/* The agent-launch endpoint decision lives in the HUD, not only in
+		 * the terminal stream (the TUI paints over that line): a bare launch
+		 * has no endpoint, and that is a configuration fact, not a network
+		 * failure.  Set from the worker's `[agent] …` log line. */
+		if (status.agentNotice) stageEl.textContent += ' · agent: no endpoint';
 		isolationEl.className = status.crossOriginIsolated && status.sabAvailable ? 'ok' : 'bad';
 		let isolationText = status.crossOriginIsolated && status.sabAvailable
 			? 'crossOriginIsolated'
@@ -722,14 +867,21 @@ import { HostFsExecutor } from './hostdir-executor.mjs';
 			let cacheNote = '';
 			if (uploaded) {
 				if (uploaded.source === 'cache') cacheNote = ' · restored from image cache';
+				else if (uploaded.source === 'query') cacheNote = ' · ?firmware= override';
 				else if (uploaded.cache === 'cached') cacheNote = ' · cached in OPFS';
 				else if (uploaded.cache === 'not cached') cacheNote = ' · not cached';
 			}
+			const moduleNote = uploaded && uploaded.modules
+				? ', ' + uploaded.modules + ' modules'
+				: '';
 			uploadStatusEl.textContent = uploaded
 				? '· image ' + uploaded.name + ' (' + uploaded.encoding + ', ' +
-					uploaded.entries + ' files, ' + uploaded.blobBytes + ' B)' + cacheNote
-				: '';
+					uploaded.entries + ' files, ' + uploaded.blobBytes + ' B' +
+					moduleNote + ')' + cacheNote
+				: (status.uploadError ? '· image override rejected: ' + status.uploadError : '');
+			uploadStatusEl.dataset.bad = status.uploadError ? '1' : '0';
 		}
+		renderGuestSource();
 		/* Host directory: the unmount button only exists while something is
 		 * mounted, and the status line stays silent until there is news. */
 		if (hostdirStatusEl) {
@@ -1320,8 +1472,24 @@ import { HostFsExecutor } from './hostdir-executor.mjs';
 					`writable ${message.image.writable.join(' ')}`);
 				return;
 			case 'log':
-				note(message.line);
-				hostLine(message.line);
+				/* The agent's launch notice is a user-facing fact (no endpoint
+				 * was configured), not debug output: it is shown in the
+				 * terminal and kept in the HUD even without ?debug
+				 * (hostNotice() also records it via note()).  Every other
+				 * host line stays debug-only (hostLine). */
+				if (String(message.line).startsWith('[agent] ')) {
+					hostNotice(message.line);
+					/* Only the "no endpoint configured" line is a HUD state;
+					 * an offline-mode line (or any other agent line) clears
+					 * that marker instead of leaving it stale. */
+					status.agentNotice = String(message.line).includes('no endpoint configured')
+						? String(message.line)
+						: null;
+					renderHud();
+				} else {
+					note(message.line);
+					hostLine(message.line);
+				}
 				return;
 			case 'booted':
 				status.counter = message.counter;
@@ -1656,7 +1824,10 @@ import { HostFsExecutor } from './hostdir-executor.mjs';
 		Atomics.store(ctrl, I.ROWS, status.rows);
 
 		hostLine(`booting c6os wasm kernel + ${PAGE.guestLabel || 'x64lang Alpine BusyBox guest'}…` +
-			(pendingImage ? ` from uploaded firmware ${pendingImage.name}` : ''));
+			(pendingImage ? ` from uploaded firmware ${pendingImage.name}` : '') +
+			(guestSource.kind === 'default'
+				? ''
+				: `; guest ${guestSource.kind} ${guestSource.label}`));
 		/* The supervisor's SAB is the one this boot will use: it must be told
 		 * before the guest starts, or its first samples describe the old one. */
 		startSupervisor(sab);
@@ -1673,7 +1844,10 @@ import { HostFsExecutor } from './hostdir-executor.mjs';
 			requireSoftMmu: PAGE.requireSoftMmu === true,
 			relayUrl: window.__C6OS_PAGE && window.__C6OS_PAGE.relayUrl,
 			c6osUrl: LOAD_URLS.kernel,
-			guestUrl: LOAD_URLS.guest,
+			/* The guest this tab resolved: the bundled URL, or a blob: URL of
+			 * the validated `?guest=`/uploaded bytes (see prepareGuestSource).
+			 * Everything downstream is unchanged. */
+			guestUrl: guestSource.url,
 			/* The Worker prefers the gz delivery; LOAD_URLS.agent is whichever
 			 * one is configured, which is what the retry button replays. */
 			agentUrl: LOAD_AGENT && !LOAD_AGENT.gzip ? LOAD_AGENT.url : null,
@@ -1727,6 +1901,7 @@ import { HostFsExecutor } from './hostdir-executor.mjs';
 		}
 		note(`worker started; SAB ${TTY_LAYOUT.sabBytes} B; ${status.cols}x${status.rows}` +
 			(pendingImage ? '; firmware ' + pendingImage.name : '') +
+			(guestSource.kind === 'default' ? '' : '; guest ' + guestSource.kind + ' ' + guestSource.label) +
 			(hostMount ? `; host ${hostMount.point} <- ${hostMount.name || '(unnamed)'}` : ''));
 	}
 
@@ -1765,6 +1940,372 @@ import { HostFsExecutor } from './hostdir-executor.mjs';
 			throw new Error('gzip inflate failed: ' + String((err && err.message) || err));
 		}
 		return { container, encoding: 'gzip' };
+	}
+
+	/* ---- user-supplied guest wasm and firmware ---------------------------- */
+	/* The page is the only side that can fetch a `?guest=`/`?firmware=` URL or
+	 * read a picked file, so it does the reading and the validating here and
+	 * then hands the Worker the *same* fields it already understood:
+	 *   guest    -> `startMessage.guestUrl` (a blob: URL of validated bytes)
+	 *   firmware -> `startMessage.imageFirmwareBytes` (the decompressed
+	 *               container, exactly like the HUD image upload)
+	 * Nothing in the Worker or the adapter changes, and a rejection never
+	 * terminates the guest that is already running. */
+
+	/* Best-effort SHA-256 of the bytes we are about to boot.  It is evidence
+	 * ("this is not the bundled e2edd99d…"), so it is reported when the
+	 * platform allows it and left empty when it does not (crypto.subtle needs
+	 * a secure context; a page served over plain http on a LAN address has
+	 * none, and that must not break the boot). */
+	async function sha256Hex(bytes) {
+		try {
+			const subtle = typeof crypto !== 'undefined' ? crypto.subtle : null;
+			if (!subtle || typeof subtle.digest !== 'function') return '';
+			const digest = await subtle.digest('SHA-256', bytes);
+			return Array.from(new Uint8Array(digest))
+				.map((b) => b.toString(16).padStart(2, '0')).join('');
+		} catch {
+			return '';
+		}
+	}
+
+	/* Fetch one override URL through the streaming fetch, so its bytes appear
+	 * in the loading overlay under the asset it replaces (an 11 MB guest or an
+	 * 8 MB firmware is exactly what that row is for). */
+	async function fetchOverrideBytes(url, id, label) {
+		const absolute = new URL(url, document.baseURI).href;
+		const result = await streamFetchBytes(absolute, {
+			onProgress: (sample) => {
+				if (loadUi) loadUi.asset({ id, label, ...sample });
+			},
+		});
+		if (loadUi) {
+			loadUi.asset({
+				id, label, url: absolute, loaded: result.bytes.byteLength,
+				total: result.total, measured: result.measured, done: true,
+				ms: result.ms, rate: result.rate, status: result.status,
+			});
+		}
+		return { url: absolute, bytes: result.bytes };
+	}
+
+	/* Resolve which guest the next boot uses.  Priority and rejection codes
+	 * come from load-progress.mjs (chooseBootSource); this function only does
+	 * the I/O and the "never leave the page without a bootable guest"
+	 * fallback.  Idempotent: a prepared override is reused by every restart. */
+	async function prepareGuestSource() {
+		const plan = chooseBootSource({
+			/* An explicit upload in this tab supersedes `?guest=` (page.js
+			 * clears bootQuery.guest when the user picks a file), so the
+			 * priority order below is still the only decision table. */
+			query: uploadedGuest ? null : bootQuery.guest,
+			upload: uploadedGuest,
+			fallback: DEFAULT_GUEST,
+			what: 'guest',
+		});
+		const rejected = plan.error
+			? {
+				source: plan.error.source,
+				code: plan.error.code,
+				message: plan.error.message,
+				label: plan.kind === 'default' ? '' : plan.label,
+			}
+			: null;
+		const useDefault = (error) => {
+			guestSource = {
+				kind: 'default', url: DEFAULT_GUEST.url, label: DEFAULT_GUEST.label,
+				source: '', bytes: 0, sha256: '', validated: false, error: error || null,
+			};
+			if (error) {
+				note('guest override rejected (' + error.source + '): ' +
+					error.code + ': ' + error.message);
+				renderHud();
+			}
+			return guestSource;
+		};
+		if (plan.kind === 'default') return useDefault(rejected);
+		let bytes = null;
+		let sourceUrl = plan.url;
+		let label = plan.label;
+		if (plan.kind === 'upload') {
+			bytes = uploadedGuest.bytes;
+			label = uploadedGuest.label;
+			sourceUrl = label;
+		} else {
+			const absolute = new URL(plan.url, document.baseURI).href;
+			if (!queryGuest || queryGuest.url !== absolute) {
+				queryGuest = { url: absolute, bytes: null, sha256: '', error: null };
+			}
+			if (!queryGuest.bytes && !queryGuest.error) {
+				const warning = guestWasmNameWarning(absolute);
+				if (warning) note('?guest= ' + warning);
+				try {
+					const fetched = await fetchOverrideBytes(absolute, 'guest',
+						'客户机 (busybox wasm, ?guest=)');
+					queryGuest.bytes = fetched.bytes;
+				} catch (err) {
+					queryGuest.error = {
+						source: 'query',
+						code: err && err.code ? err.code : 'EFETCH',
+						message: String((err && err.message) || err),
+						label: absolute,
+					};
+				}
+			}
+			if (queryGuest.error) return useDefault(queryGuest.error);
+			bytes = queryGuest.bytes;
+			sourceUrl = absolute;
+		}
+		/* The gate the Worker would hit at WebAssembly.compile(), run before
+		 * the running guest is touched: magic + version + validate(). */
+		const check = validateGuestWasm(bytes);
+		if (!check.ok) {
+			return useDefault({
+				source: plan.kind, code: check.code, message: check.message, label,
+			});
+		}
+		/* Hand the *validated* bytes to the Worker as a blob: URL.  Its own
+		 * `fetch(guestUrl) -> WebAssembly.compile -> createRuntime({guestWasm})`
+		 * path stays the single loader, and an 11 MB override crosses the
+		 * network once (the page fetched it), not twice. */
+		for (const old of guestBlobUrls) {
+			try { URL.revokeObjectURL(old); } catch { /* already gone */ }
+		}
+		guestBlobUrls = [];
+		let url = sourceUrl;
+		try {
+			const blobUrl = URL.createObjectURL(new Blob([bytes], { type: 'application/wasm' }));
+			guestBlobUrls.push(blobUrl);
+			url = blobUrl;
+		} catch (err) {
+			/* No Blob/URL support: fall back to the original URL, which the
+			 * Worker can fetch itself (the bytes were still validated here). */
+			note('guest override: blob URL unavailable (' +
+				String((err && err.message) || err) + '); handing the Worker ' + sourceUrl);
+		}
+		const sha256 = plan.kind === 'upload'
+			? await sha256Hex(bytes)
+			: (queryGuest && queryGuest.sha256 ? queryGuest.sha256 : await sha256Hex(bytes));
+		if (queryGuest && !queryGuest.sha256) queryGuest.sha256 = sha256;
+		status.guestSourceError = null;
+		guestRetryCount = 0;
+		guestSource = {
+			kind: plan.kind,
+			url,
+			label,
+			source: sourceUrl,
+			bytes: bytes.byteLength,
+			sha256,
+			validated: check.validated,
+			error: rejected,
+		};
+		note('guest source: ' + plan.kind + ' ' + sourceUrl + ' (' + bytes.byteLength + ' B' +
+			(sha256 ? ', sha256 ' + sha256 : '') + ')');
+		renderHud();
+		return guestSource;
+	}
+
+	/* `?firmware=<name>.c6img.gz`: fetch, inflate, parse -- the same three
+	 * steps the HUD image upload takes, so a `/2` firmware's installed modules
+	 * reach the Worker's module store the same way an uploaded one does.
+	 * Returns true when pendingImage was set (the cache is then skipped: an
+	 * explicit ?firmware= wins over a previously uploaded image). */
+	async function prepareFirmwareOverride() {
+		const plan = chooseBootSource({
+			query: bootQuery.firmware,
+			upload: null,
+			fallback: { url: LOAD_URLS.manifest, label: 'image/manifest.json + image/image.bin' },
+			what: 'firmware',
+		});
+		if (plan.kind !== 'query') {
+			if (plan.error) {
+				status.uploadError = plan.error.code + ': ' + plan.error.message;
+				note('firmware override rejected: ' + plan.error.code + ': ' + plan.error.message);
+			}
+			return false;
+		}
+		const warning = firmwareNameWarning(plan.label);
+		if (warning) note('?firmware= ' + warning);
+		status.stage = 'firmware';
+		try {
+			const fetched = await fetchOverrideBytes(plan.url, 'image',
+				'镜像 (firmware, ?firmware=)');
+			const label = String(plan.label || 'override.c6img.gz');
+			const { container, encoding } = await inflateFirmware(fetched.bytes);
+			/* Throws FirmwareError (stable `code`) on a truncated/garbage
+			 * container; nothing has been stopped at this point. */
+			const parsed = parseFirmwareContainerAny(container);
+			const entries = parsed.meta.entries;
+			const blobBytes = parsed.meta.blobBytes;
+			const modules = Array.isArray(parsed.manifest.modules)
+				? parsed.manifest.modules.length
+				: 0;
+			pendingImage = {
+				name: label,
+				sourceBytes: fetched.bytes,
+				container,
+				encoding,
+				entries,
+				blobBytes,
+				/* Not written to the OPFS image cache: a URL parameter is not a
+				 * durable choice, and a reload without it must go back to the
+				 * bundled image. */
+				source: 'query',
+			};
+			status.upload = {
+				name: label,
+				bytes: fetched.bytes.byteLength,
+				encoding,
+				entries,
+				blobBytes,
+				modules,
+				source: 'query',
+				cache: 'not cached',
+			};
+			/* Clear a previous rejection: the override really is in effect. */
+			status.uploadError = null;
+			note('firmware override: ' + plan.url + ' (' + encoding + ', ' + entries +
+				' entries, ' + blobBytes + ' B blob, ' + modules + ' installed modules)');
+			renderHud();
+			return true;
+		} catch (err) {
+			/* A rejected firmware is not fatal: the caller falls through to the
+			 * cached/default image and the HUD says why. */
+			const detail = err && err.code
+				? err.code + ': ' + err.message
+				: String((err && err.message) || err);
+			status.uploadError = detail;
+			note('firmware override refused: ' + detail);
+			renderHud();
+			return false;
+		}
+	}
+
+	/* Boot a guest wasm the user picked/dropped.  The bytes are validated
+	 * BEFORE the running guest is replaced, so a wrong file leaves the current
+	 * shell exactly as it was and says why. */
+	async function applyGuestUpload(input, name) {
+		if (!pageReady) {
+			const error = {
+				source: 'upload', code: 'ENOTREADY',
+				message: 'the page has not booted a guest yet', label: String(name || ''),
+			};
+			status.guestSourceError = error;
+			renderHud();
+			return { ok: false, bytes: 0, error: error.message };
+		}
+		if (uploadBusy) {
+			return { ok: false, bytes: 0, error: 'an upload is already in progress' };
+		}
+		uploadBusy = true;
+		const prevStage = status.stage;
+		status.stage = 'guest-upload';
+		renderHud();
+		try {
+			const bytes = await readUploadBytes(input);
+			const label = String(name || (input && input.name) || 'guest.wasm');
+			if (bytes.byteLength === 0) throw new Error('the selected guest wasm is empty');
+			if (bytes.byteLength > MAX_UPLOAD_BYTES) {
+				throw new Error('the selected guest wasm is ' + bytes.byteLength +
+					' B; the limit is ' + MAX_UPLOAD_BYTES + ' B (256 MiB)');
+			}
+			const check = validateGuestWasm(bytes);
+			if (!check.ok) {
+				status.guestSourceError = {
+					source: 'upload', code: check.code, message: check.message, label,
+				};
+				note('guest upload refused (' + label + '): ' + check.code + ': ' + check.message);
+				status.stage = prevStage;
+				renderHud();
+				return { ok: false, bytes: bytes.byteLength, error: check.code + ': ' + check.message };
+			}
+			const warning = guestWasmNameWarning(label);
+			if (warning) note('guest upload: ' + warning);
+			/* Valid: from here on the current guest is replaced.  Stop first,
+			 * then swap the source, then start -- so prepareGuestSource() can
+			 * revoke the old blob: URL without a live Worker fetching it. */
+			stopWorker();
+			uploadedGuest = { bytes, label };
+			bootQuery.guest = null;
+			await prepareGuestSource();
+			status.guestSourceError = null;
+			startWorker();
+			return {
+				ok: true,
+				bytes: bytes.byteLength,
+				label,
+				kind: guestSource.kind,
+				sha256: guestSource.sha256,
+			};
+		} catch (err) {
+			status.stage = prevStage;
+			const detail = String((err && err.message) || err);
+			status.guestSourceError = {
+				source: 'upload', code: (err && err.code) || 'EUPLOAD', message: detail, label: String(name || ''),
+			};
+			note('guest upload failed: ' + detail);
+			return { ok: false, bytes: 0, error: detail };
+		} finally {
+			uploadBusy = false;
+			renderHud();
+		}
+	}
+
+	/* One drop zone for both artifacts: the file name (and, when the name is
+	 * useless, the first four bytes) decides whether a drop is a guest wasm or
+	 * a firmware container.  Neither path runs before the page is ready. */
+	async function routeDroppedFile(file) {
+		if (!file) return { ok: false, error: 'nothing was dropped' };
+		const name = String(file.name || '');
+		const lower = name.toLowerCase();
+		if (lower.endsWith('.wasm')) return applyGuestUpload(file, name);
+		if (lower.endsWith('.c6img') || lower.endsWith('.c6img.gz') || lower.endsWith('.gz')) {
+			return applyUpload(file, name);
+		}
+		let head = new Uint8Array(0);
+		try {
+			head = new Uint8Array(await file.slice(0, 4).arrayBuffer());
+		} catch { /* an unreadable file falls through to the refusal below */ }
+		if (head.length === 4 && head[0] === 0x00 && head[1] === 0x61 &&
+			head[2] === 0x73 && head[3] === 0x6d) {
+			return applyGuestUpload(file, name);
+		}
+		if (head.length >= 2 && head[0] === 0x1f && head[1] === 0x8b) {
+			return applyUpload(file, name);
+		}
+		const detail = 'dropped "' + (name || '(unnamed)') +
+			'": neither a wasm module (\\0asm) nor a gzip firmware (.c6img.gz)';
+		/* Not a firmware error (#upload-status) and not a guest-source error
+		 * either: nothing was booted, and the running guest is untouched.  The
+		 * #err box says what a dropped file has to be. */
+		status.guestSourceError = { source: 'drop', code: 'EUNKNOWN', message: detail, label: name };
+		showErr('dropped file rejected: ' + detail);
+		renderHud();
+		return { ok: false, error: detail };
+	}
+
+	function wireDropTarget() {
+		const hasFiles = (event) => !!(event.dataTransfer &&
+			Array.from(event.dataTransfer.types || []).includes('Files'));
+		const highlight = (on) => {
+			if (!termEl) return;
+			termEl.classList.toggle('drop-target', on);
+		};
+		document.addEventListener('dragover', (event) => {
+			if (!hasFiles(event)) return;
+			event.preventDefault();
+			highlight(true);
+		});
+		document.addEventListener('dragleave', (event) => {
+			if (event.relatedTarget === null) highlight(false);
+		});
+		document.addEventListener('drop', (event) => {
+			if (!hasFiles(event)) return;
+			event.preventDefault();
+			highlight(false);
+			const file = event.dataTransfer.files && event.dataTransfer.files[0];
+			void routeDroppedFile(file);
+		});
 	}
 
 	/* Persist the decompressed container in OPFS for the next page load.  This
@@ -1826,7 +2367,7 @@ import { HostFsExecutor } from './hostdir-executor.mjs';
 			const blobBytes = parsed.meta.blobBytes;
 			/* Keep the upload's compressed bytes for the HUD, the decompressed
 			 * container for every boot from here on. */
-			pendingImage = { name: label, sourceBytes: bytes, container, encoding, entries, blobBytes };
+			pendingImage = { name: label, sourceBytes: bytes, container, encoding, entries, blobBytes, source: 'upload' };
 			status.upload = {
 				name: label,
 				bytes: bytes.byteLength,
@@ -1898,6 +2439,7 @@ import { HostFsExecutor } from './hostdir-executor.mjs';
 			encoding: hit.meta.encoding || 'raw',
 			entries,
 			blobBytes,
+			source: 'cache',
 		};
 		status.upload = {
 			name: hit.name,
@@ -2270,6 +2812,45 @@ import { HostFsExecutor } from './hostdir-executor.mjs';
 		async upload(input, name) {
 			return applyUpload(input, name);
 		},
+		/* Boot the guest from a local guest .wasm instead of the bundled
+		 * build/busybox-sh-uya.wasm (the same path the HUD "guest wasm" input
+		 * and a dropped .wasm file take).  The bytes are validated first: a
+		 * rejected module leaves the running guest untouched and resolves to
+		 * { ok:false, error }.  Accepts a File/Blob, ArrayBuffer or
+		 * Uint8Array. */
+		async guest(input, name) {
+			return applyGuestUpload(input, name);
+		},
+		/* Which guest/firmware this tab booted, and why:
+		 *   guest    { kind, label, source, url, bytes, sha256, validated, error }
+		 *   firmware { kind, name, modules, error }
+		 *   query    the raw ?guest= / ?firmware= values (null when absent)
+		 * `guest.url` is what the Worker was told to fetch (a blob: URL for an
+		 * override), `guest.sha256` the digest of exactly those bytes, so a
+		 * reader can prove the override -- not the bundled guest -- booted. */
+		bootSource() {
+			const firmware = pendingImage
+				? {
+					kind: pendingImage.source || 'upload',
+					name: pendingImage.name,
+					modules: (status.upload && status.upload.modules) || 0,
+					error: status.uploadError || null,
+				}
+				: {
+					kind: 'default',
+					name: 'image/manifest.json + image/image.bin',
+					modules: 0,
+					error: status.uploadError || null,
+				};
+			return {
+				guest: JSON.parse(JSON.stringify(guestSource)),
+				firmware,
+				query: {
+					guest: bootQuery.guest ? (bootQuery.guest.url || null) : null,
+					firmware: bootQuery.firmware ? (bootQuery.firmware.url || null) : null,
+				},
+			};
+		},
 		status() {
 			const out = JSON.parse(JSON.stringify(status));
 			out.cell = cellSize();
@@ -2494,6 +3075,20 @@ import { HostFsExecutor } from './hostdir-executor.mjs';
 			void applyUpload(file, file.name);
 		});
 	}
+	/* Guest wasm picker: the same "validate first, then replace" rule as the
+	 * firmware box, so a wrong file never kills the running shell. */
+	if (guestUploadInput) {
+		guestUploadInput.addEventListener('change', () => {
+			const file = guestUploadInput.files && guestUploadInput.files[0];
+			guestUploadInput.value = '';
+			if (!file) return;
+			void applyGuestUpload(file, file.name);
+		});
+	}
+	/* Dropping a file anywhere on the page boots it: `.wasm` -> guest,
+	 * `.c6img(.gz)`/gzip -> firmware (routeDroppedFile sniffs the magic when
+	 * the name says nothing). */
+	wireDropTarget();
 	/* Host directory: the button calls showDirectoryPicker from the click (the
 	 * API needs a user gesture); the unmount button only appears while mounted. */
 	wireHostDirUi();
@@ -2514,11 +3109,36 @@ import { HostFsExecutor } from './hostdir-executor.mjs';
 	 * restarted with the cached image.  It is one index read plus one file
 	 * read; a missing/slow OPFS falls through to the default. */
 	async function bootPage() {
+		/* User-supplied artifacts are resolved first, and a rejection is never
+		 * fatal: it is recorded on guestSource/uploadError and the bundled
+		 * guest + image boot exactly as before. */
 		try {
-			await restoreCachedImage();
+			await prepareGuestSource();
 		} catch (err) {
-			/* Last guard: a cache bug must never stop the page booting. */
-			note('image cache restore failed: ' + String((err && err.message) || err));
+			const detail = String((err && err.message) || err);
+			note('guest override failed: ' + detail);
+			guestSource = {
+				kind: 'default', url: DEFAULT_GUEST.url, label: DEFAULT_GUEST.label,
+				source: '', bytes: 0, sha256: '', validated: false,
+				error: { source: 'query', code: 'EINTERNAL', message: detail, label: '' },
+			};
+		}
+		let firmwareFromQuery = false;
+		try {
+			firmwareFromQuery = await prepareFirmwareOverride();
+		} catch (err) {
+			note('firmware override failed: ' + String((err && err.message) || err));
+		}
+		/* An explicit ?firmware= wins over the last uploaded image (the cache
+		 * would otherwise silently boot the OLD image, which is exactly the
+		 * "my override did nothing" failure). */
+		if (!firmwareFromQuery) {
+			try {
+				await restoreCachedImage();
+			} catch (err) {
+				/* Last guard: a cache bug must never stop the page booting. */
+				note('image cache restore failed: ' + String((err && err.message) || err));
+			}
 		}
 		pageReady = true;
 		startWorker();

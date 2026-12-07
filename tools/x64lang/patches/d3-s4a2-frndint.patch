@@ -1,0 +1,382 @@
+# d3-s4a2-frndint.patch -- D3 S4a': `frndint` (d9 fc), the first member of the
+# "exactly computable" batch of the D9 F0..FF group to leave the refusal list.
+# It is the wall the dynamic image reports today: dlopen of libc.musl-x86_64.so.1
+# refuses at `0x11054280 [d9 fc]` inside `expm1l`, so nothing downstream of S5
+# can be measured until it lifts.
+#
+# WHAT IT DOES
+#   ST(0) = round_to_integer(ST(0)) per the control word's RC field, in place
+#   (no push, no pop). The rounding is exact integer arithmetic on the 80-bit
+#   payload -- never an f64 approximation -- and the three ranges fall out of
+#   the exponent field: ef >= 16446 is already an integer and comes back
+#   unchanged (which is the whole "every |x| >= 2^63 is untouched" rule);
+#   ef <= 16382 is |x| < 1 (denormals included) and answers a zero or a unit;
+#   otherwise f = 16446-ef is in 1..63 and the payload splits exactly into
+#   I = M >> f and rem = M & (2^f-1). The integer part plus the mode's
+#   increment is renormalised as `res << clz(res)` with the exponent
+#   16446-clz(res) (0 for a zero result, so +-0 keeps its sign), and the store
+#   goes through the shared XF_ROUND helper with lo = 0 -- there is nothing
+#   left to round, and the destination's tag comes out of the same place every
+#   other instruction's does. The function's own PE (the discarded remainder)
+#   and C1 (the magnitude grew) are folded into the bits XF_ROUND returns.
+#
+#   The rounding mode is READ, not assumed. The direct backend already models
+#   the x87 control word: XM_CW lives in the model's low state page, `fldcw`
+#   and `fldenv` write it (masked to 0x1f3f, so RC survives), `fnstcw` and
+#   `fnstenv` read it back, and XF_ROUND has always taken RC from it. frndint
+#   reads the same word, so a fixture has to program `fldcw` before the
+#   instruction: there is no per-row rounding mode to fake, and no new guest
+#   state was needed. What is still refused is unchanged: the other thirteen
+#   members of the group (fyl2x, fyl2xp1, fptan, fsincos, fsin, fcos, fsqrt,
+#   fscale, fprem, fprem1, fxtract, fdecstp, fincstp) are hard errors, with no
+#   --allow-* flag, no warning path and no approximation.
+#
+# Baseline: lifter `main` `51efc9f` + d3-s1-libs.patch + d3-s2-modules.patch +
+# d3-s3-relocs.patch + d3-s4-xadd.patch + d3-s4a-f2xm1.patch +
+# d3-s4a-fix-tests.patch + d5-s0-data-carve.patch + d5-s1-memory.patch +
+# d5-s2-code-chunks.patch + d5-s2-block-pool.patch + d5-s3-plan.patch +
+# d3-s5a-tcb.patch + d3-s4c-fpatan.patch + d5-s5-heap-ownership.patch. Applies
+# with `patch -p1` from the repo root, immediately after
+# d5-s5-heap-ownership.patch (paths below are a/ and b/ style, one -p strip).
+# Two files, +240/-19; the transcendental scanner in module.c6 now also looks
+# for `d9 fc` and confirms it with the decoder (member 12), so every program
+# that lowers no frndint keeps emitting the bytes it did before -- the static
+# single-module artifact stays 42,202,113 B / sha256 `fb2f5fa3…`.
+--- a/src/x64/wasm/lower.c6
++++ b/src/x64/wasm/lower.c6
+@@ -6197,7 +6197,8 @@
+ enum XTransHelper {
+     XT_F2XM1 = 0,
+     XT_FPATAN = 1,
+-    XT_NHELP = 2,
++    XT_FRNDINT = 2,
++    XT_NHELP = 3,
+ };
+ 
+ /* How many transcendental helper functions the module reserves. */
+@@ -8648,15 +8649,16 @@
+     }
+     case (u32)WX87_TRANS_REG: {
+         /* d9 f0..ff: the transcendental group, with the member in the low
+-         * nibble of the ModRM byte the decoder kept. f2xm1 (0) and fpatan (3)
+-         * are modelled exactly (S4a and S4c of the D3 plan:
+-         * src/x64/wasm/lower.c6's xb_f2xm1 and xb_fpatan). The rest stay named
+-         * refusals -- fyl2x and fyl2xp1 are the S4b slice, and fptan, fsin,
+-         * fcos, fsincos, fxtract, fprem, fprem1, fsqrt, frndint, fscale,
+-         * fdecstp and fincstp are unmodelled, with no approximation and no
+-         * opt-in flag. */
++         * nibble of the ModRM byte the decoder kept. f2xm1 (0), fpatan (3) and
++         * frndint (12, i.e. d9 fc) are modelled exactly (S4a, S4c and S4a' of
++         * the D3 plan:
++         * src/x64/wasm/lower.c6's xb_f2xm1, xb_fpatan and xb_frndint). The rest
++         * stay named refusals -- fyl2x and fyl2xp1 are the S4b slice, and fptan,
++         * fsin, fcos, fsincos, fxtract, fprem, fprem1, fsqrt, fscale, fdecstp
++         * and fincstp are unmodelled, with no approximation and no opt-in
++         * flag. */
+         u32 member = (u32)(aux & 0x0fu);
+-        if (member != 0 && member != 3)
++        if (member != 0 && member != 3 && member != 12)
+             return err(UNSUPPORTED, wl_unsupported(ins));
+         l->uses_trans = 1;
+         if (member == 0) {
+@@ -8671,6 +8673,18 @@
+             try xw_s(m, (u32)WL_X0);
+             return xw_swfin(m, l, (u32)WL_X0);
+         }
++        if (member == 12) {
++            /* frndint: ST(0) = round_to_integer(ST(0), per CW.RC), in place --
++             * no push and no pop. Same call shape as f2xm1, and the rounding
++             * mode comes from the model's control word (XM_CW), not from the
++             * instruction. */
++            try xw_physk(m, l, 0, WL_X0);
++            try xw_i(m, (u32)WL_X0);
++            try xw_i(m, (u32)WL_X0);
++            try xw_callxt(m, l, (u32)XT_FRNDINT);
++            try xw_s(m, (u32)WL_X0);
++            return xw_swfin(m, l, (u32)WL_X0);
++        }
+         /* fpatan: ST(1) = atan2(ST(1), ST(0)) and then a pop, so the answer lands
+          * in the slot ST(1) occupied and ST(0) is only the second operand. The
+          * helper is given (dst, src) like every other x87 helper. */
+@@ -8772,7 +8786,8 @@
+ enum XTransHelper {
+     XT_F2XM1 = 0,
+     XT_FPATAN = 1,
+-    XT_NHELP = 2,
++    XT_FRNDINT = 2,
++    XT_NHELP = 3,
+ };
+ 
+ /* The local frame shared by every transcendental helper: two i64 parameters
+@@ -9793,6 +9808,210 @@
+     try xa_finish(m, l);
+     return w_end_body(m);
+ }
++/* ---- XF_TRANS(FRNDINT): dst = round_to_integer(dst) --------------------- */
++
++/* frndint rounds ST(0) to an integer *in place*: it pushes nothing and pops
++ * nothing, so dst == src == the operand's slot. Which way it rounds is the
++ * control word's RC field -- the same XM_CW word XF_ROUND reads for every other
++ * instruction -- so the model reads the mode from there and never from the
++ * instruction. (That is also why a fixture for this instruction has to program
++ * `fldcw` first: there is no per-instruction rounding mode to fake.)
++ *
++ * The algorithm is exact integer arithmetic on the payload, never an f64
++ * approximation, and the three ranges fall out of the exponent field:
++ *
++ *   ef >= 16446   the value is M * 2^(ef-16446) with a non-negative power of
++ *                 two, so it is already an integer and comes back unchanged --
++ *                 which is exactly the "every |x| >= 2^63 is untouched" rule,
++ *                 no special case needed;
++ *   ef <= 16382   |x| < 1 (denormals included, since their field 0 is the
++ *                 architecture's 1): the integer part is zero, the answer is a
++ *                 zero or a unit, and the only value that can round up under
++ *                 nearest-even is >= 0.5, i.e. ef == 16382 with a mantissa
++ *                 above 2^63 (0.5 exactly is the tie and goes to even);
++ *   otherwise     f = 16446-ef is in 1..63, so I = M >> f and rem = M & (2^f-1)
++ *                 are the integer part and the discarded remainder, both exact.
++ *
++ * The result is always exactly representable (it is an integer of magnitude
++ * below 2^63), and its payload's integer bit has to sit at bit 63, which is
++ * `res << clz(res)` with the exponent 16446-clz(res) (a zero result keeps
++ * exponent 0). The store still goes through XF_ROUND -- one rounding routine for
++ * the whole model, and the destination's tag comes out of it -- with lo = 0,
++ * because there is nothing left to round; the function's own PE (the discarded
++ * remainder) and C1 (the magnitude grew) are folded into the bits XF_ROUND
++ * returns. */
++static void!error xb_frndint(WModule *m, WLower *l, u32 fn)
++{
++    WLocal locs[1] = {0};
++    locs[0].count = (u32)XT_NLOCALS - 2;
++    locs[0].type = WT_I64;
++    try w_begin_body(m, fn, locs, 1);
++    /* dst == src, so the stack-underflow guard takes f2xm1's shape: local 1 is
++     * this helper's source parameter, and local 2 (XT_MANT) is parked at XM_TA,
++     * above the last tagged slot, so the second check cannot fire. */
++    try xw_k(m, (i64)XM_TA);
++    try xw_s(m, XT_MANT);
++    try xw_mov(m, XT_AH, XT_SRC);
++    try xw_k(m, (i64)XM_TA);
++    try xw_s(m, XT_BL);
++    try xw_empty_guard(m, l, XT_TW, XT_DST, XT_AH, XT_BL,
++                       XT_T0, XT_T1, XT_T2, XT_T3);
++    try xw_ld(m, XT_SRC, 0, XT_MANT);
++    try xw_ldse(m, XT_SRC, XT_SE);
++    try xw_bink(m, WOP_I64_SHR_U, XT_SIGN, XT_SE, 15);
++    try xw_bink(m, WOP_I64_AND, XT_SIGN, XT_SIGN, 1);
++    try xw_bink(m, WOP_I64_AND, XT_EF, XT_SE, 0x7fff);
++    try xw_class(m, l, XT_SRC, XT_CLS);
++    /* A NaN answers with the operand's own payload with the quiet bit set (bit
++     * 62 of the significand: bit 63 is the integer bit in this format), and IE
++     * when it was signaling. The slot already holds a NaN, so no retagging. */
++    try xw_cmpk(m, WOP_I64_EQ, XT_T0, XT_CLS, (i64)XC_NAN);
++    try xw_ifc(m, XT_T0);
++    try xw_bink(m, WOP_I64_AND, XT_T0, XT_MANT, 0x4000000000000000);
++    try xw_cmpk(m, WOP_I64_EQ, XT_T1, XT_T0, 0);
++    try xw_bink(m, WOP_I64_OR, XT_T0, XT_MANT, 0x4000000000000000);
++    try xw_st(m, XT_DST, 0, XT_T0);
++    try xw_st(m, XT_DST, 8, XT_SE);
++    try xw_selkk(m, XT_T0, XT_T1, (i64)XS_IE, 0);
++    try xw_i(m, XT_T0);
++    try xw_ret(m);
++    try xw_end(m);
++    /* An unnormal encoding (a set exponent with the integer bit clear) is not a
++     * number at all: the architecture answers with the QNaN indefinite, raising
++     * IE, and the four condition codes come with it. Same shape as the
++     * arithmetic helpers' invalid operation, and the same #IA the S4a' corpus
++     * pins for the other members of the group ("invalid_ia": out is the
++     * real-indefinite QNaN, C0..C3 = 1). */
++    try xw_cmpk(m, WOP_I64_EQ, XT_T0, XT_CLS, (i64)XC_UNDEF);
++    try xw_ifc(m, XT_T0);
++    try xw_k(m, (i64)0xc000000000000000ull);
++    try xw_s(m, XT_T0);
++    try xw_st(m, XT_DST, 0, XT_T0);
++    try xw_k(m, 0xffff);
++    try xw_s(m, XT_T1);
++    try xw_st(m, XT_DST, 8, XT_T1);
++    try xw_retag(m, l, XT_DST, XT_T0, XT_T1, XT_TW, XT_T2, XT_T3, XT_T4);
++    try xw_k(m, (i64)0x4701);            /* IE | C0 | C1 | C2 | C3 */
++    try xw_s(m, XT_T0);
++    try xw_i(m, XT_T0);
++    try xw_ret(m);
++    try xw_end(m);
++    /* An infinity is already an integer, and a zero is its own integer part with
++     * the sign the payload already carries. Neither raises anything, and neither
++     * changes a byte. */
++    try xw_cmpk(m, WOP_I64_EQ, XT_T0, XT_CLS, (i64)XC_INF);
++    try xw_cmpk(m, WOP_I64_EQ, XT_T1, XT_CLS, (i64)XC_ZERO);
++    try xw_bin(m, WOP_I64_OR, XT_T0, XT_T0, XT_T1);
++    try xw_ifc(m, XT_T0);
++    try xw_zero(m, XT_T0);
++    try xw_i(m, XT_T0);
++    try xw_ret(m);
++    try xw_end(m);
++    /* |x| >= 2^63: the payload's lowest bit is already worth at least 1, so
++     * every representable value in this range is an integer. */
++    try xw_cmpk(m, WOP_I64_GE_U, XT_T0, XT_EF, 16446);
++    try xw_ifc(m, XT_T0);
++    try xw_zero(m, XT_T0);
++    try xw_i(m, XT_T0);
++    try xw_ret(m);
++    try xw_end(m);
++    /* The rounding mode: RC is the control word's bits 10..11, the same field
++     * XF_ROUND reads. 0 nearest-even, 1 toward -infinity, 2 toward +infinity,
++     * 3 toward zero. */
++    try xw_ldc(m, (u64)XM_CW, XT_T9);
++    try xw_bink(m, WOP_I64_SHR_U, XT_T9, XT_T9, 10);
++    try xw_bink(m, WOP_I64_AND, XT_T9, XT_T9, 3);
++    /* Split the payload into the integer part XT_HIA and the discarded
++     * remainder XT_P2, then turn the remainder into the two predicates the modes
++     * need: XT_STK is "something was discarded" (the inexact flag) and XT_K the
++     * magnitude increment nearest-even asks for. */
++    try xw_cmpk(m, WOP_I64_GE_U, XT_T0, XT_EF, 16383);
++    try xw_ifc(m, XT_T0);
++    /* 16383 <= ef <= 16445: 1 <= |x| < 2^63 and f = 16446-ef is in 1..63, so
++     * both shifts stay inside the 64-bit word. */
++    try xw_k(m, 16446);
++    try xw_s(m, XT_T1);
++    try xw_bin(m, WOP_I64_SUB, XT_T1, XT_T1, XT_EF);        /* f */
++    try xw_bin(m, WOP_I64_SHR_U, XT_HIA, XT_MANT, XT_T1);   /* I = M >> f */
++    try xw_k(m, 1);
++    try xw_s(m, XT_T2);
++    try xw_bin(m, WOP_I64_SHL, XT_T2, XT_T2, XT_T1);        /* 2^f */
++    try xw_addk(m, XT_T2, XT_T2, -1);                       /* 2^f - 1 */
++    try xw_bin(m, WOP_I64_AND, XT_P2, XT_MANT, XT_T2);      /* rem */
++    try xw_cmpk(m, WOP_I64_NE, XT_STK, XT_P2, 0);           /* inexact */
++    try xw_bink(m, WOP_I64_SHR_U, XT_T3, XT_T2, 1);         /* 2^(f-1) - 1 */
++    try xw_addk(m, XT_T3, XT_T3, 1);                        /* half = 2^(f-1) */
++    /* nearest-even: up when the remainder is past half, or exactly at half and
++     * the integer part is odd. */
++    try xw_cmp(m, WOP_I64_GT_U, XT_T4, XT_P2, XT_T3);
++    try xw_cmp(m, WOP_I64_EQ, XT_T5, XT_P2, XT_T3);
++    try xw_bink(m, WOP_I64_AND, XT_T6, XT_HIA, 1);
++    try xw_bin(m, WOP_I64_AND, XT_T5, XT_T5, XT_T6);
++    try xw_bin(m, WOP_I64_OR, XT_T4, XT_T4, XT_T5);
++    try xw_mov(m, XT_K, XT_T4);
++    try xw_else(m);
++    /* |x| < 1, denormals included: the integer part is zero and everything was
++     * discarded. Under nearest-even only a value >= 0.5 can reach the unit, and
++     * that needs ef == 16382 with a mantissa above 2^63 (M == 2^63 is the exact
++     * tie, which goes to the even integer 0). */
++    try xw_zero(m, XT_HIA);
++    try xw_k(m, 1);
++    try xw_s(m, XT_STK);
++    try xw_cmpk(m, WOP_I64_EQ, XT_T4, XT_EF, 16382);
++    try xw_cmpk(m, WOP_I64_GT_U, XT_T5, XT_MANT, (i64)0x8000000000000000ull);
++    try xw_bin(m, WOP_I64_AND, XT_T4, XT_T4, XT_T5);
++    try xw_mov(m, XT_K, XT_T4);
++    try xw_end(m);
++    /* The two directed modes stop reading the remainder and use the sign: RC 01
++     * rounds toward -infinity, so a negative value grows in magnitude; RC 10 the
++     * other way round; RC 11 never grows. */
++    try xw_cmpk(m, WOP_I64_EQ, XT_T0, XT_T9, 1);
++    try xw_bin(m, WOP_I64_AND, XT_T1, XT_STK, XT_SIGN);
++    try xw_sel(m, XT_K, XT_T0, XT_T1, XT_K);
++    try xw_cmpk(m, WOP_I64_EQ, XT_T0, XT_T9, 2);
++    try xw_k(m, 1);
++    try xw_i(m, XT_SIGN);
++    try xw_o(m, WOP_I64_XOR);
++    try xw_s(m, XT_T2);
++    try xw_bin(m, WOP_I64_AND, XT_T1, XT_STK, XT_T2);
++    try xw_sel(m, XT_K, XT_T0, XT_T1, XT_K);
++    try xw_cmpk(m, WOP_I64_EQ, XT_T0, XT_T9, 3);
++    try xw_selk(m, XT_K, XT_T0, 0, XT_K);
++    /* res = I + up, then normalise it into the payload XF_ROUND takes: the
++     * integer bit lands on bit 63 and the exponent follows it. */
++    try xw_bin(m, WOP_I64_ADD, XT_HIA, XT_HIA, XT_K);
++    try xw_cmpk(m, WOP_I64_EQ, XT_T0, XT_HIA, 0);
++    try xw_ifc(m, XT_T0);
++    try xw_zero(m, XT_HI);
++    try xw_zero(m, XT_EA);
++    try xw_else(m);
++    try xw_i(m, XT_HIA);
++    try xw_o(m, WOP_I64_CLZ);
++    try xw_s(m, XT_T1);
++    try xw_bin(m, WOP_I64_SHL, XT_HI, XT_HIA, XT_T1);
++    try xw_k(m, 16446);
++    try xw_s(m, XT_EA);
++    try xw_bin(m, WOP_I64_SUB, XT_EA, XT_EA, XT_T1);
++    try xw_end(m);
++    try xw_zero(m, XT_LO);
++    try xw_i(m, XT_DST);
++    try xw_i(m, XT_SIGN);
++    try xw_i(m, XT_EA);
++    try xw_i(m, XT_HI);
++    try xw_i(m, XT_LO);
++    try xw_call(m, l, (u32)XF_ROUND);
++    /* XF_ROUND saw an exact (hi, 0), so its own bits carry neither PE nor C1;
++     * the discarded remainder and the magnitude increment are this instruction's
++     * contribution to them. */
++    try xw_bink(m, WOP_I64_SHL, XT_T0, XT_STK, 5);          /* PE */
++    try xw_bink(m, WOP_I64_SHL, XT_T1, XT_K, 9);            /* C1 */
++    try xw_bin(m, WOP_I64_OR, XT_T0, XT_T0, XT_T1);
++    try xw_i(m, XT_T0);
++    try xw_o(m, WOP_I64_OR);
++    try xw_s(m, XT_T0);
++    try xw_i(m, XT_T0);
++    return w_end_body(m);
++}
+ /* Emit the transcendental helpers' bodies, in declaration order. module.c6
+  * declares the functions (and fixes l->trans_fn) only when the image contains
+  * one of them, and calls this right after the x87 helpers' bodies -- so the code
+@@ -9802,6 +10021,7 @@
+ {
+     try xb_f2xm1(m, l, l->trans_fn + (u32)XT_F2XM1);
+     try xb_fpatan(m, l, l->trans_fn + (u32)XT_FPATAN);
++    try xb_frndint(m, l, l->trans_fn + (u32)XT_FRNDINT);
+     return 0;
+ }
+ 
+--- a/src/x64/wasm/module.c6
++++ b/src/x64/wasm/module.c6
+@@ -834,9 +834,9 @@
+  * group existed -- the static artifact's sha256 is a byte-for-byte control --
+  * so the question has to be answered up front.
+  *
+- * The scan is over the raw bytes and looks for the `d9 f0` and `d9 f3` opcode
+- * pairs. Neither mnemonic has another encoding (a redundant prefix leaves the
+- * pair in place), and a
++ * The scan is over the raw bytes and looks for the `d9 f0`, `d9 f3` and `d9 fc`
++ * opcode pairs. None of the three mnemonics has another encoding (a redundant
++ * prefix leaves the pair in place), and a
+  * false positive -- a data byte that happens to be the pair -- only declares one
+  * more function and gives it an `unreachable` body: it can cost bytes, never a
+  * wrong answer. A function without a readable extent is skipped: wm_decode
+@@ -847,13 +847,14 @@
+     wm_bytes(img, f->mod, f->addr, f->size, &code) catch ex {
+         return 0;
+     };
+-    /* The cheap filter first: `d9 f0` is f2xm1 and `d9 f3` is fpatan, and no
+-     * other instruction is either pair. */
++    /* The cheap filter first: `d9 f0` is f2xm1, `d9 f3` is fpatan and `d9 fc`
++     * is frndint, and no other instruction is any of the three pairs. */
+     bool maybe = 0;
+     u64 k = 0;
+     while (k + 1 < (u64)code.len) {
+         if (code.data[k] == 0xd9
+-                && (code.data[k + 1] == 0xf0 || code.data[k + 1] == 0xf3)) {
++                && (code.data[k + 1] == 0xf0 || code.data[k + 1] == 0xf3
++                    || code.data[k + 1] == 0xfc)) {
+             maybe = 1;
+             break;
+         }
+@@ -862,8 +863,8 @@
+     if (!maybe)
+         return 0;
+     /* The pair can also be data inside the function, so confirm it with the
+-     * decoder: only a real instruction of the transcendental group with member 0
+-     * or 3 counts. A function the decoder refuses has no body, so it cannot
++     * decoder: only a real instruction of the transcendental group with member 0,
++     * 3 or 12 counts. A function the decoder refuses has no body, so it cannot
+      * contain a call either. */
+     char msg[192] = {0};
+     if (wm_try_decode(img, f, msg, sizeof(msg)) != 0)
+@@ -875,7 +876,7 @@
+         i++;
+         if ((u32)in->x87_op == (u32)WX87_TRANS_REG) {
+             u32 member = (u32)in->aux.imm & 0x0fu;
+-            if (member == 0 || member == 3)
++            if (member == 0 || member == 3 || member == 12)
+                 found = 1;
+         }
+     }

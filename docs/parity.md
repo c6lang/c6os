@@ -62,6 +62,28 @@ telnetd/httpd/ftpd/udhcpd/ntpd/tc/ip/ifconfig/ping，以及设备/特权/内核
 applets 405, cases 405
 ```
 
+### 3.1 flag-bearing 用例（`-h`/`-k`/`-l`/`-m` 才是重点的 applet）
+
+`<applet> --help` 只能证明 applet 起得来、帮助能打印；它证明不了**这个二进制
+接受同一个 flag**。用户可见的回归正是这种形状：`df -h` 在 Docker 里出人类可读
+尺寸，在页面里出 usage 文本。所以以下几类 applet 的 curated 用例直接跑 flag：
+
+| applet | 用例 | 说明 |
+|---|---|---|
+| `df` | `df -h` | `-h` 被编译掉（`CONFIG_FEATURE_HUMAN_READABLE` 关）时打印 usage，直接判负 |
+| `du` | `du -h /fixture/a.txt` | 同上；尺寸列被 `du-size` 规范化 |
+| `ls` | `ls -lh /fixture` | `-l` 与 `-h` 一起跑 |
+| `free` | `free -m` | 块单位选择；数值被 `free-table` 规范化 |
+| `id`/`uname`/`wc`/`stat`/`find` | `-u`/`-s`/`-l`/`-c`/`-maxdepth` | 已是口径固定的功能调用 |
+
+`ps`/`top`/`uptime` 的输出完全是宿主进程表/开机时长状态，`top -b -n 1` 也不
+稳定（pid/RSS/load 每次不同），因此保留 `excluded:` 理由，不做假用例；
+`ps -o` 同理（pid/命令名是宿主状态）。`uname -a` 也不进语料：hostname、
+kernel release、version 都是宿主状态，能逐字节比较的只有 `uname -s`/`-m`
+（`-m` 由 `linux32` 用例覆盖）。`tools/x64lang-parity-applets.test.mjs`
+用 `FLAG_CASES` 把上面这张表钉死：argv 漂移、或某个 flag 用例退回 `--help`，
+测试直接失败。
+
 ## 4. 两侧怎么跑
 
 - 原生：`docker run --rm --network none -i -w /work <image> sh -c 'exec "$@" 2>&1' sh busybox <argv>...`
@@ -90,6 +112,9 @@ applets 405, cases 405
 | 规则 | 作用 | 理由 |
 |---|---|---|
 | `total-line` | `ls -l` 的 `total N` → `total <N>` | guest ImageFs 与原生 overlayfs 的块记账不同，属文件系统属性，不是程序行为；每个文件的 mode/size/mtime 都已钉死 |
+| `df-table` | 保留首行（`df -h` 的表头），表体折叠为一行 `<rows>` | 表体是宿主容量与挂载表（docker 宿主几百行、guest 一行 `rootfs`），属机器状态；**表头**才是 `-h` 被接受并选中人类可读格式的证据。guest 拒绝 `-h` 时首行变成 usage 文本，直接判负 |
+| `free-table` | 数字 → `<N>`，列间空白折叠为一个空格 | 数值是宿主内存状态，列宽随位数变化；`total/used/free/shared/buff/cache/available` 标签、列数与行数必须逐字节一致 |
+| `du-size` | 只替换 `du` 行首的尺寸列（`<size>\t<path>`）→ `<size>` | 已分配块记账是文件系统属性（ImageFs vs overlayfs）；`-h` 是否被接受、路径与行数仍逐字节比较，usage 文本不会被这条规则抹掉 |
 
 除时间/pid/随机数这类本就不可复现的字节外不允许规范化；mtime、size、
 权限都靠 fixture 的固定 epoch（1700000000）和固定 mode 做到两侧相同，
@@ -123,7 +148,6 @@ applets 405, cases 405
 | `deluser` | rewrites /etc/passwd |
 | `depmod` | writes kernel module dependency maps |
 | `devmem` | reads/writes physical memory |
-| `df` | reports host filesystem capacity, not program behaviour |
 | `dmesg` | reads the host kernel log |
 | `dnsdomainname` | resolves the host DNS domain |
 | `dumpkmap` | reads the host keyboard map |
@@ -136,7 +160,6 @@ applets 405, cases 405
 | `fdformat` | formats a floppy device |
 | `fdisk` | edits a real partition table |
 | `findfs` | scans real block devices |
-| `free` | reports host memory, not program behaviour |
 | `freeramdisk` | frees a real ramdisk |
 | `fsck` | checks a real filesystem |
 | `fsfreeze` | freezes a real filesystem |
@@ -429,7 +452,7 @@ argv/envp 重建 emitter 那张 `[argc][argv][envp][auxv]` 镜像
 用真实 guest 反向验证：重建出的指针块与字符串逐字节等于 emitter 烘进去的
 镜像；不是按 applet 打的补丁。
 
-规范化策略不变：只有 §5 登记的 `total-line`，不按 applet 加规范器，不比较
+规范化策略见 §5（这次测量时只有 `total-line`；`df-table`/`free-table`/`du-size` 是后来为 §3.1 的 flag-bearing 用例登记的），不按 applet 加规范器，不比较
 "大致相同"。27 条绿里带 stdin 的 5 条（`dos2unix`/`more`/`rev`/`tee`/`tr`）、
 非零退出码（`false`=1）、envp 重写（`printenv` 30 B）与文件读
 （`cat`/`tac`/`tail`/`fold`/`paste`）都对，说明窗口翻译、stdin、退出码映射

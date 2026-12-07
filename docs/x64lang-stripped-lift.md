@@ -1,11 +1,16 @@
 # stripped 静态 ELF 的整体 lift（设计 / 任务）
 
-状态：2026-12-06，接近完成。工具接线 + 固件去重 + 文档已提交（`c5c64b4`、`49cc3b6`）；
-x64lang 的第二个解码补丁（MOVNTI / x87 skip）进行中，之后跑真实镜像的端到端验收。目标入口：
-`node tools/x64-docker-guest.mjs busybox:1.36.1-uclibc` 从「拒绝」变成「产出可启动
-的 guest.wasm + 可上传固件」。
+状态：2026-12-06 的任务记录，这条线已经走过去了。stripped 静态入口的 lift 与工具
+接线（`c5c64b4`、`49cc3b6`）之后，`tools/x64-docker-guest.mjs` 对 stripped 静态镜像
+走 direct 直出（见 `docs/x64lang-docker-guest.md`）；动态镜像那半的**当前边界**在
+`docs/x64lang-dynamic-linking.md`（2026-12-07 实测：boot 阻塞已清零，剩三条功能缺口
+见该文 §5.4）。本文保留的是当时的设计与任务拆分，不是现状。
 
 ## 1. 现状与目标
+
+> 2026-12-07 校：下面这段"今天直接报 `x64lang needs function symbols to find
+> code`"是打 `stripped-entry.patch` 之前的状态；现在这条镜像走 direct 直出
+> （`docs/x64lang-docker-guest.md` §5）。
 
 今天 `tools/x64-docker-guest.mjs` 对 `busybox:1.36.1-uclibc`（static、无
 `.symtab`/`.dynsym`）直接报：

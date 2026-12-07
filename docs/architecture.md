@@ -1,6 +1,9 @@
 # c6os 架构设计（ESP32-S3）
 
 > 状态：设计定稿（施工前评审版）· 相关：[toolchain.md](toolchain.md) · [api.md](api.md) · [todo.md](todo.md)
+>
+> 2026-12-07 校：§3 的 `tools/lint-ilp32.sh`、`tests/abi32.c6` 与 §13 的
+> `include/c6os/native.inc` **都不在本树**（当时的门禁/头布局），对应句子已注明。
 
 ---
 
@@ -107,9 +110,9 @@ ILP32。c6 代码内部自洽（所有偏移由同一个前端计算），危险
 | `long double` | **禁止**：需要软浮点/compiler-rt |
 | `printf`/`qsort` 等 libc 原型 | **禁止**：`size_t`/`va_list` 不匹配；`kprintf` 放在 `rt/kprintf.c`（C + va_list），c6 侧只留 `kputc/kputs` |
 
-制度：`tools/lint-ilp32.sh` 扫描 kernel/app/include；`tests/abi32.c6` 在 qemu-riscv32
-上专项验证（指针数组、结构体内的指针、函数指针、回调、`u64` 运算、切片、泛型队列）；
-S3 上用同一套断言集复验（上板断言集）。
+制度：`tools/lint-ilp32.sh` 与 `tests/abi32.c6` **都不在本树**（当时的扫描器与专项
+用例，未实现；`tools/` 下没有任何 `lint-*.sh`）。规则本身靠评审执行；S3 上用同一套
+断言集复验（上板断言集）。
 
 > 说明：走 C99 后端时，c6 的 `long` 仍然按 64 位输出（`long long`），所以上述规则同样适用。
 
@@ -363,8 +366,9 @@ app.c  ──> LOS_TaskCreate(&id, &attr)     (UINT32, 兼容层)
 
 - 兼容层 `compat/los_*.c6` **不加 `module`**，符号保持 `LOS_*` 裸名；
   参数校验、错误码翻译、`void*` ↔ 元素拷贝在薄壳里完成。
-- 原生 API 头 `include/c6os/native.inc` 含 `!error` 原型，只被 c6 源包含；
-  兼容层与 port 用 `include/c6os/*.h`（纯 C 原型）。
+- 原生 API 头是普通 `include/c6os/*.h`（如 `include/c6os/task.h:49` 的
+  `os_task_create`）：纯 C 原型、返回 `int`（0 或 -errno）。本树没有
+  `include/c6os/native.inc`（`include/` 下没有任何 `.inc`）。
 - 一致性：每个内核对象都有「原生用例 + 兼容用例」，跑同一断言集。
 
 ---

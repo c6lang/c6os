@@ -29,7 +29,14 @@ import path from 'node:path';
 import { Worker } from 'node:worker_threads';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { gunzipSync } from 'node:zlib';
-import { buildTinyFirmware, UPLOAD_MARKER } from './image-upload-fixture.mjs';
+import {
+	buildTinyFirmware,
+	buildTinyFirmwareV2,
+	FIXTURE_MODULE_BYTES,
+	FIXTURE_MODULE_PATH,
+	FIXTURE_MODULE_SONAME,
+	UPLOAD_MARKER,
+} from './image-upload-fixture.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO = path.resolve(HERE, '..', '..', '..');
@@ -226,6 +233,117 @@ try {
 		clearInterval(timer);
 		draining = false;
 		try { await worker.terminate(); } catch { /* ignore */ }
+	}
+
+	/* --------------------------------------------------------------------- */
+	/* 2b. The same upload packed as `c6os-x64-alpine-image/2`: the rootfs   */
+	/*     view must be identical and the `modules[]` table must reach the   */
+	/*     adapter's module store (by path and by SONAME, plus the typed     */
+	/*     error a miss returns).  This is the container a dynamic image     */
+	/*     (modules installed) ships as.                                     */
+	/* --------------------------------------------------------------------- */
+	const fixtureV2 = await buildTinyFirmwareV2({ modulesDir: MODULES });
+	try {
+		const v2Container = new Uint8Array(gunzipSync(fixtureV2.bytes));
+		console.log('v2 firmware=' + fixtureV2.path +
+			' fileBytes=' + fixtureV2.bytes.length +
+			' containerBytes=' + v2Container.length);
+		const { parseFirmwareContainerV2 } = await import(
+			pathToFileURL(path.join(MODULES, 'image-firmware.mjs')).href);
+		const v2 = parseFirmwareContainerV2(v2Container);
+		/* The `/1` half of the same filesystem: the fixture's own `/1` pack,
+		 * not the independently packed fixture above (two packer runs differ
+		 * in mtime), so "identical entries" compares like with like. */
+		const v1Of = parseFirmwareContainer(fixtureV2.v1Container);
+		console.log('v2 format=' + v2.manifest.format +
+			' entries=' + v2.manifest.entries.length +
+			' modules=' + v2.manifest.modules.length +
+			' modulesBytes=' + v2.meta.modulesBytes);
+		check(v2.manifest.format === 'c6os-x64-alpine-image/2',
+			'/2 fixture has format ' + JSON.stringify(v2.manifest.format));
+		/* Byte-for-byte the /1 view: same entries document, same payload. */
+		check(JSON.stringify(v2.manifest.entries) === JSON.stringify(v1Of.manifest.entries),
+			'the /2 entries differ from the /1 entries');
+		check(v2.blob.byteLength === v1Of.blob.byteLength &&
+			Buffer.compare(Buffer.from(v2.blob), Buffer.from(v1Of.blob)) === 0,
+			'the /2 rootfs blob differs from the /1 blob');
+		check(v2.manifest.entries.length === fixture.summary.entries,
+			'/2 view lost entries: ' + v2.manifest.entries.length);
+
+		/* Boot the same worker mirror against the /2 file.  The tiny rootfs is
+		 * unchanged, so the guest shell must come up exactly as it did for /1. */
+		draining = true;
+		const worker2 = new Worker(new URL('./smoke-image-upload-worker.mjs', import.meta.url), {
+			workerData: {
+				sab,
+				firmwarePath: fixtureV2.path,
+				c6osPath: C6OS,
+				guestPath: GUEST,
+				modulesDir: MODULES,
+			},
+		});
+		let reply2 = null;
+		let ready2 = null;
+		worker2.on('message', (m) => {
+			if (m.type === 'ready') ready2 = m;
+			reply2 = m;
+		});
+		worker2.on('error', (err) => {
+			reply2 = { type: 'error', error: String((err && err.stack) || err) };
+		});
+		const readyDeadline = Date.now() + TIMEOUT_MS;
+		while (!ready2 && Date.now() < readyDeadline) { drainOutput(); await sleep(25); }
+		check(!!ready2, 'the /2 worker never became ready: ' + JSON.stringify(reply2));
+		if (ready2) {
+			console.log('v2 ready=' + JSON.stringify({
+				format: ready2.image && ready2.image.format,
+				entries: ready2.image && ready2.image.entries,
+				blobBytes: ready2.image && ready2.image.blobBytes,
+				moduleStoreEntries: ready2.moduleStoreEntries,
+				modules: ready2.modules,
+			}));
+			check(ready2.image && ready2.image.format === 'c6os-x64-alpine-image/2',
+				'/2 worker reported format ' + JSON.stringify(ready2.image && ready2.image.format));
+			check(ready2.image && ready2.image.entries === parsed.manifest.entries.length,
+				'/2 worker reported ' + (ready2.image && ready2.image.entries) +
+					' entries, /1 had ' + parsed.manifest.entries.length);
+			check(ready2.image && ready2.image.blobBytes === parsed.blob.byteLength,
+				'/2 worker reported blobBytes=' + (ready2.image && ready2.image.blobBytes));
+			check(ready2.moduleStoreEntries === v2.manifest.modules.length,
+				'adapter module store has ' + ready2.moduleStoreEntries + ' rows, firmware has ' +
+					v2.manifest.modules.length);
+			const rows = Array.isArray(ready2.modules) ? ready2.modules : [];
+			const byPath = rows.find((r) => r.key === FIXTURE_MODULE_PATH);
+			const bySoname = rows.find((r) => r.key === FIXTURE_MODULE_SONAME);
+			const missing = rows.find((r) => r.key === '/lib/not-installed.so.9');
+			console.log('v2 module lookup by path=' + JSON.stringify(byPath));
+			console.log('v2 module lookup by soname=' + JSON.stringify(bySoname));
+			console.log('v2 module lookup miss=' + JSON.stringify(missing));
+			check(byPath && byPath.bytes === FIXTURE_MODULE_BYTES.length &&
+				byPath.path === FIXTURE_MODULE_PATH,
+				'the /2 module did not resolve by path: ' + JSON.stringify(byPath));
+			check(bySoname && bySoname.bytes === FIXTURE_MODULE_BYTES.length &&
+				bySoname.path === FIXTURE_MODULE_PATH,
+				'the /2 module did not resolve by SONAME: ' + JSON.stringify(bySoname));
+			check(missing && missing.error === 'ENOTFOUND' && missing.name === 'ModuleStoreError',
+				'a missing /2 module did not produce the typed error: ' + JSON.stringify(missing));
+			/* The uploaded guest shell sees the same tree as the /1 upload. */
+			await waitForText('# ', 60000, '/2 uploaded guest shell prompt', transcript.length);
+			push('exit\r');
+		}
+		const exitDeadline2 = Date.now() + 30000;
+		while (Date.now() < exitDeadline2) {
+			drainOutput();
+			if (reply2 && (reply2.type === 'exit' || reply2.type === 'error')) break;
+			await sleep(50);
+		}
+		check(reply2 && reply2.type === 'exit' && reply2.rc === 0,
+			'the /2 guest did not exit 0: ' + JSON.stringify(reply2));
+		check(!(reply2 && reply2.type === 'error'), 'the /2 worker failed: ' +
+			JSON.stringify(reply2 && reply2.error));
+		await worker2.terminate().catch(() => {});
+	} finally {
+		await fixtureV2.cleanup();
 	}
 
 	/* --------------------------------------------------------------------- */

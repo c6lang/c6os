@@ -1,0 +1,414 @@
+# d5-s3-plan.patch -- D5 step 3: cut lift_plan()'s own footprint (same artifact,
+# byte for byte).
+#
+# Baseline: lifter `main` `51efc9f` + d3-s1-libs.patch + d3-s2-modules.patch +
+# d3-s3-relocs.patch + d3-s4-xadd.patch + d3-s4a-f2xm1.patch +
+# d5-s0-data-carve.patch + d5-s1-memory.patch + d5-s2-code-chunks.patch.
+# Applies with `patch -p1` from the repo root. Touches src/x64/lift/{driver,
+# export,dispatch,discover}.c6 only (+212/-50); no file under src/x64/wasm/ and
+# no src/x64/link*.c6 is touched.
+#
+# WHAT WAS WRONG
+#   docs/x64lang-lifter-memory.md §7 measured lift_plan at 26.2 MB of the static
+#   busybox peak. §12 (this patch's section) tables what it actually holds:
+#   measured per checkpoint inside lift_plan, entry 2,332 KB -> done 26,100 KB,
+#   i.e. 23.8 MB allocated, and the single largest item was the *dispatcher case
+#   table*: lf_build_dispatch calloc'd cap = total_funcs + 4 + nblocks + nplt
+#   rows of DispCase (128 B: addr, rt, block, ord, fn_addr and a 96-byte IR
+#   callee name) = 75,375 rows = 9.2 MB, of which the plan uses exactly one
+#   number, ndisp. The second-largest avoidable item was a whole second copy of
+#   the block table: 71,439 rows x 24 B = 1.7 MB allocated beside the leader
+#   array it was copied from, field for field.
+#
+# WHAT IT DOES NOW
+#   1. lift_plan calls lf_count_dispatch() instead of lf_build_dispatch(): the
+#      same merge in the same order over the same sorted leader list (functions,
+#      runtime trampolines, .plt aliases, then one row per distinct block-leader
+#      address), stopping at the number. Its claimed set is one u64 per row
+#      (3,932 rows = 31 KB on the static busybox) instead of a 128-byte row with
+#      an IR name; functions/trampolines are sorted once and binary-searched,
+#      .plt stubs are appended and scanned linearly, and a block address that is
+#      <= the last accepted block address is claimed by construction (the walk is
+#      ascending and unique per address). The emitter path (lift_program) still
+#      calls lf_build_dispatch and is unchanged byte for byte.
+#   2. The plan's block table *is* the lifter's leader array: struct BlockCase
+#      became struct PlanBlock (the three fields a backend reads are the three
+#      the leader record already carries; `mod` stays as the dispatcher merge's
+#      bookkeeping in the row's padding), lf_count_dispatch sorts it in place,
+#      and lift_plan transfers ownership instead of calloc'ing the copy.
+#
+# WHY THE ARTIFACT CANNOT MOVE
+#   The plan's functions, block order (sorted by addr, fn_addr, mod -- cmp_block,
+#   unchanged) and element table are produced by exactly the same discovery
+#   passes; what changed is only *how the dispatcher count is obtained* and
+#   *that the block rows are not copied*. Both were verified against the
+#   8-patch tree: 42,202,113 B / sha256 fb2f5fa3..., `--stats` and `--survey`
+#   diff-empty, and the parity harness's re-emitted guest is the same
+#   42,278,564 B / b5caf69d... (405/405 applets byte-identical).
+#
+# MEASURED (same sampler, same machine, only these files differ; §12 has the
+# full table): static full emit VmHWM 130,508 -> 119,384 KB (-10.9 MiB), VmSize
+# 172,688 -> 159,552 KB; static --survey 89,116 -> 77,984 KB (-10.9 MiB); dynamic
+# pair --survey 34,128 -> 29,968 KB (-4.1 MiB). The plan checkpoint itself:
+# 26,100 -> 15,024 KB. Wall clock on the static scales drops from ~27.6 s to
+# ~7.8 s: the old merge's per-block linear scan over a 9.2 MB case table was
+# O(blocks x ndisp) (~4e9 comparisons) and is gone with the table.
+#
+diff -ruN pa/x64/lift/discover.c6 pb/x64/lift/discover.c6
+--- a/src/x64/lift/discover.c6	2026-12-07 05:08:35.560298719 +0800
++++ b/src/x64/lift/discover.c6	2026-12-07 18:08:50.835676231 +0800
+@@ -1209,7 +1209,8 @@
+  * that guest label (lf_emit_function). The function's own start is skipped
+  * because the function-entry case already covers it. Called from the same
+  * pre-scan that decodes every reachable function, so no extra decode is
+- * needed; lf_build_dispatch merges this raw list into p->disp.
++ * needed; lf_count_dispatch (lift_plan) or lf_build_dispatch (the IR chain)
++ * consumes the list.
+  *
+  * `named` says the leader is also the target of a *run-time* transfer, i.e. one
+  * of the two discoveries that put an address into a register or a data word
+@@ -1232,14 +1233,14 @@
+             cap = (u32)LF_MAX_BLOCK_ENTRIES;
+         else
+             cap = cap * 2;
+-        BlockCase *grown = realloc(p->blocks, (usize)cap * sizeof(BlockCase));
++        PlanBlock *grown = realloc(p->blocks, (usize)cap * sizeof(PlanBlock));
+         if (grown == 0)
+             return err(x64.machine.OOM,
+                        diag.plain("out of memory for the block-level dispatcher entries"));
+         p->blocks = grown;
+         p->capblocks = cap;
+     }
+-    BlockCase *c = &p->blocks[p->nblocks];
++    PlanBlock *c = &p->blocks[p->nblocks];
+     c->addr = addr;
+     c->fn_addr = f->addr;
+     c->mod = m->id;
+diff -ruN pa/x64/lift/dispatch.c6 pb/x64/lift/dispatch.c6
+--- a/src/x64/lift/dispatch.c6	2026-12-07 17:56:13.107079804 +0800
++++ b/src/x64/lift/dispatch.c6	2026-12-07 18:09:26.601533065 +0800
+@@ -1008,7 +1008,12 @@
+     try lf_prescan(p);
+     try lf_mark_runtime(p);
+     try lf_collect_exports(p);
+-    try lf_build_dispatch(p);
++    /* The dispatcher's *count* is the only thing a plan reports from it
++     * (Plan.dispatcher), so the case rows -- 128 bytes each, 96 of them the IR
++     * callee name -- are not built here at all; lf_count_dispatch runs the same
++     * merge over the same sorted leader list and stops at the number. The IR
++     * chain (lift_program) still builds the rows, because it emits them. */
++    try lf_count_dispatch(p);
+     out->funcs = 0;
+     out->nfunc = 0;
+     out->blocks = 0;
+@@ -1068,27 +1073,20 @@
+         out->nfunc = n;
+     }
+     if (p->nblocks != 0) {
+-        PlanBlock *bs = calloc((usize)p->nblocks, sizeof(PlanBlock));
+-        if (bs == 0) {
+-            free(out->funcs);
+-            out->funcs = 0;
+-            return err(x64.machine.OOM, diag.plain("out of memory for the block plan"));
+-        }
+-        u32 i = 0;
+-        while (i < p->nblocks) {
+-            bs[i].addr = p->blocks[i].addr;
+-            bs[i].fn_addr = p->blocks[i].fn_addr;
+-            /* lf_build_dispatch sorted the raw records by (address, owner,
+-             * module), so the plan's block table is ascending and unique per
+-             * address, which is what a backend's address -> slot search wants.
+-             * The named flag rides along: it is the lifter's own answer to
+-             * "can a run-time transfer reach this leader from outside its
+-             * function", never a second opinion of the backend's. */
+-            bs[i].named = p->blocks[i].named;
+-            i++;
+-        }
+-        out->blocks = bs;
++        /* The plan's block table *is* the lifter's leader array. lf_count_dispatch
++         * sorted it by (address, owner, module) -- ascending, which is what a
++         * backend's address -> slot search wants -- and a plan consumer reads
++         * exactly the three fields that record carries: addr, fn_addr, and the
++         * `named` flag, the lifter's own answer to "can a run-time transfer
++         * reach this leader from outside its function", never a second opinion
++         * of the backend's. So ownership moves instead of a second 24-byte
++         * table being allocated beside the first one; p->blocks is cleared so
++         * the owned-pointer list above and lift_plan_free cannot both claim
++         * it. */
++        out->blocks = p->blocks;
+         out->nblocks = p->nblocks;
++        p->blocks = 0;
++        p->capblocks = 0;
+     }
+     return 0;
+ }
+diff -ruN pa/x64/lift/driver.c6 pb/x64/lift/driver.c6
+--- a/src/x64/lift/driver.c6	2026-12-07 17:56:13.107079804 +0800
++++ b/src/x64/lift/driver.c6	2026-12-07 18:09:18.153566394 +0800
+@@ -132,18 +132,27 @@
+     char name[MAX_NAME];            /* IR callee name */
+ };
+ 
+-/* One recorded basic-block leader. The dispatcher may be asked for any
+- * instruction boundary of a lifted function (a jump table or a computed
+- * function pointer names a block that is not a symbol entry), so the fixup
+- * pre-scan records every leader while it already has the function decoded.
+- * Nested mid-function fragments repeat their containing symbol's blocks, so
+- * lf_build_dispatch keeps one case per address and prefers the entry/outermost
+- * function. Keeping this row compact matters: a large image has one per block,
+- * while only the merged DispCase carries an IR name. */
+-struct BlockCase {
+-    u64 addr;
+-    u64 fn_addr;                    /* start of the lifted function that owns it */
+-    u32 mod;
++/* One recorded basic-block leader -- and, unchanged, one row of the block table
++ * lift_plan() hands back. The dispatcher may be asked for any instruction
++ * boundary of a lifted function (a jump table or a computed function pointer
++ * names a block that is not a symbol entry), so the fixup pre-scan records every
++ * leader while it already has the function decoded. Nested mid-function
++ * fragments repeat their containing symbol's blocks, so lf_build_dispatch keeps
++ * one case per address and prefers the entry/outermost function.
++ *
++ * The plan's block table is *this* array, not a copy of it: the three fields a
++ * backend reads are the three the record already carries, so lift_plan() sorts
++ * the records in place (lf_count_dispatch) and transfers ownership instead of
++ * allocating a second 24-byte-per-row table beside it. `mod` is the dispatcher
++ * merge's own bookkeeping (lf_func_in needs the module that owns `fn_addr`) and
++ * is not part of the published shape: a plan consumer reads addr/fn_addr/named.
++ *
++ * Keeping this row compact matters: a large image has one per block, while only
++ * the merged DispCase carries an IR name. */
++struct PlanBlock {
++    u64 addr;                       /* a block leader address */
++    u64 fn_addr;                    /* the function that owns it */
++    u32 mod;                        /* module that owns fn_addr (merge bookkeeping) */
+     /* This leader is named by a *run-time* transfer, not only by a direct
+      * branch inside its own function: a setjmp call's return site (longjmp
+      * restores %rip and jumps there), or an address the image materialises as
+@@ -258,7 +267,8 @@
+     u32 nifunc;
+     bool lift_all;                  /* the CPU-feature skip is a --lift-all rule */
+     DispCase *disp;
+-    BlockCase *blocks;              /* raw leader records, merged by lf_build_dispatch */
++    PlanBlock *blocks;              /* leader records; lf_count_dispatch sorts them and
++                                     * lift_plan hands the array to the plan */
+     u32 nblocks;
+     u32 capblocks;
+     ExportSym *exports;
+@@ -292,16 +302,8 @@
+     bool skip;      /* a CPU-feature skip: no body in the IR chain either */
+ };
+ 
+-struct PlanBlock {
+-    u64 addr;       /* a block leader address */
+-    u64 fn_addr;    /* the function that owns it */
+-    /* Named by a run-time transfer (a longjmp continuation, a data word, a
+-     * rel32 table entry) rather than only by a direct branch: the one flag a
+-     * backend that enters a function at its single wasm entry needs, because
+-     * these are the addresses it must be able to resume *inside* a body.
+-     * BlockCase.named is where the lifter decides it. */
+-    bool named;
+-};
++/* The block table's row is `struct PlanBlock`, defined above with the leader
++ * records: lift_plan() hands that array over instead of copying it. */
+ 
+ /* One data relocation the direct backend applies at module start, in exactly
+  * the shape the IR chain's @x64_reloc_{addr,value,width} tables carry it
+@@ -441,6 +443,11 @@
+  * per-stub alias table the direct backend carries in Plan.plts, resolved by the
+  * same lf_plt_lookup the IR chain's fixup pre-scan uses. */
+ static void!error lf_plan_plts(Prog *p, Plan *out);
++/* Defined in src/x64/lift/export.c6 and called by lift_plan (dispatch.c6): the
++ * dispatcher merge of lf_build_dispatch without its case rows -- the plan needs
++ * the count, and sorting the leader array in place is the only side effect it
++ * relies on. */
++static void!error lf_count_dispatch(Prog *p);
+ /* Defined in src/x64/lift/relocs.c6 and called by lift_plan: the load-time
+  * tables (PlanReloc rows and the COPY second pass) the direct backend applies at
+  * module start, plus the named refusal for a relocation it cannot apply. */
+diff -ruN pa/x64/lift/export.c6 pb/x64/lift/export.c6
+--- a/src/x64/lift/export.c6	2026-12-03 03:28:54.416338148 +0800
++++ b/src/x64/lift/export.c6	2026-12-07 18:09:04.465621031 +0800
+@@ -103,8 +103,8 @@
+  * symbol, and it is the one the dispatcher should call. */
+ static int cmp_block(const void *pa, const void *pb)
+ {
+-    const BlockCase *a = (const BlockCase *)pa;
+-    const BlockCase *b = (const BlockCase *)pb;
++    const PlanBlock *a = (const PlanBlock *)pa;
++    const PlanBlock *b = (const PlanBlock *)pb;
+     if (a->addr < b->addr)
+         return -1;
+     if (a->addr > b->addr)
+@@ -120,6 +120,162 @@
+     return 0;
+ }
+ 
++/* Plan-mode dispatcher count: the same merge lf_build_dispatch just above
++ * performs, with the one thing a plan does not need left out -- the case rows.
++ * lift_plan() reports `dispatcher=` and nothing else from the dispatcher, and a
++ * DispCase row is 128 bytes (96 of them the IR callee name), so building the
++ * table only to count it was 9.2 MB of a 23.8 MB plan on the static busybox.
++ *
++ * It is not a re-derivation: every decision below is the same one, in the same
++ * order, against the same sorted block list --
++ *
++ *   - one row per non-skipped lifted function, one per used runtime trampoline
++ *     (both appended unconditionally, exactly like the emitter's first two
++ *     passes, and both searched for duplicates afterwards);
++ *   - one row per .plt alias whose stub address is not already claimed;
++ *   - one row per distinct block-leader address that is neither a function entry
++ *     nor an earlier block row, preferring the outermost owner (the first row of
++ *     the sorted run, which cmp_block's (addr, fn_addr, mod) order defines).
++ *
++ * The claimed set is a u64 per row instead of a DispCase: 4 KiB-scale for a
++ * static busybox (3,932 entries) where the row table was 9.2 MB. The function
++ * and trampoline addresses are sorted once and binary-searched, the (at most a
++ * few hundred) .plt stubs are appended to the same array and scanned linearly,
++ * and a block address that is <= the last accepted block address is claimed by
++ * construction: the walk is ascending and unique per address, so everything at
++ * or below the last accepted address has already been seen. */
++static int cmp_addr64(const void *pa, const void *pb)
++{
++    u64 a = *(const u64 *)pa;
++    u64 b = *(const u64 *)pb;
++    if (a < b)
++        return -1;
++    if (a > b)
++        return 1;
++    return 0;
++}
++
++/* 1 when `v` is one of the first `n` (ascending) entries of `set`. */
++static bool lf_addr_in(const u64 *set, u32 n, u64 v)
++{
++    u32 lo = 0;
++    u32 hi = n;
++    while (lo < hi) {
++        u32 mid = lo + (hi - lo) / 2;
++        if (set[mid] == v)
++            return 1;
++        if (set[mid] < v)
++            lo = mid + 1;
++        else
++            hi = mid;
++    }
++    return 0;
++}
++
++static void!error lf_count_dispatch(Prog *p)
++{
++    /* Upper bound on the claimed set: every row the emitter's first two passes
++     * append, plus one per .plt alias. A block row never needs its own slot
++     * (the ascending-walk rule above covers it), so this is also the bound on
++     * the whole operation's scratch. */
++    u32 cap = p->total_funcs + 4 + p->nplt;
++    u64 *claim = calloc(cap == 0 ? 1 : (usize)cap, sizeof(u64));
++    if (claim == 0)
++        return err(x64.machine.OOM, diag.plain("out of memory for the dispatcher"));
++    defer free(claim);
++    u32 nbase = 0;
++    u32 mid = 0;
++    while (mid < p->nmod) {
++        LiftMod *m = &p->mods[mid];
++        u32 fi = 0;
++        while (fi < m->nfunc) {
++            Func *f = &m->funcs[fi];
++            if (f->skip) {
++                fi++;
++                continue;
++            }
++            claim[nbase] = f->addr;
++            nbase++;
++            fi++;
++        }
++        mid++;
++    }
++    u32 rt = 0;
++    while (rt < 4) {
++        if (p->rt_used[rt]) {
++            claim[nbase] = lf_rt_addr(rt);
++            nbase++;
++        }
++        rt++;
++    }
++    qsort(claim, nbase, sizeof(u64), cmp_addr64);
++    /* The emitter's post-sort uniqueness check. A block or .plt row can never
++     * collide: both are appended only after a membership test against every row
++     * before them. Only the two unconditional passes can, so the check is exact
++     * on this array. */
++    u32 k = 1;
++    while (k < nbase) {
++        if (claim[k - 1] == claim[k]) {
++            snprintf(lf_msg, sizeof(lf_msg), "two dispatcher cases claim 0x%016llx",
++                     claim[k]);
++            return err(x64.machine.DISPATCH, lf_msg);
++        }
++        k++;
++    }
++    /* .plt aliases: kept in address order so the block walk can binary-search
++     * the base rows and scan this tail linearly. */
++    u32 nclaim = nbase;
++    u32 ai = 0;
++    while (ai < p->nplt) {
++        u64 stub = p->plt_aliases[ai].stub;
++        ai++;
++        bool taken = lf_addr_in(claim, nbase, stub);
++        u32 s = nbase;
++        while (!taken && s < nclaim) {
++            if (claim[s] == stub)
++                taken = 1;
++            s++;
++        }
++        if (taken)
++            continue;
++        claim[nclaim] = stub;
++        nclaim++;
++    }
++    if (p->nblocks != 0)
++        qsort(p->blocks, p->nblocks, sizeof(PlanBlock), cmp_block);
++    u32 nblocks = 0;        /* block rows the dispatcher would hold */
++    u64 last = 0;           /* the last accepted block address */
++    u32 bi = 0;
++    while (bi < p->nblocks) {
++        u64 addr = p->blocks[bi].addr;
++        u32 mod = p->blocks[bi].mod;
++        u64 fn_addr = p->blocks[bi].fn_addr;
++        /* Equal addresses from nested fragments collapse to the outermost
++         * owner, the first row of the sorted run. */
++        bi++;
++        while (bi < p->nblocks && p->blocks[bi].addr == addr)
++            bi++;
++        if (addr <= last)
++            continue;
++        if (lf_addr_in(claim, nclaim, addr))
++            continue;
++        /* Same ownership check the emitter makes, and the same diagnostic: a
++         * block row whose owner is not a lifted function would name a case the
++         * dispatcher cannot call. */
++        Func *f = lf_func_in(p, mod, fn_addr);
++        if (f == 0) {
++            snprintf(lf_msg, sizeof(lf_msg),
++                     "internal: block entry 0x%016llx has no lifted function "
++                     "0x%016llx", addr, fn_addr);
++            return err(x64.machine.DISPATCH, lf_msg);
++        }
++        last = addr;
++        nblocks++;
++    }
++    p->ndisp = nclaim + nblocks;
++    return 0;
++}
++
+ static void!error lf_build_dispatch(Prog *p)
+ {
+     /* One case per lifted function, one per recorded block-level entry (an
+@@ -201,7 +357,7 @@
+         ai++;
+     }
+     if (p->nblocks != 0)
+-        qsort(p->blocks, p->nblocks, sizeof(BlockCase), cmp_block);
++        qsort(p->blocks, p->nblocks, sizeof(PlanBlock), cmp_block);
+     u32 bi = 0;
+     while (bi < p->nblocks) {
+         u64 addr = p->blocks[bi].addr;

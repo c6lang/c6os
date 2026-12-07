@@ -1,0 +1,7743 @@
+{
+  "format": "x64lang-x87-golden",
+  "version": 1,
+  "description": "Golden reference results for the x87 80-bit transcendental instructions, correctly rounded to a 64-bit significand with round-to-nearest-even.",
+  "standard": "correctly rounded to 64-bit significand, round-to-nearest-even, over the 80-bit extended range; real x87 hardware is only ~1 ULP and is NOT correctly rounded",
+  "layout": "0x<sign:1><exponent:15><significand:64> (20 hex digits after 0x): digits 1-4 = (sign<<15)|biased exponent, digits 5-20 = 64-bit significand with the explicit integer bit in bit 63; bias 16383; value = (-1)^sign * M * 2^(E-16446) for E>=1, value = (-1)^sign * M * 2^-16445 for E==0 (subnormal); E==0x7fff with M==0x8000000000000000 is infinity, any other M is NaN",
+  "in_order": {
+    "f2xm1": "[x] (ST(0))",
+    "fyl2x": "[x, y] (ST(0), ST(1)); result = y * log2(x), x > 0",
+    "fyl2xp1": "[x, y] (ST(0), ST(1)); result = y * log2(1+x); a finite ordinary result needs x > -1, and the appended §9f wide rows also cover x = -1, x < -1, +-inf, NaN and +-0 (those rows are fixed by the instruction definition)",
+    "fpatan": "[y, x] (ST(1), ST(0)); result = atan2(y, x), (y,x) != (0,0)"
+  },
+  "ops": {
+    "f2xm1": "ST(0) = 2^ST(0) - 1, x in [-1,1]",
+    "fyl2x": "ST(1) = ST(1) * log2(ST(0)), then pop, x > 0",
+    "fyl2xp1": "ST(1) = ST(1) * log2(ST(0)+1), then pop; ordinary results need x > -1",
+    "fpatan": "ST(1) = atan2(ST(1), ST(0)) in radians, then pop"
+  },
+  "bc": {
+    "tool": "/usr/bin/bc",
+    "version": "bc 1.07.1",
+    "scale": 60,
+    "invocations": 1,
+    "expressions": 1704
+  },
+  "seed": "0x9e3779b97f4a7c15",
+  "n_per_op": 200,
+  "counts": {
+    "f2xm1": 200,
+    "fyl2x": 200,
+    "fyl2xp1": 276,
+    "fpatan": 200
+  },
+  "supplement": {
+    "fyl2xp1_wide": 76,
+    "position": "appended after the four base blocks (f2xm1, fyl2x, fyl2xp1, fpatan)",
+    "why": "plan §9f.3 coverage gap: the 200 base fyl2xp1 rows have an x exponent field of at most 16447 (|x| < 2^65), so the |x| >= 2^80 double-double path and the |x| >= 2^854 payload path were unreachable from the corpus, and no special case (-1, < -1, +-inf, NaN, +-0) had a row; these rows are additive, every pre-existing row keeps its index and its bytes",
+    "buckets": {
+      "small": "|x| around 2^-854 and the |x| < 2^-80 small path, plus +-0",
+      "mid": "2^65 .. 2^916, the |x| >= 2^80 double-double path",
+      "huge": "|x| >= 2^854, including the payload path at an exponent field >= 17300",
+      "near-1": "the 1+-2^-63 window boundary",
+      "singular": "x = -1 (#Z) and x < -1 (#IA)",
+      "nonfinite": "NaN / +-inf operands on either side"
+    }
+  },
+  "policy": {
+    "overflow": "a result whose magnitude rounds at or above 2^16384 becomes +/-infinity (RNE, ties to even); the vector set contains both overflow directions and the model must produce +/-infinity for them",
+    "underflow": "a result below half the smallest subnormal rounds to zero (RNE, ties to even), keeping the sign of the exact value, so a negative underflow yields -0",
+    "zeros": "the base rows never include -0; the appended wide rows do. The committed standard writes the exact zero product as +0 (fyl2x x=1, fyl2xp1 x=+0/-0) unless the other operand is infinite, which is 0*inf -> invalid",
+    "specials": "the appended fyl2xp1 rows whose result is fixed by the definition carry it verbatim: -1 -> -inf (#Z), x < -1 -> indefinite (#IA) = 0xffffc000000000000000, NaN -> the quieted payload, +-inf -> +-inf by the sign rule",
+    "exact_cases": "exact powers of two, and 1+x a power of two, are computed exactly with BigInt (no bc)",
+    "cancellation": "f2xm1/fyl2xp1 inputs with |x| < 1e-25 use exact series expansions; fpatan ratios outside [1e-25,1e25] use exact series",
+    "payload": "fyl2xp1 rows with |x| >= 2^854 take log2(x) + log2(1+1/x); the 1/x correction is below 2^-917, more than 850 bits under the half ulp",
+    "hardware": "the vectors are correctly rounded; x87 hardware may differ in the last bit"
+  },
+  "vectors": [
+    {
+      "op": "f2xm1",
+      "in": [
+        "0x00000000000000000000"
+      ],
+      "out": "0x00000000000000000000",
+      "note": "x=0"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0x3fff8000000000000000"
+      ],
+      "out": "0x3fff8000000000000000",
+      "note": "x=1 (exact)"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0xbfff8000000000000000"
+      ],
+      "out": "0xbffe8000000000000000",
+      "note": "x=-1 (exact)"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0x3ffe8000000000000000"
+      ],
+      "out": "0x3ffdd413cccfe7799211",
+      "note": "x=0.5"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0xbffe8000000000000000"
+      ],
+      "out": "0xbffd95f619980c4336f7",
+      "note": "x=-0.5"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0x3ffd8000000000000000"
+      ],
+      "out": "0x3ffcc1bf828c6dc54b7a",
+      "note": "x=0.25"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0xbffd8000000000000000"
+      ],
+      "out": "0xbffca2ec0cd4a58a542f",
+      "note": "x=-0.25"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0x3ffec000000000000000"
+      ],
+      "out": "0x3ffeae89f995ad3ad5e8",
+      "note": "x=0.75"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0xbffec000000000000000"
+      ],
+      "out": "0xbffdcf901f5ce48ead21",
+      "note": "x=-0.75"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0x3ffc8000000000000000"
+      ],
+      "out": "0x3ffbb95c1e3ea8bd6e70",
+      "note": "x=2^-3 (power of two)"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0xbffc8000000000000000"
+      ],
+      "out": "0xbffba9f9c8c116de3689",
+      "note": "x=-2^-3 (power of two)"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0x3ffb8000000000000000"
+      ],
+      "out": "0x3ffab5586cf9890f6299",
+      "note": "x=2^-4 (power of two)"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0xbffb8000000000000000"
+      ],
+      "out": "0xbffaada82eadb7933d38",
+      "note": "x=-2^-4 (power of two)"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0x3ffa8000000000000000"
+      ],
+      "out": "0x3ff9b361a62b0ae875d0",
+      "note": "x=2^-5 (power of two)"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0xbffa8000000000000000"
+      ],
+      "out": "0xbff9af89a491babf98b0",
+      "note": "x=-2^-5 (power of two)"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0x3ff98000000000000000"
+      ],
+      "out": "0x3ff8b268f9de0183b9be",
+      "note": "x=2^-6 (power of two)"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0xbff98000000000000000"
+      ],
+      "out": "0xbff8b07cfcc2de4fa2df",
+      "note": "x=-2^-6 (power of two)"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0x3ff88000000000000000"
+      ],
+      "out": "0x3ff7b1ed4fd999ab6c25",
+      "note": "x=2^-7 (power of two)"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0xbff88000000000000000"
+      ],
+      "out": "0xbff7b0f751c2383bda29",
+      "note": "x=-2^-7 (power of two)"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0x3ff78000000000000000"
+      ],
+      "out": "0x3ff6b1afa5abcbed612a",
+      "note": "x=2^-8 (power of two)"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0xbff78000000000000000"
+      ],
+      "out": "0xbff6b134a6aee1375ad0",
+      "note": "x=-2^-8 (power of two)"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0x3ff58000000000000000"
+      ],
+      "out": "0x3ff4b18178ba33b141b5",
+      "note": "x=2^-10 (power of two)"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0xbff58000000000000000"
+      ],
+      "out": "0xbff4b162b8fc207bd0b1",
+      "note": "x=-2^-10 (power of two)"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0x3ff38000000000000000"
+      ],
+      "out": "0x3ff2b175effdc76ba38e",
+      "note": "x=2^-12 (power of two)"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0xbff38000000000000000"
+      ],
+      "out": "0xbff2b16e400e473c277d",
+      "note": "x=-2^-12 (power of two)"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0x3ffeffffffffffffffff"
+      ],
+      "out": "0x3ffeffffffffffffffff",
+      "note": "x=1-2^-64 (largest below 1)"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0x3ffefffffffffffffffe"
+      ],
+      "out": "0x3ffefffffffffffffffd",
+      "note": "x=1-2^-63"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0x3ffeffc0000000000000"
+      ],
+      "out": "0x3ffeffa74ea381efc218",
+      "note": "x=1-2^-10"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0xbffeffffffffffffffff"
+      ],
+      "out": "0xbffdffffffffffffffff",
+      "note": "x=-1+2^-64"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0xbffefffffffffffffffe"
+      ],
+      "out": "0xbffdffffffffffffffff",
+      "note": "x=-1+2^-63"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0x3feb8000000000000000"
+      ],
+      "out": "0x3feab1721bcfc99d9f89",
+      "note": "x=2^-20"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0xbfeb8000000000000000"
+      ],
+      "out": "0xbfeab172141fda1dbed7",
+      "note": "x=-2^-20"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0x3fd78000000000000000"
+      ],
+      "out": "0x3fd6b17217f7d20cf928",
+      "note": "x=2^-40"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0xbfd78000000000000000"
+      ],
+      "out": "0xbfd6b17217f7d191fa30",
+      "note": "x=-2^-40"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0x3fc08000000000000000"
+      ],
+      "out": "0x3fbfb17217f7d1cf79ac",
+      "note": "x=2^-63"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0xbfc08000000000000000"
+      ],
+      "out": "0xbfbfb17217f7d1cf79ab",
+      "note": "x=-2^-63"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0x3fbf8000000000000000"
+      ],
+      "out": "0x3fbeb17217f7d1cf79ac",
+      "note": "x=2^-64"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0xbfbf8000000000000000"
+      ],
+      "out": "0xbfbeb17217f7d1cf79ac",
+      "note": "x=-2^-64"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0x3fb98000000000000000"
+      ],
+      "out": "0x3fb8b17217f7d1cf79ac",
+      "note": "x=2^-70"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0xbfb98000000000000000"
+      ],
+      "out": "0xbfb8b17217f7d1cf79ac",
+      "note": "x=-2^-70"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0x3fac8000000000000000"
+      ],
+      "out": "0x3fabb17217f7d1cf79ac",
+      "note": "x=2^-83"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0xbfac8000000000000000"
+      ],
+      "out": "0xbfabb17217f7d1cf79ac",
+      "note": "x=-2^-83"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0x3fab8000000000000000"
+      ],
+      "out": "0x3faab17217f7d1cf79ac",
+      "note": "x=2^-84 (cancellation, series)"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0xbfab8000000000000000"
+      ],
+      "out": "0xbfaab17217f7d1cf79ac",
+      "note": "x=-2^-84 (cancellation, series)"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0x3f9b8000000000000000"
+      ],
+      "out": "0x3f9ab17217f7d1cf79ac",
+      "note": "x=2^-100 (cancellation, series)"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0xbf9b8000000000000000"
+      ],
+      "out": "0xbf9ab17217f7d1cf79ac",
+      "note": "x=-2^-100 (cancellation, series)"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0x3e0b8000000000000000"
+      ],
+      "out": "0x3e0ab17217f7d1cf79ac",
+      "note": "x=2^-500 (cancellation, series)"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0xbe0b8000000000000000"
+      ],
+      "out": "0xbe0ab17217f7d1cf79ac",
+      "note": "x=-2^-500 (cancellation, series)"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0x382f8000000000000000"
+      ],
+      "out": "0x382eb17217f7d1cf79ac",
+      "note": "x=2^-2000 (cancellation, series)"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0xb82f8000000000000000"
+      ],
+      "out": "0xb82eb17217f7d1cf79ac",
+      "note": "x=-2^-2000 (cancellation, series)"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0x20bf8000000000000000"
+      ],
+      "out": "0x20beb17217f7d1cf79ac",
+      "note": "x=2^-8000 (cancellation, series)"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0xa0bf8000000000000000"
+      ],
+      "out": "0xa0beb17217f7d1cf79ac",
+      "note": "x=-2^-8000 (cancellation, series)"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0x017f8000000000000000"
+      ],
+      "out": "0x017eb17217f7d1cf79ac",
+      "note": "x=2^-16000 (cancellation, series)"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0x817f8000000000000000"
+      ],
+      "out": "0x817eb17217f7d1cf79ac",
+      "note": "x=-2^-16000 (cancellation, series)"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0x00018000000000000000"
+      ],
+      "out": "0x000058b90bfbe8e7bcd6",
+      "note": "x=2^-16382 (cancellation, series)"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0x80018000000000000000"
+      ],
+      "out": "0x800058b90bfbe8e7bcd6",
+      "note": "x=-2^-16382 (cancellation, series)"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0x00000000200000000000"
+      ],
+      "out": "0x00000000162e42fefa3a",
+      "note": "x=2^-16400 (subnormal input)"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0x80000000200000000000"
+      ],
+      "out": "0x80000000162e42fefa3a",
+      "note": "x=-2^-16400 (subnormal input)"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0x00000000000000000001"
+      ],
+      "out": "0x00000000000000000001",
+      "note": "x=2^-16445 (subnormal input)"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0x80000000000000000001"
+      ],
+      "out": "0x80000000000000000001",
+      "note": "x=-2^-16445 (subnormal input)"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0x3ffc9b39896a51a8749b"
+      ],
+      "out": "0x3ffbe2e619dfebc5f426",
+      "note": "random x~2^-3"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0x1b0fbee5789041c98ac3"
+      ],
+      "out": "0x1b0f8451bc6ad769fb7e",
+      "note": "random x~2^-9456"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0x23cd8621a03fe0bbdb7b"
+      ],
+      "out": "0x23ccb9f20ea8c932f3fe",
+      "note": "random x~2^-7218"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0x95aafd29825c75521255"
+      ],
+      "out": "0x95aaaf7a8751c7892349",
+      "note": "random x~2^-10837"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0x3ffedb01602b100b9ed7"
+      ],
+      "out": "0x3ffecf330f61eef816ff",
+      "note": "random x~2^-1"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0xb8eddd7c01d4f5407269"
+      ],
+      "out": "0xb8ed998573399abc6a58",
+      "note": "random x~2^-1810"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0xbfe6a2f09dabb45c6316"
+      ],
+      "out": "0xbfe5e1e1f6a4bc4fad94",
+      "note": "random x~2^-25"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0x3fb98c7de8064963bab0"
+      ],
+      "out": "0x3fb8c2c35549f805704e",
+      "note": "random x~2^-70"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0xbfadc17ef96181daa383"
+      ],
+      "out": "0xbfad861f071530b3d964",
+      "note": "random x~2^-82"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0xbffe84eb4454a792922a"
+      ],
+      "out": "0xbffd9ac052979de1dc92",
+      "note": "random x~2^-1"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0x3fc5cc06c31652ebf438"
+      ],
+      "out": "0x3fc58d6b9aff6c8a2cb3",
+      "note": "random x~2^-58"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0xbe39f74615d7b1a1f2e1"
+      ],
+      "out": "0xbe39ab65a976871c2624",
+      "note": "random x~2^-454"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0x3ffea098eb73d4367d77"
+      ],
+      "out": "0x3ffe8b71edcda220df22",
+      "note": "random x~2^-1"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0xbffdb0260345dd9e0ec1"
+      ],
+      "out": "0xbffcd9428f24df5445c1",
+      "note": "random x~2^-2"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0x2514ed79402d1d5c5d7b"
+      ],
+      "out": "0x2514a49aab998cc55c3c",
+      "note": "random x~2^-6891"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0x3fcdaa7b67af6c6ad50e"
+      ],
+      "out": "0x3fccec569b352a5dd3f3",
+      "note": "random x~2^-50"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0x90a6b2fcab5daed5bdfc"
+      ],
+      "out": "0x90a5f820ef841af379d5",
+      "note": "random x~2^-12121"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0x3fd7dccde78203c367a8"
+      ],
+      "out": "0x3fd7990cc56e3c49622d",
+      "note": "random x~2^-40"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0x3fdfa92566ff72403c08"
+      ],
+      "out": "0x3fdeea7c7d6996d26208",
+      "note": "random x~2^-32"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0xbffe96a573e9b48216e8"
+      ],
+      "out": "0xbffdab7e5fdfc40f1307",
+      "note": "random x~2^-1"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0x3d25d6e4398a98f8a0fd"
+      ],
+      "out": "0x3d2594f39188faf97a25",
+      "note": "random x~2^-730"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0xbffe9b38994205234c6d"
+      ],
+      "out": "0xbffdafaf7605be61b6c3",
+      "note": "random x~2^-1"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0x2cd691cd642057e00235"
+      ],
+      "out": "0x2cd5ca1ffaaf17a4bf00",
+      "note": "random x~2^-4905"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0xbffee4952424897b2307"
+      ],
+      "out": "0xbffdec45c3662df27856",
+      "note": "random x~2^-1"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0xbffe8176daf800a05f50"
+      ],
+      "out": "0xbffd9764d3d875a18a87",
+      "note": "random x~2^-1"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0x3ffea85e1f38bb2dc749"
+      ],
+      "out": "0x3ffe93da59747a1f3446",
+      "note": "random x~2^-1"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0x3fcf9f7a44a6b109ac94"
+      ],
+      "out": "0x3fcedd1539b060f3fd9d",
+      "note": "random x~2^-48"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0xbfebdef102a8fb354461"
+      ],
+      "out": "0xbfeb9a87f934ff22072d",
+      "note": "random x~2^-20"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0x3fb3cf8682f9a70fa9c0"
+      ],
+      "out": "0x3fb38fd87de2ea50078d",
+      "note": "random x~2^-76"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0x95d2b70595aacab4adae"
+      ],
+      "out": "0x95d1fdb8dc34d215a877",
+      "note": "random x~2^-10797"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0x3ffea192afe3157c85d0"
+      ],
+      "out": "0x3ffe8c7db5ef7b92551e",
+      "note": "random x~2^-1"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0xbd599899202fd20f0841"
+      ],
+      "out": "0xbd58d38bc375c075f211",
+      "note": "random x~2^-678"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0x3ea0cda1edaba1d0f7bd"
+      ],
+      "out": "0x3ea08e889ab01d6e212f",
+      "note": "random x~2^-351"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0x1b39b884700f650d04e1"
+      ],
+      "out": "0x1b38ffcb9b76219856c0",
+      "note": "random x~2^-9414"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0xb4acfd75d813f04895b4"
+      ],
+      "out": "0xb4acafaf709af4db15d0",
+      "note": "random x~2^-2899"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0x3ff3f83fa245c34d6363"
+      ],
+      "out": "0x3ff3ac19dd8b1dfff6dc",
+      "note": "random x~2^-12"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0x3ffe9a75e6f76ba7eee8"
+      ],
+      "out": "0x3ffe84edb93700b2f164",
+      "note": "random x~2^-1"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0x3fd1d89fb216bd82131b"
+      ],
+      "out": "0x3fd19626f58713c782db",
+      "note": "random x~2^-46"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0x3ffefcab66337c0a77f5"
+      ],
+      "out": "0x3ffefb675b89e77850ac",
+      "note": "random x~2^-1"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0xbff1cabad7a1586d7a91"
+      ],
+      "out": "0xbff18c8454be12375942",
+      "note": "random x~2^-14"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0xbfd7d434dc8c7d015bf6"
+      ],
+      "out": "0xbfd793171fe58565a60f",
+      "note": "random x~2^-40"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0x8874afd0b486123d6faa"
+      ],
+      "out": "0x8873f3bb506e11fd6685",
+      "note": "random x~2^-14219"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0xbffea412af73fdee7cfc"
+      ],
+      "out": "0xbffdb7a671c059981fc6",
+      "note": "random x~2^-1"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0xbfcff8555dbd2e8f9cb0"
+      ],
+      "out": "0xbfcfac21b3139cbff8d8",
+      "note": "random x~2^-48"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0xbf28ad886c073b1e1b78"
+      ],
+      "out": "0xbf27f0915360b34c1356",
+      "note": "random x~2^-215"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0x2bafca5f297197a12dcc"
+      ],
+      "out": "0x2baf8c45fcfa72d1dba0",
+      "note": "random x~2^-5200"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0x22e1cfbacd2f52b85c1f"
+      ],
+      "out": "0x22e18ffcbc7ff72f632c",
+      "note": "random x~2^-7454"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0xbfbba6884eac5ada36da"
+      ],
+      "out": "0xbfbae6dced5f5145f24e",
+      "note": "random x~2^-68"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0x3fb8b31d917809e447f0"
+      ],
+      "out": "0x3fb7f84e8b07a5615dce",
+      "note": "random x~2^-71"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0x3fdad66f32cce8301d95"
+      ],
+      "out": "0x3fda94a273b7e1140aa6",
+      "note": "random x~2^-37"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0xbffebf636e9aa7cbf6bd"
+      ],
+      "out": "0xbffdcf0ef5135f203a4d",
+      "note": "random x~2^-1"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0xbfb7c4993d31552b4f57"
+      ],
+      "out": "0xbfb7884591f47154c8b3",
+      "note": "random x~2^-72"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0x3fd9d918a0b6e2efd65c"
+      ],
+      "out": "0x3fd9967ac86964db3ea0",
+      "note": "random x~2^-38"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0x3fdbefd82c11212e37e8"
+      ],
+      "out": "0x3fdba63f5b30186b0b21",
+      "note": "random x~2^-36"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0xbffe9237338441daf445"
+      ],
+      "out": "0xbffda76258745e44296c",
+      "note": "random x~2^-1"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0x3fc0e57329cb02987cab"
+      ],
+      "out": "0x3fc09f0ae2a9701e2081",
+      "note": "random x~2^-63"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0x3ffedf1e44e77e1854c9"
+      ],
+      "out": "0x3ffed462f04f35f6aa19",
+      "note": "random x~2^-1"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0xbff0ddc9da3f286d18b1"
+      ],
+      "out": "0xbff099baafea2cb7e83b",
+      "note": "random x~2^-15"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0x3ffdc14c3c771d904827"
+      ],
+      "out": "0x3ffd99264392ab354bbe",
+      "note": "random x~2^-2"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0x88ecfdb83ecf6cc24920"
+      ],
+      "out": "0x88ecafdd773a8ceb0bd4",
+      "note": "random x~2^-14099"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0xbfde8226f234e68dfee4"
+      ],
+      "out": "0xbfddb46dddfbba2676ca",
+      "note": "random x~2^-33"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0x3fd0f81b9d0376cc6044"
+      ],
+      "out": "0x3fd0abf9ab15f9c68a14",
+      "note": "random x~2^-47"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0x275e9e79a397ba00b9cc"
+      ],
+      "out": "0x275ddbb1763a3039183f",
+      "note": "random x~2^-6305"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0x3fcecbdc6d34b7c7534d"
+      ],
+      "out": "0x3fce8d4e42c03b1c1604",
+      "note": "random x~2^-49"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0xbfdc93fd156d281831ab"
+      ],
+      "out": "0xbfdbcd27e0bdfb2eaec1",
+      "note": "random x~2^-35"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0xbfdebd1500b0edf98a29"
+      ],
+      "out": "0xbfde830fca886f11e006",
+      "note": "random x~2^-33"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0x3fecfe9d7e05138f2863"
+      ],
+      "out": "0x3fecb07c6d4faa56444f",
+      "note": "random x~2^-19"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0x3fefd21d6aec56c0137b"
+      ],
+      "out": "0x3fef91a44e8e5c035129",
+      "note": "random x~2^-16"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0x3ffef9819878b6052e93"
+      ],
+      "out": "0x3ffef7138f6601db3da6",
+      "note": "random x~2^-1"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0xbfdecdca29b4fd8880c0"
+      ],
+      "out": "0xbfde8ea47e20ee9d29ba",
+      "note": "random x~2^-33"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0x92eba2bb0c2a84214635"
+      ],
+      "out": "0x92eae197b3e24c71fd8b",
+      "note": "random x~2^-11540"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0x215ef7335155fdf6900b"
+      ],
+      "out": "0x215eab58a73b964e0290",
+      "note": "random x~2^-7841"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0x84fb8c5857e188e1c693"
+      ],
+      "out": "0x84fac28f427bbc75f53f",
+      "note": "random x~2^-15108"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0xbffecbf2d03583341074"
+      ],
+      "out": "0xbffdd94123c0efd32c03",
+      "note": "random x~2^-1"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0xbfe2daa5f80fe9d0f70d"
+      ],
+      "out": "0xbfe2978e32e13c959abb",
+      "note": "random x~2^-29"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0x8b58e19957d95328ea3c"
+      ],
+      "out": "0x8b589c5f91258c03a243",
+      "note": "random x~2^-13479"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0xb132a649be21534f387f"
+      ],
+      "out": "0xb131e68631ba9dea91ba",
+      "note": "random x~2^-3789"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0xbff8b73a83eeec718640"
+      ],
+      "out": "0xbff7fd06dad0d35e072f",
+      "note": "random x~2^-7"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0xbdd9a6b94cf241e7e821"
+      ],
+      "out": "0xbdd8e720d8a79d9432a4",
+      "note": "random x~2^-550"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0xbfe9bccd39a590b78295"
+      ],
+      "out": "0xbfe982de08e0c0ad2942",
+      "note": "random x~2^-22"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0xbffedd34de04733d0a15"
+      ],
+      "out": "0xbffde6b5e12a18d9c210",
+      "note": "random x~2^-1"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0x3ffacc47a8c4017695ec"
+      ],
+      "out": "0x3ffa90126a97e9092608",
+      "note": "random x~2^-5"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0xbfc5e23b1de2babad561"
+      ],
+      "out": "0xbfc59ccfb32b623525e5",
+      "note": "random x~2^-58"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0xbfefad2fe50e4473ade9"
+      ],
+      "out": "0xbfeef016293e96ce81c9",
+      "note": "random x~2^-16"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0xbd8c861731f13c272113"
+      ],
+      "out": "0xbd8bb9e398d3d78e9f6b",
+      "note": "random x~2^-627"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0xbfe1f17d1b34d0f226b5"
+      ],
+      "out": "0xbfe1a763201fef446845",
+      "note": "random x~2^-30"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0x3fccd30b98a49018d298"
+      ],
+      "out": "0x3fcc9249137618c7f122",
+      "note": "random x~2^-51"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0xbffaa6b3a6712afcd38a"
+      ],
+      "out": "0xbff9e3de557ad59bc02c",
+      "note": "random x~2^-5"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0x3e59cf9a23e2b151be74"
+      ],
+      "out": "0x3e598fe618e388a39057",
+      "note": "random x~2^-422"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0x212e89de59fa33170a0a"
+      ],
+      "out": "0x212dbf205c44feb479f1",
+      "note": "random x~2^-7889"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0xbddb9c6973b1cd7c1a97"
+      ],
+      "out": "0xbddad8d53d30af298972",
+      "note": "random x~2^-548"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0xbfd5f77effea672d02c9"
+      ],
+      "out": "0xbfd5ab8d1cab06f99233",
+      "note": "random x~2^-42"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0x3ffeeabd508b9df52a49"
+      ],
+      "out": "0x3ffee35be59e668d897b",
+      "note": "random x~2^-1"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0x3fe7ab1a732b3f586b99"
+      ],
+      "out": "0x3fe6ed3317484a209d07",
+      "note": "random x~2^-24"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0x88abc1a665fe26a7a248"
+      ],
+      "out": "0x88ab863a5abf8d532665",
+      "note": "random x~2^-14164"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0x3fcb90746e60ef10929c"
+      ],
+      "out": "0x3fcac841c360f234863b",
+      "note": "random x~2^-52"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0x3fbc8da4658f613ba6a7"
+      ],
+      "out": "0x3fbbc45b95607dced80e",
+      "note": "random x~2^-67"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0xbffe90155b096e22e7f7"
+      ],
+      "out": "0xbffda5638d7d373e33f0",
+      "note": "random x~2^-1"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0x9acdd49604a4e3af5c6a"
+      ],
+      "out": "0x9acd935a77eb583db2ab",
+      "note": "random x~2^-9522"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0x3ff5c12b63228c0d97d9"
+      ],
+      "out": "0x3ff585f69a6f700d1a1c",
+      "note": "random x~2^-10"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0x3fdbd5ea875e6ee39c26"
+      ],
+      "out": "0x3fdb94467e0fbedac88b",
+      "note": "random x~2^-36"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0xbe4bcc84fdeeb5b71336"
+      ],
+      "out": "0xbe4b8dc319f10eb04781",
+      "note": "random x~2^-436"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0x3fc1ef062cfb5d3a3fa4"
+      ],
+      "out": "0x3fc1a5adcc3ac44a882b",
+      "note": "random x~2^-62"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0xbffec3a32910d5aeaa2d"
+      ],
+      "out": "0xbffdd28be81b575aa6c3",
+      "note": "random x~2^-1"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0xbff5aefc3e93492e7d12"
+      ],
+      "out": "0xbff4f2780e84290aeb5c",
+      "note": "random x~2^-10"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0x3dd99e58d128e268bc60"
+      ],
+      "out": "0x3dd8db83f5fb5a051f04",
+      "note": "random x~2^-550"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0x158d90448c3a57ddd877"
+      ],
+      "out": "0x158cc7ff61f93369e03d",
+      "note": "random x~2^-10866"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0xbfe8cee6be96e6483c3b"
+      ],
+      "out": "0xbfe88f69bf458b1e5442",
+      "note": "random x~2^-23"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0xbffeeae4b6ca31a0b512"
+      ],
+      "out": "0xbffdf0f1a435c56238b0",
+      "note": "random x~2^-1"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0xadb99cfa401114d214fe"
+      ],
+      "out": "0xadb8d99df8dd91bacd5d",
+      "note": "random x~2^-4678"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0xbfd1b95abf3428c5ef4d"
+      ],
+      "out": "0xbfd1807a59f6cb0f7a3e",
+      "note": "random x~2^-46"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0xbff1dfd205755dc324cf"
+      ],
+      "out": "0xbff19b227e313864bb17",
+      "note": "random x~2^-14"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0x1d09cb11d3d322378c3f"
+      ],
+      "out": "0x1d098cc1d4687d571f5a",
+      "note": "random x~2^-8950"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0xbfe4dede9c17dedafd6b"
+      ],
+      "out": "0xbfe49a7b3de01c1d8a35",
+      "note": "random x~2^-27"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0x3ffebc1b968695dfd347"
+      ],
+      "out": "0x3ffeaa0686d7b9b40a20",
+      "note": "random x~2^-1"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0xbfbfae5bfe8ae0bfc011"
+      ],
+      "out": "0xbfbef1b6a090d9884ae0",
+      "note": "random x~2^-64"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0x3fc4f065de8fd6721979"
+      ],
+      "out": "0x3fc4a6a192c06da10ada",
+      "note": "random x~2^-59"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0xbfe7eff929d26a842420"
+      ],
+      "out": "0xbfe7a65638eab83fbcc1",
+      "note": "random x~2^-24"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0x3fc6bc60367453eec23f"
+      ],
+      "out": "0x3fc682927a21adf1aa52",
+      "note": "random x~2^-57"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0xbfb7a42ae4893b70b22e"
+      ],
+      "out": "0xbfb6e395a4f6db5892d4",
+      "note": "random x~2^-72"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0x3d59dc6c9c4ed6632ee1"
+      ],
+      "out": "0x3d5998c9551340d3411a",
+      "note": "random x~2^-678"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0x3cb1a92bb3d3fb84ffd6"
+      ],
+      "out": "0x3cb0ea853944ac8a9796",
+      "note": "random x~2^-846"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0x3fec955d78582b84939b"
+      ],
+      "out": "0x3febcf106e18ce03e341",
+      "note": "random x~2^-19"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0xbfe1dca61d38ace08dea"
+      ],
+      "out": "0xbfe198f130d44b03c378",
+      "note": "random x~2^-30"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0xbfdbc3613db3f0b2e10d"
+      ],
+      "out": "0xbfdb876d4f41be9104d8",
+      "note": "random x~2^-36"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0x3ffeca83615e584ea5bb"
+      ],
+      "out": "0x3ffebaf87a8cf9aeeac7",
+      "note": "random x~2^-1"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0xbffeee0bb5df568d5670"
+      ],
+      "out": "0xbffdf33f62e6014ff8e6",
+      "note": "random x~2^-1"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0x3ff883fcc71fa8833aa3"
+      ],
+      "out": "0x3ff7b77c36dd898cd5b9",
+      "note": "random x~2^-7"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0x3e3ea2b7ba9e68349351"
+      ],
+      "out": "0x3e3de1931a294df7d572",
+      "note": "random x~2^-449"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0xbfeda8241f6fae45b8d5"
+      ],
+      "out": "0xbfece917b898eb5c1b63",
+      "note": "random x~2^-18"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0x3fefca6881df0c028b9b"
+      ],
+      "out": "0x3fef8c4cc42c366ab839",
+      "note": "random x~2^-16"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0x3fbece7911ddbed4fc71"
+      ],
+      "out": "0x3fbe8f1dba9906539418",
+      "note": "random x~2^-65"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0xbfbbaf24d14180037e79"
+      ],
+      "out": "0xbfbaf2cd06f2a7166b19",
+      "note": "random x~2^-68"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0x3faebb61ee342e9a8210"
+      ],
+      "out": "0x3fae81e238d958ebe9fb",
+      "note": "random x~2^-81"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0xbff8fb7c05e13c1703fc"
+      ],
+      "out": "0xbff8ad6447d552238a36",
+      "note": "random x~2^-7"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0x2649802e57a14bf8215d"
+      ],
+      "out": "0x2648b1b2567395fc4be6",
+      "note": "random x~2^-6582"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0x3fe88f34cbb275b951ec"
+      ],
+      "out": "0x3fe7c686a81ce584d5e6",
+      "note": "random x~2^-23"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0xbcb4e180887a35c9acd9"
+      ],
+      "out": "0xbcb49c4e5eb61db3be97",
+      "note": "random x~2^-843"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0x3fafe2a15d96596742b3"
+      ],
+      "out": "0x3faf9d1692c8839b6ccb",
+      "note": "random x~2^-80"
+    },
+    {
+      "op": "f2xm1",
+      "in": [
+        "0x3ff9f0450553f57c306f"
+      ],
+      "out": "0x3ff9a83f22cf0c09dfcc",
+      "note": "random x~2^-6"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x3fff8000000000000000",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0x00000000000000000000",
+      "note": "x=1 y=1 (log2(1)=0)"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x3fff8000000000000000",
+        "0xc000e000000000000000"
+      ],
+      "out": "0x00000000000000000000",
+      "note": "x=1 y=-3.5 (log2(1)=0)"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x40008000000000000000",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0x3fff8000000000000000",
+      "note": "x=2 y=1"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x3ffe8000000000000000",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0xbfff8000000000000000",
+      "note": "x=0.5 y=1"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x40008000000000000000",
+        "0xbfff8000000000000000"
+      ],
+      "out": "0xbfff8000000000000000",
+      "note": "x=2 y=-1"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x40098000000000000000",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0x4002a000000000000000",
+      "note": "x=2^10 y=1"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x3ff58000000000000000",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0xc002a000000000000000",
+      "note": "x=2^-10 y=1"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x40008000000000000000",
+        "0x4000c000000000000000"
+      ],
+      "out": "0x4000c000000000000000",
+      "note": "x=2^1 y=3 (exact power of two)"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x403e8000000000000000",
+        "0x4000c000000000000000"
+      ],
+      "out": "0x4006bd00000000000000",
+      "note": "x=2^63 y=3 (exact power of two)"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x403f8000000000000000",
+        "0x4000c000000000000000"
+      ],
+      "out": "0x4006c000000000000000",
+      "note": "x=2^64 y=3 (exact power of two)"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x40638000000000000000",
+        "0x4000c000000000000000"
+      ],
+      "out": "0x40079600000000000000",
+      "note": "x=2^100 y=3 (exact power of two)"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x43e78000000000000000",
+        "0x4000c000000000000000"
+      ],
+      "out": "0x400abb80000000000000",
+      "note": "x=2^1000 y=3 (exact power of two)"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x670f8000000000000000",
+        "0x4000c000000000000000"
+      ],
+      "out": "0x400dea60000000000000",
+      "note": "x=2^10000 y=3 (exact power of two)"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x7e7f8000000000000000",
+        "0x4000c000000000000000"
+      ],
+      "out": "0x400ebb80000000000000",
+      "note": "x=2^16000 y=3 (exact power of two)"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x7ffe8000000000000000",
+        "0x4000c000000000000000"
+      ],
+      "out": "0x400ebffd000000000000",
+      "note": "x=2^16383 y=3 (exact power of two)"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x3ffe8000000000000000",
+        "0x4000c000000000000000"
+      ],
+      "out": "0xc000c000000000000000",
+      "note": "x=2^-1 y=3 (exact power of two)"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x3fc08000000000000000",
+        "0x4000c000000000000000"
+      ],
+      "out": "0xc006bd00000000000000",
+      "note": "x=2^-63 y=3 (exact power of two)"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x3fbf8000000000000000",
+        "0x4000c000000000000000"
+      ],
+      "out": "0xc006c000000000000000",
+      "note": "x=2^-64 y=3 (exact power of two)"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x3f9b8000000000000000",
+        "0x4000c000000000000000"
+      ],
+      "out": "0xc0079600000000000000",
+      "note": "x=2^-100 y=3 (exact power of two)"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x3c178000000000000000",
+        "0x4000c000000000000000"
+      ],
+      "out": "0xc00abb80000000000000",
+      "note": "x=2^-1000 y=3 (exact power of two)"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x18ef8000000000000000",
+        "0x4000c000000000000000"
+      ],
+      "out": "0xc00dea60000000000000",
+      "note": "x=2^-10000 y=3 (exact power of two)"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x017f8000000000000000",
+        "0x4000c000000000000000"
+      ],
+      "out": "0xc00ebb80000000000000",
+      "note": "x=2^-16000 y=3 (exact power of two)"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x00018000000000000000",
+        "0x4000c000000000000000"
+      ],
+      "out": "0xc00ebffa000000000000",
+      "note": "x=2^-16382 y=3 (exact power of two)"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x00004000000000000000",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0xc00cfffc000000000000",
+      "note": "x=2^-16383 (subnormal power of two) y=1"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x00000000000000000001",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0xc00d807a000000000000",
+      "note": "x=2^-16445 (min subnormal) y=1"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x3fff8000000000000001",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0x3fc0b8aa3b295c17f0bb",
+      "note": "x=1+2^-63 y=1"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x3ffeffffffffffffffff",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0xbfbfb8aa3b295c17f0bc",
+      "note": "x=1-2^-64 y=1"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x3fff8000000000000001",
+        "0x7ffe8000000000000000"
+      ],
+      "out": "0x7fbfb8aa3b295c17f0bb",
+      "note": "x=1+2^-63 y=2^16383"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x3fff8000000000000001",
+        "0x00000000200000000000"
+      ],
+      "out": "0x00000000000000000000",
+      "note": "x=1+2^-63 y=2^-16400 (subnormal result)"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x3fffc000000000000000",
+        "0x00000000200000000000"
+      ],
+      "out": "0x0000000012b803473f7b",
+      "note": "x=1.5 y=2^-16400 (subnormal result)"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x3fffc000000000000000",
+        "0x80000000200000000000"
+      ],
+      "out": "0x8000000012b803473f7b",
+      "note": "x=1.5 y=-2^-16400 (subnormal result)"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x40008000000000000000",
+        "0x7ffb8000000000000000"
+      ],
+      "out": "0x7ffb8000000000000000",
+      "note": "x=2 y=2^16380 (large result)"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x7ffe8000000000000000",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0x400cfffc000000000000",
+      "note": "x=2^16383 y=1 (largest power of two)"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x7ffe8000000000000000",
+        "0x7ffe8000000000000000"
+      ],
+      "out": "0x7fff8000000000000000",
+      "note": "x=2^16383 y=2^16383 (result overflows to +inf)"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x7ffe8000000000000000",
+        "0xfffe8000000000000000"
+      ],
+      "out": "0xffff8000000000000000",
+      "note": "x=2^16383 y=-2^16383 (result overflows to -inf)"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x4000c000000000000000",
+        "0x00000000000000000000"
+      ],
+      "out": "0x00000000000000000000",
+      "note": "x=3 y=0 (result 0)"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x118aa99c2669d7725077",
+        "0x3d53ba3a6eb42fa80733"
+      ],
+      "out": "0xbd61872d43e5e8ee1c9d",
+      "note": "random x~2^-11893 y=2^-684"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x4050bd8123da9e7d0544",
+        "0x180ec47347973e0602c4"
+      ],
+      "out": "0x1814fa5ebbc14a82614b",
+      "note": "random x~2^81 y=2^-10225"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x2e5da23c6fba81008739",
+        "0xf0ebfbf091c1b56b774d"
+      ],
+      "out": "0x70f88ad08e1b8723481b",
+      "note": "random x~2^-4514 y=-2^12524"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x3e13db5d4440fe177240",
+        "0x8048dc233ac6786c9ef7"
+      ],
+      "out": "0x0051d3344f41d2826208",
+      "note": "random x~2^-492 y=-2^-16311"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x2accf926781b38ce0b0d",
+        "0xf61ddbd30ca537152926"
+      ],
+      "out": "0x762a919a3edf7960aa53",
+      "note": "random x~2^-5427 y=-2^13854"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x4011bbec005df53fc44f",
+        "0x403cd84cfddd349a7dfe"
+      ],
+      "out": "0x4040fad3de446f2c6a41",
+      "note": "random x~2^18 y=2^61"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x3899c00c53fee6a800b5",
+        "0x07a693552d6ea9304ec2"
+      ],
+      "out": "0x87b188363e2b1b2499bf",
+      "note": "random x~2^-1894 y=2^-14425"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x7e38d2d7faf59f2aa77e",
+        "0x32b4dfcfba4253cce4f4"
+      ],
+      "out": "0x32c2d99b160cb1b994f4",
+      "note": "random x~2^15929 y=2^-3403"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x3fb2e0e8e8975f8b0179",
+        "0xa25ef7fcf69b99727c7a"
+      ],
+      "out": "0x2265939ad80fce44f850",
+      "note": "random x~2^-77 y=-2^-7585"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x4bd09dd7f894eb4e86a2",
+        "0x32cef8c7fa119315333a"
+      ],
+      "out": "0x32dab7bfe3a1e577ca49",
+      "note": "random x~2^3025 y=2^-3377"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x32a091ef29c14387d198",
+        "0x4035a79d0dfa0d73a295"
+      ],
+      "out": "0xc0418c10d4895c30e42f",
+      "note": "random x~2^-3423 y=2^54"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x4062eb477113eda68eeb",
+        "0x2e93a2c49d3d04795492"
+      ],
+      "out": "0x2e99fe03ed9924d4d567",
+      "note": "random x~2^99 y=2^-4460"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x000fa67d9dc686d9415c",
+        "0xce57a323dc1ed20cf5df"
+      ],
+      "out": "0x4e65a2fa1ba40c94e6df",
+      "note": "random x~2^-16368 y=-2^3672"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x2eba89cf249cf26596dd",
+        "0x93fdcdeba77560f5a033"
+      ],
+      "out": "0x1409de410b33e05bbf9c",
+      "note": "random x~2^-4421 y=-2^-11266"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x4022851bc0257e42721f",
+        "0x916aec4d972b5ce953ce"
+      ],
+      "out": "0x9170816fcc03b0e3e556",
+      "note": "random x~2^35 y=-2^-11925"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x2a01fde9dfe409bcd73c",
+        "0x806ba2eca961759b601b"
+      ],
+      "out": "0x0077dfe6fb4d0b77c237",
+      "note": "random x~2^-5630 y=-2^-16276"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x3ccac758bf3fd7b7a586",
+        "0xc004d9a035c013bce84e"
+      ],
+      "out": "0x400eae58ed2dec12822f",
+      "note": "random x~2^-821 y=-2^5"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x4017e82f4676291ba171",
+        "0xf357e74bbf40d05cb4f7"
+      ],
+      "out": "0xf35cb3ae83a0868bbcb4",
+      "note": "random x~2^24 y=-2^13144"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x00007a9e8b555beb3dcc",
+        "0x0604b3eae0d68e05e1a0"
+      ],
+      "out": "0x8612b3e56e1650864764",
+      "note": "random x~2^-16383 y=2^-14843"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x40099882c2e819446df0",
+        "0x9365cb1265a1b82bae60"
+      ],
+      "out": "0x93698220c70af256f366",
+      "note": "random x~2^10 y=-2^-11418"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x3d419e5acb48bf456e8a",
+        "0x2aedec2802e516e0857b"
+      ],
+      "out": "0xaaf7a1d34dc02a4bc729",
+      "note": "random x~2^-702 y=2^-5394"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x4201e48664d116d03dd6",
+        "0x4054c2ee20e349874a00"
+      ],
+      "out": "0x405dc4028f4bf9a78231",
+      "note": "random x~2^514 y=2^85"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x3e7086aebd6efc3f6336",
+        "0x352af659d2175707363a"
+      ],
+      "out": "0xb533bff1f418546bca0d",
+      "note": "random x~2^-399 y=2^-2773"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x3e9ca016acd8029d6143",
+        "0x1712ea0db9d3e5f99233"
+      ],
+      "out": "0x971ba222bfd341b8afbe",
+      "note": "random x~2^-355 y=2^-10477"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x3c6adeb85537a8c96ce1",
+        "0xf11ee5877f086f5f8e2f"
+      ],
+      "out": "0x7128cd5dbc0327bfd4f3",
+      "note": "random x~2^-917 y=-2^12575"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x008cc2bbb99cdd819f1a",
+        "0x008fb974387f71158ef7"
+      ],
+      "out": "0x809db7d9e362f241b1cd",
+      "note": "random x~2^-16243 y=2^-16240"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x00629579e1721eb58c0b",
+        "0x8054f7ed42935d39863d"
+      ],
+      "out": "0x0062f66ce1a610c15b4a",
+      "note": "random x~2^-16285 y=-2^-16299"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x40b9a122c5d56128ca41",
+        "0xab5b9b6f9cbd6a6bef58"
+      ],
+      "out": "0xab62e245700509fadbcd",
+      "note": "random x~2^186 y=-2^-5284"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x402780a452dde862c4e7",
+        "0x3414af87496a37ec0970"
+      ],
+      "out": "0x3419db733e0a9a09b294",
+      "note": "random x~2^40 y=2^-3051"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x3cfcff486d1d43db2cc8",
+        "0x005787a9b537df258ea8"
+      ],
+      "out": "0x8060cc067fcec879cf1b",
+      "note": "random x~2^-771 y=2^-16296"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x397ac8e930f7585ec903",
+        "0x9462e0b4e0b413908903"
+      ],
+      "out": "0x146db70d22c2cafccb99",
+      "note": "random x~2^-1669 y=-2^-11165"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x7587e9c0ec8d2dfd808b",
+        "0xbcb7b5fb921647d96de8"
+      ],
+      "out": "0xbcc5983984065dbbd545",
+      "note": "random x~2^13704 y=-2^-840"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x409ba6cd8a448d3f0ad9",
+        "0x4044b40f198781b30c3f"
+      ],
+      "out": "0x404bdbfbf7d08cc6171b",
+      "note": "random x~2^156 y=2^69"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x00001bdb6b22f7b6c989",
+        "0xc00ae057726e5b4d3e6e"
+      ],
+      "out": "0x4018e05825eda2a6c7b8",
+      "note": "random x~2^-16385 y=-2^11"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x1e95bbb59a05dc295350",
+        "0x0064ed62dd6db89af552"
+      ],
+      "out": "0x8071f7dc32dcf5139718",
+      "note": "random x~2^-8554 y=2^-16283"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x402cd97edc87e7f4bff6",
+        "0x80ddd579195b24d59bac"
+      ],
+      "out": "0x80e398a63d8d90ffc409",
+      "note": "random x~2^45 y=-2^-16162"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x40228eb94d32923639c1",
+        "0xc0459fdc39f0a183c50f"
+      ],
+      "out": "0xc04aafa1c333160d0730",
+      "note": "random x~2^35 y=-2^70"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x3d14a824934eced45a30",
+        "0x92dde1ea8c6514be741a"
+      ],
+      "out": "0x12e7a4b79fcf49571a62",
+      "note": "random x~2^-747 y=-2^-11554"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x401a97206923cc33146d",
+        "0x805e8d2a19612c1ddad6"
+      ],
+      "out": "0x8062f0543dd993602df4",
+      "note": "random x~2^27 y=-2^-16289"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x0792b234a8dfbcd4442d",
+        "0xcecdcbd6a4e621aaf456"
+      ],
+      "out": "0x4edbb3b5749a4beec40b",
+      "note": "random x~2^-14445 y=-2^3790"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x051feea345cbd3c7f833",
+        "0x00a5df93088959606967"
+      ],
+      "out": "0x80b3cda89eaabc23db2e",
+      "note": "random x~2^-15072 y=2^-16218"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x401dabe68652fa8fe53c",
+        "0x022db195352ecabcd999"
+      ],
+      "out": "0x0232a8d846498d69dc84",
+      "note": "random x~2^30 y=2^-15826"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x402bc50be573761f52e6",
+        "0x1d15ede6db31a187cd95"
+      ],
+      "out": "0x1d1ba5defc85412ce707",
+      "note": "random x~2^44 y=2^-8938"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x000077970865b23f6c67",
+        "0xa124cd88792013875766"
+      ],
+      "out": "0x2132cd825d77ec43d7fb",
+      "note": "random x~2^-16383 y=-2^-7899"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x3eca99c62ff2974ae532",
+        "0x004beabec951c7bb6f92"
+      ],
+      "out": "0x80548d8d13dff254a328",
+      "note": "random x~2^-309 y=2^-16308"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x3d14b09c77b0e28a80c4",
+        "0xc016f2ae2a8b06134f6d"
+      ],
+      "out": "0x4020b0ec602c7fd2933d",
+      "note": "random x~2^-747 y=-2^23"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x008482e8f1e5118a4d84",
+        "0xc03888f4140fc0424963"
+      ],
+      "out": "0x404687d76711f2d670a3",
+      "note": "random x~2^-16251 y=-2^57"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x40abc28c02b5660ae789",
+        "0x0032f33abf6b956528eb"
+      ],
+      "out": "0x003aa3fe60204384889d",
+      "note": "random x~2^172 y=2^-16333"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x38c7ae2a822013112048",
+        "0xc004910329f72bd54381"
+      ],
+      "out": "0x400f82d1cd0c73b02a0e",
+      "note": "random x~2^-1848 y=-2^5"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x4094c1ef9df4804ac124",
+        "0x0063b71470b9c83df0c4"
+      ],
+      "out": "0x006ad5f9488f7b9dd0cf",
+      "note": "random x~2^149 y=2^-16284"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x4009b6c5801c866ed7bf",
+        "0x000adf15da709ac73160"
+      ],
+      "out": "0x000e9297f20749c7dcf4",
+      "note": "random x~2^10 y=2^-16373"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x4055c4488a6516ff173f",
+        "0xa8048b4ddfdd2329b22a"
+      ],
+      "out": "0xa80abc8854f2d5ea6099",
+      "note": "random x~2^86 y=-2^-6139"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x3ce6a2ff04f1ce0e6743",
+        "0x4041f6c3a86e7b367f07"
+      ],
+      "out": "0xc04bbf0382498ef443f2",
+      "note": "random x~2^-793 y=2^66"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x4004959e1fa3ae303f37",
+        "0x4031b874af01ead78267"
+      ],
+      "out": "0x4033f0f3a1e9eae48e81",
+      "note": "random x~2^5 y=2^50"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x406baa2a2ee9ad1503c3",
+        "0xc0799734b4f2c9581cc4"
+      ],
+      "out": "0xc0808010b2de8b15ce2f",
+      "note": "random x~2^108 y=-2^122"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x4035943f537500148b1b",
+        "0x4a1b90bb7de850b1f880"
+      ],
+      "out": "0x4a20f531b317fe620c19",
+      "note": "random x~2^54 y=2^2588"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x000ecaf15b7d5c26cd8a",
+        "0x0084ca321b68cc6178e8"
+      ],
+      "out": "0x8092ca009de1cb768dde",
+      "note": "random x~2^-16369 y=2^-16251"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x407a92eac62c1df00d00",
+        "0xbb5f8d541c5bfd975471"
+      ],
+      "out": "0xbb66880708b01feb990b",
+      "note": "random x~2^123 y=-2^-1184"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x341e9788302e707a0bb6",
+        "0x8083a21425f1befa10fe"
+      ],
+      "out": "0x008ef0a53c094314a20f",
+      "note": "random x~2^-3041 y=-2^-16252"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x3d0b8ff48431c40fc69e",
+        "0x853cabe131578d1ae6bc"
+      ],
+      "out": "0x0545fdbbf24b4f8c93cc",
+      "note": "random x~2^-756 y=-2^-15043"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x4038cb2b966f73468772",
+        "0x4047db2dcc5ee1256129"
+      ],
+      "out": "0x404dc57d28f12837f062",
+      "note": "random x~2^57 y=2^72"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x1af2ef2027526f4da758",
+        "0x41c6b96c5e294df95218"
+      ],
+      "out": "0xc1d3d6ab6770c232df2e",
+      "note": "random x~2^-9485 y=2^455"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x400eb5a4857edc45220c",
+        "0xc03ead7d859535a9b224"
+      ],
+      "out": "0xc042a81f5d8cca89465a",
+      "note": "random x~2^15 y=-2^63"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x00509379dee14b0ffe49",
+        "0xff8e8e4706743ff03ba6"
+      ],
+      "out": "0x7f9c8d928045cd9bbafb",
+      "note": "random x~2^-16303 y=-2^16271"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x3e35f6b76471e165308c",
+        "0xa649b78e28623327280c"
+      ],
+      "out": "0x2652a3db471b2259417b",
+      "note": "random x~2^-458 y=-2^-6582"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x022b844cc19fd49c4f1e",
+        "0xf6dfccbe1c37289f3ac1"
+      ],
+      "out": "0x76edc5cb419842d8d78a",
+      "note": "random x~2^-15828 y=-2^14048"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x3aafffc538ec98187cc8",
+        "0x9e0b95d613d6d98f8be5"
+      ],
+      "out": "0x1e15c6dae93e462f52fa",
+      "note": "random x~2^-1360 y=-2^-8692"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x40a5aaecf6626bedc75c",
+        "0x96ccdb27a1f5ab43a0b1"
+      ],
+      "out": "0x96d48e7722db71cd9692",
+      "note": "random x~2^166 y=-2^-10547"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x00000949e9640503edb4",
+        "0x004ce74f7b079ed8acc6"
+      ],
+      "out": "0x805ae755ee249895842d",
+      "note": "random x~2^-16386 y=2^-16307"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x2ae0d82274d2f828f620",
+        "0x803fa878dccc3c4a4b81"
+      ],
+      "out": "0x004bde5d16b4aaf87471",
+      "note": "random x~2^-5407 y=-2^-16320"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x2217e2e525406351bb98",
+        "0x40098a848d52b08d50e8"
+      ],
+      "out": "0xc0168170cde1c7309728",
+      "note": "random x~2^-7656 y=2^10"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x402cc2267fe805022283",
+        "0x1c5b84e20509a8bd8237"
+      ],
+      "out": "0x1c60bd5cc61a1be1d82a",
+      "note": "random x~2^45 y=2^-9124"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x1132d94b37e939ee6c6d",
+        "0xc025d43cf2ed11cff7d8"
+      ],
+      "out": "0x40339b3119a6f689a0fa",
+      "note": "random x~2^-11981 y=-2^38"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x0081b10750d9fcf3717c",
+        "0x801fec4dbb2eaab17bdd"
+      ],
+      "out": "0x002dea6c031546c121fc",
+      "note": "random x~2^-16254 y=-2^-16352"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x17dbad03311fcdda9fef",
+        "0x1ed4a8216ce3c930e1fd"
+      ],
+      "out": "0x9ee1d2e4a4fb48ed2f67",
+      "note": "random x~2^-10276 y=2^-8491"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x4010a40a24dc2411d4e0",
+        "0xd129adaf11269079947b"
+      ],
+      "out": "0xd12dbc6c97e9dd03f791",
+      "note": "random x~2^17 y=-2^4394"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x13f6c66a0014f00f34a1",
+        "0x004bab25783e4eea4770"
+      ],
+      "out": "0x8058eb80460cbbe202c9",
+      "note": "random x~2^-11273 y=2^-16308"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x004bb01df9b00eaad089",
+        "0x402f9eeff6e77e35fd57"
+      ],
+      "out": "0xc03d9e321540c91577f0",
+      "note": "random x~2^-16308 y=2^48"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x3faee872bcd4cfa3df05",
+        "0xc032d482ccde233b8e30"
+      ],
+      "out": "0x4039850ced8bc52bf9e7",
+      "note": "random x~2^-81 y=-2^51"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x0039e4027c545f5f1b77",
+        "0x4012c1c95dd1b016b679"
+      ],
+      "out": "0xc020c11739abe39661f1",
+      "note": "random x~2^-16326 y=2^19"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x40bc80d5c087958ff980",
+        "0x928ce2ac6ca9d8117f15"
+      ],
+      "out": "0x9294a75b6c8e1f850d18",
+      "note": "random x~2^189 y=-2^-11635"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x002281e355aae347c439",
+        "0x14dd9ebc1a882f7ceac0"
+      ],
+      "out": "0x94eb9e653e3ffc4b3640",
+      "note": "random x~2^-16349 y=2^-11042"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x401af28368de54bfb493",
+        "0xb294975afe21e521cdad"
+      ],
+      "out": "0xb2998411137f7123f565",
+      "note": "random x~2^27 y=-2^-3435"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x3e38959f32967e43410d",
+        "0xc009e01f633875b19f73"
+      ],
+      "out": "0x4012c712a8dc0913cc8f",
+      "note": "random x~2^-455 y=-2^10"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x0252dd19e539f7041762",
+        "0x0025db5da16a9a8d58e6"
+      ],
+      "out": "0x8033d3638302aca38a0b",
+      "note": "random x~2^-15789 y=2^-16346"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x4033a94f2014badb054a",
+        "0x28de8453c11df52f41e3"
+      ],
+      "out": "0x28e3d8b344f7df9ce860",
+      "note": "random x~2^52 y=2^-5921"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x3fffbf8d80b8bddf8f84",
+        "0x84bef089faed2c9a728b"
+      ],
+      "out": "0x84be8be59f9eb6fdc6c7",
+      "note": "random x~2^0 y=-2^-15169"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x409fae1a7b5d405e0214",
+        "0xc05e8e4e8a3e3b7a3715"
+      ],
+      "out": "0xc065b2607c9e9d729b79",
+      "note": "random x~2^160 y=-2^95"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x3d97abc87316dca2d9b0",
+        "0x2fe8b6a5040ac02a8ffa"
+      ],
+      "out": "0xaff1db97c601cb9f7b8e",
+      "note": "random x~2^-616 y=2^-4119"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x3f46a8a0deec93da9fce",
+        "0x89e3de47ed152000aa2d"
+      ],
+      "out": "0x09eba049936cda95b127",
+      "note": "random x~2^-185 y=-2^-13852"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x3dd1b319d2b0c7a5728d",
+        "0xb9c2ea9622987d23eb6b"
+      ],
+      "out": "0x39cbff70c7bad55e8bf8",
+      "note": "random x~2^-558 y=-2^-1597"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x2c4bc5cc19568afcb540",
+        "0x2d0ee4d7b0fc3f6021d1"
+      ],
+      "out": "0xad1b8ce2d0ddb9c0c0bc",
+      "note": "random x~2^-5044 y=2^-4849"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x3f42b8bf4dc5fa270d56",
+        "0xa772c42a07a2a57f101a"
+      ],
+      "out": "0x277a906b2dbe7f5a9e2b",
+      "note": "random x~2^-189 y=-2^-6285"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x70ecbf0aeeeb94389814",
+        "0xda25b4c8efe49a5b01cf"
+      ],
+      "out": "0xda338a35cdcf4eb584c4",
+      "note": "random x~2^12525 y=-2^6694"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x40be81213937efba58e9",
+        "0x9f97a39ed48eda7f8ba9"
+      ],
+      "out": "0x9f9ef42b2740eb35dec4",
+      "note": "random x~2^191 y=-2^-8296"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x40a6e490284a9de8c5d9",
+        "0xc028ce5ddd2be44daa27"
+      ],
+      "out": "0xc030874bd8c1755233aa",
+      "note": "random x~2^167 y=-2^41"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x00007f11d58e6728d42c",
+        "0x403aa83f8be8de4863db"
+      ],
+      "out": "0xc048a83a5101a976b6e9",
+      "note": "random x~2^-16383 y=2^59"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x3f81f0a15d64463d68db",
+        "0x407583d9d9cea3401928"
+      ],
+      "out": "0xc07c80da4cd930480644",
+      "note": "random x~2^-126 y=2^118"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x4054dc00ea57c022bb9d",
+        "0xa726d1371583d68dd968"
+      ],
+      "out": "0xa72d8c35889ec6905b20",
+      "note": "random x~2^85 y=-2^-6361"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x3d7b954837de1c40f3fa",
+        "0x5174959ade07116803d7"
+      ],
+      "out": "0xd17dbc1c320f3fa6df25",
+      "note": "random x~2^-644 y=2^4469"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x0028b7da07e32412f135",
+        "0x405ef77fafd3dbf40413"
+      ],
+      "out": "0xc06cf6df1cdb2e15ce1a",
+      "note": "random x~2^-16343 y=2^95"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x0ba6e1c5d16ff16df7f1",
+        "0xfa8e9caadca30c19072c"
+      ],
+      "out": "0x7a9c8022afccf34b2dea",
+      "note": "random x~2^-13401 y=-2^14991"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x1fb2c2e8f1f6eae783c0",
+        "0x4017ed9fefe3b7cbda64"
+      ],
+      "out": "0xc024efd73778a4ea0942",
+      "note": "random x~2^-8269 y=2^24"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x2d91e4850f3667533342",
+        "0x40308e3cb6225c186a21"
+      ],
+      "out": "0xc03ca3cebf545df85bed",
+      "note": "random x~2^-4718 y=2^49"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x28e3f5f6a59b001d10c1",
+        "0x4022dc0957fb30023c7a"
+      ],
+      "out": "0xc02f9ee0c4b04ccad361",
+      "note": "random x~2^-5916 y=2^35"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x0f5ac697fe2fb135166c",
+        "0x007be606979a42c65eda"
+      ],
+      "out": "0x8089aed3b3a66a82641d",
+      "note": "random x~2^-12453 y=2^-16260"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x00005e35761a7491a19c",
+        "0x80389aec57437c1b40c6"
+      ],
+      "out": "0x00469ae891e97c8469a7",
+      "note": "random x~2^-16383 y=-2^-16327"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x401fd7c53a70950ac3fb",
+        "0x71ddeee7d8b83015485a"
+      ],
+      "out": "0x71e2f487b0806a941146",
+      "note": "random x~2^32 y=2^12766"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x6e5cc77ca84dfad4de22",
+        "0xc039abb70ca58aaae594"
+      ],
+      "out": "0xc046f8cd9d8dfbf3bd3e",
+      "note": "random x~2^11869 y=-2^58"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x3e78a9f4c906ee02bea5",
+        "0xf0488691a1503dcd7a3c"
+      ],
+      "out": "0x7050cd5162d2e175d6bb",
+      "note": "random x~2^-391 y=-2^12361"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x3ffe96d38ba983a1cd71",
+        "0xae44bd741946eb7ed822"
+      ],
+      "out": "0x2e449099f54cfa346ae2",
+      "note": "random x~2^-1 y=-2^-4539"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x3f9d8929f9330973de19",
+        "0x88f0dec3d1bb0c92a148"
+      ],
+      "out": "0x08f7aa617aa769cd1797",
+      "note": "random x~2^-98 y=-2^-14095"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x5a51ad4d5fa145ddcd8c",
+        "0x5293d59f5866b94106e8"
+      ],
+      "out": "0x52a0afb7cb390ac364cc",
+      "note": "random x~2^6738 y=2^4756"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x3ea98226885c09c13f6d",
+        "0x4071bdee72cf28507439"
+      ],
+      "out": "0xc079fdb7fca0d196095b",
+      "note": "random x~2^-342 y=2^114"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x4048ac39afd7084a9a9c",
+        "0x9fdac67d37a9021bb729"
+      ],
+      "out": "0x9fe0e3bac2eff9f3eb9e",
+      "note": "random x~2^73 y=-2^-8229"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x104c914e4c12bbd0a256",
+        "0xfce9ce6c8c4b8b54154c"
+      ],
+      "out": "0x7cf799d8779072000ecd",
+      "note": "random x~2^-12211 y=-2^15594"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x4037f96498ae7c402ee9",
+        "0xc04fd7fc45f482cd39db"
+      ],
+      "out": "0xc055c03c171eb46b0acd",
+      "note": "random x~2^56 y=-2^80"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x403ffb18c945b180eb26",
+        "0xc0199e97cf73d3f9fe84"
+      ],
+      "out": "0xc01fa1007bbf656078e2",
+      "note": "random x~2^64 y=-2^26"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x409fe25b5a38bd7ac4b3",
+        "0x2ef1d357e5065ee2a562"
+      ],
+      "out": "0x2ef984c4c12a82efc497",
+      "note": "random x~2^160 y=2^-4366"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x1ad3a8bab295fda426b8",
+        "0xc046da109c31d0ced1aa"
+      ],
+      "out": "0x4053fd4c5421c3cb6dfc",
+      "note": "random x~2^-9516 y=-2^71"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x4091b4a1229e2baeb640",
+        "0xaa52983d148d9228b3d6"
+      ],
+      "out": "0xaa59ae3cf60c60a3e587",
+      "note": "random x~2^146 y=-2^-5549"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x3db2acc5da27d4b2a15e",
+        "0xef93bab7e6f997e42c65"
+      ],
+      "out": "0x6f9cd6a428eb2e841d7f",
+      "note": "random x~2^-589 y=-2^12180"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x402aa8f8250167336a1b",
+        "0x3161f066e2203dbbebd7"
+      ],
+      "out": "0x3167a3065c8b14d6310c",
+      "note": "random x~2^43 y=2^-3742"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x17b2c59a80c62779ccd8",
+        "0x33e3e5a129d8b3b13fc3"
+      ],
+      "out": "0xb3f19096c0a26bd8a92d",
+      "note": "random x~2^-10317 y=2^-3100"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x3ce5e6ab4a8b7e9b657c",
+        "0x400cae7b00acc9d0c388"
+      ],
+      "out": "0xc01687254fd8fff04490",
+      "note": "random x~2^-794 y=2^13"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x3e1dd903f5ab42f6300b",
+        "0xc058aa960e4df76a145e"
+      ],
+      "out": "0x4061a0564cba8b4bc840",
+      "note": "random x~2^-482 y=-2^89"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x40a8b2e4a7ac49bc7aad",
+        "0x55f4b420613eea728d3d"
+      ],
+      "out": "0x55fbee80bcc46ddb6ae5",
+      "note": "random x~2^169 y=2^5621"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x40289267b7a8241607e9",
+        "0xc005a113e8e28f15a7fa"
+      ],
+      "out": "0xc00acf5b45f22698ac39",
+      "note": "random x~2^41 y=-2^6"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x2b97e213ea169c4f97ee",
+        "0xc00df755149fb425b27b"
+      ],
+      "out": "0x401a9db2a990a5ca37e9",
+      "note": "random x~2^-5224 y=-2^14"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x1524ff65fece936f8451",
+        "0xaf35d0df6f20a157c9ce"
+      ],
+      "out": "0x2f438bda1cd5ea601b05",
+      "note": "random x~2^-10971 y=-2^-4298"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x402fa19499fcb4a2abf5",
+        "0xc03ba93b70ca67ba6d95"
+      ],
+      "out": "0xc040ffa03464f20c8775",
+      "note": "random x~2^48 y=-2^60"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x3f4180e4ecda95a56c6e",
+        "0x270a8b2eaeedf12d5732"
+      ],
+      "out": "0xa711ce967fe9e2049b73",
+      "note": "random x~2^-190 y=2^-6389"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x4040a9373626c04399a3",
+        "0x808da49b9e4a6d3a7293"
+      ],
+      "out": "0x8093a83736866e5d07fe",
+      "note": "random x~2^65 y=-2^-16242"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x3d249d7337b7c30569cc",
+        "0x4034f68080604a75bf9e"
+      ],
+      "out": "0xc03eafe5d2845530fbed",
+      "note": "random x~2^-731 y=2^53"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x1e86cbe52e2b11194820",
+        "0xa151f9f1c44baa1c7980"
+      ],
+      "out": "0x215f82b696c5351a2f74",
+      "note": "random x~2^-8569 y=-2^-7854"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x107fb643319bc491a4ce",
+        "0x4020d85a1cb76b19a9ef"
+      ],
+      "out": "0xc02ea09128106e12e8cb",
+      "note": "random x~2^-12160 y=2^33"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x4006c5689ccfe58f7922",
+        "0x4074bd0517d1f6f50bac"
+      ],
+      "out": "0x4077b4291ab8e7a56833",
+      "note": "random x~2^7 y=2^117"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x4037e0c1b2b1fe3c4638",
+        "0xc000999d0421f724b89e"
+      ],
+      "out": "0xc006885c75db25163956",
+      "note": "random x~2^56 y=-2^1"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x4014a7e28d0242ae1f46",
+        "0xec87fb922c54d7981255"
+      ],
+      "out": "0xec8ca82b80b566da644f",
+      "note": "random x~2^21 y=-2^11400"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x6681e1076a038abbffbf",
+        "0x509188655e863a39bd03"
+      ],
+      "out": "0x509ea425f43c0e816d1e",
+      "note": "random x~2^9858 y=2^4242"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x5dc2b80cb648989bb64d",
+        "0x8082b9eeee7f70736f43"
+      ],
+      "out": "0x808facf09b7cfe89c6ec",
+      "note": "random x~2^7619 y=-2^-16253"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x002aeaf627d8bfc7d28d",
+        "0xa4318d47358bfdd9e2c8"
+      ],
+      "out": "0x243f8ce65a817bceb4ec",
+      "note": "random x~2^-16341 y=-2^-7118"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x40168845971ddc61a50f",
+        "0xc00deb608738bfe2c84e"
+      ],
+      "out": "0xc012a9d77f89451784bc",
+      "note": "random x~2^23 y=-2^14"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x4084e6aa6f5c719add6a",
+        "0x406cb081f52956f617e2"
+      ],
+      "out": "0x4073b892fa254f0c492a",
+      "note": "random x~2^133 y=2^109"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x3d74c01c7db0f1287034",
+        "0x53fcb67f2cca0455d49f"
+      ],
+      "out": "0xd405e7d53f6fdd08f50d",
+      "note": "random x~2^-651 y=2^5117"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x1e2fc4cfaa0af392277a",
+        "0x5bfbad2fc142e4097b4a"
+      ],
+      "out": "0xdc08b6fb99c6c0cbbfc2",
+      "note": "random x~2^-8656 y=2^7164"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x4072a6526a0a3d5c8711",
+        "0x4055b386ae620456096c"
+      ],
+      "out": "0x405ca1d2aa3b5b3aaa32",
+      "note": "random x~2^115 y=2^86"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x000007c1268cf5b947e1",
+        "0xc04e9bd2350c5d746446"
+      ],
+      "out": "0x405c9bd72fa5096ec9ec",
+      "note": "random x~2^-16387 y=-2^79"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x5e8daf78ba4a677de654",
+        "0x491abcbcfba5ac0adcf5"
+      ],
+      "out": "0x4927b43961ae07afc5dd",
+      "note": "random x~2^7822 y=2^2331"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x40159866a21985d9ce55",
+        "0xb469af3b0d9a9500420f"
+      ],
+      "out": "0xb46df3b2f6fa251484cd",
+      "note": "random x~2^22 y=-2^-2966"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x40998881e6c7a7a5db0c",
+        "0xe392af491b6feab79011"
+      ],
+      "out": "0xe399d30480a86bbcbfbe",
+      "note": "random x~2^154 y=-2^9107"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x12e28764cad36c218368",
+        "0x4042d93edd42bb52666e"
+      ],
+      "out": "0xc05099225da82dd0646c",
+      "note": "random x~2^-11549 y=2^67"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x400ce3fecacdb15b486d",
+        "0xca2cd8ffc462fd54081f"
+      ],
+      "out": "0xca30bb9b7d3922876880",
+      "note": "random x~2^13 y=-2^2605"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x005a9a0d01eb4cc0cce5",
+        "0xf72a96d4a023e8af5869"
+      ],
+      "out": "0x773895fd8891634ba74b",
+      "note": "random x~2^-16293 y=-2^14123"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x0079a7c19d60574d1112",
+        "0x53dce101e9f1748e8c37"
+      ],
+      "out": "0xd3eadf539f151684e618",
+      "note": "random x~2^-16262 y=2^5085"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x404585520c67e670ba64",
+        "0x4064e031e4b0fcbb70c1"
+      ],
+      "out": "0x406af56b42cecc71e78d",
+      "note": "random x~2^70 y=2^101"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x3850e6210d1b36e8410a",
+        "0xc062e7147dd7926007f2"
+      ],
+      "out": "0x406dddd85c59a2461650",
+      "note": "random x~2^-1967 y=-2^99"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x00004f87c04b788973de",
+        "0x4008d1ac17c512c59a32"
+      ],
+      "out": "0xc016d1a7ca356a5374d3",
+      "note": "random x~2^-16383 y=2^9"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x0000040253a6beced295",
+        "0xc040c00aa6a4f6fe1464"
+      ],
+      "out": "0x404ec013a4a0dc4711cf",
+      "note": "random x~2^-16387 y=-2^65"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x3e0ab27c42e23bb4ddae",
+        "0x9044b19df9af06614743"
+      ],
+      "out": "0x104dada27bb467aa0190",
+      "note": "random x~2^-501 y=-2^-12219"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x52cfa27c42107e02aac4",
+        "0x4060bdedff4def41fb39"
+      ],
+      "out": "0x406cdf54eb0f595f417c",
+      "note": "random x~2^4816 y=2^97"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x403e8052922854b7135d",
+        "0xc7c8cdcdf0d151d88422"
+      ],
+      "out": "0xc7ceca99b63a739ec791",
+      "note": "random x~2^63 y=-2^1993"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x5f28e312fd0fc60cb273",
+        "0xcf709e1f886d06516409"
+      ],
+      "out": "0xcf7d99fd3abb6c06e7ff",
+      "note": "random x~2^7977 y=-2^3953"
+    },
+    {
+      "op": "fyl2x",
+      "in": [
+        "0x590ec6c8eb11180aee45",
+        "0xd026f763900061cb443f"
+      ],
+      "out": "0xd033c1bea808836add91",
+      "note": "random x~2^6415 y=-2^4135"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x00000000000000000000",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0x00000000000000000000",
+      "note": "x=0 y=1 (log2(1)=0)"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x00000000000000000000",
+        "0xc001e000000000000000"
+      ],
+      "out": "0x00000000000000000000",
+      "note": "x=0 y=-7 (log2(1)=0)"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x00000000000000000000",
+        "0x40638000000000000000"
+      ],
+      "out": "0x00000000000000000000",
+      "note": "x=0 y=2^100 (log2(1)=0)"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x3ffe8000000000000000",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0x3ffe95c01a39fbd687a0",
+      "note": "x=0.5 y=1"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0xbffe8000000000000000",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0xbfff8000000000000000",
+      "note": "x=-0.5 y=1 (1+x=2^-1, exact)"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x3ffe8000000000000000",
+        "0x4000c000000000000000"
+      ],
+      "out": "0x3fffe0a02756f9c1cb6f",
+      "note": "x=0.5 y=3"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0xbffe8000000000000000",
+        "0x4000c000000000000000"
+      ],
+      "out": "0xc000c000000000000000",
+      "note": "x=-0.5 y=3 (1+x=2^-1, exact)"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x3ffd8000000000000000",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0x3ffda4d3c25e68dc57f2",
+      "note": "x=0.25 y=1"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0xbffd8000000000000000",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0xbffdd47fcb8c0852f0c1",
+      "note": "x=-0.25 y=1"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x3ffec000000000000000",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0x3ffeceaecfea80859b33",
+      "note": "x=0.75 y=1"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0xbffec000000000000000",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0xc0008000000000000000",
+      "note": "x=-0.75 y=1"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x3ffeffffffffffffffff",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0x3ffeffffffffffffffff",
+      "note": "x=1-2^-64 y=1 (largest below 1)"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0xbffec000000000000000",
+        "0x4000c000000000000000"
+      ],
+      "out": "0xc001c000000000000000",
+      "note": "x=-(1-2^-2) y=3 (1+x=2^-2, exact)"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0xbffee000000000000000",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0xc000c000000000000000",
+      "note": "x=-(1-2^-3) y=1 (1+x=2^-3, exact)"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0xbffee000000000000000",
+        "0x4000c000000000000000"
+      ],
+      "out": "0xc0029000000000000000",
+      "note": "x=-(1-2^-3) y=3 (1+x=2^-3, exact)"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0xbffef000000000000000",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0xc0018000000000000000",
+      "note": "x=-(1-2^-4) y=1 (1+x=2^-4, exact)"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0xbffef000000000000000",
+        "0x4000c000000000000000"
+      ],
+      "out": "0xc002c000000000000000",
+      "note": "x=-(1-2^-4) y=3 (1+x=2^-4, exact)"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0xbffef800000000000000",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0xc001a000000000000000",
+      "note": "x=-(1-2^-5) y=1 (1+x=2^-5, exact)"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0xbffef800000000000000",
+        "0x4000c000000000000000"
+      ],
+      "out": "0xc002f000000000000000",
+      "note": "x=-(1-2^-5) y=3 (1+x=2^-5, exact)"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0xbffefc00000000000000",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0xc001c000000000000000",
+      "note": "x=-(1-2^-6) y=1 (1+x=2^-6, exact)"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0xbffefc00000000000000",
+        "0x4000c000000000000000"
+      ],
+      "out": "0xc0039000000000000000",
+      "note": "x=-(1-2^-6) y=3 (1+x=2^-6, exact)"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0xbffefe00000000000000",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0xc001e000000000000000",
+      "note": "x=-(1-2^-7) y=1 (1+x=2^-7, exact)"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0xbffefe00000000000000",
+        "0x4000c000000000000000"
+      ],
+      "out": "0xc003a800000000000000",
+      "note": "x=-(1-2^-7) y=3 (1+x=2^-7, exact)"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0xbffeff00000000000000",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0xc0028000000000000000",
+      "note": "x=-(1-2^-8) y=1 (1+x=2^-8, exact)"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0xbffeff00000000000000",
+        "0x4000c000000000000000"
+      ],
+      "out": "0xc003c000000000000000",
+      "note": "x=-(1-2^-8) y=3 (1+x=2^-8, exact)"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0xbffeffff000000000000",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0xc0038000000000000000",
+      "note": "x=-(1-2^-16) y=1 (1+x=2^-16, exact)"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0xbffeffff000000000000",
+        "0x4000c000000000000000"
+      ],
+      "out": "0xc004c000000000000000",
+      "note": "x=-(1-2^-16) y=3 (1+x=2^-16, exact)"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0xbffeffffffff00000000",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0xc0048000000000000000",
+      "note": "x=-(1-2^-32) y=1 (1+x=2^-32, exact)"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0xbffeffffffff00000000",
+        "0x4000c000000000000000"
+      ],
+      "out": "0xc005c000000000000000",
+      "note": "x=-(1-2^-32) y=3 (1+x=2^-32, exact)"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0xbffefffffffffffffffe",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0xc004fc00000000000000",
+      "note": "x=-(1-2^-63) y=1 (1+x=2^-63, exact)"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0xbffefffffffffffffffe",
+        "0x4000c000000000000000"
+      ],
+      "out": "0xc006bd00000000000000",
+      "note": "x=-(1-2^-63) y=3 (1+x=2^-63, exact)"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0xbffeffffffffffffffff",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0xc0058000000000000000",
+      "note": "x=-(1-2^-64) y=1 (1+x=2^-64, exact)"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0xbffeffffffffffffffff",
+        "0x4000c000000000000000"
+      ],
+      "out": "0xc006c000000000000000",
+      "note": "x=-(1-2^-64) y=3 (1+x=2^-64, exact)"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x00000000000000000000",
+        "0x00000000000000000000"
+      ],
+      "out": "0x00000000000000000000",
+      "note": "x=0 y=0 (result 0)"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x3ffe8000000000000000",
+        "0x00000000200000000000"
+      ],
+      "out": "0x0000000012b803473f7b",
+      "note": "x=0.5 y=2^-16400 (subnormal result)"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0xbffe8000000000000000",
+        "0x00000000200000000000"
+      ],
+      "out": "0x80000000200000000000",
+      "note": "x=-0.5 y=2^-16400 (exact subnormal result)"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x3ffec000000000000000",
+        "0x00000000200000000000"
+      ],
+      "out": "0x0000000019d5d9fd5011",
+      "note": "x=0.75 y=2^-16400 (subnormal result)"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x3ffe8000000000000000",
+        "0x7ff18000000000000000"
+      ],
+      "out": "0x7ff095c01a39fbd687a0",
+      "note": "x=0.5 y=2^16370 (large result)"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x403f8000000000000000",
+        "0x7ffb8000000000000000"
+      ],
+      "out": "0x7fff8000000000000000",
+      "note": "x=2^64 y=2^16380 (result overflows to +inf)"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x403f8000000000000000",
+        "0xfffb8000000000000000"
+      ],
+      "out": "0xffff8000000000000000",
+      "note": "x=2^64 y=-2^16380 (result overflows to -inf)"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x3ffe8000000000000000",
+        "0x00000000000000000000"
+      ],
+      "out": "0x00000000000000000000",
+      "note": "x=0.5 y=0 (result 0)"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x3feb8000000000000000",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0x3febb8aa35640a7c33ec",
+      "note": "x=2^-20 y=1"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0xbfeb8000000000000000",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0xbfebb8aa40eeae2ec9b3",
+      "note": "x=-2^-20 y=1"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x3fd78000000000000000",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0x3fd7b8aa3b295bbb9b9e",
+      "note": "x=2^-40 y=1"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0xbfd78000000000000000",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0xbfd7b8aa3b295c7445d9",
+      "note": "x=-2^-40 y=1"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x3fc08000000000000000",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0x3fc0b8aa3b295c17f0bb",
+      "note": "x=2^-63 y=1"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0xbfc08000000000000000",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0xbfc0b8aa3b295c17f0bc",
+      "note": "x=-2^-63 y=1"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x3fbf8000000000000000",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0x3fbfb8aa3b295c17f0bb",
+      "note": "x=2^-64 y=1"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0xbfbf8000000000000000",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0xbfbfb8aa3b295c17f0bc",
+      "note": "x=-2^-64 y=1"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x3fb98000000000000000",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0x3fb9b8aa3b295c17f0bc",
+      "note": "x=2^-70 y=1"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0xbfb98000000000000000",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0xbfb9b8aa3b295c17f0bc",
+      "note": "x=-2^-70 y=1"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x3fac8000000000000000",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0x3facb8aa3b295c17f0bc",
+      "note": "x=2^-83 y=1"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0xbfac8000000000000000",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0xbfacb8aa3b295c17f0bc",
+      "note": "x=-2^-83 y=1"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x3fab8000000000000000",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0x3fabb8aa3b295c17f0bc",
+      "note": "x=2^-84 y=1 (cancellation, series)"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0xbfab8000000000000000",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0xbfabb8aa3b295c17f0bc",
+      "note": "x=-2^-84 y=1 (cancellation, series)"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x3f9b8000000000000000",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0x3f9bb8aa3b295c17f0bc",
+      "note": "x=2^-100 y=1 (cancellation, series)"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0xbf9b8000000000000000",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0xbf9bb8aa3b295c17f0bc",
+      "note": "x=-2^-100 y=1 (cancellation, series)"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x3e0b8000000000000000",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0x3e0bb8aa3b295c17f0bc",
+      "note": "x=2^-500 y=1 (cancellation, series)"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0xbe0b8000000000000000",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0xbe0bb8aa3b295c17f0bc",
+      "note": "x=-2^-500 y=1 (cancellation, series)"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x3c178000000000000000",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0x3c17b8aa3b295c17f0bc",
+      "note": "x=2^-1000 y=1 (cancellation, series)"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0xbc178000000000000000",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0xbc17b8aa3b295c17f0bc",
+      "note": "x=-2^-1000 y=1 (cancellation, series)"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x2c778000000000000000",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0x2c77b8aa3b295c17f0bc",
+      "note": "x=2^-5000 y=1 (cancellation, series)"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0xac778000000000000000",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0xac77b8aa3b295c17f0bc",
+      "note": "x=-2^-5000 y=1 (cancellation, series)"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x18ef8000000000000000",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0x18efb8aa3b295c17f0bc",
+      "note": "x=2^-10000 y=1 (cancellation, series)"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x98ef8000000000000000",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0x98efb8aa3b295c17f0bc",
+      "note": "x=-2^-10000 y=1 (cancellation, series)"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x017f8000000000000000",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0x017fb8aa3b295c17f0bc",
+      "note": "x=2^-16000 y=1 (cancellation, series)"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x817f8000000000000000",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0x817fb8aa3b295c17f0bc",
+      "note": "x=-2^-16000 y=1 (cancellation, series)"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x00018000000000000000",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0x0001b8aa3b295c17f0bc",
+      "note": "x=2^-16382 y=1 (cancellation, series)"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x80018000000000000000",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0x8001b8aa3b295c17f0bc",
+      "note": "x=-2^-16382 y=1 (cancellation, series)"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x00000000200000000000",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0x000000002e2a8eca5706",
+      "note": "x=2^-16400 y=1 (subnormal input)"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x80000000200000000000",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0x800000002e2a8eca5706",
+      "note": "x=-2^-16400 y=1 (subnormal input)"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x00000000000000000001",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0x00000000000000000001",
+      "note": "x=2^-16445 y=1 (subnormal input)"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x80000000000000000001",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0x80000000000000000001",
+      "note": "x=-2^-16445 y=1 (subnormal input)"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x3fafdde9fedf64d0e264",
+        "0xcbc493971ef47e6d3ef8"
+      ],
+      "out": "0xcb75b893ac5a12819a01",
+      "note": "random x=2^-80 y=-2^3013"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x3fd6a7bd489ea658830f",
+        "0x4025b46067cfdf9db974"
+      ],
+      "out": "0x3ffdaa828daf61b62222",
+      "note": "random x=2^-41 y=2^38"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x3bd1ab7d2783bd81c3cc",
+        "0x35d29964e602208f7252"
+      ],
+      "out": "0x31a5943ea77cd81c66c4",
+      "note": "random x=2^-1070 y=2^-2605"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x3fc0978a067869535068",
+        "0x4026a73accb0f17379d6"
+      ],
+      "out": "0x3fe88ed08e575106b361",
+      "note": "random x=2^-63 y=2^39"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0xbfb7abfa08bb1b41c528",
+        "0x0072ccf531b50c62b8b0"
+      ],
+      "out": "0x802bc6a40fe2d4a69a21",
+      "note": "random x=-2^-72 y=2^-16269"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0xbff3a41f9c0f97526918",
+        "0x1ea9ad92057a9e603ade"
+      ],
+      "out": "0x9e9ea090742fad4d2c8c",
+      "note": "random x=-2^-12 y=2^-8534"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0xbfe2a65089aa38fd59d0",
+        "0x047fcabf6e5cc22d21e4"
+      ],
+      "out": "0x8463be078e20bf843ed3",
+      "note": "random x=-2^-29 y=2^-15232"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0xabd6e177df722d02ff35",
+        "0x8026c73e7b251b0f6b2f"
+      ],
+      "out": "0x00000000000000000000",
+      "note": "random x=-2^-5161 y=-2^-16345"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x3d08b7d39a50a7019a27",
+        "0x26a1a1a05b6e51414cab"
+      ],
+      "out": "0x23aba7703d2d1c24895d",
+      "note": "random x=2^-759 y=2^-6494"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0xbfb2f1cea832fab7df42",
+        "0xc07391cad3c55415e353"
+      ],
+      "out": "0x4027c6ac3e47ff7dc0d1",
+      "note": "random x=-2^-77 y=-2^116"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0xbfe693c18fb01150275a",
+        "0xc022f9d3a1b2e0dabea4"
+      ],
+      "out": "0x400ad006cdc885db06e2",
+      "note": "random x=-2^-25 y=-2^35"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0xbfc8d73d146a738eaa1a",
+        "0x402aed34d41536080bcd"
+      ],
+      "out": "0xbff58fdd17b328fbf5c4",
+      "note": "random x=-2^-55 y=2^43"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x3c6eaef06f9c57876389",
+        "0x9fe28c94067ad2e91758"
+      ],
+      "out": "0x9c528a97aeed0efbd1d0",
+      "note": "random x=2^-913 y=-2^-8221"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0xbffab1e1c439ca31ba9d",
+        "0x537e9ed7d4d13b3afcba"
+      ],
+      "out": "0xd37aa2cb7013c789a8a4",
+      "note": "random x=-2^-5 y=2^4991"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0xbfc28cd962f6ed7a81c0",
+        "0x6effee975b2ce1f4cce4"
+      ],
+      "out": "0xeec3bd624f61790969ed",
+      "note": "random x=-2^-61 y=2^12032"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x3d16ded81f99918f747f",
+        "0x42d980106f6d25abe095"
+      ],
+      "out": "0x3ff1a0d4299b0c6eb95d",
+      "note": "random x=2^-745 y=2^730"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0xbfbe90e7f90a6b6e8771",
+        "0x3416a4ed8642e5c9ab94"
+      ],
+      "out": "0xb3d686af0ca1af6c063b",
+      "note": "random x=-2^-65 y=2^-3049"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x93facf657108c8bb47a4",
+        "0x8078fcaf7f8a764573cc"
+      ],
+      "out": "0x00000000000000000000",
+      "note": "random x=-2^-11269 y=-2^-16263"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0xbfe69a99748d3bfc5332",
+        "0xad11c366cb515c2f23d9"
+      ],
+      "out": "0x2cf9aa3e541aebd74a53",
+      "note": "random x=-2^-25 y=-2^-4846"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0xbff8a8582f53499f6461",
+        "0x805d9e96483296aa827c"
+      ],
+      "out": "0x0057973b3b9494273e3a",
+      "note": "random x=-2^-7 y=-2^-16290"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0xbdeb9e5339f3a77577b7",
+        "0xe366f7bb93fb33a08cee"
+      ],
+      "out": "0x6153dd09d4d5f4e3c108",
+      "note": "random x=-2^-532 y=-2^9063"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0xbffe9cf8010c45bf512e",
+        "0xe3fd8da36f4b8c27e539"
+      ],
+      "out": "0x63fdc21240ba19e12f7e",
+      "note": "random x=-2^-1 y=-2^9214"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0xbfd6c1f5af3259ed463e",
+        "0xc025c98a94d1587598a1"
+      ],
+      "out": "0x3ffddc4c3e70655e1326",
+      "note": "random x=-2^-41 y=-2^38"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0xbfb2d1341806ceda2b3d",
+        "0x3ffea730e36284ae428f"
+      ],
+      "out": "0xbfb2c51d0cd3e71e173c",
+      "note": "random x=-2^-77 y=2^-1"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x3fbc82b9accfd0ef8a9c",
+        "0xaea5897bc12f5b5f5330"
+      ],
+      "out": "0xae62ca91d89de0031699",
+      "note": "random x=2^-67 y=-2^-4442"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x2927cc0d5917ab4be69f",
+        "0x8032c27301dbd09b9a57"
+      ],
+      "out": "0x80000000000000000000",
+      "note": "random x=2^-5848 y=-2^-16333"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0xa472cdabb7a730a3348d",
+        "0x4057b3388a4ea9f11d85"
+      ],
+      "out": "0xa4cbcfba7326a5f1584a",
+      "note": "random x=-2^-7053 y=2^88"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x3ffeaf6446f05ede26e6",
+        "0x6e0e965e26c8480b217f"
+      ],
+      "out": "0x6e0de269002b3d3699b9",
+      "note": "random x=2^-1 y=2^11791"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0xbca185aa4089f9e01ccd",
+        "0x001cb051cb4da5584921"
+      ],
+      "out": "0x80000000000000000000",
+      "note": "random x=-2^-862 y=2^-16355"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0xbfd7a89d214304be19d7",
+        "0x03a2b8c11a7909997b99"
+      ],
+      "out": "0x837baf8f03e0c31f4b8c",
+      "note": "random x=-2^-40 y=2^-15453"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0xaf5992a6c781d5ae9677",
+        "0x4077c790f96626c3e35e"
+      ],
+      "out": "0xafd2a4eeea362e433d71",
+      "note": "random x=-2^-4262 y=2^120"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0xbd7cdf13e629b4a05ede",
+        "0xe137caead2a9d1ea5ecf"
+      ],
+      "out": "0x5eb5ff1980ea3b36d612",
+      "note": "random x=-2^-643 y=-2^8504"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0xbfd784945e2344d35ca5",
+        "0x2487fe2dfd86f7b96119"
+      ],
+      "out": "0xa460bde96b1c4947443d",
+      "note": "random x=-2^-40 y=2^-7032"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x3ffeb8df4a55ff971d4b",
+        "0xcca3a6e8ef2529ef6f92"
+      ],
+      "out": "0xcca382e4bf60a1b16d33",
+      "note": "random x=2^-1 y=-2^3236"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x3fc0fa4e23a2785b0f31",
+        "0xbf02ad7afb8a6b30e4b2"
+      ],
+      "out": "0xbec4f4b638b519549ec0",
+      "note": "random x=2^-63 y=-2^-253"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0xbc9cd70ca83d9d6425c2",
+        "0x4001c6c638a5f2f1f183"
+      ],
+      "out": "0xbc9ff0e5e1042fe6d0e5",
+      "note": "random x=-2^-867 y=2^2"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x3ffce963c2adde4b9faf",
+        "0x4066841be69b9950bedd"
+      ],
+      "out": "0x40649c87ffe3273020c6",
+      "note": "random x=2^-3 y=2^103"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x3fb4f5c6bc1de751385c",
+        "0x4064d20878345249c60e"
+      ],
+      "out": "0x401b9174caf912e691a7",
+      "note": "random x=2^-75 y=2^101"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x3edeff355010258bb186",
+        "0xca54870ab92b55813567"
+      ],
+      "out": "0xc934c238c271c6bb9159",
+      "note": "random x=2^-289 y=-2^2645"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x3fc5d09ea5750ffb077a",
+        "0x7905c5841be66ed27b93"
+      ],
+      "out": "0x78cce83751b301bf0032",
+      "note": "random x=2^-58 y=2^14598"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0xb65bb468d08f93877919",
+        "0xd6dae76c8c550ff7f480"
+      ],
+      "out": "0x4d37eb4a11c843949325",
+      "note": "random x=-2^-2468 y=-2^5851"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0xbfbbdc59f679fb5bdd51",
+        "0xa484877e1fc0638dbf1c"
+      ],
+      "out": "0x2441a8411b40071f9c00",
+      "note": "random x=-2^-68 y=-2^-7035"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0xbd06af420a3fbd3a1a74",
+        "0xbc4fecacb1a4ede81b6b"
+      ],
+      "out": "0x3957e9c1b3c3f109425b",
+      "note": "random x=-2^-761 y=-2^-944"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0xbf1bc8a24126e3cbceeb",
+        "0x0077bbd09c210e7b6b51"
+      ],
+      "out": "0x80000000000000000000",
+      "note": "random x=-2^-228 y=2^-16264"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0xbd838da322f0987bc0bc",
+        "0xd051bcfef985ffd0aa2b"
+      ],
+      "out": "0x4dd696db52210deb1eaa",
+      "note": "random x=-2^-636 y=-2^4178"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x3ffeb0f2b1905c205af8",
+        "0xc0348602c155bfde1b02"
+      ],
+      "out": "0xc033cb2c79166745fb11",
+      "note": "random x=2^-1 y=-2^53"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0xbffedbd4d794e2e97429",
+        "0x91509a5ba2a85f3631f1"
+      ],
+      "out": "0x1151d9e6eecea8de22af",
+      "note": "random x=-2^-1 y=-2^-11951"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x33eff8e09ebefe947c76",
+        "0xc064bd7d0b8f247455cf"
+      ],
+      "out": "0xb45684e250c16c353c39",
+      "note": "random x=2^-3088 y=-2^101"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0xb67af2a3b0cbd8fec8b4",
+        "0xc037f4db6757c31c8846"
+      ],
+      "out": "0x36b4a768ad7f5ea65d39",
+      "note": "random x=-2^-2437 y=-2^56"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x3fd8eb9b374e081a165c",
+        "0x3c5ac0b4b43f4d006331"
+      ],
+      "out": "0x3c34ffde47af50e83386",
+      "note": "random x=2^-39 y=2^-933"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x8705e00468f49740a7d8",
+        "0x0005acae092dc3396db3"
+      ],
+      "out": "0x80000000000000000000",
+      "note": "random x=-2^-14586 y=2^-16378"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x3ffed188e7c8e550a880",
+        "0xc074ed0696e1f41cf54b"
+      ],
+      "out": "0xc074cc7e28e007d7bc18",
+      "note": "random x=2^-1 y=-2^117"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0xa186a51a6efdd58631db",
+        "0xc037e7b01934dacef62d"
+      ],
+      "out": "0x21bfd7929526b01fd640",
+      "note": "random x=-2^-7801 y=-2^56"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x3d569b7c26a9776f9102",
+        "0xf51b9cff23667392beeb"
+      ],
+      "out": "0xf27389911327677a1099",
+      "note": "random x=2^-681 y=-2^13596"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0xbfdfd2dc305edb281e3a",
+        "0xc002d055258b0e3a1fec"
+      ],
+      "out": "0x3fe3f79033fc131c7f81",
+      "note": "random x=-2^-32 y=-2^3"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0xbfcca2233647d856d555",
+        "0x8f74f32b03dace1b3c42"
+      ],
+      "out": "0x0f42de30a85dd29f157e",
+      "note": "random x=-2^-51 y=-2^-12427"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0xbffaab8b268b99db197c",
+        "0x8089a9ebb012eca73321"
+      ],
+      "out": "0x0085a7cececbc9e18a92",
+      "note": "random x=-2^-5 y=-2^-16246"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0xa6c0a74363de8b554722",
+        "0xaec88e51a03eab5b90f8"
+      ],
+      "out": "0x158a8626f0d6c5929314",
+      "note": "random x=-2^-6463 y=-2^-4407"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0xbfe7d4497b9282257359",
+        "0xa6e987136511dfe48514"
+      ],
+      "out": "0x26d2a1990add71b1f169",
+      "note": "random x=-2^-24 y=-2^-6422"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0xaa10920d29eae06b1578",
+        "0x4002aa4c54d215985d2d"
+      ],
+      "out": "0xaa148c2b20fc26e3ebda",
+      "note": "random x=-2^-5615 y=2^3"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x3fadbe45448e2bc72fd2",
+        "0xd5d7f7f514707ad7a8dd"
+      ],
+      "out": "0xd58784f071f663672e74",
+      "note": "random x=2^-82 y=-2^5592"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x3fc49138378c1f5cb434",
+        "0x400bd9ce44f05d653bff"
+      ],
+      "out": "0x3fd1b23ff4ce04b12887",
+      "note": "random x=2^-59 y=2^12"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0xbffeea4e725f0670a660",
+        "0x75efdb55721834085f91"
+      ],
+      "out": "0xf5f1c3404d0f87150467",
+      "note": "random x=-2^-1 y=2^13808"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x3ffeb65c343faa3289fc",
+        "0xde3d963dc058c8768a83"
+      ],
+      "out": "0xde3ce92a8e024b025cb2",
+      "note": "random x=2^-1 y=-2^7742"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x3ffedb4162b063e97581",
+        "0x74ac96ce9b8e83dbb801"
+      ],
+      "out": "0x74ac869aaf4244147da2",
+      "note": "random x=2^-1 y=2^13485"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0xbffea6ebbd3f507df996",
+        "0x406fb455e8ecfd1467f9"
+      ],
+      "out": "0xc0708952f9debedeaac4",
+      "note": "random x=-2^-1 y=2^112"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0xbe09df14578c2ba8c478",
+        "0x23a6964a85410f2d4376"
+      ],
+      "out": "0xa1b1bcf107a02c30f962",
+      "note": "random x=-2^-502 y=2^-7257"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x3fefcc65d938ddee8ee0",
+        "0x4055d546899b6a552adb"
+      ],
+      "out": "0x4046f5aab9ced4fc2fb9",
+      "note": "random x=2^-16 y=2^86"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x3ffeecab68b567023707",
+        "0x38168c80c70ef2de0c06"
+      ],
+      "out": "0x381684b3aab16e523dc2",
+      "note": "random x=2^-1 y=2^-2025"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x3febd0c8382c6f2cdfa7",
+        "0x400b8ce782d3da485e93"
+      ],
+      "out": "0x3ff8a5c99c185076eb2e",
+      "note": "random x=2^-20 y=2^12"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0xbfb4baa02cead1b2c93c",
+        "0x8a79ccaa7cffd2b4993f"
+      ],
+      "out": "0x0a2fd741130645c72322",
+      "note": "random x=-2^-75 y=-2^-13702"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x3f19b5a3882a5fe42e7b",
+        "0x0027c966445869fc11d6"
+      ],
+      "out": "0x00000000000000000000",
+      "note": "random x=2^-230 y=2^-16344"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0xbffed60e46575abf46e2",
+        "0xe4fd8d6709540a4ef5d6"
+      ],
+      "out": "0x64feb8807d1f8abf1760",
+      "note": "random x=-2^-1 y=-2^9470"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0xbff6deb6640d330e42a9",
+        "0xee99ddbdf52601d1343a"
+      ],
+      "out": "0x6e928b64350e710bf6f1",
+      "note": "random x=-2^-9 y=-2^11930"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0xbe9cccf920371c0ee45a",
+        "0xec94d1e8f90e49921377"
+      ],
+      "out": "0x6b32f279496ed04de259",
+      "note": "random x=-2^-355 y=-2^11413"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0xbfc3e1aa4929308573d8",
+        "0x4004d09eda62d8cb1f3f"
+      ],
+      "out": "0xbfca84a7e0aec1d437fa",
+      "note": "random x=-2^-60 y=2^5"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0xbfc6cc4507401b1dbd2e",
+        "0xcdadfee16ba6a5a9cb34"
+      ],
+      "out": "0x4d7692b47ef1039c12de",
+      "note": "random x=-2^-57 y=-2^3502"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x3e0ec0102780511c0dc1",
+        "0x400dc0c639cd5df50602"
+      ],
+      "out": "0x3e1dd0a78b575155bc08",
+      "note": "random x=2^-497 y=2^14"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x3ff6e2d9a18cdd742d52",
+        "0x0078dfde98a06384c9e0"
+      ],
+      "out": "0x00718eda409381fa7574",
+      "note": "random x=2^-9 y=2^-16263"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0xb8cab642cfd8c2b1e05b",
+        "0x0b51bd7b0f9d93a1454f"
+      ],
+      "out": "0x841dc29f63077bd77eba",
+      "note": "random x=-2^-1845 y=2^-13486"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0xbfcc9bb4ed61772ba125",
+        "0x4047ffdddbeda1450c67"
+      ],
+      "out": "0xc015e085342c82d77dff",
+      "note": "random x=-2^-51 y=2^72"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x248ef35a928e881fc26a",
+        "0xa255b6f825c0ee1b2320"
+      ],
+      "out": "0x86e5faedd81a723ad445",
+      "note": "random x=2^-7025 y=-2^-7594"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x226094df8c77ca3f4386",
+        "0x405dd0d0d034665732ee"
+      ],
+      "out": "0x22bfaf3127d8ad0634e4",
+      "note": "random x=2^-7583 y=2^94"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0xbffea44ef2fd4db9df5d",
+        "0xdefac7ccbc2641982042"
+      ],
+      "out": "0x5efb93fadb56d3a8f71e",
+      "note": "random x=-2^-1 y=-2^7931"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0xbd95e913a7fbbd145ee3",
+        "0xacaceb257fdc9bfc2d00"
+      ],
+      "out": "0x2a449a6f06fb8574e317",
+      "note": "random x=-2^-618 y=-2^-4947"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x3fcfd3be791cf67ab8fd",
+        "0xc05ce9e7abe2facd1cc0"
+      ],
+      "out": "0xc02e8b8ee2fd8727bbbd",
+      "note": "random x=2^-48 y=-2^93"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0xbf27d97ab37755401e29",
+        "0xf896a6a76b22816721ab"
+      ],
+      "out": "0x77bfcc40bcb6ebe23498",
+      "note": "random x=-2^-216 y=-2^14487"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0xbfb08d03713162735091",
+        "0x9513ab19fde28222c7a7"
+      ],
+      "out": "0x14c587f8cae176af2a4f",
+      "note": "random x=-2^-79 y=-2^-10988"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0xbfbce146a94c5c6fa1a1",
+        "0x4017a73a1b6d4254d047"
+      ],
+      "out": "0xbfd5d44d89a931bdc8e2",
+      "note": "random x=-2^-67 y=2^24"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x3ff4b6ba9c3b5283e2d6",
+        "0x8117b2cbbec19a9838a2"
+      ],
+      "out": "0x810db80e22165aeb6c0a",
+      "note": "random x=2^-11 y=-2^-16104"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0xbffee27918c35bb53b8f",
+        "0xe9abe720187d9279e601"
+      ],
+      "out": "0x69adb40c8531090d9cc6",
+      "note": "random x=-2^-1 y=-2^10668"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0xbeb4f5c7af3851a1b696",
+        "0x4034df995bb486add5f8"
+      ],
+      "out": "0xbeeb9ada810693b3edb2",
+      "note": "random x=-2^-331 y=2^53"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x3ffeee4b4cd870074e5f",
+        "0x402dd06dc0a52d188e1c"
+      ],
+      "out": "0x402dc5d890d93661cbcb",
+      "note": "random x=2^-1 y=2^46"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x2334b9a7f68578d5d89d",
+        "0xc062fe59455965f4ac70"
+      ],
+      "out": "0xa399850f08a95f230d6c",
+      "note": "random x=2^-7371 y=-2^99"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0xb99fae06a8e64dadc40a",
+        "0x0036fd5542f465d49a14"
+      ],
+      "out": "0x80000000000000000000",
+      "note": "random x=-2^-1632 y=2^-16329"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x3fdad3238fdbc6b30691",
+        "0x3a6fecf2b41dd07919d1"
+      ],
+      "out": "0x3a4c8cf843758d0f5c66",
+      "note": "random x=2^-37 y=2^-1424"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x3f828cdf6117858e1d78",
+        "0x38a6d03f1f3c637fb8da"
+      ],
+      "out": "0x382aa5533c0747ebd95e",
+      "note": "random x=2^-125 y=2^-1881"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x3fcbb7f54c47ae4b5588",
+        "0xd3e5fca6e97943688dd6"
+      ],
+      "out": "0xd3b382f65c8d23c447d5",
+      "note": "random x=2^-52 y=-2^5094"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x3fb6a06c7a43d2b159f1",
+        "0x4024c8c701cb1edb318b"
+      ],
+      "out": "0x3fdcb5846c7aac795cb4",
+      "note": "random x=2^-73 y=2^37"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x3fcbc14314d0114e84b1",
+        "0x0b2cb5d30b2aaa26479a"
+      ],
+      "out": "0x0af9c607f20d3bfbd963",
+      "note": "random x=2^-52 y=2^-13523"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x3ff6c9456f64823a0cd3",
+        "0xdb989039ad8e13542506"
+      ],
+      "out": "0xdb90a356f540e65576df",
+      "note": "random x=2^-9 y=-2^7065"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0xbff2c751182026cab8a7",
+        "0x04189edcd687eb5c73cc"
+      ],
+      "out": "0x840cb275d3126d3f2660",
+      "note": "random x=-2^-13 y=2^-15335"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x3ff3cb3d66c2cf64200c",
+        "0x0a918b6497233665e4f8"
+      ],
+      "out": "0x0a869f9feaacf78b7999",
+      "note": "random x=2^-12 y=2^-13678"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0xbfc2fbab29b1bfb644b2",
+        "0x18ebcf28796f45d90f25"
+      ],
+      "out": "0x98b092e797310fc7a3df",
+      "note": "random x=-2^-61 y=2^-10004"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0xbf77d031d8e8d0b97e77",
+        "0x407e80b3da10013e4cb8"
+      ],
+      "out": "0xbff7970149acbe1c727e",
+      "note": "random x=-2^-136 y=2^127"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0xbfeac1fc738e18be56cc",
+        "0xbdfdad4c88ce6f57f1af"
+      ],
+      "out": "0x3de9bd73f50fe5a50682",
+      "note": "random x=-2^-21 y=-2^-514"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x9d44863d7b52fefb7637",
+        "0xc02d9e1c37e2daef9341"
+      ],
+      "out": "0x1d72ef39a9873c9a9794",
+      "note": "random x=-2^-8891 y=-2^46"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0xbfeef73165bec3e492a8",
+        "0xfd04c017391784e36450"
+      ],
+      "out": "0x7cf585cc5655a9b559e8",
+      "note": "random x=-2^-17 y=-2^15621"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0xbffbc889929ca4f3055d",
+        "0x9dc9e6f77c879f863c38"
+      ],
+      "out": "0x1dc7895a106563db2769",
+      "note": "random x=-2^-4 y=-2^-8758"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0xbffee9a6a3d327953257",
+        "0x40768eccd733157c3427"
+      ],
+      "out": "0xc077fb2ce11e2233a267",
+      "note": "random x=-2^-1 y=2^119"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x3ffef3e7dd913e7cc857",
+        "0xc00eb3d62aedb84fc80e"
+      ],
+      "out": "0xc00eada26a0ff8b0c3b9",
+      "note": "random x=2^-1 y=-2^15"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x3fe7efa10a71469518aa",
+        "0x406e8ffb59a39d68d36b"
+      ],
+      "out": "0x4057c2703295eefaa4b7",
+      "note": "random x=2^-24 y=2^111"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x3ea0ed3690d8dd959211",
+        "0x9b1e8919a54e99903449"
+      ],
+      "out": "0x99c0b747470b322baed3",
+      "note": "random x=2^-351 y=-2^-9441"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x3ff5aa0ca89e1ceaec29",
+        "0x403bc35c05ebf12e662d"
+      ],
+      "out": "0x4032bb18603f5a4e0db8",
+      "note": "random x=2^-10 y=2^60"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x2e908c52f241c8632d08",
+        "0x4045dda7c55d4982bd45"
+      ],
+      "out": "0x2ed7af48f6a307256738",
+      "note": "random x=2^-4463 y=2^70"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x3ff0948c0861aae6a55e",
+        "0x13338564d4b6b91649ac"
+      ],
+      "out": "0x1324df55bdcb41e5ca87",
+      "note": "random x=2^-15 y=2^-11468"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x9702918726d4bfe8e36d",
+        "0x88adfc428b0c837cd377"
+      ],
+      "out": "0x00000000000000000000",
+      "note": "random x=-2^-10493 y=-2^-14162"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x0cd09a226271ccf30d56",
+        "0x0f50f53d3e42c48be875"
+      ],
+      "out": "0x00000000000000000000",
+      "note": "random x=2^-13103 y=2^-12463"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x345bc9638aef0c6aadf0",
+        "0x404dda2648abe868b6e7"
+      ],
+      "out": "0x34aaf795c0ec4d5d649a",
+      "note": "random x=2^-2980 y=2^78"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x038ebfbeaf873a7e6436",
+        "0x3226a59036839b692831"
+      ],
+      "out": "0x00000000000000000000",
+      "note": "random x=2^-15473 y=2^-3545"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0xbff9f20270d5ee68de0c",
+        "0x099efa6712d88b07c872"
+      ],
+      "out": "0x899aad543c2080561e11",
+      "note": "random x=-2^-6 y=2^-13921"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0xbce5b3c1dc7f1c03c566",
+        "0x000dcc349d363655f480"
+      ],
+      "out": "0x80000000000000000000",
+      "note": "random x=-2^-794 y=2^-16370"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0xbd03debbf67664ea200a",
+        "0x4009deb86724c83fd5e7"
+      ],
+      "out": "0xbd0f8bc834218fb4e7f7",
+      "note": "random x=-2^-764 y=2^10"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0xbf13ba3d829f09671817",
+        "0x0094b9feba065695a996"
+      ],
+      "out": "0x80000000000000000000",
+      "note": "random x=-2^-236 y=2^-16235"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x3fac9e674b7c1579e898",
+        "0x801ee88af04db6a75db3"
+      ],
+      "out": "0x8000000000000000067d",
+      "note": "random x=2^-83 y=-2^-16353"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x3e91f685996fd64f66c1",
+        "0x3431db1fee47ce99b459"
+      ],
+      "out": "0x32c598367fe564f04e50",
+      "note": "random x=2^-366 y=2^-3022"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x3fc4b17db6fd38a62b96",
+        "0x21ab870bb84442479f1c"
+      ],
+      "out": "0x21718714906b41928248",
+      "note": "random x=2^-59 y=2^-7764"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0x3fff8000000000000000",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0x3ffec90fdaa22168c235",
+      "note": "(y,x)=(1,1)"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0x3fff8000000000000000",
+        "0xbfff8000000000000000"
+      ],
+      "out": "0x400096cbe3f9990e91a8",
+      "note": "(y,x)=(1,-1)"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0xbfff8000000000000000",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0xbffec90fdaa22168c235",
+      "note": "(y,x)=(-1,1)"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0xbfff8000000000000000",
+        "0xbfff8000000000000000"
+      ],
+      "out": "0xc00096cbe3f9990e91a8",
+      "note": "(y,x)=(-1,-1)"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0x00000000000000000000",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0x00000000000000000000",
+      "note": "(y,x)=(0,1)"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0x00000000000000000000",
+        "0xbfff8000000000000000"
+      ],
+      "out": "0x4000c90fdaa22168c235",
+      "note": "(y,x)=(0,-1)"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0x3fff8000000000000000",
+        "0x00000000000000000000"
+      ],
+      "out": "0x3fffc90fdaa22168c235",
+      "note": "(y,x)=(1,0)"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0xbfff8000000000000000",
+        "0x00000000000000000000"
+      ],
+      "out": "0xbfffc90fdaa22168c235",
+      "note": "(y,x)=(-1,0)"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0x00000000000000000000",
+        "0x7e7f8000000000000000"
+      ],
+      "out": "0x00000000000000000000",
+      "note": "(y,x)=(0,2^16000)"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0x00000000000000000000",
+        "0xfe7f8000000000000000"
+      ],
+      "out": "0x4000c90fdaa22168c235",
+      "note": "(y,x)=(0,-2^16000)"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0x7e7f8000000000000000",
+        "0x00000000000000000000"
+      ],
+      "out": "0x3fffc90fdaa22168c235",
+      "note": "(y,x)=(2^16000,0)"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0xfe7f8000000000000000",
+        "0x00000000000000000000"
+      ],
+      "out": "0xbfffc90fdaa22168c235",
+      "note": "(y,x)=(-2^16000,0)"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0x40008000000000000000",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0x3fff8db70c975df22363",
+      "note": "(y,x)=(2,1)"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0x3fff8000000000000000",
+        "0x40008000000000000000"
+      ],
+      "out": "0x3ffded63382b0dda7b45",
+      "note": "(y,x)=(1,2)"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0xc0008000000000000000",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0xbfff8db70c975df22363",
+      "note": "(y,x)=(-2,1)"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0x3fff8000000000000000",
+        "0xc0008000000000000000"
+      ],
+      "out": "0x4000ab63739cbfad72cc",
+      "note": "(y,x)=(1,-2)"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0x40008000000000000000",
+        "0xbfff8000000000000000"
+      ],
+      "out": "0x400082345456726fb083",
+      "note": "(y,x)=(2,-1)"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0xbfff8000000000000000",
+        "0x40008000000000000000"
+      ],
+      "out": "0xbffded63382b0dda7b45",
+      "note": "(y,x)=(-1,2)"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0x4000c000000000000000",
+        "0x40018000000000000000"
+      ],
+      "out": "0x3ffea4bc7d1934f70924",
+      "note": "(y,x)=(3,4)"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0x40018000000000000000",
+        "0x4000c000000000000000"
+      ],
+      "out": "0x3ffeed63382b0dda7b45",
+      "note": "(y,x)=(4,3)"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0xc000c000000000000000",
+        "0xc0018000000000000000"
+      ],
+      "out": "0xc0009fe0bb5bd42affec",
+      "note": "(y,x)=(-3,-4)"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0xc0018000000000000000",
+        "0x4000c000000000000000"
+      ],
+      "out": "0xbffeed63382b0dda7b45",
+      "note": "(y,x)=(-4,3)"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0x4000c000000000000000",
+        "0xc0018000000000000000"
+      ],
+      "out": "0x40009fe0bb5bd42affec",
+      "note": "(y,x)=(3,-4)"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0x3fff8000000000000001",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0x3ffec90fdaa22168c236",
+      "note": "(y,x)=(1+2^-63,1) (ratio near 1)"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0x3fff8000000000000000",
+        "0x3fff8000000000000001"
+      ],
+      "out": "0x3ffec90fdaa22168c234",
+      "note": "(y,x)=(1,1+2^-63) (ratio near 1)"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0x7fab8000000000000000",
+        "0x7fab8000000000000000"
+      ],
+      "out": "0x3ffec90fdaa22168c235",
+      "note": "(y,x)=(2^16300,2^16300) (ratio 1)"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0xffab8000000000000000",
+        "0x7fab8000000000000000"
+      ],
+      "out": "0xbffec90fdaa22168c235",
+      "note": "(y,x)=(-2^16300,2^16300) (ratio -1)"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0x40638000000000000000",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0x3fffc90fdaa22168c235",
+      "note": "(y,x)=(2^100,1) (ratio huge)"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0x3fff8000000000000000",
+        "0x40638000000000000000"
+      ],
+      "out": "0x3f9b8000000000000000",
+      "note": "(y,x)=(1,2^100) (ratio tiny)"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0xc0638000000000000000",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0xbfffc90fdaa22168c235",
+      "note": "(y,x)=(-2^100,1) (ratio huge)"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0x3fff8000000000000000",
+        "0xc0638000000000000000"
+      ],
+      "out": "0x4000c90fdaa22168c235",
+      "note": "(y,x)=(1,-2^100) (ratio tiny)"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0x7e7f8000000000000000",
+        "0x017f8000000000000000"
+      ],
+      "out": "0x3fffc90fdaa22168c235",
+      "note": "(y,x)=(2^16000,2^-16000) (ratio 2^32000)"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0x017f8000000000000000",
+        "0x7e7f8000000000000000"
+      ],
+      "out": "0x00000000000000000000",
+      "note": "(y,x)=(2^-16000,2^16000) (ratio 2^-32000)"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0x7e7f8000000000000000",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0x3fffc90fdaa22168c235",
+      "note": "(y,x)=(2^16000,1) (ratio huge)"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0x3fff8000000000000000",
+        "0x7e7f8000000000000000"
+      ],
+      "out": "0x017f8000000000000000",
+      "note": "(y,x)=(1,2^16000) (ratio tiny)"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0x3fff8000000000000000",
+        "0x00000000000000000001"
+      ],
+      "out": "0x3fffc90fdaa22168c235",
+      "note": "(y,x)=(1,2^-16445) (ratio 2^16445)"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0x00000000000000000001",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0x00000000000000000001",
+      "note": "(y,x)=(2^-16445,1) (ratio 2^-16445)"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0xbfff8000000000000000",
+        "0xfe7f8000000000000000"
+      ],
+      "out": "0xc000c90fdaa22168c235",
+      "note": "(y,x)=(-1,-2^16000) (ratio tiny, quadrant 3)"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0xfe7f8000000000000000",
+        "0x817f8000000000000000"
+      ],
+      "out": "0xbfffc90fdaa22168c235",
+      "note": "(y,x)=(-2^16000,-2^-16000) (ratio huge, quadrant 3)"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0x817f8000000000000000",
+        "0xfe7f8000000000000000"
+      ],
+      "out": "0xc000c90fdaa22168c235",
+      "note": "(y,x)=(-2^-16000,-2^16000) (ratio tiny, quadrant 3)"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0x7ffeffffffffffffffff",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0x3fffc90fdaa22168c235",
+      "note": "(y,x)=(max finite,1) (ratio huge)"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0x3fff8000000000000000",
+        "0x7ffeffffffffffffffff"
+      ],
+      "out": "0x00002000000000000000",
+      "note": "(y,x)=(1,max finite) (ratio tiny)"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0x00000000000000000000",
+        "0xc0279a7dcc4e906c1b2e"
+      ],
+      "out": "0x4000c90fdaa22168c235",
+      "note": "axes y=0 x~-2^40"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0xc014e3202f0ee1bc8fdd",
+        "0x4013953ea6abe4fe2d00"
+      ],
+      "out": "0xbfffa06df8f71fd03edb",
+      "note": "nearby orders y=-2^21 x=2^20"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0x413ca19bb18d4a7938b3",
+        "0x3fffe6dda787974a0736"
+      ],
+      "out": "0x3fffc90fdaa22168c235",
+      "note": "random y=2^317 x=2^0"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0x00005a2514e1f7d73ae3",
+        "0x00000000000000000000"
+      ],
+      "out": "0x3fffc90fdaa22168c235",
+      "note": "axes x=0 y=2^-16383"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0x406ac168d8d621af32da",
+        "0x406b99a61e302d04f53a"
+      ],
+      "out": "0x3ffe8fcec09bd33c7d35",
+      "note": "nearby orders y=2^107 x=2^108"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0x4373bdb92840b197dea5",
+        "0xd61cf5169096827693d8"
+      ],
+      "out": "0x4000c90fdaa22168c235",
+      "note": "random y=2^884 x=-2^5661"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0xc01cd64f590f80f7d19b",
+        "0xbf41d7dd14d072e86aff"
+      ],
+      "out": "0xbfffc90fdaa22168c235",
+      "note": "random y=-2^29 x=-2^-190"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0xd505b97e072ddadc5c05",
+        "0x55058101e1e0c30ee00b"
+      ],
+      "out": "0xbffef68e1f4d7f597824",
+      "note": "nearby orders y=-2^5382 x=2^5382"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0xbd0df44685ce703271fb",
+        "0xbd0dde837151e8d50dfb"
+      ],
+      "out": "0xc00093d09c07266aad1d",
+      "note": "nearby orders y=-2^-754 x=-2^-754"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0xfedb8ff386fffb649fa8",
+        "0xbdfdc0f68029862f3208"
+      ],
+      "out": "0xbfffc90fdaa22168c235",
+      "note": "random y=-2^16092 x=-2^-514"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0xc06fa1881dbb9b344512",
+        "0xbe91bf0627c5d43f3145"
+      ],
+      "out": "0xbfffc90fdaa22168c235",
+      "note": "random y=-2^112 x=-2^-366"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0x1eb7a74fe86c5cadf259",
+        "0x4ed49ab9a00d27ea0694"
+      ],
+      "out": "0x0fe28a69b5aabfed35a5",
+      "note": "random y=2^-8520 x=2^3797"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0x416ece1d37533b2cc599",
+        "0x00000000000000000000"
+      ],
+      "out": "0x3fffc90fdaa22168c235",
+      "note": "axes x=0 y=2^367"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0xc07bd94500a6399d4e7c",
+        "0x407bb0bba9d41bb432f5"
+      ],
+      "out": "0xbffee34ece49057bd391",
+      "note": "nearby orders y=-2^124 x=2^124"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0x52c8919cfcca6adae34f",
+        "0x97baf64dc7720fd48217"
+      ],
+      "out": "0x3fffc90fdaa22168c235",
+      "note": "random y=2^4809 x=-2^-10309"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0x349af169cb1eee3a93e4",
+        "0x4077c6aab172b8bdf305"
+      ],
+      "out": "0x34229b8a959d356aa3cc",
+      "note": "random y=2^-2917 x=2^120"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0x3e34fba2ac349bf80f96",
+        "0x3e33b8c9d2a90eb6ddfe"
+      ],
+      "out": "0x3fff9c05097974595d35",
+      "note": "nearby orders y=2^-459 x=2^-460"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0x2f2e9435ce18c10a6457",
+        "0xc05d8141776b92acb357"
+      ],
+      "out": "0x4000c90fdaa22168c235",
+      "note": "random y=2^-4305 x=-2^94"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0xe9a4e361c64c6c5ed9ec",
+        "0x17e4ec530f645e446883"
+      ],
+      "out": "0xbfffc90fdaa22168c235",
+      "note": "random y=-2^10661 x=2^-10267"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0xcd22daae03efc329c45c",
+        "0x3f51a13f9707d6646f5f"
+      ],
+      "out": "0xbfffc90fdaa22168c235",
+      "note": "random y=-2^3363 x=2^-174"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0x9b5ff8e70b30747ad867",
+        "0x9b5ebe573240401f2547"
+      ],
+      "out": "0xbffff7cef854046f83cc",
+      "note": "nearby orders y=-2^-9376 x=-2^-9377"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0x80d08575ba9db8d0f5eb",
+        "0xbdc48685a43955b057bc"
+      ],
+      "out": "0xc000c90fdaa22168c235",
+      "note": "random y=-2^-16175 x=-2^-571"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0xc064f834b291b139bd89",
+        "0x4064e7fc3d600fba41b3"
+      ],
+      "out": "0xbffed1b4c66ee7f22a99",
+      "note": "nearby orders y=-2^101 x=2^101"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0xc017927dc6896335474a",
+        "0x401796cdfe61840ace46"
+      ],
+      "out": "0xbffec55915952f5781ae",
+      "note": "nearby orders y=-2^24 x=2^24"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0x00000000000000000000",
+        "0x19e2a2487ccaec604fe5"
+      ],
+      "out": "0x00000000000000000000",
+      "note": "axes y=0 x~2^-9757"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0x8e33ff725291ad848ec7",
+        "0x0e34d8022d50bec91942"
+      ],
+      "out": "0xbffe88b38381605cceb2",
+      "note": "nearby orders y=-2^-12748 x=2^-12747"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0x3d76812a04aef161b41b",
+        "0xa452fbe70a2bb53ec0a3"
+      ],
+      "out": "0x3fffc90fdaa22168c235",
+      "note": "random y=2^-649 x=-2^-7085"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0x3fe7e3d4bc99774c78fc",
+        "0x3fe8d38584f067916384"
+      ],
+      "out": "0x3ffdfcef249cb5d9c0bf",
+      "note": "nearby orders y=2^-24 x=2^-23"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0x43f8ff5ef6f044006919",
+        "0xc3f8984e64e08993d73c"
+      ],
+      "out": "0x400086f2dcfe84d18442",
+      "note": "nearby orders y=2^1017 x=-2^1017"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0x4050b49ee36cc28bf170",
+        "0xc051e2b12bd20038f6a2"
+      ],
+      "out": "0x4000b0cc7c3aa3a3e239",
+      "note": "nearby orders y=2^81 x=-2^82"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0xc98c92ffbf6fc217b4dc",
+        "0xc98cb79ba6a22c616750"
+      ],
+      "out": "0xc0009ddac5f7ceb5ceb0",
+      "note": "nearby orders y=-2^2445 x=-2^2445"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0x3f0c941d9f2737dbd0b7",
+        "0x3f0bf8ff90b3936bd6ba"
+      ],
+      "out": "0x3ffedf2f153f6a5deb66",
+      "note": "nearby orders y=2^-243 x=2^-244"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0xc02ef93d05e909e92f9e",
+        "0xc01adb98bed77b95a456"
+      ],
+      "out": "0xbfffc90fe1ae90478176",
+      "note": "random y=-2^47 x=-2^27"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0x554d9b47eb83c70b8d64",
+        "0xc026a34267d6928392e7"
+      ],
+      "out": "0x3fffc90fdaa22168c235",
+      "note": "random y=2^5454 x=-2^39"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0xde86b88a08f5381baef7",
+        "0xde85afd89fcbfa3b5765"
+      ],
+      "out": "0xc00080fcb6905c0aee00",
+      "note": "nearby orders y=-2^7815 x=-2^7814"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0x4011cf50008dd150193f",
+        "0x4011e221ab34648b49f6"
+      ],
+      "out": "0x3ffebdf43cd3623c554b",
+      "note": "nearby orders y=2^18 x=2^18"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0x4303966e2f6019a3aa25",
+        "0x00000000000000000000"
+      ],
+      "out": "0x3fffc90fdaa22168c235",
+      "note": "axes x=0 y=2^772"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0xbdfcaee26105bc70324a",
+        "0xbdfb8e5051caf48ccfa4"
+      ],
+      "out": "0xbffffa862a52bc51d4b2",
+      "note": "nearby orders y=-2^-515 x=-2^-516"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0x02d1a7bb527e33db4c82",
+        "0xc048c4625c748701be1c"
+      ],
+      "out": "0x4000c90fdaa22168c235",
+      "note": "random y=2^-15662 x=-2^73"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0x3e7dcc824dc73d288aa0",
+        "0x3fdfa6a06cabe855184e"
+      ],
+      "out": "0x3e9d9d19c277d936ba28",
+      "note": "random y=2^-386 x=2^-32"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0x1a97e4fe07ae579af2dd",
+        "0x9a98c503d2ec07291b85"
+      ],
+      "out": "0x4000a75e8a4635a4320a",
+      "note": "nearby orders y=2^-9576 x=-2^-9575"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0x3fb8bcf5fe8c2346f10d",
+        "0xbfb88e21c3404bd27598"
+      ],
+      "out": "0x40008dcdd7eeeb0245dc",
+      "note": "nearby orders y=2^-71 x=-2^-71"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0x0087b6eaa1356a31e875",
+        "0x2383f680f593e4612ffb"
+      ],
+      "out": "0x1d02bdf6915fc0aa6662",
+      "note": "random y=2^-16248 x=2^-7292"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0x800026b3b5c0572c7eb1",
+        "0x00000000000000000000"
+      ],
+      "out": "0xbfffc90fdaa22168c235",
+      "note": "axes x=0 y=-2^-16384"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0x00000000000000000000",
+        "0x3c56c86f7df8575b193f"
+      ],
+      "out": "0x00000000000000000000",
+      "note": "axes y=0 x~2^-937"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0x00000000000000000000",
+        "0x402a80bc6a76d114aa9d"
+      ],
+      "out": "0x00000000000000000000",
+      "note": "axes y=0 x~2^43"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0xbd75c5ac75b16c620597",
+        "0xc03b935827e286ac510c"
+      ],
+      "out": "0xc000c90fdaa22168c235",
+      "note": "random y=-2^-650 x=-2^60"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0x40739c16391fc32a453d",
+        "0x3f04d44c0b4b2c2f2fbf"
+      ],
+      "out": "0x3fffc90fdaa22168c235",
+      "note": "random y=2^116 x=2^-251"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0xc0609449052334a023bd",
+        "0x40609ad90905aeeab252"
+      ],
+      "out": "0xbffec385479f42626d3e",
+      "note": "nearby orders y=-2^97 x=2^97"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0x3d29efe5f16e91a66bf7",
+        "0xbd28e2d743c1187555c0"
+      ],
+      "out": "0x400080cbc2207a1c5619",
+      "note": "nearby orders y=2^-726 x=-2^-727"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0x43a9ead5160c7b39e264",
+        "0x43a8ff539bb56cce04ef"
+      ],
+      "out": "0x3fff895339adc054af6f",
+      "note": "nearby orders y=2^938 x=2^937"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0x39c5a621090ca1daab4c",
+        "0xb9c5e61d2533701dc085"
+      ],
+      "out": "0x4000a10aea761fc9b733",
+      "note": "nearby orders y=2^-1594 x=-2^-1594"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0x8084a8d91daedb4894d0",
+        "0x8085e42937e36d83cfc8"
+      ],
+      "out": "0xc000b261690fe40fd3e5",
+      "note": "nearby orders y=-2^-16251 x=-2^-16250"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0xc00bb77286f25799fa50",
+        "0x400ce529f154c6c13cd4"
+      ],
+      "out": "0xbffdc2ee66bf98d9a1f7",
+      "note": "nearby orders y=-2^12 x=2^13"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0x007bff5325590cc42d8e",
+        "0x430accf7299f1e2344ce"
+      ],
+      "out": "0x00000000000000000000",
+      "note": "random y=2^-16260 x=2^779"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0x3f9cdf1dc3e0ff0bdb3c",
+        "0x4043e9af6df4e1706146"
+      ],
+      "out": "0x3f57f46bf867bb055f2e",
+      "note": "random y=2^-99 x=2^68"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0x332584816759fca87529",
+        "0xb326f98e6c7443383c9f"
+      ],
+      "out": "0x4000b87444ed5e93f6e9",
+      "note": "nearby orders y=2^-3290 x=-2^-3289"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0x40569d04fde972b38e41",
+        "0xc057ba70f7bcfa1c852a"
+      ],
+      "out": "0x4000af8dda74e02a88fd",
+      "note": "nearby orders y=2^87 x=-2^88"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0x772dc08e7d81a10cc2d6",
+        "0xf72c9b3131f6ed7a464f"
+      ],
+      "out": "0x3ffffa185347889911d2",
+      "note": "nearby orders y=2^14126 x=-2^14125"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0x20c4d743c01c0648d340",
+        "0xa0c4dc5c8c1a21aef0bf"
+      ],
+      "out": "0x4000978b9371e205d457",
+      "note": "nearby orders y=2^-7995 x=-2^-7995"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0x5639c5d91d7a50d16d5d",
+        "0x2cc0a416777c1cc526a3"
+      ],
+      "out": "0x3fffc90fdaa22168c235",
+      "note": "random y=2^5690 x=2^-4927"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0x8fbd8781f53590d6f3c3",
+        "0x8fbcdac0beace7c5cab5"
+      ],
+      "out": "0xc0008ffe2bb93e93048e",
+      "note": "nearby orders y=-2^-12354 x=-2^-12355"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0xc033ba752dd7b19d5238",
+        "0xc032e4fb49d4b1cb2699"
+      ],
+      "out": "0xc00087c6250dfb3ab201",
+      "note": "nearby orders y=-2^52 x=-2^51"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0xc10f9150f774693706fc",
+        "0x807680219e32d3975778"
+      ],
+      "out": "0xbfffc90fdaa22168c235",
+      "note": "random y=-2^272 x=-2^-16265"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0x7d5a9a287d359d193829",
+        "0x729ad01198ce93ddb429"
+      ],
+      "out": "0x3fffc90fdaa22168c235",
+      "note": "random y=2^15707 x=2^12955"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0x804090c2f4850fb6c950",
+        "0x003f9f4c998ce1a4ccc2"
+      ],
+      "out": "0xbfff88ad57abdba511ff",
+      "note": "nearby orders y=-2^-16319 x=2^-16320"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0xbe9ad3aef3bab7c770b1",
+        "0xc04ed3369dee016cc758"
+      ],
+      "out": "0xc000c90fdaa22168c235",
+      "note": "random y=-2^-357 x=-2^79"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0xc1c5e7d7b3284edcbbcd",
+        "0x41c6e8a67e6305c7cabe"
+      ],
+      "out": "0xbffdecad0de4777ebb11",
+      "note": "nearby orders y=-2^454 x=2^455"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0x40439376cf754eb2a347",
+        "0x4044be1f0d284280ca6e"
+      ],
+      "out": "0x3ffdbd6b3fe8d9883dd5",
+      "note": "nearby orders y=2^68 x=2^69"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0xc038d6377ef04598ce20",
+        "0x4284a552d28736815d76"
+      ],
+      "out": "0xbdb3a5dae71bd56a0c04",
+      "note": "random y=-2^57 x=2^645"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0xc015ae7575a657eb00bf",
+        "0x43bfa5e1f09b0f4491b8"
+      ],
+      "out": "0xbc55869e2114a798cc9e",
+      "note": "random y=-2^22 x=2^960"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0xc03cf006bd4362ddac2a",
+        "0x3ce9b5c6e7b423f0e352"
+      ],
+      "out": "0xbfffc90fdaa22168c235",
+      "note": "random y=-2^61 x=2^-790"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0xc02ff56c6b64d697b2c3",
+        "0xc05eb5d522474848d16b"
+      ],
+      "out": "0xc000c90fdaa221681571",
+      "note": "random y=-2^48 x=-2^95"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0xa5c48b843ec00ecd40ec",
+        "0x25c4c4fb80fdfebcda62"
+      ],
+      "out": "0xbffe9dc2d5ba11b6e860",
+      "note": "nearby orders y=-2^-6715 x=2^-6715"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0x3fc3842c86cb427e59c3",
+        "0x3fc28c4c8daa011b7757"
+      ],
+      "out": "0x3fff8a9b41440966a20a",
+      "note": "nearby orders y=2^-60 x=2^-61"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0x4031c92ba538e34459c8",
+        "0x4031f9370aa400d921af"
+      ],
+      "out": "0x3ffeaddb30f8117c48ce",
+      "note": "nearby orders y=2^50 x=2^50"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0x401583e9e5c02937f7c8",
+        "0x40148d5527cacb9ea8ec"
+      ],
+      "out": "0x3fff8a1c94ef763696ef",
+      "note": "nearby orders y=2^22 x=2^21"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0xc022beb1374df3303f1a",
+        "0xc0238cd52d0d5abd9fc2"
+      ],
+      "out": "0xc000a2f92dfdd9a308f4",
+      "note": "nearby orders y=-2^35 x=-2^36"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0x0021b0d7a432eabb96aa",
+        "0x0021a79ac07d7f475b36"
+      ],
+      "out": "0x3ffecfed11436c0b4922",
+      "note": "nearby orders y=2^-16350 x=2^-16350"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0xc009f97249728947d1fc",
+        "0xc009b1cb6bf2524cf9bc"
+      ],
+      "out": "0xc0008c297e976f4470c6",
+      "note": "nearby orders y=-2^10 x=-2^10"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0x4159b348c8de052f2a74",
+        "0xc1588f276f8464c21096"
+      ],
+      "out": "0x3ffff9aebdffbe55ab58",
+      "note": "nearby orders y=2^346 x=-2^345"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0x34b49630657ec1152148",
+        "0x7e10e44bd7897ba8269b"
+      ],
+      "out": "0x00000000000000000000",
+      "note": "random y=2^-2891 x=2^15889"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0x37f3ef9cb9dea6bd0ab4",
+        "0x4008ffa1d0226c28b424"
+      ],
+      "out": "0x37e9eff502b3512a9779",
+      "note": "random y=2^-2060 x=2^9"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0x5dd09fb3943a171ca48a",
+        "0x5dcf83284aee7b3a6a00"
+      ],
+      "out": "0x3fff973029b9bd7bc747",
+      "note": "nearby orders y=2^7633 x=2^7632"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0x199480b9b95d0726613e",
+        "0x9993d816b1358b1f2468"
+      ],
+      "out": "0x400091386b04895075a9",
+      "note": "nearby orders y=2^-9835 x=-2^-9836"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0xbe1bc0eb1fe3fb284dbc",
+        "0x3e1a9e259b93800837e5"
+      ],
+      "out": "0xbfff974546f3415e7e3f",
+      "note": "nearby orders y=-2^-484 x=2^-485"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0xc000c67a2f34df335d4a",
+        "0xbfffe74d63c83cbd3c22"
+      ],
+      "out": "0xc000864c0ef27256000d",
+      "note": "nearby orders y=-2^1 x=-2^0"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0x003ff95bfd29443d4f12",
+        "0xd990fbf62a0ef8eb007b"
+      ],
+      "out": "0x4000c90fdaa22168c235",
+      "note": "random y=2^-16320 x=-2^6545"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0xe0d3840173f9a6e3c541",
+        "0xc00eb4d500f80e9ca615"
+      ],
+      "out": "0xbfffc90fdaa22168c235",
+      "note": "random y=-2^8404 x=-2^15"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0x00000000000000000000",
+        "0x406cebeb18299845dd92"
+      ],
+      "out": "0x00000000000000000000",
+      "note": "axes y=0 x~2^109"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0x80839314ba5f6c28f814",
+        "0x0083df2143fb648c07b4"
+      ],
+      "out": "0xbffe95321c93d85f64b0",
+      "note": "nearby orders y=-2^-16252 x=2^-16252"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0x00000000000000000000",
+        "0x00007a9f0944767a16e5"
+      ],
+      "out": "0x00000000000000000000",
+      "note": "axes y=0 x~2^-16383"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0xbea0a76ffbdad3674a76",
+        "0x3da1ca5b86c60c6d6f81"
+      ],
+      "out": "0xbfffc90fdaa22168c235",
+      "note": "random y=-2^-351 x=2^-606"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0xbf23f4c035d6e44d299d",
+        "0x1989e53e70e9e4a83906"
+      ],
+      "out": "0xbfffc90fdaa22168c235",
+      "note": "random y=-2^-220 x=2^-9846"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0xc0009e83800a6fbad93b",
+        "0x4001893a0777dac105fb"
+      ],
+      "out": "0xbffe8614f299a9b4be3b",
+      "note": "nearby orders y=-2^1 x=2^2"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0x1054fcd8b47b85cf8170",
+        "0x0001e4413f66c3426f51"
+      ],
+      "out": "0x3fffc90fdaa22168c235",
+      "note": "random y=2^-12203 x=2^-16382"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0xc06b9a9298ff87d50fe5",
+        "0x406bd2f690be7a9605ce"
+      ],
+      "out": "0xbffea1e0d181f629833c",
+      "note": "nearby orders y=-2^108 x=2^108"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0xbc81cecf5c5aff5ed51b",
+        "0x3c818982960cf27ae5f4"
+      ],
+      "out": "0xbffefbe81f4179c2ddd2",
+      "note": "nearby orders y=-2^-894 x=2^-894"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0x3f9c984930a7f4127ba4",
+        "0xc5fdf6dc77ef5b9e9d6a"
+      ],
+      "out": "0x4000c90fdaa22168c235",
+      "note": "random y=2^-99 x=-2^1534"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0x43dd8aa640283007f557",
+        "0x41bbf90211cda8e8260c"
+      ],
+      "out": "0x3fffc90fdaa22168c235",
+      "note": "random y=2^990 x=2^444"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0x2906f7d3968880ba7942",
+        "0xbd0bd7f32ad5f0e8fcf3"
+      ],
+      "out": "0x4000c90fdaa22168c235",
+      "note": "random y=2^-5881 x=-2^-756"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0xbf40a9127774d28ced08",
+        "0xbf40fd4ccd939804dc07"
+      ],
+      "out": "0xc000a364d28226807417",
+      "note": "nearby orders y=-2^-191 x=-2^-191"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0xc04587067c129c362c3d",
+        "0xc046ee347c65b16e78a5"
+      ],
+      "out": "0xc000b762ed92bbdd5b5a",
+      "note": "nearby orders y=-2^70 x=-2^71"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0x804fb195a459aa445498",
+        "0x4144f37b153358612a9f"
+      ],
+      "out": "0x80000000000000000000",
+      "note": "random y=-2^-16304 x=2^325"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0x8ab6a3950a94c76f5d94",
+        "0xc404ae1368c06ddc09e5"
+      ],
+      "out": "0xc000c90fdaa22168c235",
+      "note": "random y=-2^-13641 x=-2^1029"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0xc04a9bd5fb605be5cd79",
+        "0x00000000000000000000"
+      ],
+      "out": "0xbfffc90fdaa22168c235",
+      "note": "axes x=0 y=-2^75"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0x3dd6b638f861aa5e5e36",
+        "0x00000000000000000000"
+      ],
+      "out": "0x3fffc90fdaa22168c235",
+      "note": "axes x=0 y=2^-553"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0x00000000000000000000",
+        "0x80007438b5e4a8614d5d"
+      ],
+      "out": "0x4000c90fdaa22168c235",
+      "note": "axes y=0 x~-2^-16383"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0xeb6eefb1f861a3db8fc4",
+        "0x4374986f7d185b40c9ab"
+      ],
+      "out": "0xbfffc90fdaa22168c235",
+      "note": "random y=-2^11119 x=2^885"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0xc07be9b0acb5bfa63e08",
+        "0xd2cdd285b5dcfa7308ec"
+      ],
+      "out": "0xc000c90fdaa22168c235",
+      "note": "random y=-2^124 x=-2^4814"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0xc07bdc7476fa492cd98d",
+        "0x407cfea67589d1e963e5"
+      ],
+      "out": "0xbffdd127f07ff77f80e3",
+      "note": "nearby orders y=-2^124 x=2^125"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0x403bb5c25046c12245ce",
+        "0xa364edcb40a8500f6669"
+      ],
+      "out": "0x3fffc90fdaa22168c235",
+      "note": "random y=2^60 x=-2^-7323"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0x439dba169e8c4b6a663a",
+        "0xc39ee0f423e887751201"
+      ],
+      "out": "0x4000aff63f34caa74c48",
+      "note": "nearby orders y=2^926 x=-2^927"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0xc069b30747960daff756",
+        "0x9ef5fc9e20afcb569070"
+      ],
+      "out": "0xbfffc90fdaa22168c235",
+      "note": "random y=-2^106 x=-2^-8458"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0xbfcde9b15dd60f0c838b",
+        "0xc8e3c3bcc3c6ce0d1c3c"
+      ],
+      "out": "0xc000c90fdaa22168c235",
+      "note": "random y=-2^-50 x=-2^2276"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0x4049e8026d3af9d3531c",
+        "0x00000000000000000000"
+      ],
+      "out": "0x3fffc90fdaa22168c235",
+      "note": "axes x=0 y=2^74"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0xc066e772ee82e29d506e",
+        "0x5f29fb19c9f295a19d4f"
+      ],
+      "out": "0xa13bebf6fc2c9be8808d",
+      "note": "random y=-2^103 x=2^7978"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0xc02cc3bda7eeb04c78f1",
+        "0x402b94670ab076cdfeb7"
+      ],
+      "out": "0xbfff9aaea175b82ed52e",
+      "note": "nearby orders y=-2^45 x=2^44"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0x4029c3b85975aa508789",
+        "0xc057a3d9a93300a5aa35"
+      ],
+      "out": "0x4000c90fdaa22167906a",
+      "note": "random y=2^42 x=-2^88"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0x0730bd0b99074a8d744f",
+        "0x072f954dcbc4e6e72742"
+      ],
+      "out": "0x3fff98ec0bfcf0d3af66",
+      "note": "nearby orders y=2^-14543 x=2^-14544"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0xf6cef9df511018e0d6d6",
+        "0xf6cdb2ee70139dcd16e6"
+      ],
+      "out": "0xbffff5124a7f6d42be18",
+      "note": "nearby orders y=-2^14031 x=-2^14030"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0x8044c030ddb37909e66c",
+        "0x00000000000000000000"
+      ],
+      "out": "0xbfffc90fdaa22168c235",
+      "note": "axes x=0 y=-2^-16315"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0x3dccc1de6eca9f600e6a",
+        "0xc039c849bc1c0a693c24"
+      ],
+      "out": "0x4000c90fdaa22168c235",
+      "note": "random y=2^-563 x=-2^58"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0x3c64f91ab5cc134613c1",
+        "0x8063bcc79e9291930390"
+      ],
+      "out": "0x3fffc90fdaa22168c235",
+      "note": "random y=2^-923 x=-2^-16284"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0x3f77d9d5241cedb9fccb",
+        "0xb897a7545343dcd06fc0"
+      ],
+      "out": "0x3fffc90fdaa22168c235",
+      "note": "random y=2^-136 x=-2^-1896"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0x3c68ec4accb15b220cb2",
+        "0x3d0a9dcbb56affcd104f"
+      ],
+      "out": "0x3f5dbfaca40f57117351",
+      "note": "random y=2^-919 x=2^-757"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0xbe96c5b559dbaebd2b2b",
+        "0x00000000000000000000"
+      ],
+      "out": "0xbfffc90fdaa22168c235",
+      "note": "axes x=0 y=-2^-361"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0xc000bd0e3f128b3cccaa",
+        "0x00000000000000000000"
+      ],
+      "out": "0xbfffc90fdaa22168c235",
+      "note": "axes x=0 y=-2^1"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0xbed1c4bb87c183abe557",
+        "0x4334b0f9b67de6c37138"
+      ],
+      "out": "0xbb9c8e4a23654c9fd305",
+      "note": "random y=-2^-302 x=2^821"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0xf81fc3b14e4e31d674cb",
+        "0xf81fa8468e0fa2ed4b6f"
+      ],
+      "out": "0xc00091fc0b06b5abb677",
+      "note": "nearby orders y=-2^14368 x=-2^14368"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0xbe7dcfe594127168ab75",
+        "0x3e7c9351261afa331084"
+      ],
+      "out": "0xbfff9d7a3e817b44ff86",
+      "note": "nearby orders y=-2^-386 x=2^-387"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0x3f5e9ea7140f9a2fed21",
+        "0x8ada8e8217799355f354"
+      ],
+      "out": "0x3fffc90fdaa22168c235",
+      "note": "random y=2^-161 x=-2^-13605"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0x005f8589412662a919c0",
+        "0xc04380115518a28e81d3"
+      ],
+      "out": "0x4000c90fdaa22168c235",
+      "note": "random y=2^-16288 x=-2^68"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0x0d65d6e9a3f991e4c96a",
+        "0x78498b84a6ad91559d3a"
+      ],
+      "out": "0x00000000000000000000",
+      "note": "random y=2^-12954 x=2^14410"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0x0031b38171afc927fb99",
+        "0x8030adeec8b6b336ce4c"
+      ],
+      "out": "0x400081679b799c54a4b4",
+      "note": "nearby orders y=2^-16334 x=-2^-16335"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0x3ead82c2111ea663964b",
+        "0xbeacc0682838e7648a20"
+      ],
+      "out": "0x40008d207447d5b7c399",
+      "note": "nearby orders y=2^-338 x=-2^-339"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0x80002be77bf49323f11b",
+        "0x00000000000000000000"
+      ],
+      "out": "0xbfffc90fdaa22168c235",
+      "note": "axes x=0 y=-2^-16384"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0xc418f68021a6a8f09b0a",
+        "0xc41888321152985fdc5c"
+      ],
+      "out": "0xc00084d6214d3fc415b5",
+      "note": "nearby orders y=-2^1049 x=-2^1049"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0xbed5e8921c4b850e3cbc",
+        "0xc023fcf38865fc40c2b1"
+      ],
+      "out": "0xc000c90fdaa22168c235",
+      "note": "random y=-2^-298 x=-2^36"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0x6773e4250608924c2992",
+        "0x6773f2b1fa0160317c84"
+      ],
+      "out": "0x3ffec12734f2627d7fc9",
+      "note": "nearby orders y=2^10100 x=2^10100"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0x41ccf573d541111c47dd",
+        "0xc1cbb45f830b53488be2"
+      ],
+      "out": "0x3ffff622089f81e6173f",
+      "note": "nearby orders y=2^461 x=-2^460"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0xc2dc8a608dff39139e27",
+        "0xe56ba1f579a59f446995"
+      ],
+      "out": "0xc000c90fdaa22168c235",
+      "note": "random y=-2^733 x=-2^9580"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0x00000000000000000000",
+        "0x0d37d08e8963ac046e2b"
+      ],
+      "out": "0x00000000000000000000",
+      "note": "axes y=0 x~2^-13000"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0x4034b6f5200a9e1348f9",
+        "0x8075b180ff62ec625413"
+      ],
+      "out": "0x3fffc90fdaa22168c235",
+      "note": "random y=2^53 x=-2^-16266"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0x404cf47e538dea8ad90f",
+        "0xc04de80be6e2703a72ee"
+      ],
+      "out": "0x4000aa07b33764466ae3",
+      "note": "nearby orders y=2^77 x=-2^78"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0xbcba898454710f2954f6",
+        "0x3cbad7a0eba45c6635e8"
+      ],
+      "out": "0xbffe9155bee9405ec50a",
+      "note": "nearby orders y=-2^-837 x=2^-837"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0xc069d032037d99f56c5a",
+        "0x0d9bcd7d4368659d12b3"
+      ],
+      "out": "0xbfffc90fdaa22168c235",
+      "note": "random y=-2^106 x=2^-12900"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0x1b7386ca9bcfb10f3b87",
+        "0x9b74ceaaa4d0cfb5161b"
+      ],
+      "out": "0x4000b4e30ed23ee26c4d",
+      "note": "nearby orders y=2^-9356 x=-2^-9355"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0x4029efb0f85fc0091694",
+        "0x4029938d7438747a0807"
+      ],
+      "out": "0x3fff826e3e7ba4e63e78",
+      "note": "nearby orders y=2^42 x=2^42"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0x00000000000000000000",
+        "0x4075deee9e0b76cdaac7"
+      ],
+      "out": "0x00000000000000000000",
+      "note": "axes y=0 x~2^118"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0xd755cf36f7faae1b9189",
+        "0xbda99b84a1727ac31aab"
+      ],
+      "out": "0xbfffc90fdaa22168c235",
+      "note": "random y=-2^5974 x=-2^-598"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0x43efe14b6095bf077c72",
+        "0xc2c0eff287d6a8ffddcc"
+      ],
+      "out": "0x3fffc90fdaa22168c235",
+      "note": "random y=2^1008 x=-2^705"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0xbe408dff05b508f4c0e7",
+        "0x3e3f8f0801672e6e848d"
+      ],
+      "out": "0xbfff8d57a48af97becdb",
+      "note": "nearby orders y=-2^-447 x=2^-448"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0xbd4ea27bb13f35921b15",
+        "0xbd4db81aadbd87447dbc"
+      ],
+      "out": "0xc000858506b7d35764d7",
+      "note": "nearby orders y=-2^-689 x=-2^-690"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0x2b1aafee2d631959a49b",
+        "0xab1aaf75e7376dc31425"
+      ],
+      "out": "0x400096b5fc0fec70ae4f",
+      "note": "nearby orders y=2^-5349 x=-2^-5349"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0x4010cfa2ab6fb70dce6d",
+        "0xc00ff2a1011e2794c309"
+      ],
+      "out": "0x4000865f4dbb6d617af8",
+      "note": "nearby orders y=2^17 x=-2^16"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0x407dd83673229a90d962",
+        "0xc05c9bb483f6318f74a9"
+      ],
+      "out": "0x3fffc90fdaa24f7fa9d4",
+      "note": "random y=2^126 x=-2^93"
+    },
+    {
+      "op": "fpatan",
+      "in": [
+        "0x231fc7cb97093843ec9d",
+        "0x231ea8337b64e38a949b"
+      ],
+      "out": "0x3fff961061fc42451d72",
+      "note": "nearby orders y=2^-7392 x=2^-7393"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x3ca98000000000000000",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0x3ca9b8aa3b295c17f0bc",
+      "note": "wide small: x=2^-854 y=1 (2^-854-scale, |x| < 2^-80 path)"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0xbca98000000000000000",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0xbca9b8aa3b295c17f0bc",
+      "note": "wide small: x=-2^-854 y=1"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x3ca98000000000000001",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0x3ca9b8aa3b295c17f0bd",
+      "note": "wide small: x=2^-854*(1+2^-63) y=1 (just above 2^-854)"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x3ca8ffffffffffffffff",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0x3ca9b8aa3b295c17f0bb",
+      "note": "wide small: x=2^-854*(1-2^-64) y=1 (just below 2^-854)"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0xbca98000000000000001",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0xbca9b8aa3b295c17f0bd",
+      "note": "wide small: x=-2^-854*(1+2^-63) y=1"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0xbca8ffffffffffffffff",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0xbca9b8aa3b295c17f0bb",
+      "note": "wide small: x=-2^-854*(1-2^-64) y=1"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x3caa8000000000000000",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0x3caab8aa3b295c17f0bc",
+      "note": "wide small: x=2^-853 y=1"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0xbcaa8000000000000000",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0xbcaab8aa3b295c17f0bc",
+      "note": "wide small: x=-2^-853 y=1"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x3ca88000000000000000",
+        "0x4000c000000000000000"
+      ],
+      "out": "0x3caa8a7fac5f0511f48d",
+      "note": "wide small: x=2^-855 y=3"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0xbca88000000000000000",
+        "0x4000c000000000000000"
+      ],
+      "out": "0xbcaa8a7fac5f0511f48d",
+      "note": "wide small: x=-2^-855 y=3"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x3faf8000000000000000",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0x3fafb8aa3b295c17f0bc",
+      "note": "wide small: x=2^-80 y=1 (small/double-double boundary)"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x3faf8000000000000001",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0x3fafb8aa3b295c17f0bd",
+      "note": "wide small: x=2^-80*(1+2^-63) y=1 (just above the boundary)"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0xbfaf8000000000000000",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0xbfafb8aa3b295c17f0bc",
+      "note": "wide small: x=-2^-80 y=1"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x00000000000000000000",
+        "0x80000000000000000000"
+      ],
+      "out": "0x00000000000000000000",
+      "note": "wide small: x=+0 y=-0 -> +0 [spec]"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x80000000000000000000",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0x00000000000000000000",
+      "note": "wide small: x=-0 y=1 -> +0 [spec]"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x80000000000000000000",
+        "0x80000000000000000000"
+      ],
+      "out": "0x00000000000000000000",
+      "note": "wide small: x=-0 y=-0 -> +0 [spec]"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x40408000000000000000",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0x40058200000000000000",
+      "note": "wide mid: x=2^65 y=1 (just above the old corpus max |x|)"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x404f8000000000000000",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0x4005a000000000000000",
+      "note": "wide mid: x=2^80 y=1 (XT_LOG_LARGE_EF boundary)"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x40508000000000000000",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0x4005a200000000000000",
+      "note": "wide mid: x=2^81 y=1"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x407f8000000000000000",
+        "0xc000c000000000000000"
+      ],
+      "out": "0xc007c000000000000000",
+      "note": "wide mid: x=2^128 y=-3"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x41ff8000000000000000",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0x40088000000000000000",
+      "note": "wide mid: x=2^512 y=1"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x416adeadbeefcafebabe",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0x4007b5e63fb981656a2a",
+      "note": "wide mid: x=0xdeadbeefcafebabe*2^300 y=1 (non-power-of-two mantissa)"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x41f3c000000000000000",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0x4007fa4ae00d1cfdeb44",
+      "note": "wide mid: x=1.5*2^500 y=1"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x3fffc000000000000000",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0x3fffa934f0979a3715fd",
+      "note": "wide mid: x=1.5 y=1"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x43558000000000000000",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0x4008d580000000000000",
+      "note": "wide mid: x=2^854 y=1 (the plan names this magnitude)"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x43558000000000000001",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0x4008d580000000000000",
+      "note": "wide mid: x=2^854*(1+2^-63) y=1 (just above 2^854)"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x43838000000000000000",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0x4008e100000000000000",
+      "note": "wide mid: x=2^900 y=1"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x43938000000000000000",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0x4008e500000000000000",
+      "note": "wide mid: x=2^916 y=1 (one binade below the payload threshold)"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x43948000000000000000",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0x4008e540000000000000",
+      "note": "wide huge: x=2^917 y=1 (payload path starts at E=17300)"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x43948000000000000001",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0x4008e540000000000000",
+      "note": "wide huge: x=2^917+2^854 y=1 (just above the payload boundary)"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x43958000000000000000",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0x4008e580000000000000",
+      "note": "wide huge: x=2^918 y=1"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x43ff8000000000000000",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0x40098000000000000000",
+      "note": "wide huge: x=2^1024 y=1 (beyond f64)"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x43ff8000000000000000",
+        "0x4000c000000000000000"
+      ],
+      "out": "0x400ac000000000000000",
+      "note": "wide huge: x=2^1024 y=3"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x47ff8000000000000000",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0x400a8000000000000000",
+      "note": "wide huge: x=2^2048 y=1"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x7ffe8000000000000000",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0x400cfffc000000000000",
+      "note": "wide huge: x=2^16383 y=1"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x7ffeffffffffffffffff",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0x400d8000000000000000",
+      "note": "wide huge: x=max finite y=1"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x7ffe8000000000000000",
+        "0x7ffb8000000000000000"
+      ],
+      "out": "0x7fff8000000000000000",
+      "note": "wide huge: x=2^16383 y=2^16380 (overflows to +inf)"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x7ffe8000000000000000",
+        "0xfffb8000000000000000"
+      ],
+      "out": "0xffff8000000000000000",
+      "note": "wide huge: x=2^16383 y=-2^16380 (overflows to -inf)"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x43948000000000000000",
+        "0x00000000000000000020"
+      ],
+      "out": "0x000000000000000072a0",
+      "note": "wide huge: x=2^917 y=2^-16440 (subnormal result)"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x43948000000000000000",
+        "0xbfff8000000000000000"
+      ],
+      "out": "0xc008e540000000000000",
+      "note": "wide huge: x=2^917 y=-1"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x43ff8000000000000000",
+        "0x7ffb8000000000000000"
+      ],
+      "out": "0x7fff8000000000000000",
+      "note": "wide huge: x=2^1024 y=2^16380 (overflows to +inf)"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x43558000000000000000",
+        "0xc000c000000000000000"
+      ],
+      "out": "0xc00aa020000000000000",
+      "note": "wide huge: x=2^854 y=-3"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x3ffefffffffffffffffe",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0x3ffeffffffffffffffff",
+      "note": "wide near-1: x=1-2^-63 y=1"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x3fff8000000000000001",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0x3fff8000000000000001",
+      "note": "wide near-1: x=1+2^-63 y=1 (smallest step above 1)"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x3fff8000000000000001",
+        "0x4000c000000000000000"
+      ],
+      "out": "0x4000c000000000000001",
+      "note": "wide near-1: x=1+2^-63 y=3"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x3ffeffc0000000000000",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0x3ffeffd1d28e4f287af5",
+      "note": "wide near-1: x=1-2^-10 y=1"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0xbfff8000000000000000",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0xffff8000000000000000",
+      "note": "wide singular: x=-1 y=1 -> -inf (#Z) [spec]"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0xbfff8000000000000000",
+        "0xc0008000000000000000"
+      ],
+      "out": "0x7fff8000000000000000",
+      "note": "wide singular: x=-1 y=-2 -> +inf (#Z) [spec]"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0xbfff8000000000000000",
+        "0x00000000000000000000"
+      ],
+      "out": "0xffffc000000000000000",
+      "note": "wide singular: x=-1 y=+0 -> indefinite (#IA) [spec]"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0xbfff8000000000000000",
+        "0x00000000000000000020"
+      ],
+      "out": "0xffff8000000000000000",
+      "note": "wide singular: x=-1 y=2^-16440 -> -inf (#Z) [spec]"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0xbfff8000000000000001",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0xffffc000000000000000",
+      "note": "wide singular: x=-(1+2^-63) y=1 (closest x < -1 on the grid) -> indefinite (#IA) [spec]"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0xbfffc000000000000000",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0xffffc000000000000000",
+      "note": "wide singular: x=-1.5 y=1 -> indefinite (#IA) [spec]"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0xc0008000000000000000",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0xffffc000000000000000",
+      "note": "wide singular: x=-2 y=1 -> indefinite (#IA) [spec]"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0xc03e8000000000000000",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0xffffc000000000000000",
+      "note": "wide singular: x=-2^63 y=1 -> indefinite (#IA) [spec]"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0xc7ff8000000000000000",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0xffffc000000000000000",
+      "note": "wide singular: x=-2^2048 y=1 (huge negative) -> indefinite (#IA) [spec]"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0xfffeffffffffffffffff",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0xffffc000000000000000",
+      "note": "wide singular: x=-max finite y=1 (huge negative) -> indefinite (#IA) [spec]"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x7fff8000000000000000",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0x7fff8000000000000000",
+      "note": "wide nonfinite: x=+inf y=1 -> +inf [spec]"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x7fff8000000000000000",
+        "0xbfff8000000000000000"
+      ],
+      "out": "0xffff8000000000000000",
+      "note": "wide nonfinite: x=+inf y=-1 -> -inf [spec]"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x7fff8000000000000000",
+        "0x00000000000000000000"
+      ],
+      "out": "0xffffc000000000000000",
+      "note": "wide nonfinite: x=+inf y=+0 -> indefinite (#IA) [spec]"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x7fff8000000000000000",
+        "0x7fff8000000000000000"
+      ],
+      "out": "0x7fff8000000000000000",
+      "note": "wide nonfinite: x=+inf y=+inf -> +inf [spec]"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0xffff8000000000000000",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0xffffc000000000000000",
+      "note": "wide nonfinite: x=-inf y=1 -> indefinite (#IA) [spec]"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0xffff8000000000000000",
+        "0x00000000000000000000"
+      ],
+      "out": "0xffffc000000000000000",
+      "note": "wide nonfinite: x=-inf y=+0 -> indefinite (#IA) [spec]"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x7fffc000000000000000",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0x7fffc000000000000000",
+      "note": "wide nonfinite: x=qNaN y=1 -> quieted NaN [spec]"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x7fff8000000000000001",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0x7fffc000000000000001",
+      "note": "wide nonfinite: x=sNaN y=1 -> quieted NaN [spec]"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x7fffa000000000000042",
+        "0x3fff8000000000000000"
+      ],
+      "out": "0x7fffe000000000000042",
+      "note": "wide nonfinite: x=qNaN(payload) y=1 -> NaN, payload kept [spec]"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x7fff8000000000000000",
+        "0x7fffc000000000000000"
+      ],
+      "out": "0x7fffc000000000000000",
+      "note": "wide nonfinite: x=+inf y=qNaN -> y quieted NaN [spec]"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x3ffe8000000000000000",
+        "0x7fffc000000000000000"
+      ],
+      "out": "0x7fffc000000000000000",
+      "note": "wide nonfinite: x=0.5 y=qNaN -> quieted NaN [spec]"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x3ffe8000000000000000",
+        "0x7fff8000000000000007"
+      ],
+      "out": "0x7fffc000000000000007",
+      "note": "wide nonfinite: x=0.5 y=sNaN -> quieted NaN [spec]"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x3ffe8000000000000000",
+        "0x7fff8000000000000000"
+      ],
+      "out": "0x7fff8000000000000000",
+      "note": "wide nonfinite: x=0.5 y=+inf -> +inf [spec]"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x3ffe8000000000000000",
+        "0xffff8000000000000000"
+      ],
+      "out": "0xffff8000000000000000",
+      "note": "wide nonfinite: x=0.5 y=-inf -> -inf [spec]"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0xbffe8000000000000000",
+        "0x7fff8000000000000000"
+      ],
+      "out": "0xffff8000000000000000",
+      "note": "wide nonfinite: x=-0.5 y=+inf -> -inf [spec]"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x43ff8000000000000000",
+        "0x7fff8000000000000000"
+      ],
+      "out": "0x7fff8000000000000000",
+      "note": "wide nonfinite: x=2^1024 y=+inf -> +inf [spec]"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x00000000000000000000",
+        "0x7fff8000000000000000"
+      ],
+      "out": "0xffffc000000000000000",
+      "note": "wide nonfinite: x=+0 y=+inf -> indefinite (#IA) [spec]"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x80000000000000000000",
+        "0x7fff8000000000000000"
+      ],
+      "out": "0xffffc000000000000000",
+      "note": "wide nonfinite: x=-0 y=+inf -> indefinite (#IA) [spec]"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0x3ffe8000000000000000",
+        "0x80000000000000000000"
+      ],
+      "out": "0x80000000000000000000",
+      "note": "wide nonfinite: x=0.5 y=-0 -> -0 [spec]"
+    },
+    {
+      "op": "fyl2xp1",
+      "in": [
+        "0xbffe8000000000000000",
+        "0x80000000000000000000"
+      ],
+      "out": "0x00000000000000000000",
+      "note": "wide nonfinite: x=-0.5 y=-0 -> +0 [spec]"
+    }
+  ]
+}

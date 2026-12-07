@@ -134,7 +134,14 @@ if (!isMainThread && workerData && workerData.mode === 'agent-run') {
 		fs: fsys,
 		tty,
 		argv: ['busybox', 'sh'],
-		envp: ['PATH=/bin:/sbin:/usr/bin:/usr/sbin'],
+		/* The TUI needs *some* configured endpoint to start: the page no longer
+		 * injects the dead loopback triple, so a bare launch runs on the
+		 * agent's own https://api.deepseek.com/v1 with no API key and the
+		 * committed agent prints `error: no API key…` instead of the TUI this
+		 * case drives.  This case checks the /tty plumbing, not the network,
+		 * so it opts into the documented offline default (`UYA_AGENT_OFFLINE=1`
+		 * -> the dead http://127.0.0.1:9/v1 + sk-c6os-x4b-offline triple). */
+		envp: ['PATH=/bin:/sbin:/usr/bin:/usr/sbin', 'UYA_AGENT_OFFLINE=1'],
 		log: () => {},
 	});
 	parentPort.postMessage({ type: 'ready' });
@@ -697,6 +704,12 @@ if (process.argv[2] === '--case') {
 				wantTrue('the agent module exited through exit(2), not by returning',
 					!run.returned && !run.trap, JSON.stringify(run));
 			}
+			/* The TUI started because of the offline opt-in above; if the
+			 * launch policy ever stops honouring it, the first-screen check
+			 * fails first and this one names the real cause. */
+			wantTrue('the TUI launch used the UYA_AGENT_OFFLINE opt-in',
+				!!(fin && fin.stats && fin.stats.agent && fin.stats.agent.offline === true),
+				JSON.stringify(fin && fin.stats && fin.stats.agent));
 			wantTrue('/tty asked the VFS for a master', ptyCalls && ptyCalls.openPtyMaster >= 1,
 				JSON.stringify(ptyCalls));
 		} catch (err) {
