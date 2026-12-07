@@ -10,7 +10,8 @@
  *   Build a rootfs **from** the alpine:3.22 image (the image's own
  *   /bin/busybox and /lib/libc.musl-x86_64.so.1, nothing recompiled), lift
  *   that dynamically linked busybox into one direct multi-module c6os wasm
- *   guest, show the four commands match Docker, and prove the page can upload
+ *   guest, show the goal's four commands (`echo hello`, `--list`,
+ *   `sh -c 'echo hi'`, `df -h`) match Docker, and prove the page can upload
  *   and run that guest — with no browser.
  *
  *   This tool does not re-implement any of that machinery.  It drives the
@@ -38,8 +39,20 @@
  *                             line; the input is never patched and no flag is
  *                             added to get past it.
  *   [3]  four commands        tools/x64lang/s5-four-commands.mjs, driven with
- *                             the full image container and the lifted guest;
- *                             its verdict table is printed unchanged.
+ *                             the full image container, the lifted guest and
+ *                             exactly the goal's four commands — `echo hello`,
+ *                             `--list`, `sh -c 'echo hi'`, `df -h` — in that
+ *                             order, as four --argv/--label pairs.  The gate's
+ *                             verdict table is printed unchanged and one extra
+ *                             sub-row per command (command, verdict, bytes,
+ *                             exit, cause) follows it, so the row holding the
+ *                             goal back is visible without opening the JSON.
+ *                             PASS only if all four PASS: any BLOCKED row makes
+ *                             the stage BLOCKED and any FAIL row makes it FAIL,
+ *                             the summary naming each cause (lift-side trap
+ *                             address, -ENOSYS, byte mismatch) rather than a
+ *                             count.  The plan §5.2 four are still available by
+ *                             calling that gate directly (CHAIN_DOC §6.1).
  *   [4]  page boot            tools/x64-docker-guest.mjs --firmware writes the
  *                             `c6os-x64-alpine-image/2` container for the same
  *                             program, and the page's own code path boots it
@@ -146,6 +159,129 @@ const S5_CASE_TIMEOUT_MS = 60000;
  * passes s5's own ENVP so the two legs cannot drift. */
 const ENVP_LENGTH = 2;
 
+/* THE GOAL'S FOUR, in the goal's order.  Each entry is one --argv/--label pair
+ * for tools/x64lang/s5-four-commands.mjs (§5.1 of CHAIN_DOC), which runs the
+ * same vector in the container (`/bin/busybox <argv...>`) and in the guest
+ * (`['/bin/busybox', ...argv]`).  `argv` starts with `busybox` because that is
+ * the vector execve sees; the gate's own `--argv` split keeps every segment
+ * verbatim, so `echo hi` survives as one element.
+ *
+ * This list is the acceptance criterion, not a default: stage 3 passes all
+ * four pairs on every run.  The plan §5.2 four (ls /, cat /etc/os-release,
+ * uname -a, busybox --list) stay the gate's own default and are still one
+ * direct call to that tool away (CHAIN_DOC §6.1). */
+export const GOAL_CASES = [
+	{ argv: ['busybox', 'echo', 'hello'], label: 'echo hello' },
+	{ argv: ['busybox', '--list'], label: '--list' },
+	{ argv: ['busybox', 'sh', '-c', 'echo hi'], label: "sh -c 'echo hi'" },
+	{ argv: ['busybox', 'df', '-h'], label: 'df -h' },
+];
+
+/** The four `--argv`/`--label` pairs, in the goal's order, as argv for the gate. */
+export function goalCaseFlags() {
+	const out = [];
+	for (const c of GOAL_CASES) out.push('--argv', c.argv.join(','), '--label', c.label);
+	return out;
+}
+
+/**
+ * The goal's one-line cause for a sub-row: the gate's own note when it has one
+ * (it already derives the trap address / -ENOSYS sentence), else the failing
+ * check read structurally.  A byte-length difference is named as such — `67 B
+ * vs 6023 B` is the fact, "FAIL" is only its label.  Never a bare count.
+ */
+export function goalRowCause(row) {
+	if (!row) return 'no row from s5-four-commands';
+	if (row.verdict === BLOCKED) {
+		return String(row.note || 'the guest did not run, so nothing was compared');
+	}
+	const failing = (Array.isArray(row.checks) ? row.checks : []).find((k) => k && !k.ok) || null;
+	if (failing && failing.rule === 'merged-write-order') {
+		const native = row.native && typeof row.native.bytes === 'number' ? `${row.native.bytes} B` : 'unknown';
+		const wasm = row.wasm && typeof row.wasm.bytes === 'number' ? `${row.wasm.bytes} B` : 'no output';
+		return `byte mismatch: wasm ${wasm} vs native ${native}`;
+	}
+	if (failing && failing.detail) return String(failing.detail);
+	if (row.note) return String(row.note);
+	return 'the comparison did not pass';
+}
+
+/**
+ * Stage 3's verdict from the gate's case rows, without trusting the gate's
+ * summary counts: PASS only when every row PASSes; BLOCKED when a row is BLOCKED
+ * (nothing was compared there) and FAIL when a row ran and did not match.  A
+ * BLOCKED row is never PASS-by-omission, and the reason always names the row
+ * and its cause, never just `N/M`.
+ */
+export function goalStageVerdict(cases, image = DEFAULT_IMAGE) {
+	const rows = Array.isArray(cases) ? cases : [];
+	if (!rows.length) {
+		return { status: BLOCKED, reason: 's5-four-commands returned no case rows: nothing was compared' };
+	}
+	const passed = rows.filter((c) => c && c.verdict === PASS).length;
+	const blocked = rows.filter((c) => c && c.verdict === BLOCKED);
+	const failed = rows.filter((c) => c && c.verdict !== PASS && c.verdict !== BLOCKED);
+	const name = (c) => `${c.command || c.id || '?'} (${goalRowCause(c)})`;
+	if (blocked.length) {
+		return {
+			status: BLOCKED,
+			reason: `${passed}/${rows.length} PASS, ${blocked.length} BLOCKED` +
+				(failed.length ? `, ${failed.length} FAIL` : '') + ': ' +
+				blocked.map(name).join('; ') +
+				(failed.length ? `; also FAIL ${failed.map(name).join('; ')}` : '') +
+				' — a BLOCKED row means the comparison never happened, which is a wall, not a byte mismatch',
+		};
+	}
+	if (failed.length) {
+		return {
+			status: FAIL,
+			reason: `${passed}/${rows.length} PASS, ${failed.length} FAIL: ${failed.map(name).join('; ')}`,
+		};
+	}
+	return {
+		status: PASS,
+		reason: `${rows.length}/${rows.length} PASS byte-for-byte vs ${image} ` +
+			`(${rows.map((c) => c.command || c.id).join(', ')})`,
+	};
+}
+
+/**
+ * Stage 4's native reference: stage 3's row for the argv stage 4 boots
+ * (`/bin/busybox --list`), matched by vector rather than by id.  The goal's four
+ * are explicit `--argv` rows (ids argv-1..argv-n), so the plan's `busybox-list`
+ * id is not present any more; matching the vector keeps the page boot compared
+ * against Docker bytes instead of quietly losing its reference.
+ */
+export function listReferenceCase(cases) {
+	const want = ['busybox', '--list'].join('\u0000');
+	return (Array.isArray(cases) ? cases : []).find((c) => c && c.native &&
+		Array.isArray(c.argv) && c.argv.join('\u0000') === want) || null;
+}
+
+/**
+ * null when the gate really ran the goal's four, else the sentence naming which
+ * row diverged.  A green verdict on a different case set is exactly the gap this
+ * stage closes, so the wiring is checked, not assumed.
+ */
+export function goalCaseMismatch(cases) {
+	const rows = Array.isArray(cases) ? cases : [];
+	if (rows.length !== GOAL_CASES.length) {
+		return `expected the goal's ${GOAL_CASES.length} --argv rows, the gate returned ${rows.length}`;
+	}
+	for (let i = 0; i < GOAL_CASES.length; i += 1) {
+		const got = rows[i] || {};
+		const want = GOAL_CASES[i];
+		const argv = Array.isArray(got.argv) ? got.argv : null;
+		if (!argv || argv.length !== want.argv.length ||
+			argv.some((a, k) => a !== want.argv[k])) {
+			return `row ${i + 1} ran ${JSON.stringify(got.argv)}${got.command ? ` (${got.command})` : ''} ` +
+				`instead of ${JSON.stringify(want.argv)} (${want.label})`;
+		}
+	}
+	return null;
+}
+
+
 const EXIT_OK = 0;
 const EXIT_FAIL = 1;
 const EXIT_USAGE = 2;
@@ -156,7 +292,7 @@ export const ROWS = [
 	{ id: '1', name: 'rootfs identity', proves: 'the container\'s /bin/busybox and libc are the image\'s own bytes' },
 	{ id: '1b', name: 'source-built guard', proves: 'the pair is the image\'s stripped dynamic ELF, not a source build' },
 	{ id: '2', name: 'lift', proves: 'x64lang lifts the real pair with refused=0 / unsupported_insns=0' },
-	{ id: '3', name: 'four commands', proves: 'the four §5.2 commands match Docker byte for byte' },
+	{ id: '3', name: 'four commands', proves: 'the goal\'s four commands (echo hello / --list / sh -c \'echo hi\' / df -h) match Docker byte for byte' },
 	{ id: '4', name: 'page boot', proves: 'the /2 container boots through ImageFs + createRuntime and runs' },
 ];
 
@@ -1221,14 +1357,36 @@ function lifterRefusal(res) {
 }
 
 /* [3] the four commands, through the gate that owns them. */
+/** One sub-row per goal command, so the row holding the goal back is visible
+ * without opening the JSON. */
+function printGoalCases(cases) {
+	say(`\n  the goal's four, in the goal's order ` +
+		`(bytes = wasm-side merged stdout+stderr, exit = wasm exit code)`);
+	say('  #  command              verdict  bytes   exit  cause');
+	for (let i = 0; i < cases.length; i += 1) {
+		const c = cases[i] || {};
+		const wasmBytes = c.wasm && typeof c.wasm.bytes === 'number' ? String(c.wasm.bytes) : '-';
+		const wasmExit = c.wasm && typeof c.wasm.exitCode === 'number' ? String(c.wasm.exitCode) : '-';
+		const cause = c.verdict === PASS ? '' : `  ${goalRowCause(c)}`;
+		say(`  ${String(i + 1).padEnd(2)} ${String(c.command || c.id || '?').padEnd(20)} ` +
+			`${String(c.verdict || '?').padEnd(7)} ${wasmBytes.padStart(6)} ${wasmExit.padStart(5)}${cause}`);
+	}
+}
+
 async function stageFourCommands(ctx) {
 	const { opts } = ctx;
 	say(`\n${TOOL}: [3] the four commands against Docker — tools/x64lang/s5-four-commands.mjs`);
 	if (!ctx.containerPath) throw new Blocked('stage 1 produced no image container, so there is no reference rootfs');
 	if (!ctx.guest) throw new Blocked('stage 2 produced no guest artifact, so there is nothing to compare');
 	const jsonPath = path.join(ctx.work, 's5-four-commands.json');
+	/* The goal's four as four --argv/--label pairs, in the goal's order.  The
+	 * gate's default is the plan §5.2 four; passing these makes the acceptance
+	 * criterion itself the thing that runs, not a case set that merely goes
+	 * green. */
 	const args = [S5_TOOL, '--firmware', ctx.containerPath, '--guest', ctx.guest.path,
-		'--image', opts.image, '--json', jsonPath, '--timeout-ms', String(S5_CASE_TIMEOUT_MS)];
+		'--image', opts.image, ...goalCaseFlags(),
+		'--json', jsonPath, '--timeout-ms', String(S5_CASE_TIMEOUT_MS)];
+	say(`  runs the goal's four (${GOAL_CASES.map((c) => c.label).join(', ')}) as --argv/--label pairs`);
 	say('  (its verdict table follows unchanged; the JSON beside it is read below)');
 	printCommand(process.execPath, args);
 	const r = await spawnInherit(process.execPath, args, { timeoutMs: opts.timeoutMs });
@@ -1245,6 +1403,7 @@ async function stageFourCommands(ctx) {
 	const native = (doc.summary && doc.summary.native) || { pass: 0, fail: 0, total: cases.length };
 	say(`\n  native leg ${native.pass}/${native.total || cases.length} PASS, ` +
 		`wasm leg ${tally.pass}/${tally.total || cases.length} PASS, ${tally.fail} FAIL, ${tally.blocked} BLOCKED`);
+	printGoalCases(cases);
 	if (doc.rootfs && doc.rootfs.native && doc.rootfs.native.checked && !doc.rootfs.native.ok) {
 		throw new StageFailure('the native image is not the filesystem the committed rootfs came from: ' +
 			(doc.rootfs.native.problems || []).join('; '));
@@ -1252,28 +1411,24 @@ async function stageFourCommands(ctx) {
 	if (r.rc === 2) {
 		throw new Blocked(`s5-four-commands reported an environment error (exit 2); its message is above`);
 	}
-	if (tally.blocked > 0) {
-		const first = cases.find((c) => c.verdict === BLOCKED);
-		throw new Blocked(`${tally.blocked}/${cases.length} cases BLOCKED — ` +
-			`${(first && first.note) || 'the guest did not run'}; native ${native.pass}/${native.total} PASS, so the ` +
-			'comparison never happened (this is a wall, not a byte mismatch)');
-	}
-	if (tally.fail > 0) {
-		const first = cases.find((c) => c.verdict === FAIL);
-		throw new StageFailure(`${tally.fail}/${cases.length} cases FAIL — ` +
-			`${(first && (first.note || ((first.checks || []).find((k) => !k.ok) || {}).detail)) || 'see the table above'}`);
+	if (cases.length) {
+		const wrongCases = goalCaseMismatch(cases);
+		if (wrongCases) {
+			throw new StageFailure(`the gate did not run the goal's four: ${wrongCases} — a verdict on ` +
+				'another case set is not this acceptance criterion');
+		}
 	}
 	if (native.fail > 0) {
 		throw new StageFailure(`the native leg failed ${native.fail}/${native.total}: the comparison has no ` +
 			'reference, so the wasm verdict does not certify parity');
 	}
-	if (tally.pass !== cases.length) {
-		throw new StageFailure(`only ${tally.pass}/${cases.length} cases PASS`);
-	}
-	return {
-		reason: `${cases.length}/${cases.length} PASS byte-for-byte vs ${opts.image} ` +
-			`(${cases.map((c) => c.command).join(', ')})`,
-	};
+	/* The stage verdict is derived from the four rows, never from the gate's
+	 * summary alone: PASS only if all four PASS, any BLOCKED row makes the stage
+	 * BLOCKED and any FAIL row makes it FAIL, with the cause named. */
+	const goal = goalStageVerdict(cases, opts.image);
+	if (goal.status === BLOCKED) throw new Blocked(goal.reason);
+	if (goal.status === FAIL) throw new StageFailure(goal.reason);
+	return { reason: goal.reason };
 }
 
 /* [4] the page path: the /2 container through ImageFs + createRuntime. */
@@ -1397,9 +1552,10 @@ async function stagePageBoot(ctx) {
 	}
 	if (!stdout.length) throw new StageFailure('the page-booted guest wrote nothing to stdout');
 
-	/* The reference: the native leg of stage 3 captured `busybox --list`
-	 * byte-for-byte.  Absent (stage 3 never reached its native leg) the boot
-	 * still proves the page can run the guest; the reason says which it was.
+	/* The reference: the native leg of stage 3 captured the `--list` row
+	 * byte-for-byte (matched by argv, since the goal's four are explicit rows).
+	 * Absent (stage 3 never reached its native leg) the boot still proves the
+	 * page can run the guest; the reason says which it was.
 	 *
 	 * NOTE the artifact: x64-docker-guest lifts with `--lift-all`, so this row
 	 * boots THE TOOL'S program image, not stage 2's reachable-only one.  That
@@ -1407,7 +1563,7 @@ async function stagePageBoot(ctx) {
 	 * program — a fact the docs section records for the stage-3 owner. */
 	const base = `/2 container + ImageFs + createRuntime (${row.path} ${guestBytes.length} B, ` +
 		'x64-docker-guest\'s --lift-all program image)';
-	const reference = (ctx.s5Cases || []).find((c) => c.id === 'busybox-list' && c.native);
+	const reference = listReferenceCase(ctx.s5Cases);
 	if (reference) {
 		const want = Buffer.from(reference.native.mergedB64 || '', 'base64');
 		if (want.length && Buffer.compare(want, stdout) !== 0) {
@@ -1528,6 +1684,7 @@ export function dryRunPlan(opts) {
 			]],
 			['3 four commands', [
 				[process.execPath, [S5_TOOL, '--firmware', container, '--guest', guest, '--image', opts.image,
+					...goalCaseFlags(),
 					'--json', path.join(work, 's5-four-commands.json'), '--timeout-ms', String(S5_CASE_TIMEOUT_MS)]],
 			]],
 			['4 page boot', [
@@ -1990,6 +2147,72 @@ export function selfTest() {
 	say('a wall in stage 3 keeps stages 1/1b/2/4 reportable and exits 1',
 		exitCodeFor(goalRows) === 1 && renderVerdict(goalRows).includes('guest trap at 0x11041453 reason 4'),
 		`exit ${exitCodeFor(goalRows)}`);
+
+	/* ---- stage 3's wiring: the goal's four, in order, and its verdict --- */
+	const goalFlags = goalCaseFlags();
+	say('stage 3 drives exactly the goal\'s four --argv/--label pairs, in the goal\'s order',
+		JSON.stringify(goalFlags) === JSON.stringify([
+			'--argv', 'busybox,echo,hello', '--label', 'echo hello',
+			'--argv', 'busybox,--list', '--label', '--list',
+			'--argv', 'busybox,sh,-c,echo hi', '--label', "sh -c 'echo hi'",
+			'--argv', 'busybox,df,-h', '--label', 'df -h',
+		]), goalFlags.join(' '));
+
+	const goalRow = (i, verdict, extra = {}) => ({
+		id: `argv-${i + 1}`,
+		command: GOAL_CASES[i].label,
+		argv: GOAL_CASES[i].argv.slice(),
+		compare: 'bytes',
+		native: { exitCode: 0, bytes: [6, 2031, 2, 6023][i] },
+		wasm: verdict === BLOCKED ? null : { exitCode: 0, bytes: [6, 2031, 0, 67][i] },
+		verdict,
+		checks: [],
+		note: null,
+		...extra,
+	});
+	const allPass = GOAL_CASES.map((_, i) => goalRow(i, PASS));
+	say('stage 3: all four rows PASS is PASS, and the case-wiring check accepts the goal\'s four',
+		goalCaseMismatch(allPass) === null && goalStageVerdict(allPass, 'alpine:3.22').status === PASS,
+		goalStageVerdict(allPass, 'alpine:3.22').reason);
+	say('stage 4 still finds its Docker reference: the goal\'s --list row, matched by argv not by the plan id',
+		listReferenceCase(allPass) === allPass[1] && allPass[1].id === 'argv-2' &&
+		listReferenceCase([]) === null,
+		`${listReferenceCase(allPass) && listReferenceCase(allPass).id} ` +
+			JSON.stringify(listReferenceCase(allPass) && listReferenceCase(allPass).argv));
+	const blockedRows = GOAL_CASES.map((_, i) => goalRow(i, i === 2 ? BLOCKED : PASS,
+		i === 2 ? { note: 'lift-side trap: guest trap at 0x10047ed9 reason 4' } : {}));
+	const blockedVerdict = goalStageVerdict(blockedRows);
+	say('stage 3: a BLOCKED sub-row makes the stage BLOCKED with the trap address in the summary',
+		blockedVerdict.status === BLOCKED && /sh -c 'echo hi'/.test(blockedVerdict.reason) &&
+		/0x10047ed9/.test(blockedVerdict.reason) && /reason 4/.test(blockedVerdict.reason),
+		blockedVerdict.reason);
+	const enosysRows = GOAL_CASES.map((_, i) => goalRow(i, i === 2 ? BLOCKED : PASS,
+		i === 2 ? { note: 'host is missing a syscall the guest needs (-ENOSYS)' } : {}));
+	const enosysVerdict = goalStageVerdict(enosysRows);
+	say('stage 3: an unimplemented syscall is named in the BLOCKED summary, not reduced to a count',
+		enosysVerdict.status === BLOCKED && /-ENOSYS/.test(enosysVerdict.reason), enosysVerdict.reason);
+	const failRows = GOAL_CASES.map((_, i) => goalRow(i, i === 3 ? FAIL : PASS,
+		i === 3 ? { checks: [{ rule: 'merged-write-order', ok: false, detail: 'lengths differ' }] } : {}));
+	const failVerdict = goalStageVerdict(failRows);
+	say('stage 3: a FAIL sub-row makes the stage FAIL and names the byte mismatch (both lengths)',
+		failVerdict.status === FAIL && /df -h/.test(failVerdict.reason) &&
+		/byte mismatch/.test(failVerdict.reason) && /67 B/.test(failVerdict.reason) &&
+		/6023 B/.test(failVerdict.reason), failVerdict.reason);
+	const mixedRows = GOAL_CASES.map((_, i) => goalRow(i, i === 2 ? BLOCKED : (i === 3 ? FAIL : PASS),
+		i === 2 ? { note: 'lift-side trap: guest trap at 0x10047ed9 reason 4' }
+			: (i === 3 ? { checks: [{ rule: 'merged-write-order', ok: false, detail: 'lengths differ' }] } : {})));
+	const mixedVerdict = goalStageVerdict(mixedRows);
+	say('stage 3: a BLOCKED row wins over a FAIL row and the summary names both causes',
+		mixedVerdict.status === BLOCKED && /0x10047ed9/.test(mixedVerdict.reason) &&
+		/byte mismatch/.test(mixedVerdict.reason), mixedVerdict.reason);
+	const planRows = GOAL_CASES.map((_, i) => goalRow(i, PASS));
+	planRows[0] = { ...planRows[0], id: 'ls-root', command: 'ls /', argv: ['ls', '/'] };
+	const planMismatch = goalCaseMismatch(planRows);
+	say('stage 3: a green verdict on the plan §5 four instead of the goal\'s four is refused, naming the row',
+		!!planMismatch && /row 1/.test(planMismatch) && /ls \//.test(planMismatch), planMismatch);
+	say('stage 3: no case rows is BLOCKED, never a vacuous PASS',
+		goalStageVerdict([]).status === BLOCKED && goalStageVerdict([]).reason.length > 0,
+		goalStageVerdict([]).reason);
 
 	return checks;
 }

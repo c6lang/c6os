@@ -166,7 +166,8 @@ node tools/x64lang/s5-four-commands.mjs \
 
 `tools/x64lang/goal-acceptance.mjs` 是**目标本身**作为一条命令：从 `alpine:3.22` 镜像里取
 它自带的 rootfs（镜像自己的 `/bin/busybox` 和 `/lib/libc.musl-x86_64.so.1`，不重编任何源码）
-→ lift 成一个 direct 多模块 c6os wasm guest → 四条命令对 Docker 逐字节 → 页面路径（`/2`
+→ lift 成一个 direct 多模块 c6os wasm guest → **目标的四条命令**（`echo hello`、`--list`、
+`sh -c 'echo hi'`、`df -h`）对 Docker 逐字节 → 页面路径（`/2`
 容器 + `ImageFs` + `createRuntime`）上传并真的跑起来。
 
 ```sh
@@ -189,7 +190,7 @@ lifter 默认是**仓库根目录下的 `build/x64lang`**（按工具自身文�
 | 1 | rootfs identity | rootfs 来自镜像，不是源码 | `tools/x64-docker-image.mjs` 打出 `/1` 容器；容器里的 `/bin/busybox`、`/lib/libc.musl-x86_64.so.1` 与**镜像自己**在容器里 `sha256sum` 出来的值逐字节相等（哈希每次运行现测，工具里没有常量） |
 | 1b | source-built guard | 这对 ELF 就是镜像那对已 strip 的动态 ELF | 本工具自己解析 ELF：ELF64/x86-64、`PT_INTERP = /lib/ld-musl-x86_64.so.1`、`DT_NEEDED = libc.musl-*`、无 DWARF、无 `.symtab`；源码树（Makefile/CMakeLists.txt/src/.git…）直接拒 |
 | 2 | lift | 真对能 lift，且不 refusal | `x64lang <rootfs>/bin/busybox --lib <rootfs>/lib/libc.musl-x86_64.so.1 --backend=direct --soft-mmu --stats`，加同一行的 `--survey --stats`；打印 `refused=`、`unsupported_insns=`、产物大小与 sha256 |
-| 3 | four commands | 四条命令与 Docker 逐字节 | 驱动 `tools/x64lang/s5-four-commands.mjs`（镜像全量 `/1` 容器 + 上面那个产物），它的判定表原样打印 |
+| 3 | four commands | **目标的四条**命令与 Docker 逐字节（`echo hello`、`--list`、`sh -c 'echo hi'`、`df -h`），不是计划 §5.2 那四条 | 驱动 `tools/x64lang/s5-four-commands.mjs`（镜像全量 `/1` 容器 + 上面那个产物），把目标四条作为四个 `--argv`/`--label` 按目标的顺序传进去（§5.1）；它的判定表原样打印，随后逐条打出子行（命令 / 判定 / 字节 / 退出码 / 原因），四条全 PASS 才是 PASS，任一 BLOCKED 即 BLOCKED、任一 FAIL 即 FAIL，摘要点名原因。计划 §5.2 那四条（`ls /`、`cat /etc/os-release`、`uname -a`、`busybox --list`）仍是该闸自己的默认，直接调用它即可跑到 |
 | 4 | page boot | 页面能上传并运行这个 guest | `tools/x64-docker-guest.mjs --firmware` 打出 `/2` 容器，再用页面自己的路径在 Node 里启动：`vfs.mjs` 的 `ImageFs` + `adapter.mjs` 的 `createRuntime({modules})`（与 `worker.js` 同一个调用），比较 stdout/exit |
 
 ### 6.2 怎么读 BLOCKED 和 FAIL
@@ -203,35 +204,48 @@ lifter 默认是**仓库根目录下的 `build/x64lang`**（按工具自身文�
 
 最后一行是唯一退出码：**五行全 PASS 才是 0**，否则 1。
 
-### 6.3 现状（2026-12-07，`x64lang 0.4.0-m3` sha256 `47c37144…`，路径 `/tmp/ch25/build/x64lang`）
+### 6.3 现状（2026-12-07，`x64lang 0.4.0-m3` sha256 `d26db7f4…`，路径 `/tmp/ch26/build/x64lang`）
 
-`4/5 PASS，exit 1`，唯一红的是**第 3 行**，墙是 lifter/runtime 的，不是工具或镜像的：
+`4/5 PASS，exit 1`，唯一红的是**第 3 行**，两道墙一道在 lifter（`sh -c`），一道在固件 `/proc`
+（`df -h`），都不是工具或镜像的：
 
 ```
 1   rootfs identity    PASS     alpine:3.22 sha256:0d7a267c3bfe: /bin/busybox 6dcd5f0190e8f4b0… (808712 B)
                                 and libc 6600020aec4ea506… are the image's own bytes
-1b  source-built guard PASS     ELF64 x86-64, ET_DYN, interp /lib/ld-musl-x86_64.so.1,
-                                NEEDED [libc.musl-x86_64.so.1], build-id 34b42ef6…, stripped
-2   lift               PASS     refused=0 unsupported_insns=0; artifact 30469770 B
-3   four commands      BLOCKED  lift-side trap: guest trap at 0x11041453 reason 4
-4   page boot          PASS     /2 container + ImageFs + createRuntime: `busybox --list` 2031 B
-                                exit 0, byte-identical to Docker
+1b  source-built guard PASS     busybox ELF64 x86-64, ET_DYN, interp /lib/ld-musl-x86_64.so.1,
+                                NEEDED [libc.musl-x86_64.so.1], build-id 34b42ef6…, stripped, 23 sections, no .debug_*; not a source tree
+2   lift               PASS     refused=0 unsupported_insns=0; artifact 32739607 B sha256 8514ac13e70c8541…
+3   four commands      BLOCKED  2/4 PASS, 1 BLOCKED, 1 FAIL: sh -c 'echo hi' (lift-side trap: guest trap at
+                                0x10046d9d reason 4); also FAIL df -h (byte mismatch: wasm 67 B vs native 6023 B)
+                                — a BLOCKED row means the comparison never happened, which is a wall, not a byte mismatch
+4   page boot          PASS     /2 container + ImageFs + createRuntime (/bin/busybox 33021601 B,
+                                x64-docker-guest's --lift-all program image): `busybox --list` 2031 B exit 0, byte-identical to Docker
 ```
 
-第 3 行的原文：native 腿 `4/4 PASS`（`ls /`、`cat /etc/os-release`、`uname -a`、
-`busybox --list`），wasm 腿 `0/4`，四条都是
-`lift-side trap: guest trap at 0x11041453 reason 4`——**这不是字节不匹配，是 guest 根本没跑到
-比较**。owner 是 direct backend 的"按值命名函数发射"这片——当前的 22 补丁链里，只被"值"
-命名、没有立即数/控制流边的计划内函数（`plan=4192` 里 332 个）只有加了 `--lift-all` 才进
-产物——不是本闸的 owner。
+第 3 行跑的是**目标的四条**，按目标顺序作为四个 `--argv`/`--label` 传给闸（§5.1），子行原样：
+
+```
+#  command              verdict  bytes   exit  cause
+1  echo hello           PASS         6     0
+2  --list               PASS      2031     0
+3  sh -c 'echo hi'      BLOCKED      -     -  lift-side trap: guest trap at 0x10046d9d reason 4
+4  df -h                FAIL        67     0  byte mismatch: wasm 67 B vs native 6023 B
+```
+
+native 腿 `4/4 PASS`（`echo hello` 6 B、`--list` 2031 B、`sh -c 'echo hi'` 3 B、`df -h` 6023 B），
+wasm 腿 `2/4`：前两条逐字节相同；`sh -c 'echo hi'` 是 **lift-side trap**（`0x10046d9d`，reason 4），
+guest 根本没跑到比较，owner 是 direct backend 的"按值命名函数发射"那片——当前的 22 补丁链里，
+只被"值"命名、没有立即数/控制流边的计划内函数（`plan=4192` 里 332 个）只有加了 `--lift-all`
+才进产物；`df -h` 是**字节不匹配**（wasm 67 B vs native 6023 B，从第 67 字节起）：宿主固件的
+`/proc` 里没有 `/proc/mounts`，busybox 的 `df` 只能打出表头——owner 是固件/`/proc` 的提供方。
+两条原因都要在摘要里点名，不能只报 `2/4`。
 
 第 4 行能绿而第 3 行不能，原因要写清楚：`x64-docker-guest.mjs` 打 `/2` 时给 x64lang 的参数是
 `--backend=direct --soft-mmu --lift-all --argv busybox`，产物是 33,021,601 B（第 2 行是
-30,469,770 B，没有 `--lift-all`）。同一对 ELF，多了 `--lift-all` 就能跑
-`busybox --list`（2031 B，与 Docker 逐字节相同）；但同一份 `--lift-all` 产物上，
-`ls /`、`uname -a`、`df -h` 仍然 0 字节输出，`sh -c 'echo hi'` 打出 `hi` 却
-`exit 132`（SIGSEGV）——所以第 4 行只证"页面能把 guest 上传并跑起来"，不证四命令目标。
-这也把第 3 行的墙钉在**可达性/覆盖**上，而不是容器或页面路径上。
+32,739,607 B，没有 `--lift-all`）。同一对 ELF，多了 `--lift-all` 就能跑
+`busybox --list`（2031 B，与 Docker 逐字节相同），所以第 4 行只证"页面能把 guest 上传并跑起来"
+（它拿第 3 行 `--list` 那一行的 native 字节做参照），不证四命令目标；这也把第 3 行的两道墙钉在
+**可达性/覆盖**（`sh -c`）与**固件 `/proc`**（`df -h`）上，而不是容器或页面路径上。
 
 ### 6.4 反面用例（同一条命令，当场说清楚）
 
