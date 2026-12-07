@@ -2159,6 +2159,162 @@ direct 侧的落地形态和它多受的两条约束（ABI 不许长出新导入
 `patch -p1 -F0` 干净（无 reject、零 offset、零 fuzz），`diff -r src tests docs`
 与施工树完全相同，`sh build.sh` 通过。
 
+### 9f.12 跳进 LOCK 前缀之后是真正的指令边界（`d3-s6f-block-boundaries`，S6f）
+
+#### 墙在哪
+
+§9f.11 的收尾把下一道墙记成 `0x8ecab0`（`_dl_mcount` 的函数入口）、报文
+`branch target is not an instruction boundary of this function`，并注明"要过它
+需要按函数逐个核对解码长度与跳转目标，那是独立的一片"。这一片就是那片。
+
+**它不是指令缺口**：`--survey` 的 opcode 桶在 S6e 之后是空的（`unsupported_insns=0`），
+6 处 `refused` 全部是块模型的**形状**拒绝，而且是同一处。定位方式是给
+`wb_leaders` 的边界检查加一条临时诊断，打印函数界、分支地址与目标，以及目标落在
+哪条指令的第几个字节：
+
+```
+entry=0x8ecab0 end=0x8ecc90 branch@0x8ecbc2 len=2 mnem=jcc target=0x8ecbc5
+inside: 0x8ecbc4 len=7 mnem=inc off=1 raw=f0 ff 05 55 48 42 00
+```
+
+`objdump -d` 对照：
+
+```
+8ecbb9  64 83 3c 25 18 00 00 00 00  cmp DWORD PTR fs:0x18,0x0  ; __libc_multiple_threads
+8ecbc2  74 01                       je  8ecbc5                 ; 单线程：跳过 lock
+8ecbc4  f0 ff 05 55 48 42 00        lock inc DWORD PTR [rip+0x424855]  ; narcs
+8ecbc5         ff 05 55 48 42 00     inc  DWORD PTR [rip+0x424855]
+```
+
+**四个候选原因里是哪一条**：不是线性解码解同步（`[0x8ecbc4, 0x8ecbc5)` 之间只有
+一个字节 `f0`，是一条完整的 legacy 前缀，不是立即数/位移/ModRM 的中段）；不是函数
+被截短（`st_size` = 480 = `0x1e0`，`0x8ecab0 + 0x1e0 = 0x8ecc90`，与 `end_addr`
+一致）；不是"客户机从不走的数据"（**两条后继都真的执行**，glibc 用这个形状在单
+线程时省掉原子 RMW）。它就是清单里的第三条：**目标落在一条被当成一个整体的指令
+内部，而客户机确实从那里进入**——跳过的正好是 `0xf0` LOCK 前缀，于是
+`0x8ecbc5` 上是同一条指令的无锁形式（6 字节，结束地址与有锁形式相同）。
+
+`docs/semantics.md` §1 的"jcc 的前缀跳过边界"规则**只覆盖函数入口**（
+`lf_entry_inside` + `lf_vet_prefix_skip`，注释里已经点名 uya-agent 的
+`0x8b6602 74 01`）；函数**内部**的同一个形状落在块模型的 leader 规则上，那条规则
+没有这个例外，所以整函数拒绝。
+
+#### 改了什么
+
+**只在 direct 后端自己的解码里拆**（`src/x64/wasm/module.c6` 的 `wm_decode`，
+新增 `wm_lock_split` + `wm_span_insn` + `wm_direct_flow` + `wm_lock_byte`）。
+跨过目标的那条指令变成 `[f0]=nop` + `[裸 body]`，指令流仍连续、有序、总长度不变，
+于是 `wb_find_insn` 的二分、`fall-through 是 i+1` 的规则、D5 的字节切分看到的字节
+与拆分前完全一样，只是多了一个边界。**块模型的完整性检查一个字都没改**：
+`wb_leaders` 仍然按同一条报文拒绝解同步的解码。
+
+**为什么不在提升器里改**：`Insn.locked` 是**有语义**的，§2.7 把
+`lock add/inc/dec/…` 下降成一条 `atomicrmw … seq_cst`，IR 链因此是原子语义；
+而 direct 后端跑一个客户 CPU，`wl_xadd`/`wl_cmpxchg`/`wl_bit` 的注释早就写明
+"load/modify/store 本身就是整个事务"，`wm_view` 也根本不把 `Insn.locked` 带进
+`WInsn`。在提升器里拆会让 IR 链静默丢掉原子性；这条事实属于后端，所以拆分也
+属于后端。两个后端共享的指令流一位没动，`lifter_blocks=104517` 因此不变。
+
+**规则的三条证明义务**（§2.29 逐条展开）：目标必须由直接转移命名（`jmp`/`jcc`/
+`jrcxz`/`xbegin`，即块模型会去查 `dst.disp` 的那些）；目标必须严格落在一条指令
+内部且两者之间**每个字节都是 `0xf0`**；从目标独立解码出的指令必须**正好结束在
+同一条指令的结束地址**上。第一条保证只处理"会被查的目标"，第二条把"解同步"挡在
+外面（立即数/位移里的目标没有前缀串），第三条是让"前缀集合以后可以放宽"这件事
+有可验证门槛的那道门（对 `0xf0` 恒成立，因为 LOCK 不改变长度）。
+
+**顺带的一处宿主补口**（`tests/direct_host.mjs`）：整机提升过去之后，`uya-agent
+--version` 在这台最小宿主上先撞 `unsupported syscall 267`（`readlinkat`），再撞
+`160`（`setrlimit`）。两条都不是客户机 trap、也不是模型拒绝，而是宿主的系统调用
+表里没有它们；按这个文件既有的口径（`getcwd` 固定 `/`、`prlimit64` 报无限制、
+`rseq` 报 `-ENOSYS`）补两行：`readlinkat` → `-ENOENT`（这台宿主没有文件系统，
+模型对"固件不提供的路径"就是这个答案，找 `/proc/self/exe` 的调用方会走兜底），
+`setrlimit` → `0`（与 `prlimit64` 同一张不建模的表，同一个答案）。
+
+#### 数字（全部 `--backend=direct`）
+
+- **静态钉值一位不动**：`/tmp/bb_static --argv busybox,--list --soft-mmu` →
+  `42,215,441` B、sha256
+  `43f6c48a6fed283f89768528181c0bc7e06fd46bf43978cf114a86f66e94f631`，与基线
+  构建 `cmp` 逐字节相同；四种组合（plain `38,923,663` / soft `42,215,441` /
+  `--lift-all` `38,992,925` / 两者 `42,291,912`）全部逐字节相同，`--stats` 五行
+  一字不差（`coverage=95`、`blocks=75178`、`instructions=273379` 不动——静态
+  busybox 是 musl，**这个形状一处都没有**）。
+- **真实对**（alpine:3.22 busybox + 镜像自带 musl，`--lift-all --soft-mmu`）：
+  `echo hello` 6 B、`--list` 2,031 B；`33,377,179` B / `74047c88…` 与
+  `33,377,167` B / `ffd99df0…`，与基线构建逐字节相同（同样 0 处）。
+- **uya-agent 的整机提升第一次成功**：`95,687,817` B 的 wasm。`--survey`：
+  `refused` **6 → 0**、`blocks` 112,554 → **112,659**、`instructions` 760,752 →
+  **761,186**、`dispatcher` 2,482 → **2,488**、`cfgs_irreducible` 2,269 →
+  **2,275**、`first_refusal` `0x8ecab0` → `0`；`plan/reached/emitted/functions`
+  不变（8230/7998/8140/8145），`lifter_blocks` 104,517 不变。
+- **它跑起来了**：`node tests/direct_host.mjs /tmp/ua.wasm --expect-exit 0
+  --save-out OUT` → exit 0、stdout **`uya-agent 1.1.0`**（16 B），与原生
+  `~/.local/bin/uya-agent --version` 的 16 字节逐字节相同。第一次撞的**不是**
+  guest trap，而是宿主 shim 缺 `readlinkat`/`setrlimit` 两条（见上），补上之后
+  没有再 trap。
+- **405/405**：`node tools/x64lang-parity.mjs suite --all-applets --backend
+  direct --jobs 8` → 405 个 applet、`mismatched 0`。
+- **几何两套不动**：`node tools/x64-docker-dynamic.test.mjs` 29/29、
+  `node tools/x64-docker-guest-dynamic.test.mjs` → `PASS 130 checks`。
+- **单元测试 0 失败**：`c6c -test` 逐模块 decode 143、wasm/module **201 → 205**
+  （本片 +4）、lift 512、link 53、elf 20、wasm/lower 4、wasm/blocks 13、
+  wasm/encode 4、wasm/flags 9、wasm/alu 23。
+
+#### 这个原因有多少个函数共享
+
+**一处**。对 uya-agent 的 `.text`（5,242,367 B）做字节扫描，`jcc`/`jrcxz`/`jmp`
+`rel8` 的位移正好是 `+1` 而下一个字节是 `0xf0` 的站点只有 **1 个**：`0x8ecbc2`
+的 `74 01 f0`。`refused=6` 是**同一处被 6 个入口各撞一次**：`_dl_mcount` 本体
+（`0x8ecab0`）加上提升器按 §1 的中段入口规则播种的 5 个入口（`0x8ecb06`、
+`0x8ecb2c`、`0x8ecb3c`、`0x8ecb41`、`0x8ecb48`，界都是 `0x8ecc90`），每个都从
+自己的起点线性解码到同一个符号末尾，因此都跨过同一个站点。修复是**解码层的
+规则**而不是按函数特判，所以一处规则覆盖全部 6 个入口——`refused` 直接归零就是
+这个覆盖的证据。`blocks +105` / `instructions +434` 是这 6 个入口的身体第一次
+真的被发射出来（其中 5 个在此之前整块没发）。
+
+#### fixture
+
+`src/x64/wasm/module.c6` 四条用例（`wasm/module` 201 → 205）：
+
+- **正例**：`_dl_mcount` 那 19 个字节原样发射；参照体是同一个程序只把 `74 01`
+  换成 `74 00`（目标落在 `lock inc` 第一个字节上，本来就不拆）。两者的差必须正好
+  是**一条指令 + 一个块**（`st.insns` 不数控制流，所以 4 对 3、块 3 对 2）——
+  这条钉子证明被跳过的那个字节真的变成了一条指令和一个块起点，而不只是"没报错"。
+- **反例一（同形状、非惰性前缀）**：把 `0xf0` 换成 `0x66`（`66 90` = `xchg ax,ax`）
+  必须继续按 `branch target is not an instruction boundary` 拒绝。`0x66` 在本
+  模型里改变操作数宽度，去掉它就不是同一条指令了。
+- **反例二（解同步）**：`eb 03` 跳进 `48 8b 05 11 22 33 44` 的位移里必须继续
+  拒绝。这个形状与正例的唯一区别就是"被跳过的字节是不是惰性前缀"，所以它钉住的
+  正是"新规则没有退化成'任何目标都接受'"。
+- **惰性证明**：`lock inc [m]` 与 `inc [m]` 发射**逐字节相同的 body**。操作数用
+  绝对 `disp32` 形式（rip 相对形式会让"下一条指令"随 `0xf0` 移动，访问地址也就
+  变了），无锁那条补一个 `0x90` 让两个程序等长（函数体在末尾物化"最后一条指令
+  之后"的客户地址，`ret` 必须落在同一个地址上；`0x90` 自己一个字节都不发）。
+  这一条就是拆分合法性的全部理由，所以它被单独钉住。
+
+#### 还拒绝什么、下一道墙
+
+- **块模型的边界检查没有放宽**：它仍然要求每个直接分支目标是本函数的一条指令
+  起点，仍然按同一条报文拒绝解同步的解码（两个反例钉住）。放宽的只是"什么样的
+  目标算指令起点"——而且只在 `0xf0` 这一段前缀上。
+- **`0x66`/`0x67`/`f2`/`f3`/段前缀的跳过仍是拒绝**：它们在模型里有语义。要覆盖
+  `rep` 前缀的字符串指令那种"跳进重复形式"的形状，需要的是**重叠指令**
+  （`f3 a4` 与 `a4` 长度不同，一个连续数组表达不了），不是这一条规则。
+- **下一道墙不在提升期**：`--survey refused=0`，opcode 桶与形状桶都空了。剩下的
+  都在**运行期**：这台最小宿主只服务 39 个系统调用号，`uya-agent --version`
+  用到的 `readlinkat`/`setrlimit` 刚补上；任何更重的子命令都会先撞宿主的能力面，
+  而不是模型的。第二个已知缺口仍是 §9f.11 记的软 MMU 零长度缓冲区
+  （`write(fd, buf, 0)`）。
+- **AVX 仍是最大的语义墙**：VEX.L=1（YMM）与 EVEX 一律拒绝，与 §9f.10/§9f.11
+  相同；uya-agent 的 `--lift-all` 仍跳过 `__wmemchr_evex*` 一族（`skipped`，不是
+  `refused`）。
+
+#### 补丁本身
+
+`tools/x64lang/patches/d3-s6f-block-boundaries.patch`：在全新 `/tmp/v6e` 副本上
+`patch -p1 -F0` 干净（无 reject、零 offset、零 fuzz），`diff -r src tests docs`
+与施工树完全相同，`sh build.sh` 通过。
+
 ## 10. D5 step 0 实测（`tools/x64lang/patches/d5-s0-data-carve.patch`，基线 `51efc9f` + S1 + S2 + S3 + S4 + S4a）
 
 编号照 §2.2 的优化清单：本节就是那份清单的**第 0 项**——"data 段不重发 `.text`"。

@@ -1,0 +1,453 @@
+# x64lang S6f: a branch that enters an instruction through its LOCK prefix
+# (docs/x64lang-direct-d3-plan.md 9f.12)
+#
+# Apply with -p1 after d3-s6e-misc-opcodes (chain piece 32), zero offset and
+# zero fuzz. Files: 3, none new; the plan/patch-chain half of this slice lives
+# in the c6os tree, which has no src/ and is not what this patch applies to.
+#   src/x64/wasm/module.c6     wm_lock_split + wm_span_insn + wm_direct_flow +
+#                              wm_lock_byte, called at the end of wm_decode:
+#                              a direct branch whose target is the byte after a
+#                              run of 0xf0 inside one decoded instruction names a
+#                              real instruction start, so that instruction is
+#                              split into [prefix nop] + [bare body]. Narrow by
+#                              construction: only 0xf0 is inert here (this
+#                              backend runs one guest CPU, lower.c6's
+#                              wl_xadd/wl_cmpxchg/wl_bit say so), and the tail
+#                              must re-decode to an instruction ending exactly
+#                              where the spanning one ends. blocks.c6's leader
+#                              check is untouched -- a desynchronised target
+#                              (inside an immediate, a displacement, a ModRM) and
+#                              a non-inert prefix (0x66/0x67/f2/f3/segment) are
+#                              still refused with the same message.
+#                              Four new wasm/module tests (201 -> 205): the
+#                              _dl_mcount shape is accepted and is exactly one
+#                              instruction + one block more than the same program
+#                              whose branch lands on the lock byte; the 0x66
+#                              variant and the disp32 variant are still refused;
+#                              lock inc and inc emit a byte-identical body.
+#                              +273 -0
+#   tests/direct_host.mjs      two host syscall rows, in this file's own idiom:
+#                              readlinkat -> -ENOENT (no filesystem here) and
+#                              setrlimit -> 0 (same unmodelled table as
+#                              prlimit64). Neither is a guest trap; they are what
+#                              the lifted uya-agent asks for before it can print
+#                              its version. +11 -0
+#   docs/semantics.md          new 2.29: the rule, its three proof obligations,
+#                              why the split belongs to the direct backend and not
+#                              to the lifter (Insn.locked is an atomicrmw in the
+#                              IR chain, inert here), and the tests that pin it;
+#                              plus one line on 1's "jcc prefix-skip boundary"
+#                              bullet, which only ever covered function *entry*
+#                              and now points at 2.29 for the in-function shape.
+#                              +56 -1
+#
+# Observable: uya-agent --lift-all --soft-mmu now lifts (95,687,817 B, was a hard
+# refusal at _dl_mcount's 0x8ecbc5) and boots: direct_host prints
+# `uya-agent 1.1.0` and exits 0, byte-identical to the native binary's output.
+# --survey refused 6 -> 0. The static busybox fixture and the alpine:3.22 pair are
+# byte-identical to the baseline (musl never emits this shape).
+--- a/docs/semantics.md
++++ b/docs/semantics.md
+@@ -53,7 +53,10 @@
+   后继都是真实的（落空边是有锁的 RMW，taken 边是无锁的同一个操作）。这条规则
+   **只**对 `jcc` 生效，并且要求从目标地址独立线性解码到符号末尾：解码失败、
+   出现零长度指令、或任何指令跨出符号界都是带**精确地址与字节**的硬错误。目标
+-  落在立即数或位移里（它前面不是前缀串）没有这个例外，`call`/尾跳也不走它；
++  落在立即数或位移里（它前面不是前缀串）没有这个例外，`call`/尾跳也不走它。
++  **这条只覆盖函数入口**；同一个形状出现在**函数内部**（目标落在本函数的一条
++  指令中间）时归块模型的 leader 规则管，direct 后端为此另有一条更窄的拆分规则，
++  见 §2.29；
+ - **条件分支的两个后继都保留**：`jcc`/`jrcxz` 的 taken 边到另一个已提升
+   入口（符号入口或上一条的中段入口）时，它进入一个合成块
+   `call void @<目标>(ptr %st)` + `ret void`（与跨函数 tail `jmp` 同一形状），
+@@ -1427,6 +1430,68 @@
+ 有解码器的具名形式拒绝与块模型的形状拒绝，这一点记在
+ `docs/x64lang-direct-d3-plan.md` §9f.11。
+ 
++### 2.29 跳进 LOCK 前缀之后：direct 后端的指令边界（`d3-s6f`）
++
++§1 的"jcc 的前缀跳过边界"那条规则只回答**函数入口**：一个直接分支的目标落在
++一个有长度的 `STT_FUNC` 内部、而它前面正好是一段 legacy 前缀时，提升器把目标
++当作一个独立入口播种。它没有回答**函数内部**的同一个形状——块模型的 leader 规则
++仍然要求每个直接分支的目标是"本函数线性解码出来的一条指令的起点"，于是一个
++`je` 跳过 `lock inc` 的 `f0` 会让**整个函数**以
++`branch target is not an instruction boundary of this function` 拒绝。
++uya-agent 的 `_dl_mcount` 就是这一处（§2.7 的 LOCK 与 §1 的中段入口都不覆盖它）：
++
++```
++8ecbb9  64 83 3c 25 18 00 00 00 00   cmp DWORD PTR fs:0x18,0x0   ; __libc_multiple_threads
++8ecbc2  74 01                        je  8ecbc5                  ; 单线程：跳过 lock
++8ecbc4  f0 ff 05 55 48 42 00         lock inc DWORD PTR [rip+0x424855]   ; narcs
++```
++
++**两条后继都是真的**：`0x8ecbc4` 跑有锁的 RMW，`0x8ecbc5` 跑无锁的同一个操作
++（同一条指令去掉前缀，6 字节，结束地址与有锁形式相同）。所以 `0x8ecbc5` 在硬件
++上是**指令起点**，不是"指令中间"。
++
++direct 后端把这条指令拆成 `[f0]=nop` + `[ff 05 …]=inc`，依据是它自己的内存模型：
++**本后端跑一个客户 CPU，LOCK 在这里是惰性的**（`x64/wasm/lower.c6` 的
++`wl_xadd`/`wl_cmpxchg`/`wl_bit` 对 `lock add`/`lock or`/`lock xchg` 说的是同一句
++——load/modify/store 本身就是整个事务），因此 `lock inc [m]` 与 `inc [m]` 发射
++**逐字节相同**的 body。拆开之后两条边都被忠实表达：落空边执行 nop 再执行无锁
++RMW，taken 边直接执行无锁 RMW。
++
++**这与 IR 链不冲突，因为 IR 链的 LOCK 不是惰性的**：§2.7 把
++`lock add/inc/dec/…` 下降成一条 `atomicrmw … seq_cst`。所以这条拆分**只在
++direct 后端自己的解码里做**（`x64/wasm/module.c6` 的 `wm_decode`），
++提升器的指令流（两个后端共享的那一份）一个字节都不动——`wm_view` 根本不把
++`Insn.locked` 带进 `WInsn`，正是"这个后端没有原子语义"的既有表述。
++
++规则是窄的，三条都是证明义务：
++
++- 目标必须由**直接转移**命名（`jmp`/`jcc`/`jrcxz`/`xbegin`，即块模型的
++  `wb_cond_flow` + `wb_jump_flow`），因为只有这些目标的 `dst.disp` 会被
++  `wb_leaders`/`wb_edges` 当客机地址去查；
++- 目标必须严格落在一条已解码指令内部，且两者之间的**每一个字节都是 `0xf0`**。
++  落在立即数、位移或 ModRM 里的目标没有这段前缀串，仍是同一条硬错误——那正是
++  **线性解码解同步**的样子，检查必须继续拒绝它。`0x66`/`0x67`/`f2`/`f3`/段前缀
++  同样不拆：它们在本模型里**有**语义（操作数宽度、重复、段基），去掉就变了；
++- 从目标地址**独立解码**出来的指令必须**正好结束在同一条指令的结束地址**上。
++  对 `0xf0` 这条恒成立（LOCK 不改变长度），它存在是为了让"前缀集合可以安全
++  放宽"这件事有一个可验证的门槛，而不是靠 `0xf0` 的特殊性。
++
++三条都成立时，跨过目标的那条指令变成 `[前缀 nop]` + `[裸 body]`：指令流仍然
++连续、有序、总长度不变，所以 `wb_find_insn` 的二分、`fall-through 是 i+1` 的
++规则与 D5 的字节切分看到的字节与拆分前完全一样——只是多了一个边界。**块模型的
++完整性检查一个字都没改**：它仍然要求每个直接分支目标是本函数的一条指令起点，
++仍然按同一条报文拒绝解同步的解码。
++
++**测试**：`src/x64/wasm/module.c6` 的四条用例。（1）上面那 19 个字节原样能发射，
++且与"`74 00`（目标落在 `lock inc` 第一个字节上，本来就不拆）"的参照体相比正好
++多一条指令、多一个块——`st.insns` 不数控制流，所以是 4 对 3、块 3 对 2；
++（2）同一形状把 `0xf0` 换成 `0x66`（`66 90`）必须继续按同一条边界错误拒绝；
++（3）`eb 03` 跳进 `48 8b 05 11 22 33 44` 的位移里必须继续拒绝——这两个用例钉住
++"新规则没有退化成'任何目标都接受'"；（4）`lock inc [m]` 与 `inc [m]` 发射
++逐字节相同的 body（操作数用绝对 `disp32` 形式、无锁那条补一个 `0x90`，让两个
++程序等长——函数体在末尾物化"最后一条指令之后"的客户地址），这一条就是拆分
++合法性的全部理由。`docs/x64lang-direct-d3-plan.md` §9f.12 是实测账。
++
+ ## 3. flags
+ 
+ 在**指令宽度**（i8/i16/i32/i64）上计算，然后合并进 `rflags`：16 位形式的
+--- a/src/x64/wasm/module.c6
++++ b/src/x64/wasm/module.c6
+@@ -855,6 +855,171 @@
+     return 0;
+ }
+ 
++/* ---- LOCK-prefix-skipped instruction boundaries -------------------------
++ *
++ * A direct branch may name the byte *after* the LOCK prefix of the instruction
++ * it falls through into. glibc emits exactly that to elide an atomic RMW when
++ * the process has one thread -- this is uya-agent's `_dl_mcount`:
++ *
++ *     8ecbb9  cmp DWORD PTR fs:0x18,0x0             ; __libc_multiple_threads
++ *     8ecbc2  74 01              je 8ecbc5           ; one thread: skip the lock
++ *     8ecbc4  f0 ff 05 55 48 42 00  lock inc DWORD PTR [rip+0x424855]  ; narcs
++ *
++ * Both successors are real: 0x8ecbc4 runs the locked form, 0x8ecbc5 the
++ * unlocked one (the same instruction with its prefix removed, six bytes, ending
++ * where the locked form ends). The linear decode sees one seven-byte
++ * instruction at 0x8ecbc4, so 0x8ecbc5 is not an instruction boundary and
++ * wb_leaders refuses the whole function with "branch target is not an
++ * instruction boundary of this function".
++ *
++ * It *is* a boundary of the machine, and splitting it here is exactly faithful
++ * because LOCK is inert in this backend: it runs one guest CPU, so the
++ * load/modify/store pair already is the whole transaction (see lower.c6's
++ * wl_xadd/wl_cmpxchg comments, which say the same thing about `lock add`,
++ * `lock or` and `lock xchg`). `lock inc [m]` and `inc [m]` lower to the same
++ * bytes, so a one-byte no-op for the prefix followed by the bare body describes
++ * the guest on *both* edges. The IR chain models LOCK as an atomicrmw, which is
++ * why this split lives in the direct backend's own decode (wm_decode) and not
++ * in the lifter's stream: that stream is shared, and this fact is not.
++ *
++ * The rule is deliberately narrow, and each clause is a proof obligation:
++ *
++ *   - the target must be named by a *direct* transfer whose dst the model
++ *     resolves to a guest address (wm_direct_flow) -- those are the only
++ *     targets wb_leaders and wb_edges look up, so they are the only ones that
++ *     have to be boundaries;
++ *   - the target must be strictly inside one decoded instruction, and every
++ *     byte between that instruction's start and the target must be 0xf0. A
++ *     target inside an immediate, a displacement or a ModRM byte has no such
++ *     run and stays the hard error: that is what a *desynchronised* linear
++ *     decode looks like, and the check must keep rejecting it;
++ *   - the bytes from the target must decode on their own to an instruction
++ *     that ends exactly where the spanning instruction ends. That rejects the
++ *     prefixes whose removal changes the operand width or the opcode
++ *     (0x66/0xf3/0xf2/0x64/0x65/0x67) even when the branch skips them, so the
++ *     split can never desynchronise the stream it is inserted into.
++ *
++ * When all three hold the spanning instruction becomes [prefix no-op] + [bare
++ * body]. The stream stays contiguous, sorted and the same total length, so
++ * every consumer sees the bytes it saw before -- now split in two, which is
++ * what makes the target a block leader. */
++
++/* 0xf0 is the only prefix this split may skip. It is the one prefix this
++ * backend gives no semantics to, so removing it cannot change an answer. */
++static bool wm_lock_byte(u8 b)
++{
++    return b == 0xf0;
++}
++
++/* Is this mnemonic a direct transfer whose dst.disp the block model resolves to
++ * a guest address? These are the mnemonics wb_leaders/wb_edges look up with
++ * wb_find_insn (x64.wasm.blocks' wb_cond_flow + wb_jump_flow), and the two
++ * enumerations agree numerically because wm_view copies Insn.mnem unchanged. */
++static bool wm_direct_flow(int mnem)
++{
++    return mnem == (int)M_JMP || mnem == (int)M_XBEGIN
++           || mnem == (int)M_JCC || mnem == (int)M_JRCXZ;
++}
++
++/* The index of the decoded instruction whose [addr, addr+len) strictly contains
++ * `t`, or WBN_NONE. The array is sorted and contiguous, so a binary search for
++ * the first instruction at or after `t` names its predecessor in one step. */
++static u32 wm_span_insn(Insn *ins, u32 n, u64 t)
++{
++    u32 lo = 0;
++    u32 hi = n;
++    while (lo < hi) {
++        u32 mid = lo + (hi - lo) / 2;
++        if (ins[mid].addr < t)
++            lo = mid + 1;
++        else
++            hi = mid;
++    }
++    if (lo == 0)
++        return (u32)WBN_NONE;
++    u32 k = lo - 1;
++    if (t >= ins[k].addr + (u64)ins[k].len)
++        return (u32)WBN_NONE;
++    return k;
++}
++
++/* Split every instruction a direct branch enters through a run of LOCK
++ * prefixes. `base` is the guest address of code[0]; the buffer has room for
++ * `cap` instructions, which the byte bound already guarantees is enough: a
++ * split replaces an instruction of at least two bytes with two, so the total
++ * count can never exceed the body's byte count. */
++static void!error wm_lock_split(u8[:] code, u64 base, Insn *ins, u32 *np, u32 cap)
++{
++    u32 n = *np;
++    u32 i = 0;
++    while (i < n) {
++        Insn *in = &ins[i];
++        if (!wm_direct_flow(in->mnem) || in->dst.kind != (int)K_REL) {
++            i++;
++            continue;
++        }
++        u64 target = (u64)in->dst.disp;
++        u32 k = wm_span_insn(ins, n, target);
++        if (k == (u32)WBN_NONE || k == i) {
++            i++;
++            continue;
++        }
++        u64 host_addr = ins[k].addr;
++        u32 host_len = ins[k].len;
++        u64 run = target - host_addr;
++        u64 hoff = host_addr - base;
++        if (run == 0 || run >= (u64)host_len || hoff + run >= code.len) {
++            i++;
++            continue;
++        }
++        bool inert = 1;
++        u64 z = 0;
++        while (z < run) {
++            if (!wm_lock_byte(code[hoff + z])) {
++                inert = 0;
++                break;
++            }
++            z++;
++        }
++        if (!inert) {
++            i++;
++            continue;
++        }
++        /* The proof that the target is a real instruction start: the bytes from
++         * there decode on their own, and the instruction they form ends exactly
++         * where the spanning instruction ends. Anything else leaves the stream
++         * alone and the block model's refusal stands. */
++        Insn tail = {0};
++        tail.fixup = 0xffffffff;
++        bool good = 1;
++        decode(code, hoff + run, target, &tail) catch ex {
++            good = 0;
++        };
++        if (!good || tail.len == 0 || (u64)tail.len != (u64)host_len - run) {
++            i++;
++            continue;
++        }
++        if (n + 1 > cap)
++            return err(SHAPE, "a function needs more instructions than its byte size");
++        memmove(&ins[k + 2], &ins[k + 1], (usize)(n - k - 1) * sizeof(Insn));
++        Insn nop = {0};
++        nop.fixup = 0xffffffff;
++        nop.addr = host_addr;
++        nop.len = (u32)run;
++        nop.mnem = (int)M_NOP;
++        u8[:] nraw = {code.data + hoff, run};
++        nop.raw = nraw;
++        ins[k] = nop;
++        ins[k + 1] = tail;
++        n++;
++        /* The instruction that used to sit at index i is still there, one slot
++         * later, when the split happened at or before it. */
++        i += k < i ? 2 : 1;
++    }
++    *np = n;
++    return 0;
++}
++
+ /* Decode one function's bytes into Insn[]. The instruction count is bounded by
+  * the byte count (every instruction is at least one byte). The buffer belongs to
+  * g_scratch: it stays valid until the next wm_decode, which is exactly as long as
+@@ -890,6 +1055,9 @@
+     }
+     if (n == 0)
+         return err(SHAPE, "a function of this program has no instructions");
++    /* A branch that enters an instruction through its LOCK prefix names a real
++     * instruction start; split it so the block model can see the boundary. */
++    try wm_lock_split(code, f->addr, insns, &n, (u32)size + 1u);
+     f->insn = insns;
+     f->ninsn = n;
+     return 0;
+@@ -4556,3 +4724,117 @@
+     if (soft.insns != flat.insns)
+         return err(9, "the window lookup changed the lowered instruction count");
+ }
++
++test "跳进 LOCK 前缀之后的字节是真正的指令边界（glibc 单线程 lock 省略）" {
++    /* uya-agent 的 _dl_mcount 里那一段，逐字节：
++     *
++     *     64 83 3c 25 18 00 00 00 00   cmp DWORD PTR fs:0x18,0x0
++     *     74 01                        je  +1
++     *     f0 ff 05 00 00 00 00         lock inc DWORD PTR [rip+0]
++     *     c3                           ret
++     *
++     * `je` 的目标是 0x40_100c，也就是 `lock inc` 的第二个字节：两条后继都是真的
++     * （锁住的那条和无锁的那条），线性解码只在 0x40_100b 上看到一条 7 字节指令，
++     * 所以 0x40_100c 不是指令边界，块模型整函数拒绝。wm_lock_split 把它拆成
++     * [f0]=nop 和 [ff 05 …]=inc，边界因此存在。
++     *
++     * 参照体是同一个程序、只把 `74 01` 换成 `74 00`（目标正好落在 `lock inc` 的
++     * 第一个字节上，本来就是边界，所以不拆）：两条流水线的差必须正好是一条指令
++     * 和一个块。`st.insns` 不数控制流（jcc 归块模型），所以参照体是 cmp+inc+ret=3、
++     * 拆分体是 cmp+nop+inc+ret=4；块数 2 对 3。 */
++    u8 split[19] = {0x64, 0x83, 0x3c, 0x25, 0x18, 0x00, 0x00, 0x00, 0x00,
++                    0x74, 0x01,
++                    0xf0, 0xff, 0x05, 0x00, 0x00, 0x00, 0x00,
++                    0xc3};
++    u8 ref[19] = {0x64, 0x83, 0x3c, 0x25, 0x18, 0x00, 0x00, 0x00, 0x00,
++                  0x74, 0x00,
++                  0xf0, 0xff, 0x05, 0x00, 0x00, 0x00, 0x00,
++                  0xc3};
++    u8[:] sv = {split, 19};
++    u8[:] rv = {ref, 19};
++    WDirectStats ss = {0};
++    WDirectStats rs = {0};
++    char msg[192] = {0};
++    int rc = wm_t_build(sv, 0x401000, 0x401000, 1, msg, sizeof(msg), &ss);
++    if (rc != 0)
++        return err(1, msg[0] == 0 ? "the lock-elision shape was refused" : msg);
++    rc = wm_t_build(rv, 0x401000, 0x401000, 1, msg, sizeof(msg), &rs);
++    if (rc != 0)
++        return err(2, msg[0] == 0 ? "the boundary-aligned reference was refused" : msg);
++    if (ss.blocks != rs.blocks + 1)
++        return err(3, "the split did not make the skipped byte a block start");
++    if (ss.insns != rs.insns + 1)
++        return err(4, "the split did not turn the lock form into prefix+body");
++}
++
++test "同一形状换成 0x66 前缀仍然拒绝：那不是指令边界" {
++    /* 只把 0xf0 换成 0x66（`66 90` = xchg ax,ax）：跳过 0x66 会改变操作数宽度，
++     * 本后端给 0x66 真语义，所以它不能拆。规则必须继续拒绝它——这正是"新规则
++     * 没有退化成'任何目标都接受'"的钉子。 */
++    u8 code[14] = {0x64, 0x83, 0x3c, 0x25, 0x18, 0x00, 0x00, 0x00, 0x00,
++                   0x74, 0x01,
++                   0x66, 0x90,
++                   0xc3};
++    u8[:] view = {code, 14};
++    WDirectStats st = {0};
++    char msg[192] = {0};
++    int rc = wm_t_build(view, 0x401000, 0x401000, 1, msg, sizeof(msg), &st);
++    if (rc == 0)
++        return err(1, "a 0x66-prefixed target was accepted as a boundary");
++    if (strstr(msg, "branch target is not an instruction boundary") == 0)
++        return err(2, "the refusal is not the block model's boundary check");
++}
++
++test "跳进 disp32 中间仍然拒绝：那才是解同步的线性解码" {
++    /* `eb 03` 跳到 0x40_1005，落在 `48 8b 05 11 22 33 44` 的位移里：跳过的三个
++     * 字节是 opcode 和 ModRM，不是前缀。这个形状与上面那个唯一的区别就是"被跳过
++     * 的字节是不是惰性前缀"，所以它必须继续按同一条错误拒绝。 */
++    u8 code[10] = {0xeb, 0x03, 0x48, 0x8b, 0x05, 0x11, 0x22, 0x33, 0x44, 0xc3};
++    u8[:] view = {code, 10};
++    WDirectStats st = {0};
++    char msg[192] = {0};
++    int rc = wm_t_build(view, 0x401000, 0x401000, 1, msg, sizeof(msg), &st);
++    if (rc == 0)
++        return err(1, "a target inside a disp32 was accepted as a boundary");
++    if (strstr(msg, "branch target is not an instruction boundary") == 0)
++        return err(2, "the refusal is not the block model's boundary check");
++}
++
++test "LOCK 在本后端是惰性的：lock inc 与 inc 发射同一份 body" {
++    /* 拆分之所以精确，是因为这一条：本后端跑一个客户 CPU，load/modify/store
++     * 本身就是整个事务（lower.c6 对 lock add/lock or/lock xchg 说的是同一句），
++     * 所以 `lock inc [m]` 与 `inc [m]` 必须逐字节发射同一份函数体。钉子拿两个
++     * 只差一个 0xf0 的程序比 body（不是比模块：模块还带着数据段和长度字段）。
++     * 两处细节让这个钉子只测一件事：操作数用绝对 disp32 形式，两个程序的访问地址
++     * 才是同一个 0x40_1000（rip 相对形式会让"下一条指令"随 0xf0 移动）；无锁那条
++     * 补一个 0x90 让两条程序一样长，因为函数体在末尾物化"最后一条指令之后"的客户
++     * 地址（`ret` 因此必须落在同一个 0x40_1008 上），而 0x90 自己一个字节都不发。 */
++    u8 lk[9] = {0xf0, 0xff, 0x04, 0x25, 0x00, 0x10, 0x40, 0x00, 0xc3};
++    u8 ul[9] = {0xff, 0x04, 0x25, 0x00, 0x10, 0x40, 0x00, 0x90, 0xc3};
++    u8[:] lv = {lk, 9};
++    u8[:] uv = {ul, 9};
++    WBytes lo = {0};
++    WBytes uo = {0};
++    WDirectStats st = {0};
++    char msg[192] = {0};
++    if (wm_t_build_keep(lv, 0x401000, 0x401000, 1, msg, sizeof(msg), &st, &lo) != 0)
++        return err(1, msg[0] == 0 ? "lock inc did not build" : msg);
++    defer wm_free(lo);
++    if (st.unsupported != 0 || st.insns != 2)
++        return err(2, "lock inc is not one claimed instruction plus the ret");
++    if (wm_t_build_keep(uv, 0x401000, 0x401000, 1, msg, sizeof(msg), &st, &uo) != 0)
++        return err(3, msg[0] == 0 ? "inc did not build" : msg);
++    defer wm_free(uo);
++    u32 n = 0;
++    u8[:] lb = {0};
++    u8[:] ub = {0};
++    while (wm_t_body(lo, n, &lb) == 0) {
++        if (wm_t_body(uo, n, &ub) != 0)
++            return err(4, "the two modules do not have the same function count");
++        if (lb.len != ub.len || memcmp(lb.data, ub.data, lb.len) != 0)
++            return err(5, "lock inc and inc did not emit the same body");
++        n++;
++    }
++    if (n == 0)
++        return err(6, "the modules have no function body");
++}
+--- a/tests/direct_host.mjs
++++ b/tests/direct_host.mjs
+@@ -541,6 +541,17 @@
+     case 302: /* prlimit64: the rlimit table is not modelled, so report the
+                  unlimited defaults without writing them. */
+         return 0n;
++    case 160: /* setrlimit: the same table as prlimit64, so the same answer.
++                  A guest that lowers its own RLIMIT_CORE at start-up treats a
++                  refusal as fatal, and "the limit is unlimited and the write
++                  was accepted" is the honest model answer for a host that has
++                  no rlimit table to write. */
++        return 0n;
++    case 267: /* readlinkat: this host serves no filesystem, so every path is
++                  absent. -ENOENT is the model's answer for a path the firmware
++                  does not serve, and a caller looking for its own
++                  /proc/self/exe takes the fallback for it instead of dying. */
++        return -2n;
+     case 334: /* rseq: -ENOSYS is the kernel's answer on a machine without the
+                   registration, and musl's start-up takes the fallback for it
+                   (a registered rseq area is not needed to run single-threaded). */

@@ -169,6 +169,42 @@ leg：退出 132 + reason 3 + `SURVIVED` 那行永不打印）、`miscdirect_cet
 （`_dl_mcount`）的块模型拒绝 `branch target is not an instruction boundary of
 this function`——与本片无关，整机提升仍过不去。
 
+第 33 片是 `d3-s6f-block-boundaries`（S6f：跳进 LOCK 前缀之后的字节是真正的
+指令边界，见 `docs/x64lang-direct-d3-plan.md` 9f.12），零 offset、零 fuzz 接在
+`d3-s6e-misc-opcodes` 之后，碰 3 个文件：`src/x64/wasm/module.c6`、
+`tests/direct_host.mjs`、`docs/semantics.md`。
+它与前 32 片的分界：**这一片没有动解码器、没有动下降表、也没有动块模型的检查**，
+它只回答"什么样的目标算指令起点"。块模型要求每个直接分支目标是本函数线性解码
+出来的一条指令起点，而 `_dl_mcount` 的 `74 01`（`je +1`）跳过的正好是
+`lock inc [rip+0x424855]` 的 `f0`：两条后继都真的执行（有锁/无锁的同一个 RMW），
+所以 `0x8ecbc5` 在硬件上是**指令起点**，不是指令中间。修法是在 direct 后端**自己
+的解码**里把跨过目标的那条指令拆成 `[f0]=nop` + `[裸 body]`，指令流仍连续、有序、
+总长度不变，边界因此存在。**不在提升器里拆**：`Insn.locked` 在 IR 链里是有语义的
+（`docs/semantics.md` 2.7：`lock add/inc/…` 是一条 `atomicrmw … seq_cst`），而
+direct 后端跑一个客户 CPU、LOCK 在这里是惰性的（`wl_xadd`/`wl_cmpxchg`/`wl_bit`
+的注释早就这么写，`wm_view` 也根本不带 `Insn.locked`）——这条事实属于后端，所以
+拆分也属于后端，两个后端共享的指令流一位没动（`lifter_blocks=104517` 不变）。
+规则窄而可证：目标必须由直接转移命名、两者之间**每个字节都是 `0xf0`**、从目标
+独立解码出的指令必须**正好结束在同一条指令的结束地址**上。`0x66`/`0x67`/`f2`/`f3`/
+段前缀仍拒绝（它们有语义），跳进位移/立即数的解同步目标仍按原报文拒绝。
+`docs/semantics.md` 新增 2.29，§1 的"jcc 的前缀跳过边界"那条留一行指过去（那条
+只覆盖**函数入口**，本片补的是**函数内部**）。静态 busybox 与 alpine 那一对里这个
+形状是 **0 处**（musl 不用它），所以静态四组旗标、四行 `--stats` 与真实对的两个
+产物**逐字节不动**（`42,215,441` B / `43f6c48a…`；`33,377,167` / `ffd99df0…` 与
+`33,377,179` / `74047c88…`，`cmp` 验过）。能证明这一片的是 `wasm/module` 的四条
+新用例（201 → 205）：正例把 19 个字节原样发射并与"目标落在 `lock inc` 第一个
+字节上"的参照体比较，差必须正好一条指令 + 一个块（4 对 3、块 3 对 2）；两个反例
+分别把 `0xf0` 换成 `0x66`、把目标挪进 `disp32`，都必须继续按同一条边界错误拒绝；
+第四条钉 `lock inc [m]` 与 `inc [m]` 发射逐字节相同的 body——这条就是拆分合法性的
+全部理由。**uya-agent 的整机提升第一次成功**（`95,687,817` B 的 wasm），
+`--survey refused 6 → 0`、`blocks` 112,554 → 112,659、`instructions` 760,752 →
+761,186、`first_refusal` `0x8ecab0` → `0`；并且它**跑起来了**：
+`node tests/direct_host.mjs … --expect-exit 0` → exit 0、stdout
+`uya-agent 1.1.0`（16 B，与原生 `uya-agent --version` 逐字节相同）。为此
+`tests/direct_host.mjs` 按这个文件自己的口径补了两行宿主系统调用：`readlinkat`
+→ `-ENOENT`、`setrlimit` → `0`（两条都不是客户机 trap，是宿主的能力面）。
+405/405、docker 29/29 与 guest 130 checks 全不动。
+
 ## 2. 构建
 
 ```sh
