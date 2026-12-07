@@ -68,11 +68,20 @@ LLVM IR / clang / wasm-ld / wasm-opt）能处理**带 `PT_INTERP` + `DT_NEEDED` 
   不允许"这条反正没人走"的豁免。清单由 `tools/x64lang/direct-coverage-inventory.mjs`
   按镜像语料自动生成（每个 ELF 一条 `--survey`，按助记符聚合），作为 D4 的进度表。
 - **实测缺什么**（对镜像自带的动态对 `busybox` + `libc.musl-x86_64.so.1` 跑
-  `--survey`，全部 refusal 只有两类）：`xadd` 5 处；x87 13 处，反汇编确认是
-  `f2xm1` 4、`fyl2x` 4、`fpatan` 4、`fyl2xp1` 1。
-  **订正（S4 实测，见 §8.3）**：本节早先写"`fsqrt`/`fscale` 已支持"是错的——解码把整个
-  `d9 f0..ff` 归成 `X87_TRANS_REG`（`src/x64/decode.c6:970`），直接后端对它整体按名拒绝，
-  `fsqrt`/`fscale` 都在里面；libc 里该组共 17 个 long-double body，13 个进了 plan。
+  `--survey`，全部 refusal 只有两类）：`xadd` 5 处；x87 13 处（`survey refusal x87=13`
+  只有一个桶，看不出具体指令，所以这一项要靠 §8.4 的逐站点审计）。
+  **两处订正（S4 实测）**：
+  1. 本节早先说"`fsqrt`/`fscale` 已支持"是错的——解码把整个 `d9 f0..ff` 归成
+     `X87_TRANS_REG`（`src/x64/decode.c6:970`），直接后端对它整体按名拒绝，`fsqrt`/
+     `fscale` 都在里面；libc 里该组共 17 个 long-double body（§8.4 的交叉核对：24 个
+     站点里 17 个落在 plan 的 body 内、7 个今天不被解码）。
+  2. 本节早先写"13 处 = `f2xm1` 4 + `fyl2x` 4 + `fpatan` 4 + `fyl2xp1` 1"是**整个 libc
+     的按助记符站点总数**，不是被拒绝的 13 条。逐站点实测（`tools/x64lang/x87-group-audit.mjs`
+     的 `totals`，`--verify` 13 条自检）给出：全 libc **24 个站点 / 17 个 body**，其中
+     **11 个可精确计算、13 个是超越函数**（`f2xm1` 4、`fyl2x` 4、`fpatan` 4、`fyl2xp1` 1）。
+     拒绝是按 **block** 记的（一个 block 只报一条），所以这 13 条拒绝不能直接按站点
+     mnemonic 摊开——§8.4 的"13→7→3→1→0"是**按当前解码顺序的预测**，S4a′ 落地后要用
+     实测替换它，不能当成结论。
 - **改动（用户决定：按 a 实现真模型，2026-12-07）**：`xadd` 真实现（**已落地**，
   位置订正：在发射路径 `src/x64/wasm/lower.c6`，不是只被单测引用的 `alu.c6`，见
   `d3-s4-xadd.patch` 与 §8.1）。x87 这一侧按**整组 `d9 f0..ff`** 做：其中
@@ -116,6 +125,7 @@ LLVM IR / clang / wasm-ld / wasm-opt）能处理**带 `PT_INTERP` + `DT_NEEDED` 
     ULP 距离），`k>0` 退出 1。
   - `selftest`：72 条断言（RNE 的平局/进位、次正规与溢出阈值、编解码往返、
     `f2xm1(0.5)=√2−1`（整数平方验证）、π、π/2、π/4、3π/4 与 x87 `FLDPI` 常量一致等）。
+  - **CI 门禁（套件 id `x87-golden`，`.github/workflows/tests.yml` 经 `tools/ci/run-node-suites.mjs` 必跑）**：`tools/x64lang/check-x87-golden.mjs` 要求 `gen --n 200` 逐字节复现本向量文件（日志给出 sha256）、文件形状与 4 条溢出/8 条 -0 策略行、selftest 计数 ≥72、正反两向 `check`（1 ULP 改动必须 `mismatches=1`+`ulp 1`+退出 1），并用套件内自带的 BigInt exp/ln/atan 参考独立复算 6 行与全 800 行——手改向量、参考漂移、比较退化成浮点比较都会红。
 - **向量文件 `tools/x64lang/x87-golden.json`**：800 行（四指令各 200），每行
   `{"op","in":[…],"out":…,"note"}`；`in` 的顺序是 `f2xm1:[x]`、`fyl2x:[x,y]`、
   `fyl2xp1:[x,y]`（两者都是 ST(0),ST(1)）、`fpatan:[y,x]`（ST(1),ST(0)，
@@ -500,6 +510,156 @@ S2 的判断在 S3 用模块本身验证了一遍（把 `fix.wasm` 的段表解�
 - **`lock` 语义的边界写在这里**：`lock xadd`/`lock add`/`lock cmpxchg` 等一律按非原子
   的 RMW 发射（单 guest CPU 语义等价）。将来直出要跑多线程 guest 时，这一批 lowering
   必须一起换成原子序列，不能只改 xadd。
+
+### 8.4 `d9 f0..ff` 的实测用量（镜像自带 libc）
+
+S4a′/S4b/S4c/S4d 的先后顺序要按镜像里的真实用量排，不能按 §S4 举的那一条例子。本节把整组
+在镜像自带 libc 里数清楚，并给出每条指令要满足的最小语义。
+
+- **为什么必须专门数**：后端按名拒绝的是整组（`src/x64/decode.c6:970` 把 `d9 f0..ff` 整段
+  归成 `X87_TRANS_REG`），而拒绝行只写 `x87`：
+  `0x0000000011054a7a [d9 fa] x87 unsupported by the direct backend`。survey 的直方图因此
+  只有一个桶 `survey refusal x87=13`，看不出这 13 个 body 里到底是 `fsqrt` 还是 `fpatan`。
+- **工具**：`tools/x64lang/x87-group-audit.mjs`（纯 Node + 宿主 `objdump`，**不需要 lifter
+  构建**，无 npm、无网络）：
+  `node tools/x64lang/x87-group-audit.mjs <elf> [--json out.json] [--md out.md] [--verify]`。
+  - 按 **opcode 字节**识别（剥掉前缀后 `d9 f0`…`d9 ff`），助记符来自脚本内置的 16 项表，
+    再与 objdump 的文本逐条对拍；不一致会打印出来而不是静默（本次 24/24 一致）。
+  - body 名来自符号表：有 `.symtab` 用 `.symtab`，没有就用 `.dynsym`（镜像这个 libc 是
+    strip 的，脚本打印 `names-from=.dynsym`）；body 尾按"下一个函数符号"界定，与 lifter 对
+    `size=0` 符号的规则同源（`lf_next_func_vaddr`）。
+  - 站点字节再从**文件**按节头算出的偏移读回来逐字节比对（不信任 objdump 的列表），并对可
+    执行节做一次 `d9 f0..ff` 原始字节扫描，把"不是指令起点"的字节也数出来。
+  - `--verify` 跑 13 条自检（本次全过）；同一输入两次运行，JSON 与 Markdown 逐字节相同。
+- **输入**：`/tmp/dynroot/lib/libc.musl-x86_64.so.1`（ET_DYN，662,120 B，sha256
+  `6600020a…cb067552`，`.text` vaddr `0x14080` / 文件偏移 `0x14080` / `0x56d7b`）。
+  `/tmp/dyn/busybox`（sha256 `6dcd5f01…2fde1302`）在这一组里 **0 个站点**：原始
+  字节扫描有 81 处 `d9 f0..ff` 字节对，没有一处是指令起点。所以 13 条拒绝全部来自 libc。
+- **实测总量：24 个站点、17 个 body、9 个助记符出现、7 个从不出现。**
+
+| 助记符 | opcode | 站点 | body | 算什么 | 精确可算 |
+|---|---|---:|---:|---|:--:|
+| `f2xm1` | `d9 f0` | 4 | 3（`expm1l` `exp2l` `expl`） | 2^x−1，\|x\|≤1 | 否 |
+| `fyl2x` | `d9 f1` | 4 | 4（`log10l` `log1pl` `log2l` `logl`） | ST(1)·log2(ST(0)) | 否 |
+| `fptan` | `d9 f2` | **0** | 0 | tan(ST(0))，再压一个 1.0 | 否 |
+| `fpatan` | `d9 f3` | 4 | 4（`acosl` `asinl` `atan2l` `atanl`） | atan2(ST(1), ST(0)) | 否 |
+| `fxtract` | `d9 f4` | **0** | 0 | 尾数与阶码拆成两个值 | 是 |
+| `fprem1` | `d9 f5` | 2 | 2（`remainderl` `remquol`） | IEEE 余数 + C2 | 是 |
+| `fdecstp` | `d9 f6` | **0** | 0 | TOP−1 | 是 |
+| `fincstp` | `d9 f7` | **0** | 0 | TOP+1 | 是 |
+| `fprem` | `d9 f8` | 1 | 1（`fmodl`） | 截断余数 + C2 | 是 |
+| `fyl2xp1` | `d9 f9` | 1 | 1（`log1pl`） | ST(1)·log2(ST(0)+1) | 否 |
+| `fsqrt` | `d9 fa` | 3 | 3（`acosl` `asinl` `sqrtl`） | 正确舍入的平方根 | 是 |
+| `fsincos` | `d9 fb` | **0** | 0 | sin 与 cos 两个结果 | 否 |
+| `frndint` | `d9 fc` | 3 | 3（`exp2l` `floorl` `rintl`） | 按 RC 舍入到整数 | 是 |
+| `fscale` | `d9 fd` | 2 | 2（`exp2l` `expl`） | ST(0)·2^trunc(ST(1)) | 是 |
+| `fsin` | `d9 fe` | **0** | 0 | sin(ST(0)) | 否 |
+| `fcos` | `d9 ff` | **0** | 0 | cos(ST(0)) | 否 |
+
+- **从不出现的 7 条**：`fptan`、`fxtract`、`fdecstp`、`fincstp`、`fsincos`、`fsin`、`fcos`。
+  按 §S4 的政策它们仍要补（表外指令一律硬错误），但**它们的验收不能拿这个镜像当证据**，只能
+  靠向量；S4d 的四条还得照 `x87-golden` 的格式新加向量。
+- **可精确计算的 11 个站点**：`fsqrt` 3、`frndint` 3、`fscale` 2、`fprem1` 2、`fprem` 1。
+  一个都不需要超越函数模型；其中 9 个落在 plan 的 body 里（只有 `acosl`/`asinl` 的 `fsqrt`
+  今天不进 plan，见下）。
+
+**逐 body（body 名 = 符号表名；`plan 拒绝` 列是下面黑盒测出来的）**：
+
+| body | 地址 | 站点 | 助记符（站点地址） | plan 拒绝 |
+|---|---|---:|---|---:|
+| `acosl` | `0x541b5` | 2 | `fsqrt@0x541c3` `fpatan@0x541c9` | 0 |
+| `asinl` | `0x541cc` | 2 | `fsqrt@0x541da` `fpatan@0x541dc` | 0 |
+| `atan2l` | `0x541df` | 1 | `fpatan@0x541e7` | 1 |
+| `atanl` | `0x541ea` | 1 | `fpatan@0x541f0` | 0 |
+| `expm1l` | `0x541f3` | 1 | `f2xm1@0x5421c` | 1 |
+| `exp2l` | `0x5422b` | 4 | `frndint@0x54280` `f2xm1@0x54286` `fscale@0x5428a` `f2xm1@0x542b2` | **2** |
+| `expl` | `0x542c2` | 2 | `fscale@0x542e0` `f2xm1@0x54382` | 1 |
+| `floorl` | `0x543ae` | 1 | `frndint@0x543c5` | 1 |
+| `fmodl` | `0x5498d` | 1 | `fprem@0x54995` | 1 |
+| `log10l` | `0x549bb` | 1 | `fyl2x@0x549c1` | 0 |
+| `log1pl` | `0x549c4` | 2 | `fyl2xp1@0x549da` `fyl2x@0x549e1` | 1 |
+| `log2l` | `0x549e4` | 1 | `fyl2x@0x549ea` | 0 |
+| `logl` | `0x549ed` | 1 | `fyl2x@0x549f3` | 1 |
+| `remainderl` | `0x54a10` | 1 | `fprem1@0x54a18` | 1 |
+| `remquol` | `0x54a24` | 1 | `fprem1@0x54a2c` | 1 |
+| `rintl` | `0x54a65` | 1 | `frndint@0x54a69` | 1 |
+| `sqrtl` | `0x54a76` | 1 | `fsqrt@0x54a7a` | 1 |
+
+**与 emit plan 的交叉核对（13 条拒绝落在哪些站点上）**
+
+- **计数单位是函数，不是指令**：`module.c6:2005`/`2032` 在 `wm_try_decode`/`wm_try_emit_fn`
+  失败时各 `nfn_refused++` 一次，一个 body 只记一条，记的是它**第一条**被拒的指令。所以
+  `refused=13` 是 13 个计划内的函数。
+- **三个可直接测的锚点，别混用**：`first_refusal=0x00000000110541df` 是 `atan2l` 的
+  **函数起点**；打印出来的 `survey refusal_first 0x0000000011054a7a [d9 fa]` 是 `sqrtl` 的
+  `fsqrt`——那条打印用的是 `refuse_msg`，每拒绝一个函数就被覆盖，只有 `refuse_first` 是
+  "只记第一次"，所以它其实是**最后**一条拒绝；emit 模式停在
+  `0x00000000110541e7 [d9 f3]` = `atan2l` 的 `fpatan`，与 `first_refusal` 一致。
+- **测法（纯黑盒，不读 lifter 状态）**：把 libc 拷到 `/tmp`，按本节的 JSON 把 24 个站点的
+  2 字节换成 `87 c0`（`xchg %eax,%eax`，等长、不改 flags、不碰 x87 栈），每次只把一个 body
+  的那一组换回原字节，跑 pair 的 `--survey`：
+  - 11 个 body（`atan2l` `expm1l` `expl` `floorl` `fmodl` `log1pl` `logl` `remainderl`
+    `remquol` `rintl` `sqrtl`）各得 `survey refusal x87=1`——在 plan 里，被拒。
+  - `exp2l` 一次换回它全部 4 个站点得 **2**（单独换回任意一个也是 2，且
+    `first_refusal` 都是 `0x5422b`）：该区域在 plan 里由**两个**函数覆盖，所以一条 body
+    记两条拒绝。
+  - 5 个 body（`acosl` `asinl` `atanl` `log10l` `log2l`）恒为 **0**——不在 plan 里。
+- **基线校验**：24 个站点全换成 `87 c0` 后 `refused=0`（`blocks 19980 → 20029`、
+  `instructions 80257 → 80416`），说明这 13 条拒绝确实只来自这一组，没有第二个来源。
+- **第二条独立验证**：把 `d9 d0`（`fnop`，解码器按名拒绝：`unsupported x87 register form`）
+  种到站点位置上。种在被解码的 12 个 body 里，运行立刻失败并点名，例如
+  `zero-sized exp2l at 0x000000000005422b in .text does not decode at 0x0000000000054280
+  [d9 d0 …]: unsupported x87 register form`；种在 `acosl` 的 `0x541c3` 上，survey 照常跑完、
+  `refused=0`——lifter 根本没走到那段字节。
+- **不在 plan 里的 5 个 body（不是 4 个）**：`acosl`、`asinl`、`atanl`、`log10l`、`log2l`，
+  共 7 个站点。它们与"符号 `size=0` **且** 镜像里没有任何 `call`/`jmp` 指向"完全重合：这 5
+  个 size 全是 0、反汇编里 `call`/`jmp <name>` 计数全为 0；反过来 `size=0` 但有调用者的
+  （`atan2l` 1+1、`expm1l` 6、`exp2l` 2、`expl` 7、`floorl` 10、`log1pl` 3+1、`logl` 11+1）
+  与 `size≠0` 的（`fmodl` 20、`remainderl` 20、`remquol` 65、`rintl` 7、`sqrtl` 7）全在 plan
+  里，17/17 对得上。**这是实测相关性，不是读代码读出的因果**：这 5 个里任何一个只要多出一个
+  调用者，它就会进 plan 并开始拒绝，所以 S4a′ 的验收不能只盯今天这 13 条。
+- **合计**：24 个站点里 **17 个**落在 plan 的 body 内、**7 个**今天不被解码；13 条拒绝覆盖
+  **12 个不同的指令站点**（`0x54280` 被记两次）：`0x541e7` `0x5421c` `0x54280`×2
+  `0x542e0` `0x543c5` `0x54995` `0x549da` `0x549f3` `0x54a18` `0x54a2c` `0x54a69` `0x54a7a`。
+
+**每条指令的最小正确语义（子任务的合约）**
+
+| 助记符 | 最小正确语义 | 需要什么 |
+|---|---|---|
+| `fsqrt` | ST(0) 的平方根，按 64-bit 尾数 RNE 正确舍入；x<0 → #IA，±0/±∞ 原样 | 80-bit 尾数的整数开方，不需要超越函数 |
+| `fscale` | ST(0)·2^trunc(ST(1))，**精确无舍入**；\|ST(1)\|≥2^15 或结果越界时 C2=1、结果不变 | 阶码加减 + 溢出/下溢判定 |
+| `fprem` | ST(0) − ST(1)·Q，Q = trunc(ST(0)/ST(1))；C2=0 表示一次做完 | 有理数整除，余数精确 |
+| `fprem1` | 同上但 Q 取**最近偶数**；C0/C3 = Q 的低 2 位 | 同上 + 偶数取整 |
+| `frndint` | 按 CW.RC（最近偶 / ↓ / ↑ / 截断）舍成整数，保留 ±0 的符号 | 纯整数比较移位，无舍入误差 |
+| `fxtract` | ST(0) 换成尾数 s∈[1,2)，阶码（整数）压栈；±0 → −∞ 与 ±0 | 位域拆分，逐位精确 |
+| `fdecstp` / `fincstp` | `TOP = (TOP ∓ 1) & 7`；不动 tag 与寄存器内容，不设 C1 | 状态机 |
+| `f2xm1` | 2^x−1，\|x\|≤1，按 64-bit 尾数 RNE 正确舍入；越界 → #IA | S4a 的 80-bit 核 + exp2 内核 |
+| `fyl2x` | ST(1)·log2(ST(0))，只舍入一次；x<0 → #IA，x=0 且 y>0 → −∞ | log2 内核 |
+| `fyl2xp1` | ST(1)·log2(ST(0)+1)，\|x\| < 1−√2/2；0 附近不得相消 | log1p 内核 |
+| `fpatan` | atan2(ST(1), ST(0))，四象限与两条轴；ST(0) 的符号决定 ±π/2 | atan 内核 + 象限表 |
+| `fsin` / `fcos` / `fsincos` | 三角，参数规约按 SDM 的 66-bit π 精确做：\|x\| < 2^63，超出 → C2=1、结果不变；`fsincos` 两个结果共用一次规约 | 三角内核 + 规约表 |
+| `fptan` | tan(ST(0))（同一规约），成功时压入 1.0 | 同上 |
+
+- "精确"的口径沿用 §S4：目标是**按 64-bit 尾数正确舍入**，不是与硬件逐位相同（真硬件只保证
+  约 1 ULP）；`tools/x64lang/x87-golden.json` 里已就绪的 `f2xm1`/`fyl2x`/`fyl2xp1`/`fpatan`
+  就是标准，S4d 的四条要按同样格式补向量。
+
+**这些数字对子任务顺序的含义**
+
+| 步骤 | 新增覆盖 | 本镜像清掉的拒绝 | 之后 `refused` |
+|---|---|---:|---:|
+| 现在 | — | — | 13 |
+| S4a′ | `frndint` `fscale` `fprem` `fprem1` `fsqrt` | 6（`floorl` `fmodl` `remainderl` `remquol` `rintl` `sqrtl`） | 7 |
+| S4a 的 `f2xm1` 半 | `f2xm1` | 4（`expm1l` `exp2l`×2 `expl`） | 3 |
+| S4b | `fyl2x` `fyl2xp1` | 2（`log1pl` `logl`） | 1 |
+| S4c | `fpatan` | 1（`atan2l`） | 0 |
+| S4d | `fsin` `fcos` `fsincos` `fptan` | 0（本镜像没有站点） | 0 |
+
+- **本镜像要 `refused=0`，S4d 不是必需的**；但政策要求整组都做（表外指令一律硬错误），它的
+  验收只能来自向量，不能拿这个镜像当证据。
+- **顺序该改**：§S4 现在写的是 S4a → S4a′。按实测应改成"80-bit 存取/加乘除法核 → S4a′ →
+  `f2xm1` → S4b → S4c → S4d"：核是 S4a′ 的前置（`fscale`/`fprem` 的商与积要它），而 S4a′
+  一落地就清掉 13 条里的 6 条、且每条都有独立真值可对，`f2xm1` 单独只清 1 条。
 
 ## 10. D5 step 0 实测（`tools/x64lang/patches/d5-s0-data-carve.patch`，基线 `51efc9f` + S1 + S2 + S3）
 
