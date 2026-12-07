@@ -17,16 +17,22 @@ d5-s2-block-pool      d5-s3-plan            d3-s5a-tcb
 d3-s4c-fpatan         d5-s5-heap-ownership  d3-s4a2-frndint
 d3-s5b-lea-reach      d3-s5c-loader-seed    d3-s5d-relative-reach
 d3-s5e-tcb-rest       d3-s4b-fyl2x          d3-s5f-push-mem
+d3-s4a2-exact
 ```
+
+**这 22 片是一条链**；`patches/` 目录里另有 27 个更早的补丁（`tls.patch`、
+`signal-engine.patch`、`smp-threads.patch` 等），它们属于别的基线、**不在本链**，
+不要按文件名排序一股脑地贴。
 
 顺序不是审美：`d3-s4a-fix-tests` 依赖 `d3-s4a-f2xm1` 已经让 `d9 f0` 可 lift；
 `d3-s5f-push-mem` 必须在 `d3-s4b-fyl2x` 之后（两者都在 `lower.c6`，且 S5f 是
-`wl_push` 的语义修复，晚落能让 `--survey` 与语料对照更干净）。新增补丁一律**追加在末尾**，
-并在这里加一行——不要插队。
+`wl_push` 的语义修复，晚落能让 `--survey` 与语料对照更干净）；`d3-s4a2-exact` 原本
+是对着更早的树写的，与 `d3-s4b-fyl2x` 有 7/10 hunk 文本重叠（加法式），已重构成
+在 `d3-s5f-push-mem` **之后**干净应用的形式——它必须留在这个位置。新增补丁一律
+**追加在末尾**，并在这里加一行，不要插队。
 
-已知的合并注意点：`d3-s4a2-exact`（`fscale`/`fprem`/`fprem1`/`fsqrt`）与
-`d3-s4b-fyl2x` 在 `lower.c6` 上有 7/10 hunk 文本重叠（加法式），必须重构成能在
-`d3-s5f-push-mem` 之后干净应用的形式；`d3-s5g-cmov-width` 同理落在 `wl_cmovcc`。
+同一个文件上还有两片在排队：`d3-s5g-cmov-width`（`wl_cmovcc` 的写宽度）与
+`d3-s4b2-fyl2xp1-singular`（`x = -1` 奇异分支），落库后按"追加"规则续在本行之后。
 
 ## 2. 构建
 
@@ -42,7 +48,7 @@ C6C=/tmp/c6v/superc/c6c/build/c6c-v2 PATH=/usr/bin:/bin sh build.sh
 | 项 | 值 |
 |---|---|
 | 静态单模块产物 | `42,202,113` B |
-| 静态产物 sha256 | `7a6530ed3f100532b8acdce086613cd99283e59f951383196c192980dee1920e`（S5f 之前是 `fb2f5fa3…`） |
+| 静态产物 sha256 | `7a6530ed3f100532b8acdce086613cd99283e59f951383196c192980dee1920e`（S5f 之前是 `fb2f5fa3…`）；**S5g 之后**读 **42,203,967 B / `45e9b643…`**（cmovcc 写宽度，`docs/x64lang-s5-tcb-argv-plan.md` §6.1.10） |
 | `--stats` | 5 行，字节不变（`funcs=3921 … bytes=42202113 … unsupported_insns=0`） |
 | guest `busybox --list` | `2,777` B、exit 0、字节不变 |
 | 峰值 RSS（静态 `--list`） | `98.7 MiB`（646.6 → 98.7 的收敛见 `docs/x64lang-lifter-memory.md`） |
