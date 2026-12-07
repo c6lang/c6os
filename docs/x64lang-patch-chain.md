@@ -107,3 +107,83 @@ busybox**，所以探针/静态产物只能拿到 `FAIL` 并说明原因，不�
 
 页面侧同一份产物走 `c6os-x64-alpine-image/2`（`modules[]` + 条目），页面接受 `/1` 与 `/2`
 （`docs/x64lang-dynamic-linking.md` §12.5），上传入口是页面上的 firmware 框。
+
+## 6. 目标验收（一条命令）
+
+`tools/x64lang/goal-acceptance.mjs` 是**目标本身**作为一条命令：从 `alpine:3.22` 镜像里取
+它自带的 rootfs（镜像自己的 `/bin/busybox` 和 `/lib/libc.musl-x86_64.so.1`，不重编任何源码）
+→ lift 成一个 direct 多模块 c6os wasm guest → 四条命令对 Docker 逐字节 → 页面路径（`/2`
+容器 + `ImageFs` + `createRuntime`）上传并真的跑起来。
+
+```sh
+node tools/x64lang/goal-acceptance.mjs --self-test                    # 不需要 docker / guest / 网络
+node tools/x64lang/goal-acceptance.mjs --image alpine:3.22 --dry-run   # 只打印计划与每条命令
+node tools/x64lang/goal-acceptance.mjs --image alpine:3.22             # 真跑
+```
+
+lifter 默认 `/tmp/ch23/build/x64lang`，可用 `--x64lang` 或 `$X64LANG_BIN` 覆盖；镜像只用
+**本机已有**的（`--no-pull`，工具不联网）。`--work` 目录默认保留，所以每行打印的命令都能
+在仓库根目录直接复制重跑。
+
+### 6.1 五个阶段（每个一行 PASS / FAIL / BLOCKED）
+
+| 行 | 阶段 | 证什么 | 怎么证 |
+|---|---|---|---|
+| 1 | rootfs identity | rootfs 来自镜像，不是源码 | `tools/x64-docker-image.mjs` 打出 `/1` 容器；容器里的 `/bin/busybox`、`/lib/libc.musl-x86_64.so.1` 与**镜像自己**在容器里 `sha256sum` 出来的值逐字节相等（哈希每次运行现测，工具里没有常量） |
+| 1b | source-built guard | 这对 ELF 就是镜像那对已 strip 的动态 ELF | 本工具自己解析 ELF：ELF64/x86-64、`PT_INTERP = /lib/ld-musl-x86_64.so.1`、`DT_NEEDED = libc.musl-*`、无 DWARF、无 `.symtab`；源码树（Makefile/CMakeLists.txt/src/.git…）直接拒 |
+| 2 | lift | 真对能 lift，且不 refusal | `x64lang <rootfs>/bin/busybox --lib <rootfs>/lib/libc.musl-x86_64.so.1 --backend=direct --soft-mmu --stats`，加同一行的 `--survey --stats`；打印 `refused=`、`unsupported_insns=`、产物大小与 sha256 |
+| 3 | four commands | 四条命令与 Docker 逐字节 | 驱动 `tools/x64lang/s5-four-commands.mjs`（镜像全量 `/1` 容器 + 上面那个产物），它的判定表原样打印 |
+| 4 | page boot | 页面能上传并运行这个 guest | `tools/x64-docker-guest.mjs --firmware` 打出 `/2` 容器，再用页面自己的路径在 Node 里启动：`vfs.mjs` 的 `ImageFs` + `adapter.mjs` 的 `createRuntime({modules})`（与 `worker.js` 同一个调用），比较 stdout/exit |
+
+### 6.2 怎么读 BLOCKED 和 FAIL
+
+- **BLOCKED = 这个阶段没跑成**：没有 docker、镜像不在本地、没有 x64lang、没有 c6os 内核
+  wasm、没有 native 参照、子进程超时，或者 guest 一跑就 trap（那就什么都没比较）。
+  它**不跳过硬塞成 PASS**，也不等于 FAIL。
+- **FAIL = 跑了，断言为假**：字节不同、`refused≠0`、`unsupported_insns≠0`、
+  stdout/exit 对不上、容器不是这个镜像、输入是源码树/本地编译的 ELF。lifter 的 refusal 是
+  FAIL，并且带**它自己那行原文**——不改输入、不加绕过 flag。
+
+最后一行是唯一退出码：**五行全 PASS 才是 0**，否则 1。
+
+### 6.3 现状（2026-12-07，`x64lang 0.4.0-m3` sha256 `47c37144…`，路径 `/tmp/ch25/build/x64lang`）
+
+`4/5 PASS，exit 1`，唯一红的是**第 3 行**，墙是 lifter/runtime 的，不是工具或镜像的：
+
+```
+1   rootfs identity    PASS     alpine:3.22 sha256:0d7a267c3bfe: /bin/busybox 6dcd5f0190e8f4b0… (808712 B)
+                                and libc 6600020aec4ea506… are the image's own bytes
+1b  source-built guard PASS     ELF64 x86-64, ET_DYN, interp /lib/ld-musl-x86_64.so.1,
+                                NEEDED [libc.musl-x86_64.so.1], build-id 34b42ef6…, stripped
+2   lift               PASS     refused=0 unsupported_insns=0; artifact 30469770 B
+3   four commands      BLOCKED  lift-side trap: guest trap at 0x11041453 reason 4
+4   page boot          PASS     /2 container + ImageFs + createRuntime: `busybox --list` 2031 B
+                                exit 0, byte-identical to Docker
+```
+
+第 3 行的原文：native 腿 `4/4 PASS`（`ls /`、`cat /etc/os-release`、`uname -a`、
+`busybox --list`），wasm 腿 `0/4`，四条都是
+`lift-side trap: guest trap at 0x11041453 reason 4`——**这不是字节不匹配，是 guest 根本没跑到
+比较**。owner 是 direct backend 的"按值命名函数发射"这片——当前的 22 补丁链里，只被"值"
+命名、没有立即数/控制流边的计划内函数（`plan=4192` 里 332 个）只有加了 `--lift-all` 才进
+产物——不是本闸的 owner。
+
+第 4 行能绿而第 3 行不能，原因要写清楚：`x64-docker-guest.mjs` 打 `/2` 时给 x64lang 的参数是
+`--backend=direct --soft-mmu --lift-all --argv busybox`，产物是 33,021,601 B（第 2 行是
+30,469,770 B，没有 `--lift-all`）。同一对 ELF，多了 `--lift-all` 就能跑
+`busybox --list`（2031 B，与 Docker 逐字节相同）；但同一份 `--lift-all` 产物上，
+`ls /`、`uname -a`、`df -h` 仍然 0 字节输出，`sh -c 'echo hi'` 打出 `hi` 却
+`exit 132`（SIGSEGV）——所以第 4 行只证"页面能把 guest 上传并跑起来"，不证四命令目标。
+这也把第 3 行的墙钉在**可达性/覆盖**上，而不是容器或页面路径上。
+
+### 6.4 反面用例（同一条命令，当场说清楚）
+
+- `--image busybox:1.36.1-uclibc`：第 1 行 `FAIL: /lib/libc.musl-x86_64.so.1 is absent from the
+  container`（静态 busybox 没有 musl DSO），其余四行 `BLOCKED`。
+- `--image nosuch/image:9`：第 1 行 `BLOCKED`（镜像不在本地，工具从不 pull），其余四行
+  `BLOCKED`；不会静默换成别的镜像。
+- `--firmware <从源码树打出来的容器>`：第 1 行 `PASS`（busybox 的字节确实就是镜像那 808712 B），
+  第 1b 行 `FAIL: the rootfs top level is a source tree (Makefile, src)`，第 2/3 行 `BLOCKED`，
+  exit 1——这正是"证明或精确证伪"。
+- `--firmware <busybox 被改了一个字节的容器>`：第 1 行 `FAIL`，两个 sha256 都打出来
+  （`ed41b62b…` 对镜像的 `6dcd5f01…`）。

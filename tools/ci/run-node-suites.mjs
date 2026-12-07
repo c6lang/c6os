@@ -156,6 +156,20 @@ const SUITES = [
 			'by name (exit 2) — no x64lang build, no toolchain, no docker',
 	},
 	{
+		id: 'goal-acceptance',
+		file: 'tools/x64lang/goal-acceptance.mjs',
+		args: ['--self-test'],
+		why: 'the goal as one command cannot rot into a green-looking report: the five-row ' +
+			'stage/verdict machinery must keep every row reportable when a later stage dies ' +
+			'(an unrecorded row is BLOCKED, never a silent PASS) and exit 0 only when all five ' +
+			'PASS; the "from the image, not from source" guard must accept the image-shaped ' +
+			'musl pair and refuse — by name — a glibc interpreter, a glibc NEEDED, a static ELF, ' +
+			'aarch64, ELF32, a non-ELF, a truncated file, DWARF, .symtab, a wrong libc SONAME, a ' +
+			'non-DYN libc and a byte mismatch; the /1 container plan, its reader and the ' +
+			'--stats/--survey parsers (refused=, unsupported_insns= read from the lifter\'s own ' +
+			'line shapes, null when absent) stay exact — no docker, no guest, no network',
+	},
+	{
 		id: 'cpuinfo',
 		file: 'web/x64-alpine/tests/check-cpuinfo-node.mjs',
 		args: ['--dist', 'web/x64-alpine'],
