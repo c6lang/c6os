@@ -499,6 +499,17 @@ async function runGeometry(cols, rows, tag) {
 		if (!reply || reply.type !== 'ready') throw new Error('worker never ready: ' + JSON.stringify(reply));
 
 		await waitForText('# ', 60000, 'shell prompt');
+		/* The TUI needs *some* configured endpoint to start.  The page no longer
+		 * injects the dead loopback triple: a bare `uya-agent` runs on the
+		 * agent's own https://api.deepseek.com/v1 with no API key, so the
+		 * committed agent prints `error: no API key…` instead of a first
+		 * screen.  This suite measures the frame geometry, not the network, so
+		 * it opts into the documented offline default the way a page user can:
+		 * UYA_AGENT_OFFLINE=1 makes the launch line inject the dead
+		 * http://127.0.0.1:9/v1 + sk-c6os-x4b-offline triple. */
+		const optInAt = transcript.length;
+		push('export UYA_AGENT_OFFLINE=1\r');
+		await waitForText('# ', 20000, 'shell prompt after offline opt-in', optInAt);
 		/* No `clear`/`reset`: the TUI enters the alternate screen itself
 		 * (ESC[?1049h + ESC[2J), which is where the terminal model starts. */
 		push('uya-agent\r');
