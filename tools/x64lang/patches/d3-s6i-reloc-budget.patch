@@ -1,0 +1,845 @@
+# x64lang S6i: the relocation row budget is stated twice, per module and per
+# closure (docs/x64lang-direct-d3-plan.md 9f.15)
+#
+# Apply with -p1 after d3-s6h-needed-limit (chain piece 35), zero offset and
+# zero fuzz. Files: 8 changed, no new files; the plan/patch-chain half of this
+# slice lives in the c6os tree, which has no src/ and is not what this patch
+# applies to.
+#
+# WHY. The alpine:3.22 `node` closure (20 modules, 74,911,232 B) stopped the
+# lifter at parse time with
+#
+#     x64lang: /tmp/ga_node/rootfs/usr/bin/node: more relocation entries than
+#     RELOC_MAX at 0x0000000003486400
+#
+# 0x3486400 is DT_RELR slot #8192 (0-based), i.e. the 8,193rd decoded row, and
+# parse_relocs() hits it in relr_decode()'s *counting* pass -- before a single
+# row is allocated. node's main program needs 2,287 DT_RELA + 1 DT_JMPREL +
+# 57,529 DT_RELR rows = 59,817 flat rows (RELASZ 54,888 / PLTRELSZ 24 / RELRSZ
+# 10,632 B), 7.3x RELOC_MAX = 8192; the closure as a whole is 111,613 rows.
+#
+# RELOC_MAX was not a budget anybody picked: it was the width one fixed number
+# had when the parser was written. What the number has to buy is "a hostile
+# PT_DYNAMIC cannot make the parse allocate without bound", and 8192 is not a
+# bound on anything real, because DT_RELR decouples the row count from the file
+# size: an 8-byte word either names one address (one row) or is a bitmap of 63
+# rows, so 1 MiB of .relr.dyn is up to 8,257,536 rows = 315 MiB of Reloc. A
+# table-size bound cannot see that; only a row budget can.
+#
+# So the bound is stated as what it is, twice, with the numbers:
+#
+#   x64.elf's RELOC_MAX        = 262,144 rows per module. 10,485,760 B of Reloc
+#                                for a module that has that many rows and zero
+#                                for one that does not: parse_relocs() allocates
+#                                exactly `nreloc` rows, so this is a budget and
+#                                never a fixed array. 4.4x node's 59,817 and
+#                                32x the old ceiling; 1/25 of IMAGE_MAX.
+#   x64.link's RELOC_TOTAL_MAX = 1,048,576 rows per closure (40 MiB of Reloc),
+#                                checked in link_add_input() against the running
+#                                sum of Elf.nreloc, so the refusal names the
+#                                module that crossed the line and both counts.
+#
+# The two numbers are tied instead of trusted, the same way S6h tied NEEDED_MAX
+# to MODULE_MAX:
+#
+#   src/x64/link.c6   gains _Static_assert(RELOC_TOTAL_MAX == 4 * RELOC_MAX), so
+#                     a drift cannot build at all.
+#   src/main.c6       repeats it at run time in the geometry preflight and prints
+#                     both numbers -- the half that catches a binary built from
+#                     two trees (the shape W_MAX_MODULES vs MODULE_MAX has).
+#   src/x64/elf.c6    every over-bound refusal now names the bound, the row count
+#                     and the address (reloc_too_many(), a static buffer because
+#                     err() keeps the pointer), on all four sites: the DT_RELA +
+#                     DT_JMPREL count from DT_RELASZ/DT_PLTRELSZ, the DT_RELR
+#                     count in the decode's counting pass, a static ET_EXEC's
+#                     IRELATIVE rows, and the final total. "more relocation
+#                     entries than RELOC_MAX at 0x..." is what made node's
+#                     refusal unactionable: it named neither the number nor how
+#                     far past it the file was.
+#
+# Why 4x and not, say, 64x: the closure budget has to be reachable by a real
+# program (node is 9.4x under it) and small enough that a hostile closure cannot
+# turn into a gigabyte of bookkeeping. MODULE_MAX x RELOC_MAX would be 16,777,216
+# rows = 640 MiB, a third of the resolver's 2 GiB closure budget spent on row
+# arrays alone; 4 x 262,144 is the smallest round ratio that covers the measured
+# need with an order of magnitude to spare.
+#
+# WHAT ELSE KEYS OFF THE SAME BOUND (each one checked, and here is the answer):
+#
+#   Elf.nreloc is a u32 and 262,144 (and any closure sum below 1,048,576) fits;
+#     nothing is a fixed RELOC_MAX-wide array anywhere in src/ -- `grep -rn
+#     RELOC_MAX src/` reaches only x64/elf.c6's parser and its fake-image
+#     builder, plus x64/link.c6's assert. Elf.relocs became a pointer long
+#     before this slice (elf.c6:1578 allocates exactly `nreloc` rows).
+#   parse_static_irelocs() shares the ceiling: a static ET_EXEC's IRELATIVE rows
+#     land in the same flat table, so they are bounded by the same number and
+#     refuse with the same shape (the site is separate because the address to
+#     report is the .rela section's file offset, not a vaddr).
+#   The lift side indexes `e->relocs[i]` for i < nreloc (relocs.c6, initfini.c6,
+#     fixups.c6, discover.c6) and Plan.reloc_rows is calloc(nrelocs) in
+#     lift/relocs.c6:392, so every consumer is bounded by the parser's number and
+#     by the closure budget; none of them has a bound of its own to raise. The
+#     two comment-only edits here say so at the place a reader looks.
+#   The soft-MMU window table is untouched and that is correct: W_MAX_MODULES /
+#     WX_MAX_ROWS count *windows* (one per module plus TLS/heap/mmap/rt/stack),
+#     not relocation rows. A module's rows are applied to addresses inside its
+#     own window's linear memory, so a program's window row count is a function
+#     of its module count and never of its relocation count. The 20,000-row
+#     fixture below shows it: modules=2 windows=8, exactly as a 2-row program.
+#   The resolver (tools/x64-docker-*.mjs) describes its limits as 64 modules x
+#     256 MiB and 2 GiB in total, with no per-module row count, so nothing on
+#     that side moves with this number.
+#
+# COST (measured, not estimated): 262,144 x sizeof(Reloc) = 10,485,760 B per
+# module that has the rows, 0 for one that does not; 40 MiB for a closure that
+# uses the whole closure budget. At the peak three row arrays are live -- Reloc
+# 40 B + PlanReloc 24 B (lift/driver.c6:330) + WReloc 24 B (wasm/module.c6:292)
+# = 88 B per row -- so a full-budget closure is 92,274,688 B (88 MiB) of rows
+# plus a measured 14 B of wrapper body per row (22,128 B for 1,000 rows, minus
+# the image's own 8 B of .data and 128 B of DT_RELR words), i.e. the order of
+# what lifting static busybox already costs (98.7 MiB peak RSS). The measured
+# need is 111,613 rows = 4,464,520 B (4.26 MiB) for the whole node closure, so
+# the budget is 9.4x the only real program that forced it. All of it is
+# geometry, not artifact: the emitted bytes do not mention either number.
+#
+# OBSERVABLE. node's RELOC_MAX refusal is gone; the next wall moved from the
+# main program's table to libcrypto.so.3's dynamic tags:
+#
+#     x64lang: /tmp/ga_node/rootfs/usr/lib/libcrypto.so.3: DT_SYMBOLIC is not
+#     supported (it changes the symbol lookup order)
+#
+# i.e. the closure now parses past node (59,817 rows) and its second-largest
+# module (24,503) and stops on a *semantic* wall, not a budget one. DT_SYMBOLIC
+# is 5 of the 20 modules; the multi-module PT_TLS layout and versioned symbols
+# come after it. This patch does not touch any of those. Plan/lift numbers for
+# the closure cannot be reported yet (it is refused at add time), so the row
+# total above is readelf's, module by module: node 59,817, libcrypto.so.3
+# 24,503, libicui18n 7,869, libicuuc 6,067, libstdc++ 5,683, libssl 3,082,
+# libsqlite3 2,077, and 12 smaller modules making up the rest of 111,613.
+#
+# TESTS. tests/run.sh gains M2 L20 (docs 9f.15):
+#   * a DSO with 20,000 distinct pointer rows -- 2.4x the old ceiling -- in both
+#     table shapes: -z pack-relative-relocs (319 words of DT_RELR expand to
+#     20,000 rows, node's shape) and -z nopack-relative-relocs (20,000 DT_RELA
+#     rows). readelf counts the rows, the native program exits 42, the lift
+#     reports relocs=20,002 with a non-zero plan, and the direct image boots and
+#     exits 42. The 42 is a *sum over 20,000 distinct values*, so a single
+#     dropped row changes the answer -- this is a runtime proof, not a count.
+#   * the closure budget: six modules at 200,000 rows are 1,200,001 rows and
+#     must be refused with "RELOC_TOTAL_MAX (1048576)" and the module's row
+#     count in the message; the same five (1,000,000 rows) are accepted, so the
+#     leg pins where the line is, not just that there is one.
+#   x64.elf gains a leg asserting both over-bound refusals carry the number and
+#   the row count (`fake_reloc_refusal`), with a new fake shape (FK_RELR_MAX) for
+#   a 65,568 B DT_RELR table that decodes to 262,272 rows; x64.link gains a unit
+#   test for a closure of five legal modules plus one more (the shape no
+#   per-module ceiling can catch) that pins the message's two counts.
+#
+# Pinned values this patch does not move (all byte-identical to piece 35):
+#   static busybox, four flag combos: 38,923,663 / 42,215,441 (43f6c48a...) /
+#     38,992,925 / 42,291,912 B
+#   alpine:3.22 pair (--lift-all --soft-mmu): 33,377,179 B (74047c88...,
+#     `echo hello` 6 B) and 33,377,167 B (ffd99df0..., `--list` 2,031 B)
+#   uya-agent: 95,687,817 B / be1007db..., boots `uya-agent 1.1.0` (16 B) exit 0
+#   405/405 applets, docker geometry 29/29 and guest 130 checks, and the unit
+#     suites: decode 143, lift 512, link 56 -> 57, elf 21, wasm/module 206.--- a/src/x64/elf.c6
++++ b/src/x64/elf.c6
+@@ -213,11 +213,42 @@
+  * and src/main.c6's geometry preflight refuses a drift by name, printing both
+  * numbers. 16 was the D3 S2 bound; the alpine:3.22 `node` main program
+  * declares 17 (measured in docs/x64lang-direct-d3-plan.md 9f.13), so the
+- * ceiling is now the module table's own capacity: 64. */
++ * ceiling is now the module table's own capacity: 64.
++ *
++ * RELOC_MAX is the per-module ceiling on *decoded relocation rows* -- the flat
++ * Reloc table parse_relocs() builds, not the byte size of any one table. It is
++ * a row budget rather than a table-size bound because DT_RELR is packed: one
++ * 8-byte bitmap word can name up to 63 rows, so a 1 MiB .relr.dyn (131,072
++ * words) expands to 8,257,536 rows = 330,301,440 B (315 MiB) of Reloc (40 B
++ * each) if nothing refuses it. That is why the ceiling cannot simply follow the
++ * file size.
++ *
++ * 8192 was the D3 S2 number and the alpine:3.22 `node` main program needs
++ * 59,817 rows -- 2,287 DT_RELA + 1 DT_JMPREL + 57,529 DT_RELR, measured in
++ * docs/x64lang-direct-d3-plan.md 9f.15 -- i.e. 7.3x the ceiling, so the whole
++ * closure stopped at parse time. The largest library in the same closure
++ * (libcrypto.so.3) needs 24,503. The ceiling is now 262144 rows:
++ *
++ *   cost  262144 x sizeof(Reloc) = 10,485,760 B (10 MiB) for a module that
++ *         actually has that many rows, and *zero* for one that does not --
++ *         parse_relocs() allocates exactly `nreloc` rows, so this number is a
++ *         budget and never a fixed array. 262144 is 4.4x the largest real
++ *         module measured and keeps one module's rows at 1/25 of IMAGE_MAX.
++ *         A closure that used the whole budget costs at most 88 B per row
++ *         across the three live arrays at the peak (Reloc 40 + PlanReloc 24 +
++ *         WReloc 24), i.e. 92,274,688 B (88 MiB) -- about what lifting static
++ *         busybox costs today (docs/x64lang-patch-chain.md 3).
++ *
++ * A per-module ceiling cannot bound the *program*, though: MODULE_MAX x
++ * RELOC_MAX would allow 16,777,216 rows = 640 MiB of rows in one lift. So the
++ * closure has its own budget, x64.link's RELOC_TOTAL_MAX (1,048,576 rows =
++ * 40 MiB), checked where every module passes (link_add_input) and tied to this
++ * number by a _Static_assert there. Both refusals name the bound and print the
++ * numbers (reloc_too_many below); neither truncates. */
+ enum DynConst {
+     DYN_MAX = 512,
+     NEEDED_MAX = 64,
+-    RELOC_MAX = 8192,
++    RELOC_MAX = 262144,
+     EXPORT_MAX = 16384,
+ };
+ 
+@@ -975,6 +1006,25 @@
+     return g_needed_msg;
+ }
+ 
++/* The over-RELOC_MAX refusal, formatted with both numbers: the rows the file
++ * asks for, the address they were found at, and the budget they broke. node's
++ * refusal ("more relocation entries than RELOC_MAX at 0x3486400") said neither
++ * how many rows it wanted nor what the ceiling was, which is what made it
++ * unactionable -- the same reason S6h put the number into NEEDED_MAX's refusal
++ * and S6g into NAME_MAX's. `what` is "relocation rows" or "IRELATIVE rows" so
++ * the four sites stay distinguishable. Static because err() keeps the pointer
++ * it is given, exactly like name_too_long above. */
++static char g_reloc_msg[192];
++
++static char *reloc_too_many(const char *what, u64 rows, u64 at)
++{
++    snprintf(g_reloc_msg, sizeof(g_reloc_msg),
++             "%llu %s at 0x%016llx is more than RELOC_MAX (%u)",
++             (unsigned long long)rows, what, (unsigned long long)at,
++             (unsigned)RELOC_MAX);
++    return g_reloc_msg;
++}
++
+ /* Parse PT_DYNAMIC into struct Dynamic and reject everything M2 does not
+  * implement (docs/m2-design.md 1.4/1.5). No PT_DYNAMIC means a static M1
+  * executable: leave has_dyn == 0 and do nothing else. */
+@@ -1222,7 +1272,9 @@
+     u64 njmp = e->dyn.pltrelsz / 24;
+     if (nrela + njmp > (u64)RELOC_MAX)
+         return err(TOO_MANY,
+-                   diag.at_addr("more relocation entries than RELOC_MAX", nrela + njmp));
++                   diag.plain(reloc_too_many("relocation rows", nrela + njmp,
++                                             e->dyn.rela != 0 ? e->dyn.rela
++                                                              : e->dyn.jmprel)));
+     if (nrela != 0) {
+         vaddr_to_file(e, e->dyn.rela, e->dyn.relasz) catch ex {
+             return err(RELOC, diag.at_addr("DT_RELA is not covered by a PT_LOAD", e->dyn.rela));
+@@ -1364,12 +1416,16 @@
+ static void!error parse_static_irelocs(Elf *e)
+ {
+     u64 n = 0;
++    /* The last SHT_RELA section read, so the over-RELOC_MAX refusal can name
++     * where the rows came from: the count is a total across sections. */
++    u64 rela_off = 0;
+     u32 si = 0;
+     while (si < e->nsec) {
+         Section *s = &e->secs[si];
+         si++;
+         if (s->type != SHT_RELA || s->size == 0 || (s->flags & SHF_ALLOC) == 0)
+             continue;
++        rela_off = s->off;
+         if (s->entsize != 24)
+             return err(RELOC, diag.at_addr("SHT_RELA entry size is not 24", s->off));
+         if (s->size % 24 != 0)
+@@ -1393,7 +1449,8 @@
+     if (n == 0)
+         return;
+     if (n > (u64)RELOC_MAX)
+-        return err(TOO_MANY, diag.at_addr("more IRELATIVE entries than RELOC_MAX", n));
++        return err(TOO_MANY,
++                   diag.plain(reloc_too_many("IRELATIVE rows", n, rela_off)));
+     e->relocs = calloc((usize)n, sizeof(Reloc));
+     if (e->relocs == 0)
+         return err(IO, diag.plain("out of memory for relocation entries"));
+@@ -1428,7 +1485,7 @@
+ {
+     if (*got >= (u32)RELOC_MAX)
+         return err(TOO_MANY,
+-                   diag.at_addr("more relocation entries than RELOC_MAX", addr));
++                   diag.plain(reloc_too_many("relocation rows", (u64)*got + 1, addr)));
+     if (addr < e->image_base || addr - e->image_base >= e->image_size ||
+         e->image_size - (addr - e->image_base) < 8)
+         return err(RELOC,
+@@ -1440,7 +1497,8 @@
+     if (out != 0) {
+         if (*got >= cap)
+             return err(TOO_MANY,
+-                       diag.at_addr("more relocation entries than RELOC_MAX", addr));
++                       diag.plain(reloc_too_many("relocation rows",
++                                                 (u64)*got + 1, addr)));
+         out[*got].offset = addr;
+         out[*got].sym = 0;
+         out[*got].type = (u32)RELATIVE;
+@@ -1511,7 +1569,10 @@
+     if (total == 0)
+         return;
+     if (total > (u64)RELOC_MAX)
+-        return err(TOO_MANY, diag.at_addr("more relocation entries than RELOC_MAX", total));
++        return err(TOO_MANY,
++                   diag.plain(reloc_too_many("relocation rows", total,
++                                             e->dyn.rela != 0 ? e->dyn.rela
++                                                              : e->dyn.relr)));
+     e->relocs = calloc((usize)total, sizeof(Reloc));
+     if (e->relocs == 0)
+         return err(IO, diag.plain("out of memory for relocation entries"));
+@@ -1647,7 +1708,12 @@
+  * through vaddr_to_file(). One knob per malformed shape keeps the builder
+  * readable and makes each negative case differ in exactly one field. */
+ enum FakeOff {
+-    FK_SIZE = 0x6000,
++    /* 0x6000 was enough for every shape until S6i needed a DT_RELR table that
++     * expands past RELOC_MAX: that table is 65,568 B of file (see
++     * FK_RELR_MAX_OFF) and it lives *inside* the one PT_LOAD, so the image has
++     * to be bigger than the table. Nothing below is a fixed offset past
++     * FK_SHDR_OFF, so growing the image moves no other field. */
++    FK_SIZE = 0x17000,
+     FK_BASE = 0x1000,
+     FK_PH_OFF = 0x40,
+     FK_TEXT_OFF = 0x200,
+@@ -1667,6 +1733,10 @@
+      * parser can address it exactly like .dynstr or .rela.dyn. */
+     FK_TLS_OFF = 0x2800,
+     FK_SHDR_OFF = 0x5000,
++    /* The over-RELOC_MAX DT_RELR table: above the section headers (7 x 64 B at
++     * 0x5000) so it clobbers nothing, and inside PT_LOAD so every slot it
++     * names is addressable. */
++    FK_RELR_MAX_OFF = 0x6000,
+     FK_NSEC = 7,
+     FK_SHSTR_SZ = 53,
+     FK_DYN_ENTRIES = 38,
+@@ -1678,6 +1748,12 @@
+      * refusal fires during the dynamic scan, before anything else reads that
+      * region, so nothing below has to stay well formed. */
+     FK_NEEDED_OVER_N = NEEDED_MAX + 1,
++    /* The over-RELOC_MAX DT_RELR shape: each pair of words is one address word
++     * (1 row, and it re-bases `where` at FK_RELR_SLOT) plus one all-ones bitmap
++     * word (63 rows), i.e. 64 rows out of 16 bytes of file -- 4 rows per byte,
++     * which is the packing ratio that makes a row budget necessary at all.
++     * RELOC_MAX / 64 + 2 pairs is the first pair count past the ceiling. */
++    FK_RELR_MAX_PAIRS = RELOC_MAX / 64 + 2,
+     FK_DYNSYM_N = 3,
+     FK_RELA_N = 2,
+     FK_JMPREL_N = 1,
+@@ -1821,6 +1897,12 @@
+     FK_TLS = 50,
+     FK_TLS_NO_MEMSZ = 51,
+     FK_TLS_BAD_ALIGN = 52,
++    /* S6i: a DT_RELR table that decodes past RELOC_MAX out of 65,568 bytes of
++     * file. This is node's shape at the fake-image scale: a packed table whose
++     * row count is not its size. It is refused by relr_decode()'s counting
++     * pass, i.e. before anything is allocated, and the refusal has to name the
++     * budget and the row count. */
++    FK_RELR_MAX = 53,
+ };
+ 
+ /* The PT_TLS knobs do not add a PT_NOTE, so the note builder must not run for
+@@ -1940,6 +2022,22 @@
+         addr = 1;                           /* a bitmap with no address word */
+     if (knob == FK_RELR_SLOT_OUT)
+         addr = FK_BASE + FK_SIZE;
++    if (knob == FK_RELR_MAX) {
++        /* S6i's over-RELOC_MAX table: one address word, which re-bases `where`
++         * at FK_RELR_SLOT, then one all-ones bitmap word (63 rows), repeated
++         * FK_RELR_MAX_PAIRS times. Every slot the table names is therefore
++         * inside the image, and the whole table is 65,568 B of file -- four
++         * rows per byte, which is why a row budget and not a table-size bound
++         * is the number that has to exist. */
++        u64 k = 0;
++        while (k < (u64)FK_RELR_MAX_PAIRS) {
++            fake64(b, FK_RELR_MAX_OFF + k * 16, addr);
++            fake64(b, FK_RELR_MAX_OFF + k * 16 + 8, ~(u64)0);
++            k++;
++        }
++        fake64(b, FK_RELR_SLOT, 0x1111);
++        return;
++    }
+     fake64(b, FK_RELR_OFF, addr);
+     fake64(b, FK_RELR_OFF + 8, 0x7);        /* tag bit | slot 0 | slot 1 */
+     fake64(b, FK_RELR_SLOT, 0x1111);
+@@ -2186,7 +2284,10 @@
+         fake_rela(b, FK_RELA_OFF, FK_BASE + FK_SIZE, 0, FR_RELATIVE, 0);
+         break;
+     case FK_RELOC_MAX:
+-        fake_dyn(b, FD_RELASZ, DT_RELASZ, 24 * 8193);
++        /* RELOC_MAX + 1 rows declared by DT_RELASZ alone: the count is refused
++         * before DT_RELA is ever mapped, so the bytes do not have to exist.
++         * The leg follows the ceiling instead of restating 8193 (S6i). */
++        fake_dyn(b, FD_RELASZ, DT_RELASZ, 24 * ((u64)RELOC_MAX + 1));
+         break;
+     case FK_NEEDED_MAX: {
+         /* NEEDED_MAX + 1 DT_NEEDED entries: the parser must refuse the last
+@@ -2237,6 +2338,15 @@
+         /* A missing DT_RELRENT defaults to 8, like DT_RELAENT defaults to 24. */
+         fake_dyn(b, FD_RELRENT, DT_DEBUG, 0);
+         break;
++    case FK_RELR_MAX:
++        /* The over-RELOC_MAX packed table: the tag triple is well formed and
++         * points at FK_RELR_MAX_OFF, so the only thing wrong with this file is
++         * how many rows it asks for -- the refusal has to come from the row
++         * count, in relr_decode()'s counting pass, exactly where node's did. */
++        fake_dyn(b, FD_RELR, DT_RELR, FK_BASE + FK_RELR_MAX_OFF);
++        fake_dyn(b, FD_RELRSZ, DT_RELRSZ, 16 * (u64)FK_RELR_MAX_PAIRS);
++        fake_dyn(b, FD_RELRENT, DT_RELRENT, 8);
++        break;
+     case FK_TEXTREL:
+         fake_dyn(b, FD_DEBUG, DT_TEXTREL, 0);
+         break;
+@@ -2359,6 +2469,42 @@
+     return -4;
+ }
+ 
++/* S6i: both over-RELOC_MAX shapes must be refused *by name, with the numbers*.
++ * The RELA leg declares RELOC_MAX + 1 rows in DT_RELASZ without carrying the
++ * bytes; the RELR leg really does decode 262,272 rows out of 65,568 bytes of
++ * table and is stopped in relr_decode()'s counting pass, so nothing is
++ * allocated for it either. Returns 0 when the refusal names RELOC_MAX and its
++ * number and the row count, negative otherwise. */
++static int fake_reloc_refusal_one(int knob)
++{
++    char want[64] = {0};
++    snprintf(want, sizeof(want), "RELOC_MAX (%u)", (unsigned)RELOC_MAX);
++    u8 *raw = calloc(FK_SIZE, 1);
++    if (raw == 0)
++        return -1;
++    fake_build(raw, knob);
++    Elf e = {0};
++    u8[:] img = {raw, FK_SIZE};
++    x64.elf.parse_into(&e, img) catch ex {
++        if (ex.id != (int)TOO_MANY)
++            return -2;
++        if (ex.msg == 0 || strstr(ex.msg, want) == 0)
++            return -3;
++        if (strstr(ex.msg, "relocation rows") == 0)
++            return -4;
++        return 0;
++    };
++    return -5;                          /* parsed: the budget was not enforced */
++}
++
++static int fake_reloc_refusal(void)
++{
++    int got = fake_reloc_refusal_one(FK_RELOC_MAX);
++    if (got != 0)
++        return got;
++    return fake_reloc_refusal_one(FK_RELR_MAX);
++}
++
+ /* Build-id length for one synthetic image (0..64), or -1 when the image does
+  * not parse. At most 64 bytes are copied into out. */
+ static int fake_build_id(int knob, u8 *out)
+@@ -2827,6 +2973,12 @@
+     got = fake_parse_code(FK_JMPREL_BAD_RELAENT);
+     if (got != (int)x64.elf.DYN_TAG)
+         return err(28, "a present DT_RELAENT != 24 must stay DYN_TAG");
++    /* S6i: the row budget refuses by name with the numbers, on both the RELA
++     * count (declared by DT_RELASZ) and the DT_RELR count (decoded from a
++     * packed table), and never truncates to the first RELOC_MAX rows. */
++    got = fake_reloc_refusal();
++    if (got != 0)
++        return err(35, "RELOC_MAX + 1 rows must be refused by name, with the numbers");
+     return 0;
+ }
+ 
+--- a/src/x64/link.c6
++++ b/src/x64/link.c6
+@@ -90,6 +90,29 @@
+      * small module leaves for the next one. It stays 16 MiB so every existing
+      * program keeps the bases it had. */
+     MODULE_SLOT = 16777216,         /* 0x01000000, 16 MiB */
++    /* The closure's relocation-row budget (S6i): the sum of every module's
++     * Elf.nreloc, checked in link_add_input before a module is added, so the
++     * refusal comes before anything is lifted.
++     *
++     * This is a separate number from x64.elf's per-module RELOC_MAX because
++     * that one bounds one file and this one bounds the program: MODULE_MAX x
++     * RELOC_MAX would allow 16,777,216 rows = 640 MiB of Reloc rows (40 B
++     * each) in a single lift, which is a third of the resolver's 2 GiB
++     * closure budget spent on *bookkeeping* alone. 1,048,576 rows is 40 MiB of
++     * Reloc rows, and at most 88 B per row across the three live arrays at the
++     * peak (Reloc 40 + PlanReloc 24 + WReloc 24) plus a measured 14 B of
++     * wrapper body per row (22,128 B for 1,000 rows minus the image's own 8 B
++     * of .data and 128 B of DT_RELR words), so 92,274,688 B (88 MiB) + 14.7 MB
++     * for a closure that uses the whole budget -- the order of what lifting
++     * static busybox costs today (docs/x64lang-patch-chain.md 3, 98.7 MiB peak
++     * RSS).
++     *
++     * The ratio to the per-module ceiling is the design and it is asserted
++     * below, not assumed: four single-module ceilings. The measured need is
++     * 111,613 rows over the 20 modules of the alpine:3.22 `node` closure
++     * (4.26 MiB, docs/x64lang-direct-d3-plan.md 9f.15), i.e. 9.4x under the
++     * budget, and the largest single module in it is 59,817 rows. */
++    RELOC_TOTAL_MAX = 1048576,
+     LIB_PATH_MAX = 32,
+     PAGE_SIZE = 4096,
+     PF_X = 1,
+@@ -152,6 +175,19 @@
+ _Static_assert((u32)NEEDED_MAX == (u32)MODULE_MAX,
+                "x64.elf's NEEDED_MAX must equal x64.link's MODULE_MAX");
+ 
++/* S6i: the closure's relocation-row budget is four times x64.elf's per-module
++ * ceiling. The two numbers answer two different questions -- "may this file
++ * have this many rows?" (x64.elf, at parse time, before this module exists)
++ * and "may this program have this many rows?" (here, at add time) -- so they
++ * are not the same number, but the ratio between them is the design: four
++ * modules at the per-module ceiling is the smallest closure that can reach the
++ * budget. x64.elf cannot import x64.link, so the agreement is checked here,
++ * where both numbers are visible: a drift fails the build, not a lift.
++ * src/main.c6 repeats it at run time with both numbers, the same way the
++ * W_MAX_MODULES/MODULE_MAX and NEEDED_MAX/MODULE_MAX pairs are checked. */
++_Static_assert((u32)RELOC_TOTAL_MAX == 4u * (u32)RELOC_MAX,
++               "x64.link's RELOC_TOTAL_MAX must be four times x64.elf's RELOC_MAX");
++
+ /* x86-64 relocation types this linker knows by name (System V ABI, ELF64).
+  * Types outside the M2 support matrix are still named so the error is useful. */
+ enum LinkReloc {
+--- a/src/x64/link/model.c6
++++ b/src/x64/link/model.c6
+@@ -323,6 +323,28 @@
+         snprintf(g_msg, sizeof(g_msg), "'%s' is ET_EXEC, not a DSO", path);
+         return err(RELOC, g_msg);
+     }
++    /* S6i: the closure's relocation-row budget. Every module enters the program
++     * through this function -- the main program, every --lib, every DT_NEEDED
++     * the resolver loads -- so the running sum is exact here, and the check
++     * comes before the row is added, which is the last moment at which nothing
++     * has been lifted. x64.elf already refused this module on its own
++     * (RELOC_MAX, at parse time); this is the half only a program can answer,
++     * because one file cannot see its neighbours. The refusal names the budget
++     * and both counts, and never drops a module to fit. */
++    u64 rows = (u64)elf->nreloc;
++    i = 0;
++    while (i < lk->nmod) {
++        rows += (u64)lk->mods[i].elf->nreloc;
++        i++;
++    }
++    if (rows > (u64)RELOC_TOTAL_MAX) {
++        snprintf(g_msg, sizeof(g_msg),
++                 "the closure's relocation rows exceed RELOC_TOTAL_MAX (%u): "
++                 "'%s' brings %u rows on top of %llu already linked",
++                 (unsigned)RELOC_TOTAL_MAX, path, (unsigned)elf->nreloc,
++                 (unsigned long long)(rows - (u64)elf->nreloc));
++        return err(TOO_MANY, g_msg);
++    }
+     if (elf->has_dyn && elf->dyn.soname != 0) {
+         char *s = x64.elf.dynstr_at(elf, elf->dyn.soname) catch ex {
+             return err(ex.id, ex.msg == 0 ? "cannot read DT_SONAME" : ex.msg);
+--- a/src/x64/link/tests.c6
++++ b/src/x64/link/tests.c6
+@@ -294,6 +294,43 @@
+         return err(3, "the rejected module is not appended");
+ }
+ 
++/* S6i: the closure's relocation-row budget. x64.elf refuses one file with more
++ * than RELOC_MAX (262144) rows; this is the other half -- a *program* whose
++ * modules each fit and whose sum does not. Five modules at 200,000 rows are
++ * 1,000,000 rows, still inside RELOC_TOTAL_MAX (1048576); the sixth is the one
++ * that has to be refused, and every one of the six is a legal file on its own,
++ * which is exactly what no per-module ceiling can catch.
++ *
++ * The refusal must come from link_add_input, before the row is appended, and
++ * it must name the budget *and* both counts -- a refusal that says only "too
++ * many" is what made node's RELOC_MAX line unactionable. The last assertion is
++ * the other direction: a refused module is not silently dropped from a shorter
++ * closure, i.e. the budget never truncates. */
++test "link 闭包的重定位行超过 RELOC_TOTAL_MAX 按名字拒绝" {
++    Linker lk = {0};
++    Elf elfs[6] = {0};
++    char paths[6][40] = {0};
++    link_init(&lk);
++    u32 i = 0;
++    while (i < 5) {
++        t_elf(&elfs[i], i == 0 ? (u16)ET_EXEC : (u16)ET_DYN, 0x400000, 0x1000);
++        elfs[i].nreloc = 200000;
++        snprintf(paths[i], 40, "/x/rows%u", (unsigned)i);
++        try t_add(&lk, &elfs[i], paths[i], 0);
++        i++;
++    }
++    if (lk.nmod != 5)
++        return err(1, "5 modules at 200000 rows each stay inside the budget");
++    t_elf(&elfs[5], (u16)ET_DYN, 0x1000, 0x1000);
++    elfs[5].nreloc = 200000;
++    snprintf(paths[5], 40, "/x/rows5");
++    if (!t_fail_add(&lk, &elfs[5], paths[5], (int)TOO_MANY,
++                    "RELOC_TOTAL_MAX (1048576)", "1000000"))
++        return err(2, "a closure past RELOC_TOTAL_MAX is TOO_MANY, with the numbers");
++    if (lk.nmod != 5)
++        return err(3, "the rejected module is not appended");
++}
++
+ /* S6h: ONE module with 17 DT_NEEDED entries -- node's main-program shape and
+  * one over the old 16 ceiling. This is the fan-out counterpart of the
+  * 18-module chain in tests/run.sh's M2 L18: there every module declared
+--- a/src/main.c6
++++ b/src/main.c6
+@@ -1716,6 +1716,21 @@
+                 (unsigned)lk->nmod, (unsigned)(u32)W_MAX_MODULES);
+         return 1;
+     }
++    /* S6i: and the same for the closure's relocation-row budget, which is four
++     * times x64.elf's per-module ceiling. x64.link asserts the ratio at build
++     * time; this is the run-time half, with all three numbers, for a binary
++     * whose halves came from different trees. A larger budget would let a
++     * program allocate more Reloc rows than the per-module ceiling times four
++     * can justify; a smaller one would refuse a closure that fits. */
++    if ((u64)RELOC_TOTAL_MAX != 4ull * (u64)RELOC_MAX) {
++        fprintf(stderr,
++                "x64lang: d3: relocation geometry disagrees: x64.link's "
++                "RELOC_TOTAL_MAX is %u but four times x64.elf's RELOC_MAX (%u) "
++                "is %llu\n",
++                (unsigned)(u32)RELOC_TOTAL_MAX, (unsigned)(u32)RELOC_MAX,
++                (unsigned long long)(4ull * (u64)RELOC_MAX));
++        return 1;
++    }
+     {
+         u32 mi = 0;
+         while (mi < lk->nmod) {
+--- a/src/x64/lift/initfini.c6
++++ b/src/x64/lift/initfini.c6
+@@ -416,7 +416,11 @@
+     }
+     if (total == 0)
+         return 0;
+-    /* Bounded by the reader: at most RELOC_MAX entries per module. */
++    /* Bounded by the reader: at most RELOC_MAX rows per module (S6i: 262144),
++     * and at most x64.link's RELOC_TOTAL_MAX rows across the whole closure
++     * (1048576), because link_add_input refuses a program whose modules sum
++     * past it before this pass runs. So this table is bounded by a number that
++     * is written down, not by whatever the files happen to say. */
+     p->ifuncs = calloc((usize)total, sizeof(Ifunc));
+     if (p->ifuncs == 0)
+         return err(x64.machine.OOM, diag.plain("out of memory for the IFUNC table"));
+--- a/src/x64/lift/relocs.c6
++++ b/src/x64/lift/relocs.c6
+@@ -377,7 +377,10 @@
+     out->nrelocs = 0;
+     out->relocs = 0;
+     /* The exact bound: every relocation of every module is a candidate row and
+-     * the filter below only removes, so one allocation covers the worst case. */
++     * the filter below only removes, so one allocation covers the worst case.
++     * That sum is also the number x64.link's RELOC_TOTAL_MAX bounds (S6i): a
++     * closure the linker accepted cannot exceed 1,048,576 rows, so this
++     * allocation is bounded by a written-down number and not by the input. */
+     u32 cap = 0;
+     u32 mid = 0;
+     while (mid < p->nmod) {
+--- a/tests/run.sh
++++ b/tests/run.sh
+@@ -7020,6 +7020,216 @@
+     fi
+ fi
+ 
++# --- M2 L20 (S6i): 20,000 relocation rows in one module ----------------------
++# docs/x64lang-direct-d3-plan.md 9f.15. RELOC_MAX was 8192 rows *per module*, and
++# the alpine:3.22 `node` main program alone needs 59,817 (2,287 DT_RELA + 1
++# DT_JMPREL + 57,529 DT_RELR), so the whole 20-module closure stopped at parse
++# time with `more relocation entries than RELOC_MAX at 0x0000000003486400`.
++# L18/L19 above are about how many *modules* a program may have; this leg is
++# about how many relocation *rows* one module, and one closure, may have. The
++# two numbers are different, and a bound on one does not bound the other: the
++# alpine closure is 20 modules and 111,613 rows, and no module in it breaks a
++# per-module ceiling *after* the ceiling is lifted past 57,529.
++#
++# What this leg proves, in the order the lifter runs:
++#   * the fixture is the shape, not a count: the DSO's own tables really hold
++#     20,000 rows, and the native program exits 42 only if every one of those
++#     20,000 slots holds its relocated value (main sums `tab[i] - buf` =
++#     0 + 1 + ... + 19999; one dropped row changes the answer).
++#   * both table shapes lift, because they expand differently: -z
++#     pack-relative-relocs (320 words of DT_RELR become 20,000 rows: the row
++#     count is 4x the word count, which is why the budget is a row count and
++#     not a table-size bound) and -z nopack-relative-relocs (20,000 DT_RELA
++#     rows). Both are 2.4x the old per-module ceiling of 8192.
++#   * plan/lift/boot: `relocs=` is the row count the artifact carries (20,002 =
++#     the DSO's 20,000 + the main program's 2), plan= is non-zero, and the
++#     direct image exits 42.
++#   * the closure budget still exists and refuses by name: six modules at
++#     200,000 rows are 1,200,001 rows, over RELOC_TOTAL_MAX (1048576), and the
++#     refusal names the budget, the module and both counts -- never a silent
++#     drop. Five of the same modules (1,000,001 rows) are accepted, so the line
++#     is exactly at the budget and this is not a blanket refusal.
++say "M2 L20: 20,000 relocation rows in one module plan, lift and boot (S6i)"
++S6IFIX="$FIXTURES/s6i"
++lock rm -rf "$S6IFIX"
++lock mkdir -p "$S6IFIX"
++
++s6i_ok=1
++# 20,000 *distinct* pointers into one static buffer: one R_X86_64_RELATIVE row
++# each, and `buf + i` makes every row's value different, so the guest's sum
++# check is a proof that all 20,000 rows were applied rather than a count of how
++# many were planned.
++lock awk -v n=20000 'BEGIN {
++    print "static char buf[" n "];"
++    print "void *tab[" n "] = {"
++    for (i = 0; i < n; i++) printf "  (void *)(buf + %d),\n", i
++    print "};"
++    print "long check(void)"
++    print "{"
++    print "    unsigned long long s = 0;"
++    print "    int i = 0;"
++    print "    while (i < " n ") { s += (unsigned long long)((char *)tab[i] - buf); i++; }"
++    print "    return s == " (n * (n - 1) / 2) "ull ? 42 : 1;"
++    print "}"
++}' >"$S6IFIX/s6i_rows.c" || { s6i_ok=0; bad "s6i: cannot write the 20,000-row source"; }
++printf 'long check(void);\nvoid _start(void)\n{\n    long r = check();\n    __asm__ volatile("syscall" : : "a"(60), "D"(r));\n}\n' \
++    >"$S6IFIX/s6i_main.c"
++# s6i_case <tag> <pack|nopack>: build the 20,000-row DSO and its one-call
++# program, run both natively, then lift and boot the direct image.
++s6i_case() {
++    s6i_tag=$1
++    s6i_pack=$2
++    if ! lock "$GCC" -shared -fPIC -O1 -nostdlib -Wl,-z,${s6i_pack}-relative-relocs \
++            -Wl,-soname,libs6i_rows.so "$S6IFIX/s6i_rows.c" \
++            -o "$S6IFIX/libs6i_rows.so"; then
++        if [ "$s6i_pack" = pack ]; then
++            skip "s6i $s6i_tag: this toolchain cannot emit DT_RELR with -z pack-relative-relocs"
++            return 0
++        fi
++        bad "s6i $s6i_tag: cannot build the 20,000-row DSO"
++        return 1
++    fi
++    # The two cases are only worth running if they really are the two shapes:
++    # packed is DT_RELR (320 words expand to 20,000 rows), rela is not.
++    if [ "$s6i_pack" = pack ] \
++            && ! readelf_has "$S6IFIX/libs6i_rows.so" -d 'RELR'; then
++        skip "s6i $s6i_tag: -z pack-relative-relocs wrote no DT_RELR here"
++        return 0
++    fi
++    if [ "$s6i_pack" != pack ] \
++            && readelf_has "$S6IFIX/libs6i_rows.so" -d 'RELR'; then
++        bad "s6i $s6i_tag: -z nopack-relative-relocs still wrote DT_RELR"
++        return 1
++    fi
++    if ! lock "$GCC" -pie -O1 -nostdlib -Wl,-e,_start -Wl,-z,${s6i_pack}-relative-relocs \
++            -Wl,--unresolved-symbols=ignore-all -Wl,-rpath,\$ORIGIN -L"$S6IFIX" \
++            "$S6IFIX/s6i_main.c" -o "$S6IFIX/s6i_main" -Wl,--no-as-needed \
++            -ls6i_rows; then
++        bad "s6i $s6i_tag: cannot link the 20,000-row program"
++        return 1
++    fi
++    s6i_rows=$(readelf -rW "$S6IFIX/libs6i_rows.so" | grep -cE '^[0-9a-f]{16}')
++    if [ "$s6i_rows" -lt 20000 ]; then
++        bad "s6i $s6i_tag: the DSO declares $s6i_rows relocation rows, want 20000"
++        return 1
++    fi
++    ok "s6i $s6i_tag: the DSO carries $s6i_rows relocation rows (old ceiling: 8192)"
++    s6i_native=0
++    lock env LD_LIBRARY_PATH="$S6IFIX" "$S6IFIX/s6i_main" >/dev/null 2>&1 \
++        || s6i_native=$?
++    if [ "$s6i_native" -eq 42 ]; then
++        ok "s6i $s6i_tag: the native 20,000-row program exits 42"
++    else
++        bad "s6i $s6i_tag: the native program exits $s6i_native, want 42"
++    fi
++    s6i_out="$D2OUT/s6i.$s6i_tag"
++    if lock ./"$BUILD/x64lang" "$S6IFIX/s6i_main" --lib "$S6IFIX/libs6i_rows.so" \
++            --soft-mmu --backend=direct -o "$s6i_out.wasm" --stats \
++            >"$s6i_out.emit.out" 2>"$s6i_out.emit.err"; then
++        s6i_relocs=$(sed -n 's/.* relocs=\([0-9][0-9]*\) .*/\1/p' \
++            "$s6i_out.emit.err" | tail -1)
++        s6i_plan=$(sed -n 's/.* plan=\([0-9][0-9]*\) .*/\1/p' \
++            "$s6i_out.emit.err" | tail -1)
++        if [ -n "$s6i_relocs" ] && [ "$s6i_relocs" -ge 20000 ] \
++                && [ -n "$s6i_plan" ] && [ "$s6i_plan" -gt 0 ]; then
++            ok "s6i $s6i_tag: relocs=$s6i_relocs rows planned and carried," \
++                "plan=$s6i_plan, $(wc -c <"$s6i_out.wasm") bytes"
++        else
++            cat "$s6i_out.emit.err"
++            bad "s6i $s6i_tag: relocs=$s6i_relocs plan=$s6i_plan, want >=20000 rows and a plan"
++        fi
++        if lock "$NODE" tests/direct_host.mjs "$s6i_out.wasm" --expect-exit 42 \
++                --save-out "$s6i_out.direct.out" >"$s6i_out.host.log" 2>&1; then
++            ok "s6i $s6i_tag: the direct image applied all 20,000 rows and exited 42"
++        else
++            cat "$s6i_out.host.log"
++            bad "s6i $s6i_tag: the direct image did not exit 42"
++        fi
++    else
++        cat "$s6i_out.emit.err"
++        bad "s6i $s6i_tag: --backend=direct refused the 20,000-row program"
++    fi
++    return 0
++}
++if [ "$s6i_ok" -eq 1 ]; then
++    s6i_case packed pack || s6i_ok=0
++    s6i_case rela nopack || s6i_ok=0
++fi
++
++# The closure budget. Each of these modules is a legal file on its own (200,000
++# rows < RELOC_MAX 262144); what is over the line is the *sum*, which is the
++# number no per-module ceiling can see.
++if [ "$s6i_ok" -eq 1 ]; then
++    lock awk -v n=200000 'BEGIN {
++        print "static char buf[" n "];"
++        print "void *tab[" n "] = {"
++        for (i = 0; i < n; i++) printf "  (void *)(buf + %d),\n", i
++        print "};"
++        print "long big(void) { return 0; }"
++    }' >"$S6IFIX/s6i_big.c" || { s6i_ok=0; bad "s6i over: cannot write the 200,000-row source"; }
++    s6i_i=0
++    while [ "$s6i_i" -lt 6 ]; do
++        if ! lock "$GCC" -shared -fPIC -O1 -nostdlib -Wl,-z,pack-relative-relocs \
++                -Wl,-soname,libs6ibig$s6i_i.so "$S6IFIX/s6i_big.c" \
++                -o "$S6IFIX/libs6ibig$s6i_i.so"; then
++            s6i_ok=0
++            bad "s6i over: cannot build the 200,000-row DSO $s6i_i"
++        fi
++        s6i_i=$((s6i_i + 1))
++    done
++    printf 'void _start(void)\n{\n    __asm__ volatile("syscall" : : "a"(60), "D"(0));\n}\n' \
++        >"$S6IFIX/s6i_plain.c"
++    if ! lock "$GCC" -pie -O1 -nostdlib -Wl,-e,_start -Wl,-z,pack-relative-relocs \
++            "$S6IFIX/s6i_plain.c" -o "$S6IFIX/s6i_plain"; then
++        s6i_ok=0
++        bad "s6i over: cannot build the plain program"
++    fi
++fi
++
++if [ "$s6i_ok" -eq 1 ]; then
++    s6i_over_libs=""
++    s6i_under_libs=""
++    s6i_i=0
++    while [ "$s6i_i" -lt 6 ]; do
++        s6i_over_libs="$s6i_over_libs --lib $S6IFIX/libs6ibig$s6i_i.so"
++        if [ "$s6i_i" -lt 5 ]; then
++            s6i_under_libs="$s6i_under_libs --lib $S6IFIX/libs6ibig$s6i_i.so"
++        fi
++        s6i_i=$((s6i_i + 1))
++    done
++    s6i_over_out="$D2OUT/s6i.over"
++    # shellcheck disable=SC2086 # the --lib list is intentionally word-split
++    if lock ./"$BUILD/x64lang" "$S6IFIX/s6i_plain" $s6i_over_libs --soft-mmu \
++            --backend=direct -o "$s6i_over_out.wasm" >"$s6i_over_out.emit.out" \
++            2>"$s6i_over_out.emit.err"; then
++        bad "s6i over: 1,200,000 relocation rows were accepted (the budget is gone)"
++    elif grep -q 'RELOC_TOTAL_MAX (1048576)' "$s6i_over_out.emit.err" \
++            && grep -q '200000' "$s6i_over_out.emit.err"; then
++        ok "s6i over: six modules at 200,000 rows refused by name:" \
++            "$(sed -n '1p' "$s6i_over_out.emit.err")"
++    else
++        cat "$s6i_over_out.emit.err"
++        bad "s6i over: the refusal does not name RELOC_TOTAL_MAX (1048576) and the rows"
++    fi
++    s6i_under_out="$D2OUT/s6i.under"
++    # shellcheck disable=SC2086 # the --lib list is intentionally word-split
++    if lock ./"$BUILD/x64lang" "$S6IFIX/s6i_plain" $s6i_under_libs --soft-mmu \
++            --backend=direct -o "$s6i_under_out.wasm" --stats \
++            >"$s6i_under_out.emit.out" 2>"$s6i_under_out.emit.err"; then
++        s6i_under_rows=$(sed -n 's/.* relocs=\([0-9][0-9]*\) .*/\1/p' \
++            "$s6i_under_out.emit.err" | tail -1)
++        if [ -n "$s6i_under_rows" ] && [ "$s6i_under_rows" -ge 1000000 ]; then
++            ok "s6i under: the same five modules are accepted" \
++                "(relocs=$s6i_under_rows rows, budget 1048576)"
++        else
++            bad "s6i under: relocs=$s6i_under_rows, want >=1000000 rows below the budget"
++        fi
++    else
++        cat "$s6i_under_out.emit.err"
++        bad "s6i under: five modules at 200,000 rows were refused (the budget is not a line)"
++    fi
++fi
++
+ # M3 legs (docs/m3-design.md §8.1-§8.6, §10 M3-A). The M1 legs above are
+ # unchanged and the M2 legs above are unchanged: every new failure also sets
+ # FAILED=1, so M3 cannot pass while M1 or M2 is red.

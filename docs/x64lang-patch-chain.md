@@ -20,10 +20,12 @@ d3-s5e-tcb-rest       d3-s4b-fyl2x          d3-s5f-push-mem
 d3-s4a2-exact         d3-s5g-cmov-width     d3-s4b2-fyl2xp1-singular
 d3-s5f-value-names    d3-s5f2-setjmp-continuation
 d3-s6-ifunc-irelative d3-s6b-unbounded-modules
-d3-s6a-vex-jrcxz
+d3-s6a-vex-jrcxz      d3-s6c-fences          d3-s6d-fxsave-mxcsr
+d3-s6e-misc-opcodes   d3-s6f-block-boundaries d3-s6g-long-names
+d3-s6h-needed-limit   d3-s6i-reloc-budget
 ```
 
-**这 29 片是一条链**；`patches/` 目录里另有 27 个更早的补丁（`tls.patch`、
+**这 36 片是一条链**；`patches/` 目录里另有 27 个更早的补丁（`tls.patch`、
 `signal-engine.patch`、`smp-threads.patch` 等），它们属于别的基线、**不在本链**，
 不要按文件名排序一股脑地贴。
 
@@ -272,6 +274,58 @@ decode 143、lift 512、`wasm/module` 206 全 0 失败；405/405、docker 29/29 
 offset、零 fuzz、无 reject），应用后的 6 个文件与施工树逐字节相同，`rm -rf build &&
 sh build.sh` 得 **25,941,416** B / sha256
 `d965d91b44cb33ef955eedc9650e675cc553d9ccfe8c3e187ad033288402743f`（与施工树的
+`build/x64lang` 逐字节相同）。
+
+第 36 片是 `d3-s6i-reloc-budget`（S6i：重定位行预算说两次——每模块与每闭包，见
+`docs/x64lang-direct-d3-plan.md` 9f.15），零 offset、零 fuzz 接在 `d3-s6h-needed-limit`
+之后，碰 8 个文件：`src/x64/elf.c6`、`src/x64/link.c6`、`src/x64/link/model.c6`、
+`src/x64/link/tests.c6`、`src/main.c6`、`src/x64/lift/initfini.c6`、
+`src/x64/lift/relocs.c6`、`tests/run.sh`（后两个只改注释）。它与前 35 片的分界：
+**没有动解码器、没有动下降表、没有动块模型、没有动发射**——它只回答"一个模块、一个闭包
+能有多少条重定位行"。`RELOC_MAX = 8192` 从来不是挑出来的预算：`parse_relocs()` 按
+`nreloc` 精确 `calloc`（40 B/行），所以它一直是**行数**预算，只是 8,192 这个数没人算过；
+而 `DT_RELR` 把行数和文件大小解耦（一个 8 字节字是 1 条地址**或** 63 行位图，1 MiB
+`.relr.dyn` 最多 8,257,536 行 = 315 MiB），所以"表多大"的上限根本看不见它——node 的
+10,632 B `.relr.dyn` 就解出 **57,529** 行。于是数字写成两个并**绑起来**：`x64.elf` 的
+`RELOC_MAX = 262144`（每模块 10,485,760 B，没有行的模块 0 B）、`x64.link` 的
+`RELOC_TOTAL_MAX = 1048576`（每闭包 40 MiB，在 `link_add_input()` 里对累加和检查，所以
+报文能说出是哪个模块、在多少行之上带进来多少行），三处绑定照 S6h 的形状：`x64/link.c6` 的
+`_Static_assert(RELOC_TOTAL_MAX == 4 * RELOC_MAX)`、`src/main.c6` 几何预检的运行期同一条
+检查（打两个数字）、以及**四个拒绝点全部带数字和行数**（`reloc_too_many()`：
+`DT_RELA`/`DT_JMPREL` 的声明数、`DT_RELR` 计数遍、静态 `IRELATIVE` 行、总数）。
+**绝不截断**：`DT_RELA` 路径按 `DT_RELASZ` 在读第一行之前拒，`DT_RELR` 路径在**计数遍**
+拒，所以 65,568 B 的表声称 262,272 行只花 65 KB 而不是 10 MiB，两条都有单测。同一条上限的
+其它挂点逐个交代过：`Elf.nreloc` 是 `u32` 装得下、`src/` 里**没有**任何以 `RELOC_MAX`
+为宽度的定长数组（`Elf.relocs` 早就是指针）、`parse_static_irelocs()` 共用同一上限、
+提升侧都是 `i < nreloc` 且 `Plan.reloc_rows` 是 `calloc(nrelocs)`、`W_MAX_MODULES`/
+`WX_MAX_ROWS` 数的是**窗口**不是重定位行（模块的行落在**它自己窗口**里，所以窗口行数只跟
+模块数有关——20,000 行的 fixture 就是 `modules=2 windows=8`，和 2 行的程序一样）、
+resolver 的界写的是 64 模块 × 256 MiB 与 2 GiB 总计、没有每模块行数。代价是记账内存：
+峰值 88 B/行（`Reloc` 40 + `PlanReloc` 24 + `WReloc` 24），用满闭包预算 `92,274,688` B
+（88 MiB）+ 实测 14 B/行的 wrapper，最坏情况从"两个常量相乘隐式界住、无检查"变成"一个被
+检查的数字"；实测需求 111,613 行 = 4,264,520 B（闭包预算的 1/9.4），最大单模块 59,817 行
+（每模块上限的 1/4.4）。**全部是几何，不是产物**：§3 的每个钉值（静态四组旗标
+`38,923,663` / `42,215,441`（`43f6c48a…`）/ `38,992,925` / `42,291,912` B，真实对
+`33,377,179`（`74047c88…`）与 `33,377,167`（`ffd99df0…`），uya-agent `95,687,817` B /
+`be1007db…`）全部与第 35 片 `cmp` 逐字节相同。能证明这一片的是 `tests/run.sh` 的 M2 L20：
+**一个** DSO 20,000 行（旧上限的 2.4 倍），`-z pack-relative-relocs`（319 个字解出 20,000
+行，node 的形状）与 `-z nopack-relative-relocs`（20,000 条 `DT_RELA`）两种形状都
+`readelf` 数得出、原生 **exit 42**、提升 `relocs=20,002`、产物 `449,884` / `927,237` B、
+direct 镜像 boot 后 exit 42——那个 42 是**对 20,000 个互不相同的值求和**，少应用一行就变，
+所以是运行期证明而不是计数；闭包侧 **6** 个模块 × 200,000 行 = **1,200,001** 行必须被
+`RELOC_TOTAL_MAX (1048576)` 按名字拒绝、**同样的 5 个**（1,000,000 行）必须被接受，
+钉的是"线在哪"而不只是"有线"；单测 `elf` 新增两条越界腿（`DT_RELASZ` 声明式与真的解出
+262,272 行的 `DT_RELR` 式，都断言报文里有上限数字与行数）、`link` 新增"闭包超过
+`RELOC_TOTAL_MAX` 按名字拒绝"（56 → 57）。node 的 `RELOC_MAX` 拒绝消失，露出来的下一道墙是
+**`DT_SYMBOLIC`**：`x64lang: …/usr/lib/libcrypto.so.3: DT_SYMBOLIC is not supported (it
+changes the symbol lookup order)`——闭包已经解析过 node（59,817 行）与第二大模块
+（24,503 行），停在**语义**墙而不是预算上；`DT_SYMBOLIC` 是 20 个模块里的 5 个，之后是
+多模块 `PT_TLS` 布局与版本化符号，**都不在本片修**。单元测试 elf 21、link 56 → 57、
+decode 143、lift 512、`wasm/module` 206 全 0 失败；405/405、docker 29/29 与 guest
+130 checks 全不动。补丁在全新 `/tmp/v6h` 副本（`/tmp/v6j`）上 `patch -p1 -F0` 干净（8 个
+文件、零 offset、零 fuzz、无 reject），应用后的 8 个文件与施工树逐字节相同，
+`rm -rf build && sh build.sh` 得 **26,000,864** B / sha256
+`27dd7bf65aeccbbf02405060b343049be9b06b474069b43947fab072caa5ffac`（与施工树的
 `build/x64lang` 逐字节相同）。
 
 ## 2. 构建

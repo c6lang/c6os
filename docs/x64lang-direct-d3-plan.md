@@ -2568,6 +2568,154 @@ x64lang: /tmp/ga_node/rootfs/usr/bin/node: more relocation entries than RELOC_MA
 也复现成同一行。单测在同一棵应用树上同样是 elf 21 / link 56 / decode 143 /
 `wasm/module` 206、0 失败。
 
+### 9f.15 重定位行预算说了两次：每模块 262,144 行、每闭包 1,048,576 行（`d3-s6i-reloc-budget`，S6i）
+
+#### 墙在哪
+
+alpine:3.22 的 `node` 闭包（20 模块、74,911,232 B）在 S6h 之后停在
+
+```
+x64lang: /tmp/ga_node/rootfs/usr/bin/node: more relocation entries than RELOC_MAX at 0x0000000003486400
+```
+
+`0x3486400` 是 node 的 `DT_RELR` 表展开后的 slot **#8192**（0 基，即第 8,193 行），
+`parse_relocs()` 在 `relr_decode()` 的**计数遍**撞上它——一行都还没分配。node 主程序
+三张表加起来是 **59,817 行**：
+
+| 表 | 字节 | 行 |
+|---|---:|---:|
+| `.rela.dyn`（`RELASZ`） | 54,888 | 2,287 |
+| `.rela.plt`（`PLTRELSZ`） | 24 | 1 |
+| `.relr.dyn`（`RELRSZ`） | 10,632 | **57,529** |
+| 合计 | | **59,817** |
+
+是 `RELOC_MAX = 8192` 的 **7.3 倍**；整个闭包是 **111,613 行**（node 59,817、
+libcrypto.so.3 24,503、libicui18n 7,869、libicuuc 6,067、libstdc++ 5,683、libssl 3,082、
+libsqlite3 2,077，其余 12 个模块凑满剩下的）。
+
+#### 8,192 不是"挑出来的预算"，是行数上限被当成了表大小上限
+
+`Reloc` 是 40 B，而 `parse_relocs()` **按 `nreloc` 精确 `calloc`**（一行不多、一行不
+少，没有重定位的模块一个字节都不分配），所以 `RELOC_MAX` 从一开始就是**行数预算**，
+只是没人算过它该多大：8,192 行 = 327,680 B，是 D3 S2 写下它时的量级。
+
+问题在于它必须挡住的东西**不是文件大小**。`DT_RELR` 是压缩格式：一个 8 字节字要
+么是**一条**地址（1 行），要么是**一张 63 位的位图**（63 行）。于是 1 MiB 的
+`.relr.dyn`（131,072 个字）最多展开成 **8,257,536 行 = 330,301,440 B（315 MiB）** 的
+`Reloc`。任何"表多大"的上限都看不见这件事，只有行数预算能。node 就是活例子：
+10,632 B 的 `.relr.dyn` 解出 57,529 行（5.4 行/字节）。
+
+#### 规则：两个数字，都带名字和数字拒绝；绑定而不是信任
+
+- **`src/x64/elf.c6` 的 `RELOC_MAX = 262144`（每模块）**：有行数的模块最多
+  10,485,760 B（10 MiB）`Reloc`，没有的模块 0 B。是 node 的 4.4 倍、旧上限的 32 倍，
+  单模块行数占 `IMAGE_MAX` 的 1/25。
+- **`src/x64/link.c6` 的 `RELOC_TOTAL_MAX = 1048576`（每闭包）**：40 MiB，在
+  `link_add_input()` 里对 `Elf.nreloc` 的**累加和**检查，所以拒绝报文能说出是哪个模块、
+  在多少行之上又带进来多少行。`MODULE_MAX × RELOC_MAX` 会是 16,777,216 行 = 640 MiB，
+  是 resolver 2 GiB 闭包预算的三分之一**只花在记账上**，所以闭包要自己的数。
+- **三处绑定**：`x64/link.c6` 的 `_Static_assert(RELOC_TOTAL_MAX == 4 * RELOC_MAX)`
+  （漂移就编译不过）、`src/main.c6` 几何预检里的运行期同一条检查（打两个数字，防"两半
+  来自不同树"的二进制）、以及**四个拒绝点全都带数字**（`reloc_too_many()`，静态缓冲，
+  因为 `err()` 保留指针）：`DT_RELA + DT_JMPREL` 的声明数、`DT_RELR` 计数遍的行数、
+  静态 ET_EXEC 的 `IRELATIVE` 行、以及最后的总数。没有数字的上限报文正是 node 这条拒绝
+  当时不可行动的原因——它既没说上限是多少，也没说越了多少。
+- **绝不截断**：`DT_RELA` 路径在读第一行之前就按 `DT_RELASZ` 拒（声明了 262,145 行也
+  只花一条 `DT_RELASZ` 的读）；`DT_RELR` 路径在**计数遍**拒，所以一张 65,568 B 的表
+  声称 262,272 行只花 65 KB，不是 10 MiB。两条都有单测钉住。
+
+#### 同一条上限的其它挂点（逐个交代，没有一个被漏掉）
+
+- `Elf.nreloc` 是 `u32`，262,144（以及任何小于 1,048,576 的闭包和）装得下；
+  `src/` 里**没有**任何以 `RELOC_MAX` 为宽度的定长数组——`grep -rn RELOC_MAX src/`
+  只到 `x64/elf.c6` 的解析器、它的假镜像构造器和 `x64/link.c6` 的断言，
+  `Elf.relocs` 早就是指针（`elf.c6:1578` 按行数分配）。
+- `parse_static_irelocs()` **共用**这条上限：静态 ET_EXEC 的 `IRELATIVE` 行进同一张平表，
+  所以同一个数字、同一种拒绝形状（站点分开是因为要报的是 `.rela` 段的文件偏移，
+  不是 vaddr）。
+- 提升侧（`x64/lift/relocs.c6`、`initfini.c6`、`fixups.c6`、`discover.c6`）都是
+  `e->relocs[i]`、`i < nreloc`，`Plan.reloc_rows` 是 `calloc(nrelocs)`
+  （`x64/lift/relocs.c6:392`），**没有自己要抬的界**；两处只改注释，写清它们同时被
+  解析器和闭包预算界住。
+- **软 MMU 的窗口行不动，这是对的**：`W_MAX_MODULES`/`WX_MAX_ROWS` 数的是**窗口**
+  （每模块一个，加 TLS/heap/mmap/rt/stack），不是重定位行。一个模块的行落在**它自己
+  窗口**的线性内存里，所以窗口行数是模块数的函数，和行数无关。20,000 行的 fixture
+  就是证据：`modules=2 windows=8`，和 2 行的程序一模一样。
+- resolver（`tools/x64-docker-*.mjs`）的界写的是 64 模块 × 256 MiB、2 GiB 总计，
+  没有每模块行数，那边不动。
+
+#### 代价（实测，不是估算）
+
+| | 之前（`RELOC_MAX = 8192`） | 之后（262,144 / 1,048,576） |
+|---|---:|---:|
+| 单模块行上限 | 8,192 行 = 327,680 B | **262,144 行 = 10,485,760 B（10 MiB）** |
+| 闭包行预算 | 没有（`MODULE_MAX × RELOC_MAX` = 524,288 行 = 20 MiB，**无检查**） | **1,048,576 行 = 40 MiB，`link_add_input` 检查** |
+| 峰值每行 | 88 B（`Reloc` 40 + `PlanReloc` 24 + `WReloc` 24） | 同 |
+| 用满闭包预算 | 46,141,952 B（44 MiB，无检查） | **92,274,688 B（88 MiB）+ 14.7 MB wrapper** |
+
+即：最坏情况从"由两个常量相乘隐式界住"变成"由一个被检查的数字界住"，代价是 2 倍记账内存。
+实测需求 111,613 行 = 4,464,520 B（4.26 MiB），是闭包预算的 **1/9.4**；最大单模块 59,817 行
+是每模块上限的 **1/4.4**。wrapper 每行 14 B 也是实测的（1,000 行差 22,128 B，减掉镜像
+自己的 8 B `.data` 与 128 B `DT_RELR` 字）。**全部是几何，不是产物**：下面每个钉住的产物
+逐字节不动。
+
+#### fixture：一个模块 20,000 行（RELR 与 RELA 两种形状）+ 闭包越界
+
+`tests/run.sh` 新增 M2 L20。L18/L19 是**模块数**的形状（18 个模块、17 条 `DT_NEEDED`），
+本条是**行数**的形状，两者互不覆盖。
+
+- 一个 DSO，20,000 个**互不相同**的指针（`buf + i`），即 20,000 条
+  `R_X86_64_RELATIVE` 行，是旧上限的 2.4 倍。两种表形状都跑：
+  `-z pack-relative-relocs`（319 个字解出 20,000 行，node 的形状——行数不是文件大小）
+  和 `-z nopack-relative-relocs`（20,000 条 `DT_RELA` 行）。工具链发不出 `DT_RELR` 时
+  按既有约定 `skip`，不假装通过。
+- `readelf -rW` 数出 20,001 行（20,000 + 1 条 PLT）、原生 **exit 42**；
+  提升 `relocs=20,002`（DSO 20,000 + 主程序 2）、`plan=2`、`unsupported_insns=0`，
+  产物 **449,884 B**（packed）/ **927,237 B**（rela），
+  `node tests/direct_host.mjs … --expect-exit 42` → exit 42。
+- 那个 42 是**对 20,000 个互不相同的值求和**（`Σ (tab[i] - buf)` 必须等于
+  0+1+…+19999），**少应用一行结果就变**——所以这是运行期证明，不是一个计数。
+- 闭包预算：**6 个**模块 × 200,000 行 = **1,200,001 行**必须被拒，报文里既有
+  `RELOC_TOTAL_MAX (1048576)` 又有 `200000`（实测
+  `the closure's relocation rows exceed RELOC_TOTAL_MAX (1048576): 'libs6ibig5.so' brings
+  200000 rows on top of 1000000 already linked`）；**同样的 5 个**（1,000,000 行）必须被
+  接受，所以这条腿钉的是"线在哪"，不只是"有线"。
+
+单测两处：
+
+- `src/x64/elf.c6` 新增 `fake_reloc_refusal()` 两条腿：`FK_RELOC_MAX`（只靠 `DT_RELASZ`
+  声明 262,145 行、没有字节）与 `FK_RELR_MAX`（**真的**用 65,568 B 的表解出 262,272 行，
+  在计数遍被拒），断言报文里既有 `RELOC_MAX (262144)` 又有行数与地址。
+- `src/x64/link/tests.c6` 新增"闭包的重定位行超过 `RELOC_TOTAL_MAX` 按名字拒绝"：
+  5 × 200,000 行被接受，第 6 个被拒且报文带 `RELOC_TOTAL_MAX (1048576)` 与 `1000000`，
+  被拒模块**不入表**——这是任何 per-module 上限都抓不到的形状。
+
+#### 还拒绝什么、下一道墙
+
+node 的 `RELOC_MAX` 拒绝**消失了**。用同一闭包、同一旗标重测：
+
+```
+x64lang: /tmp/ga_node/rootfs/usr/lib/libcrypto.so.3: DT_SYMBOLIC is not supported (it changes the symbol lookup order)
+```
+
+即闭包已经解析过 node（59,817 行）和第二大模块（24,503 行），停在**语义**墙上而不是预算上。
+`DT_SYMBOLIC` 是 20 个模块里的 5 个；之后是多模块 `PT_TLS` 布局、版本化符号。
+**与本片无关，不在这里修。** 闭包的 plan/lift 数字暂时报不出来（`link_add_input` 就拒了），
+所以上面的 111,613 行是 `readelf -rW` 逐模块数出来的；闭包 20 模块 / 74,911,232 B 是
+`stat -L` 的和。
+
+#### 补丁本身
+
+`tools/x64lang/patches/d3-s6i-reloc-budget.patch`：在全新 `/tmp/v6h` 副本（`/tmp/v6j`）上
+`patch -p1 -F0` 干净（8 个文件全 `patching file`，无 reject、零 offset、零 fuzz，
+`--dry-run` 与实际应用都过），应用后的 8 个文件与施工树**逐字节相同**；
+`rm -rf build && sh build.sh` 通过（**26,000,864 B**，sha256
+`27dd7bf65aeccbbf02405060b343049be9b06b474069b43947fab072caa5ffac`，与施工树的
+`build/x64lang` **逐字节相同**），用它重出的静态 `--soft-mmu`（`42,215,441` B /
+`43f6c48a…`）、uya-agent（`95,687,817` B / `be1007db…`）、alpine 对
+（`33,377,179` / `33,377,167` B）与基线相同，node 的下一道墙也复现成同一行。
+单测在同一棵应用树上同样是 elf 21 / link 57 / decode 143 / `wasm/module` 206、0 失败。
+
 ## 10. D5 step 0 实测（`tools/x64lang/patches/d5-s0-data-carve.patch`，基线 `51efc9f` + S1 + S2 + S3 + S4 + S4a）
 
 编号照 §2.2 的优化清单：本节就是那份清单的**第 0 项**——"data 段不重发 `.text`"。
