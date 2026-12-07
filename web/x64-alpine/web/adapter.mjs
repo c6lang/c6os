@@ -2032,6 +2032,14 @@ export class Runtime {
 	/* Register the row's pid/pgrp/foreground pgrp (no-op without the export). */
 	_registerProcessIds(proc) {
 		if (!proc) return false;
+		/* Never publish a dead row.  An exited or exec-replaced record's
+		 * kernel row has been freed (or handed to its replacement), and
+		 * set_ids would re-enter the pid in the kernel map and re-arm the
+		 * freed signal row -- kill would then answer 0 for a pid that is
+		 * gone, and leave a pending signal for whoever reuses the slot.
+		 * Unregistration does not come through here: _releaseProcessKernelFds
+		 * calls the export with pid=0 directly. */
+		if (proc.state === 'done' || proc.state === 'replaced') return false;
 		const fn = this._sigExport('wasm_proc_set_ids');
 		if (!fn) return false;
 		try {
@@ -5790,6 +5798,41 @@ export class Runtime {
 			return self._hostWait4(BigInt.asIntN(64, BigInt(pidRaw)), statusOff, optionsRaw, 0n);
 		}
 
+		/* kill(62): for pid > 0 the host process table is authoritative for
+		 * existence.  The kernel's pid->slot map only mirrors the rows this
+		 * adapter published, and a row is unregistered when the process
+		 * exits, while Linux keeps a zombie resolvable until wait(2) reaps it
+		 * -- so the kernel alone would answer -ESRCH for a zombie that ps
+		 * still lists.  Answering here keeps both directions honest:
+		 *   gone (never existed, or already reaped) -> -ESRCH;
+		 *   zombie (exited, not yet reaped)         -> 0 (the pid resolves,
+		 *     the signal is discarded -- and the kernel row is gone, so this
+		 *     answer must never reach the kernel);
+		 *   alive                                    -> the kernel, which owns
+		 *     validation (sig range) and delivery/pending state.
+		 * pid <= 0 (caller's pgrp / pgrp / -1) never consults the host table:
+		 * the kernel walks its own rows for those. */
+		function sysKill(pidRaw, sigRaw) {
+			const pid = BigInt.asIntN(64, BigInt(pidRaw));
+			const sig = BigInt.asIntN(64, BigInt(sigRaw));
+			/* The same range gates as lx_kill(), in the same order. */
+			if (pid < -2147483648n || pid > 2147483647n) return E.EINVAL;
+			if (sig < 0n || sig > 64n) return E.EINVAL;
+			if (pid <= 0n) return kernelCall(62, pidRaw, sigRaw);
+			const target = self.processes.get(Number(pid));
+			if (!target || target.reaped) return E.ESRCH;
+			if (target.state === 'done' || target.state === 'replaced') return 0;
+			const ret = kernelCall(62, pidRaw, sigRaw);
+			if (ret === E.ESRCH) {
+				/* The host says the pid is alive but the kernel map has no
+				 * row for it: publish once and retry, so a missing
+				 * registration cannot masquerade as "no such process". */
+				self._registerProcessIds(target);
+				return kernelCall(62, pidRaw, sigRaw);
+			}
+			return ret;
+		}
+
 		/* clone(56)/fork(57)/vfork(58): the same refusal rules x64_runtime.c
 		 * applies -- CLONE_VM or a child stack asks for threads, which this
 		 * one-address-space model does not provide, and is answered -ENOSYS
@@ -6121,6 +6164,9 @@ export class Runtime {
 				case 109: return BigInt(self._sysSetpgid(a[0], a[1]));
 				case 121: return BigInt(self._sysGetpgid(a[0]));
 				case 124: return BigInt(self._sysGetsid(a[0]));
+				/* kill(62): existence answered from the host process table
+				 * (see sysKill); delivery stays in the kernel. */
+				case 62: return BigInt(sysKill(a[0], a[1]));
 				case 157: return BigInt(kernelCall(157, a[0], a[1]));
 				/* The fork family for a direct module (see sysForkDirect /
 				 * sysExecveDirect / sysWait4Direct above).  An IR guest never
@@ -6628,7 +6674,17 @@ export class Runtime {
 		 * own table; every other process shares the module's one. */
 		if (proc.windows) this.directWindows = proc.windows;
 		else if (this._sharedWindows) this.directWindows = this._sharedWindows;
-		if (this.kernel && this.kernel.exports) {
+		/* An exited or exec-replaced record owns no kernel row any more, yet
+		 * _runProcess's finally re-activates its saved predecessor after the
+		 * replacement has run and released that row (see _runProcess).  The
+		 * host-side fields above are restored either way -- that is just the
+		 * pre-run bookkeeping coming back -- but publishing the row below
+		 * would re-register a dead pid in the kernel's pid->slot map: kill of
+		 * that pid would then answer 0 and queue the signal onto a freed row,
+		 * which the next process to reuse the slot inherits and dies from
+		 * (exit 137) before running a single instruction. */
+		const rowLive = proc.state !== 'done' && proc.state !== 'replaced';
+		if (rowLive && this.kernel && this.kernel.exports) {
 			try {
 				if (typeof this.kernel.exports.wasm_proc_select === 'function') {
 					this.kernel.exports.wasm_proc_select(proc.kernelSlot);

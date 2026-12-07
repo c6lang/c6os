@@ -96,6 +96,15 @@ const SUITES = [
 		why: 'X4d real process model: fork=1 execve=1 wait4=0 on the shipped guest',
 	},
 	{
+		id: 'kill-semantics',
+		file: 'web/x64-alpine/tests/check-kill-semantics-node.mjs',
+		args: [],
+		env: { GUEST },
+		why: 'kill(2) existence semantics: a reaped pid answers ESRCH with rc=1, a live ' +
+			'kill delivers (rc=0) and its freed slot is reused safely, and no process ' +
+			'ever inherits a poisoned SIGKILL (exit 137) — the stale pid->slot map regression',
+	},
+	{
 		id: 'applets',
 		file: 'web/x64-alpine/tests/check-full-applets-node.mjs',
 		args: ['--dist', 'web/x64-alpine'],
