@@ -661,11 +661,13 @@ S4a′/S4b/S4c/S4d 的先后顺序要按镜像里的真实用量排，不能按 
   `f2xm1` → S4b → S4c → S4d"：核是 S4a′ 的前置（`fscale`/`fprem` 的商与积要它），而 S4a′
   一落地就清掉 13 条里的 6 条、且每条都有独立真值可对，`f2xm1` 单独只清 1 条。
 
-## 10. D5 step 0 实测（`tools/x64lang/patches/d5-s0-data-carve.patch`，基线 `51efc9f` + S1 + S2 + S3）
+## 10. D5 step 0 实测（`tools/x64lang/patches/d5-s0-data-carve.patch`，基线 `51efc9f` + S1 + S2 + S3 + S4）
 
 编号照 §2.2 的优化清单：本节就是那份清单的**第 0 项**——"data 段不重发 `.text`"。
 （§9 留给 S5，本节先落 D5 的第一笔。）以下全部是对 `51efc9f` 干净副本按 S1 → S2 → S3 →
-S4 之后接本补丁、`sh build.sh` 通过之后的实测。
+S4 依次 `patch -p1` 之后接本补丁（第五张）、`sh build.sh` 通过之后的实测。S4 只动
+`lower.c6` 的 xadd，与本节的两个文件不重叠；带不带 S4，本节重出的静态 busybox 产物
+sha 完全相同，所以下表两种基线都成立。
 
 ### 10.1 问题锚点：每条指令字节发货两次
 
@@ -685,7 +687,7 @@ S4 之后接本补丁、`sh build.sh` 通过之后的实测。
 
 ### 10.2 规则：只丢"可达指令覆盖"的字节
 
-`--stats` 每模块一张逐字节 bitmap（覆盖 `[base, base + image_size)`，静态 busybox 是
+`--stats` 里每模块留一张逐字节 bitmap（覆盖 `[base, base + image_size)`，静态 busybox 是
 1,171,456 B → 146,432 B 位图），一个字节被标记当且仅当**两条同时成立**：
 
 1. 本次发射成功的一个 body 里的一条已解码指令覆盖它（`insn.addr .. +len`）；
@@ -722,7 +724,8 @@ S4 之后接本补丁、`sh build.sh` 通过之后的实测。
 
 - `dropped_code_bytes=840248`、`data_bytes=294227`，两者和 **1,134,475** = 上表四个
   `PT_LOAD` 的 `filesz` 之和，一个字节不差。
-- `840,248 / 897,296`（`.text`）= **93.64%**；按第 1 段（897,342 B）算是 93.63%。
+- `840,248 / 897,296`（`.text`）= **93.64%**；按第 1 段（897,342 B）算同样是 93.64%
+  （raw 收益 0.80 MB，也是 §2.2 预估 0.48 MB 的 1.7 倍）。
 - 第 1 段里留下的 `897,342 − 840,248 = 57,094 B` 是不可达解码尾巴 + 对齐填充 + 被吸收的
   短洞；非可执行三段 `616 + 235,112 + 1,405 = 237,133 B` 全留，合计 294,227 B
   （`237,133 + 57,094`，与 `data_bytes` 对上）。
@@ -731,19 +734,20 @@ S4 之后接本补丁、`sh build.sh` 通过之后的实测。
   （`dropped=840,248`）——说明 carve 与地址翻译形态无关。
 
 gz 结论（§10.5 的诚实判断）：被丢掉的 840,248 B 是 x86 指令字节，不是零填充（data 段里零
-只占 11.4%），按 65.6% 的比率压出 550,965 B 的 gz 收益，**比 §2.2 预估的 −0.4 MB 还多 0.15 MB**。
+只占 11.4%），按 65.6% 的比率压出 550,965 B（0.525 MB）的 gz 收益，**比 §2.2 预估的
+−0.4 MB 还多 0.125 MB**。
 
 ### 10.4 验收
 
 | 验收 | 命令 / 事实 |
 |---|---|
 | ① 体积五联表 | 上表：raw 43,040,452 → 42,202,113、code 不变、data 1,135,242 → 296,903、gz 3,504,901 → 2,953,936、elem 不变；新产物 sha256 `fb2f5fa33b1fd79e0e181c15371109a57f12c087dbc82aa82077ee7cdd1549b7`（旧产物 `94dce2347b03dac75e3c05f8152c2b4789dabc9b2d77fc4359a3f26f50e15f7f`，重合说明基线可复现）；`dropped_code_bytes=840248` 对 `.text` 897,296 B |
-| ② 全 applet 逐字节（**门禁**） | `node tools/parity/all-applets.mjs --backend direct --guest … --jobs 8`：`applets 405, cases 405, byte-identical 405, mismatched 0, excluded 184`，66.3 s。语料用的是 `busybox:1.36.1-uclibc` 的 busybox，两侧都用本轮 x64lang 重出：**改后 guest 42,278,569 B / `4869aaa1…`，改前（S3 树）guest 43,118,115 B / `0bd2763a…`——后者与上一轮 405/405 的 stamp 逐字节相同**，所以这次对比的确实是"同一个程序的改前 vs 改后"，不是陈旧产物 |
+| ② 全 applet 逐字节（**门禁**） | `node tools/parity/all-applets.mjs --backend direct --guest … --jobs 8`：`applets 405, cases 405, byte-identical 405, mismatched 0, excluded 184`，66.3 s。语料用的是 `busybox:1.36.1-uclibc` 的 busybox，两侧都用本轮 x64lang 重出：**改后 guest 42,278,569 B / `4869aaa1…`，改前（S3 树）guest 43,118,115 B / `0bd2763a…`——后者与上一轮 405/405 的 stamp 逐字节相同**，所以这次对比的确实是"同一个程序的改前 vs 改后"，不是陈旧产物。全栈（S1..S4 + d5-s0）又复跑一次：`405/405`、65.3 s、`excluded 184`，guest 由带 S4 的编译器重出（42,278,564 B），与不带 S4 那次 **code 段逐字节相同**（41,970,858 B），只差 data 段 5 B（firmware/argv 侧的重生成，与本补丁的两个文件无关），所以 S4 对本项零影响 |
 | ③ 无补丁依赖的 spot check | `--list`：旧产物 404 行 vs 新产物 404 行 `diff` 空，两者又与 native alpine busybox 的 `--list`（404 行）逐字节相同。`df -h`：两个 guest 走 harness 自己的 `--wasm-case` 通道，stdout 均 67 B（`Filesystem … Mounted on` 一行），`cmp` 相同、exit 0 |
-| ④ D2 子集 + S3 fixture | `bash out/d2-subset.sh /tmp/d5s0/build/x64lang` → **32 ok / PASS**（IR 参考腿需要 clang，所以这条在带 `clang` 的 PATH 下跑）。S3 fixture `fixmain --lib libdso.so --soft-mmu` → `modules=2 relocs=3 copies=0 plts=1`、6,577 B（S3 记录是 6,655 B；data 段 2,829 → 2,751 B：70 B 代码不再重发，段头/切段把差额补回来一部分）、宿主 exit 7、stdout `42\n` |
-| ⑤ 补丁本身 | 全新 `51efc9f` 副本依次 `patch -p1` S1/S2/S3/d5-s0 干净（2 文件、+341/−2），`diff -r src` 与施工树完全相同，`sh build.sh` 通过（21,935,953 B / 63,596 符号），用它重出静态 busybox 产物 sha 与施工树一致（`fb2f5fa3…`） |
+| ④ D2 子集 + S3 fixture | `bash out/d2-subset.sh /tmp/d5s0/build/x64lang` → **32 ok / PASS**（IR 参考腿需要 clang，所以这条在带 `clang` 的 PATH 下跑）。S3 fixture `fixmain --lib libdso.so --soft-mmu` → `modules=2 relocs=3 copies=0 plts=1`、6,577 B（S3 记录是 6,655 B；data 段 2,829 → 2,751 B：70 B 代码不再重发，段头/切段把差额补回来一部分）、宿主 exit 7、stdout `42\n`；全栈（带 S4）复跑 D2 同样 **32 ok / PASS**，S3 fixture 产物 sha 与不带 S4 时逐字节相同（`1a8860b2…`） |
+| ⑤ 补丁本身 | 全新 `51efc9f` 副本依次 `patch -p1` S1/S2/S3/S4/d5-s0 干净（本补丁 2 文件、+260/−10 行），`diff -r src` 与施工树完全相同（只多 S4 的 `lower.c6`），`sh build.sh` 通过（21,957,877 B / 63,638 符号），用它重出静态 busybox 产物 sha 与"不带 S4 的施工树"逐字节相同：`fb2f5fa3…`、42,202,113 B、同一批计数器 |
 | 单元测试 | `c6c -I src -test`：`wasm/module` 186、`wasm/blocks` 13、`wasm/lower` 4、`wasm/encode` 4，全部 0 failure（与 S3/S4 的计数相同） |
-| `--stats` 新行 | `x64lang: stats data_bytes=294227 dropped_code_bytes=840248 data_segments=264`，单独一行：上面那条 `backend=direct …` 是冻结契约（`tests/run.sh:5224` 的 `d2_stats_re` 锚了 `$`），没有增删字段 |
+| `--stats` 新行 | `x64lang: stats data_bytes=294227 dropped_code_bytes=840248 data_segments=264`，单独一行：上面那条 `backend=direct …` 是冻结契约（`tests/run.sh:5209` 的 `d2_stats_re` 锚了 `$`），没有增删字段 |
 
 ### 10.5 结论与起手点
 
