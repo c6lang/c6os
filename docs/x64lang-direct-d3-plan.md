@@ -66,15 +66,22 @@ LLVM IR / clang / wasm-ld / wasm-opt）能处理**带 `PT_INTERP` + `DT_NEEDED` 
 - **实测缺什么**（对镜像自带的动态对 `busybox` + `libc.musl-x86_64.so.1` 跑
   `--survey`，全部 refusal 只有两类）：`xadd` 5 处；x87 13 处，反汇编确认是
   `f2xm1` 4、`fyl2x` 4、`fpatan` 4、`fyl2xp1` 1（`fsqrt`/`fscale` 已支持）。
-- **改动**：在 `src/x64/wasm/alu.c6` / `lower.c6` 里实现 `xadd` 与这四个 x87 超越
-  指令；x87 用 wasm 的 f64 数学 + 80-bit 扩展实现，**精度与硬件 x87 的 64-bit 尾数
-  不全等**，必须在代码注释与 `docs/x64lang-dynamic-linking.md` 里写明偏差（musl 的
-  long-double 路径才会用到，busybox 四个命令不走）。
+- **改动**：`xadd` 在 `src/x64/wasm/alu.c6` 里真实现（load-add-store + flags）。
+  四个 x87 超越指令**不实现数值**，照 IR 链路现行策略：精确解码 + **执行即 trap**
+  （命名指令与 `%rip`）。依据就是 IR 侧自己的注释
+  （`src/x64/lower/x87.c6:1006`）："Computing any member exactly needs a real 80-bit
+  transcendental/rounding model, which this lifter does not have, so the form decodes
+  exactly and traps if it is ever executed"。**绝不发近似值、绝不跳过、不降级成警告。**
+- **为什么近似不安全**：x87 的这四个指令硬件本身不保证正确舍入（SDM 只承诺约 1 ULP，
+  非正确舍入），Intel/AMD 与不同型号之间末位就可能不同——"和硬件 bit-exact"不是良
+  定义目标，只能先选参考标准（MPFR / glibc long double）再谈"精确"。真正的 80-bit
+  超越函数模型（大整数/定点库 + 四个内核 + 黄金向量对拍）是**另一个项目**，不在 S4。
 - **验收**：动态对 `--survey` 的 refusal 归零；`x64lang dyn --lib libc --soft-mmu -o
   dyn.wasm` 真的发射出文件；Node 宿主能启动到第一个运行期事件（把该事件精确定位，
-  留给 S5）；静态 busybox 产物 sha 不变、D2 subset 32 ok。
-- **不做**：`--allow-unsupported`/警告式降级/按可达性剪枝——这些都是把硬错误变成
-  静默缺陷，用户明确否决。
+  留给 S5）；一个"执行 `f2xm1`"的 fixture 必须**崩掉并报出指令名与 `%rip`**（证明
+  它响亮失败，而不是算错）；静态 busybox 产物 sha 不变、D2 subset 32 ok。
+- **不做**：`--allow-unsupported`/警告式降级/按可达性剪枝/近似值——这些都会把缺陷
+  变成静默结果，用户明确否决。
 
 ### S5 — TCB 与 argv
 
