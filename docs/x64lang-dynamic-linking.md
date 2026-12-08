@@ -641,10 +641,10 @@ node tools/x64-docker-guest.mjs alpine:3.22 --backend=direct \
 
 | 事实 | 值 |
 | --- | --- |
-| 容器 | `web/x64-alpine/image/image.c6img.gz`，6,456,775 B gz（sha256 `a38cea0d…5bd5`），41,730,525 B 展开（sha256 `be92121a…1dbd`） |
+| 容器 | `web/x64-alpine/image/image.c6img.gz`，8,983,782 B gz（sha256 `b95a4d8f…8f7f`），49,938,562 B 展开（sha256 `16cc3c7f…5cb2`） |
 | 格式 / 来源 | `c6os-x64-alpine-image/2`，`manifest.source = "alpine:3.22"`（记的是镜像引用，不是构建机的 `/tmp` 路径） |
-| rootfs | 525 entries（90 文件 + 335 符号链接），`blobBytes = 8,297,189` |
-| `modules[]` | **1 行**：`/bin/busybox`（kind `image`），33,377,152 B，sha256 `4ebd94b9…fb42`，`elfSha256` `6dcd5f01…1302`（就是镜像自带 ELF 的 sha256），`needed=["libc.musl-x86_64.so.1"]`，`carries=["/bin/busybox","/lib/c6os/libc.musl-x86_64.so.1.c6wasm"]`，`tableBase=4096` |
+| rootfs | 526 entries（91 文件 + 335 符号链接），`blobBytes = 16,504,781` |
+| `modules[]` | **1 行**：`/bin/busybox`（kind `image`），33,377,440 B，sha256 `4e5d6703…1c5e`，`elfSha256` `6dcd5f01…1302`（就是镜像自带 ELF 的 sha256），`needed=["libc.musl-x86_64.so.1"]`，`carries=["/bin/busybox","/lib/c6os/libc.musl-x86_64.so.1.c6wasm"]`，`tableBase=4096` |
 
 **为什么这次能启动**：§12.6.3 的 0 地址墙是 ch17 那一代 lifter + 探针 rootfs 上的现象。
 用 `--firmware` 把**整镜像**交给当前链路后，同一行 `modules[]` 的入口模块在两个宿主上都能跑
@@ -673,7 +673,7 @@ node tools/x64-docker-guest.mjs alpine:3.22 --backend=direct \
   内置默认容器；`/1` 容器没有模块表，这类启动仍然去取 `build/busybox-sh-uya.wasm`（旧路径未被删）。
 
 **传输量**：默认启动的「镜像 + guest」从 19,715,934 B（guest 11,346,777 + blob 8,297,278 +
-manifest 71,879）降到 **6,456,775 B**，少 ~13.26 MB，请求数从 3 个降为 1 个；
+manifest 71,879）降到 **8,983,782 B**，少 ~10.73 MB，请求数从 3 个降为 1 个；
 `build/uya-agent-tui.wasm.gz` 仍是 15,769,072 B / sha256 `413d1823…38762`，**没有重编、没有变**，
 仍然只由用户敲 `uya-agent` 时加载。
 
@@ -684,4 +684,4 @@ manifest 71,879）降到 **6,456,775 B**，少 ~13.26 MB，请求数从 3 个降
 以及 `index.html`/`worker.js`/`build-x64-alpine.mjs`/`pages.yml` 的接线。部署侧
 `tools/wasm-browser/build-x64-alpine.mjs` 会展开并解析这个容器（格式必须是 `/2`、`source`
 非空且不是本地路径、入口行存在、wasm magic、`GZIP_ASSETS` 的展开 sha 对得上），
-`GZIP_ASSETS` 钉住 41,730,525 B / `be92121a…`。§12.6.6 列出的那些测试仍然全绿。
+`GZIP_ASSETS` 钉住 178,258,248 B / `ef1e939f…`。§12.6.6 列出的那些测试仍然全绿。
