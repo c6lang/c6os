@@ -1,0 +1,205 @@
+diff -ruN a/src/x64/wasm/lower.c6 b/src/x64/wasm/lower.c6
+--- a/src/x64/wasm/lower.c6
++++ b/src/x64/wasm/lower.c6
+@@ -6694,17 +6694,13 @@
+  * ---------------------------------------------------------------------------
+  * The three state words
+  *
+- * cw is stored masked to 0x1f3f, exactly like the IR model (x64.lower.x87's
+- * x87_fldcw): the reserved bits read back zero. fxrstor loads it as
+- * `(v & 0x1f3f) | 0x0040`, adding the bit the architecture forces to 1 on every
+- * control-word load, because that is what the probed hardware does (`fldcw
+- * 0x003f` reads back 0x007f, `fldcw 0xffff` reads back 0x1f7f) and an image
+- * whose cw@0 came back without bit 6 would be a field silently dropped. fldcw
+- * and fldenv still store `v & 0x1f3f` without that bit; closing the two of them
+- * as well is a pre-existing deviation this slice leaves alone (it would emit
+- * bytes in every program that loads a control word, which no fxsave/fxrstor
+- * slice should do), and docs/x64lang-direct-d3-plan.md 9f.10 names it so the
+- * slice that owns the control word picks it up.
++ * cw is stored as `(v & 0x1f3f) | 0x0040` on every load path (fldcw, fldenv and
++ * fxrstor): the reserved bits read back zero and bit 6, which the architecture
++ * forces to 1 on every control-word load, reads back 1, because that is what the
++ * probed hardware does (`fldcw 0x0000` reads back 0x0040, `fldcw 0xffff` reads
++ * back 0x1f7f). fldcw and fldenv used to store `v & 0x1f3f` without the forced
++ * bit; that deviation (docs/x64lang-direct-d3-plan.md 9f.10) is closed by
++ * d3-s6p-fpu-control-bit6.
+  *
+  * sw keeps the exception flags (sticky: they accumulate until fnclex, which is
+  * what the hardware does and what the IR model's x87_sw_or does for the
+@@ -9305,6 +9301,7 @@
+         try wl_xlate_tmp(m, l, 2);
+         try xw_ld_off(m, WL_X0, 0, 2, 0);
+         try xw_bink(m, WOP_I64_AND, WL_X0, WL_X0, 0x1f3f);
++        try xw_bink(m, WOP_I64_OR, WL_X0, WL_X0, 0x0040);
+         return xw_stc(m, (u64)XM_CW, WL_X0);
+     case (u32)WX87_FNSTCW:
+         try xw_mem_addr(m, l, ins);
+@@ -9319,6 +9316,7 @@
+         try wl_xlate_tmp(m, l, 28);
+         try xw_ld_off(m, WL_X0, 0, 2, 0);
+         try xw_bink(m, WOP_I64_AND, WL_X0, WL_X0, 0x1f3f);
++        try xw_bink(m, WOP_I64_OR, WL_X0, WL_X0, 0x0040);
+         try xw_stc(m, (u64)XM_CW, WL_X0);
+         try xw_ld_off(m, WL_X0, 4, 2, 0);
+         try xw_bink(m, WOP_I64_AND, WL_X0, WL_X0, 0x7f7f);
+diff -ruN a/tests/fixtures/s6p_fpucw.c b/tests/fixtures/s6p_fpucw.c
+--- a/tests/fixtures/s6p_fpucw.c
++++ b/tests/fixtures/s6p_fpucw.c
+@@ -0,0 +1,132 @@
++/* s6p_fpucw: fldcw and fldenv force bit 6 of the x87 control word.
++ *
++ * docs/x64lang-direct-d3-plan.md 9f.10. The architecture hardwires bit 6 of the
++ * control word to 1 on every control-word load: `fldcw 0x0000` reads back
++ * 0x0040 through fnstcw, `fldcw 0xffff` reads back 0x1f7f (reserved bits 7 and
++ * 13..15 read back 0). The IR model (x64.lower.x87's x87_fldcw/x87_fldenv) and
++ * the direct backend's fxrstor already stored `(v & 0x1f3f) | 0x0040`; the
++ * direct backend's fldcw and fldenv stored `v & 0x1f3f`, so a program that
++ * loaded 0x0000 or 0x003f saw 0x0000 or 0x003f back where the hardware answers
++ * 0x0040 or 0x007f.
++ *
++ * Native and lifted agree byte for byte here, so this is a differential leg:
++ * the native stdout is the oracle and the direct module must print the same
++ * records. The records are:
++ *
++ *   start    fninit leaves 0x037f (the read-back path itself is sane)
++ *   fldcw    in:got for seven control words, fldcw then fnstcw
++ *   fldenv   in:got for four control words, a 28-byte environment whose cw@0 is
++ *            the word and everything else is zero, then fldenv and fnstcw
++ *   stenv    fldcw 0x0000, fnstenv: the cw word the environment image carries
++ *            (the store path, not changed by the fix, must still read 0x0040)
++ *   fstcw    the waiting spelling of the same read-back
++ *
++ * build: gcc -nostdlib -static -no-pie -O1 -fcf-protection=none
++ */
++#define SYS_write 1
++#define SYS_exit  60
++
++static long syscall3(long nr, long a1, long a2, long a3)
++{
++    long ret = 0;
++    __asm__ volatile ("syscall"
++                      : "=a"(ret)
++                      : "a"(nr), "D"(a1), "S"(a2), "d"(a3)
++                      : "rcx", "r11", "memory");
++    return ret;
++}
++
++static unsigned char ebuf[28];
++
++static void hex4(char *p, unsigned long v)
++{
++    int i = 0;
++    while (i < 4) {
++        unsigned long d = (v >> (12 - 4 * i)) & 15UL;
++        p[i] = (char)(d < 10UL ? '0' + d : 'a' + (d - 10UL));
++        i = i + 1;
++    }
++}
++
++/* tag:in:got\n */
++static void rec(const char *tag, unsigned long in, unsigned long got)
++{
++    char line[48];
++    int n = 0;
++    while (*tag != 0) {
++        line[n] = *tag;
++        n = n + 1;
++        tag = tag + 1;
++    }
++    line[n] = ':';
++    hex4(line + n + 1, in);
++    line[n + 5] = ':';
++    hex4(line + n + 6, got);
++    line[n + 10] = '\n';
++    syscall3(SYS_write, 1L, (long)line, (long)(n + 11));
++}
++
++static void clear_env(void)
++{
++    int i = 0;
++    while (i < 28) {
++        ebuf[i] = 0;
++        i = i + 1;
++    }
++}
++
++int _start(void)
++{
++    static const unsigned short cws[7] = {0x0000U, 0x0040U, 0x0080U, 0x003fU,
++                                          0x0c00U, 0xffffU, 0x037fU};
++    static const unsigned short ens[4] = {0x0000U, 0xffffU, 0x003fU, 0x0b7fU};
++    int i = 0;
++
++    {
++        unsigned short got = 0;
++        __asm__ volatile ("fninit\n\tfnstcw %0" : "=m"(got) : : "memory");
++        rec("start", 0x037fUL, (unsigned long)got);
++    }
++
++    while (i < 7) {
++        unsigned short got = 0;
++        unsigned short in = cws[i];
++        __asm__ volatile ("fninit\n\tfldcw %1\n\tfnstcw %0"
++                          : "=m"(got) : "m"(in) : "memory");
++        rec("fldcw", (unsigned long)in, (unsigned long)got);
++        i = i + 1;
++    }
++
++    i = 0;
++    while (i < 4) {
++        unsigned short got = 0;
++        unsigned short in = ens[i];
++        clear_env();
++        ebuf[0] = (unsigned char)(in & 0xffU);
++        ebuf[1] = (unsigned char)(in >> 8);
++        __asm__ volatile ("fninit\n\tfldenv %1\n\tfnstcw %0"
++                          : "=m"(got) : "m"(ebuf) : "memory");
++        rec("fldenv", (unsigned long)in, (unsigned long)got);
++        i = i + 1;
++    }
++
++    {
++        unsigned short in = 0x0000U;
++        __asm__ volatile ("fninit\n\tfldcw %0\n\tfnstenv %1"
++                          : : "m"(in), "m"(ebuf) : "memory");
++        rec("stenv", 0x0000UL,
++            (unsigned long)(ebuf[0] | (ebuf[1] << 8)));
++    }
++
++    {
++        unsigned short got = 0;
++        unsigned short in = 0x0000U;
++        __asm__ volatile ("fninit\n\tfldcw %1\n\tfstcw %0"
++                          : "=m"(got) : "m"(in) : "memory");
++        rec("fstcw", (unsigned long)in, (unsigned long)got);
++    }
++
++    __asm__ volatile ("fninit" : : : "memory");
++    syscall3(SYS_exit, 0L, 0L, 0L);
++    return 0;
++}
+diff -ruN a/tests/run.sh b/tests/run.sh
+--- a/tests/run.sh
++++ b/tests/run.sh
+@@ -532,6 +532,10 @@
+ build_fixture incssp.c incssp
+ build_fixture s6m_zlen.c s6m_zlen
+ build_fixture s6m_ztrap.c s6m_ztrap
++# s6p_fpucw: fldcw/fldenv force bit 6 of the x87 control word (fnstcw reads back
++# 0x0040 for 0x0000, 0x007f for 0x003f, 0x1f7f for 0xffff). A differential leg:
++# the native stdout is the oracle for the direct module (S6p, 9f.10).
++build_fixture s6p_fpucw.c s6p_fpucw
+ # addr67: the 0x67 address-size prefix -- the 32-bit base forms (mov (%eax),%rax,
+ # its store, a disp8, a 16-bit immediate store) and the string family with
+ # ESI/EDI/ECX, every case carrying a poison value above bit 31 of the base so an
+@@ -5805,6 +5809,10 @@
+ d6_case x87const "$FIXTURES/x87const"
+ d6_case x87cmp "$FIXTURES/x87cmp"
+ d6_case x87fist "$FIXTURES/x87fist"
++# s6p_fpucw: fldcw/fldenv force bit 6 of the control word. The native stdout is
++# the oracle; the unfixed direct backend printed 0000/003f/1f3f where the
++# hardware answers 0040/007f/1f7f (docs/x64lang-direct-d3-plan.md 9f.10).
++d6_case s6p_fpucw "$FIXTURES/s6p_fpucw"
+ # The SSE/SSE2 families: integer packed ops and shuffles, packed and scalar FP,
+ # the packed conversions, the MXCSR rounding modes, and the sign masks.
+ d6_case sse "$FIXTURES/sse"

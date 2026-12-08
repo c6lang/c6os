@@ -26,9 +26,10 @@ d3-s6h-needed-limit   d3-s6i-reloc-budget
 d3-s6j-dt-symbolic    d3-s6k-data-only-dso
 d3-s6l-insn-cap       d3-s6m-zero-length    d3-s6n-stripped-bounds
 d3-s6o-trap-reason-9
+d3-s6p-fpu-control-bit6
 ```
 
-**这 42 片是一条链**（第 40 片 `d3-s6m-zero-length`、第 41 片 `d3-s6n-stripped-bounds`、第 42 片 `d3-s6o-trap-reason-9`）；`patches/` 目录里另有 27 个更早的补丁（`tls.patch`、
+**这 43 片是一条链**（第 40 片 `d3-s6m-zero-length`、第 41 片 `d3-s6n-stripped-bounds`、第 42 片 `d3-s6o-trap-reason-9`、第 43 片 `d3-s6p-fpu-control-bit6`）；`patches/` 目录里另有 27 个更早的补丁（`tls.patch`、
 `signal-engine.patch`、`smp-threads.patch` 等），它们属于别的基线、**不在本链**，
 不要按文件名排序一股脑地贴。
 
@@ -626,6 +627,46 @@ busybox `42,215,445` B / `113cb636…`、uya-agent `96,571,793` B / `7f6111d1…
 本片只改文案表。验收时记录；本次落地没有重出这些产物，`tests/run.sh` 完整回归与
 `build-wasm.sh` 完整链接都没跑。
 
+**43. `d3-s6p-fpu-control-bit6.patch`——`fldcw`/`fldenv` 强制 x87 控制字 bit 6（S6p）**
+
+架构规定每次装载 x87 控制字时 bit 6 恒为 1：`fldcw 0x0000` 经 `fnstcw` 读回 `0x0040`，
+`fldcw 0x003f` 读回 `0x007f`，`fldcw 0xffff` 读回 `0x1f7f`（保留位 7 与 13–15 读回 0）。
+IR 模型（`x64.lower.x87` 的 `x87_fldcw`/`x87_fldenv`）与直连后端的 `fxrstor` 早就存
+`(v & 0x1f3f) | 0x0040`，直连后端的 `fldcw`/`fldenv` 却只存 `v & 0x1f3f`，所以装入
+`0x0000`/`0x003f`/`0xffff` 的程序读回 `0000`/`003f`/`1f3f`，硬件答 `0040`/`007f`/`1f7f`。
+这就是 plan §9f.10 记下、并与 `docs/semantics.md` §2.12.3 一起点名要交给"管控制字的那一片"的偏差。
+本片关闭它：`src/x64/wasm/lower.c6` 的 `WX87_FLDCW`、`WX87_FLDENV` 两处在 `AND 0x1f3f`
+之后各加一行 `OR 0x0040`，顶部注释改为"三条装载路径都存 `(v & 0x1f3f) | 0x0040`"，不再写
+"`fldcw`/`fldenv` 留着不动"；新增差分夹具 `tests/fixtures/s6p_fpucw.c`（原生 stdout 即
+oracle，记录 `start`、`fldcw` 7 个控制字、`fldenv` 4 个控制字、`stenv`、`fstcw`；其中
+`stenv` 证明存储路径没被连带改坏）；`tests/run.sh` 加 `build_fixture s6p_fpucw.c
+s6p_fpucw` 与 `d6_case s6p_fpucw "$FIXTURES/s6p_fpucw"` 各一行。**3 个文件、6 个
+hunk**（`lower.c6` 3、`s6p_fpucw.c` 1、`run.sh` 2；+137/−11 行，8,310 B），与 S6m 在
+`lower.c6` 的最后一个 hunk（1372 行附近）、S6n 在 `run.sh` 的 hunk（7782 行之后）
+**不重叠**，S6o 不碰这三个文件，所以追加在链末尾即可；在 `/tmp/v6m`（已含
+S6m/S6n/S6o）的干净副本上 `patch -p1 --dry-run -F0` 与真实应用都是 rc=0。
+
+**这一片改了发射路径，所以钉值会动**：每个 `fldcw`/`fldenv` 站点多发 8 B。静态 busybox
+`--soft-mmu` `42,215,445` → **`42,215,477`**（站点 4，+32，`113cb636…` →
+`acb83c5575f62a0d55b1da8e590862a470a6c3cfa10ae64167374f51f059b11d`）、`--lift-all
+--soft-mmu` `42,291,916` → **`42,291,948`**（`ad764d3900762c81bdc26d812e493d7bf7b3d761c271c2a5ef06f933b91d0634`）、
+parity guest `42,291,896` → **`42,291,928`**（`8d6f55c3afe8353743e6a13e0dbc4430f76e637673ccf8a5560502ee4bfa13d1`）、
+uya-agent（`--lift-all --argv uya-agent,--version`）`96,571,793` → **`96,571,817`**（站点 3，+24，
+`7f6111d1…` → `673dd4cea7b15d398aa13e31a9a2c20065b75d2ac8b86bc45d4f4cc3351bfe40`）、真实对 `echo hello`
+`33,377,183` → **`33,377,447`**（站点 33，+264，`92add96a5d6bf678ec52bb52b61767159c3db000518a6b2f6028e50d3232d67e`）、
+`--list` `33,377,171` → **`33,377,435`**（`8f6a52c800585b40d1229122f505e04ba5be30ff7c9b25f070f03d7767e924e5`），
+两份 stdout 仍是 6 B / 2,031 B；goal-acceptance 的 lift 命令不带 `--argv`，口径与"真实对"不同，
+同一条命令 `33,377,180` → **`33,377,444`**（也是 +264；这一条没有可核对的 sha 前缀，不写）。
+uya-agent 的 guest 输出 `uya-agent 1.1.0` 16 B 与修复前逐字节相同。
+
+**如实写下的限制**：完整 `tests/run.sh` 回归与 `build-wasm.sh` 完整链接**没跑**；第 4 道闸里
+`fxtract`/`fdecstp`/`fincstp` 共 216 行被 direct 后端按既有子集限制拒绝、**未核对**；第 4
+道闸**证明不了 bit 6 修复本身**（只有 `frndint` 用了 `fldcw`，而且控制字本来就带 bit 6），
+证明靠 `s6p_fpucw` 差分夹具；`df -h` 在 goal-acceptance 的原始字节行是 FAIL，由 §5.3.2 通道判
+PASS，"修复前就有"是**推断**，没有拿 v6m 对照实测；上面的钉值是**验收记录，不是本次落地重出的**
+（落地时只对 `/tmp/v6p` 里已有的产物按大小找到、用 `sha256sum` 核对了大小与前缀）。另外，sub-165 的测试修复补丁也会改
+`tests/run.sh`，但 hunk 位置不同，落地顺序在本片之后另行处理。
+
 ## 2. 构建
 
 ```sh
@@ -639,13 +680,13 @@ C6C=/tmp/c6v/superc/c6c/build/c6c-v2 PATH=/usr/bin:/bin sh build.sh
 
 | 项 | 值 |
 |---|---|
-| 静态单模块产物 | `42,215,445` B（S6m 之后；S6m 之前 `42,215,441` B、S5f2 之后；26 片之前是 `42,203,967` B） |
-| 静态产物 sha256 | `113cb63655ed990c4a664ba5dfca72ebb31c3823e44eb971abecca4fea2efbc4`（S6m 之后，42,215,445 B）；沿革：S6m 之前 `43f6c48a…`（42,215,441 B）、S5f2 之前 `45e9b643…`（42,203,967 B）、S5g 之前 42,202,113 B / `7a6530ed…`（S5f 的重排），再之前 42,202,113 B / `fb2f5fa3…`。`d3-s5f-value-names` 没有动它（单模块时值命名返回 NONE，见 `docs/x64lang-s5-tcb-argv-plan.md` 4.2c） |
-| `--stats` | 5 行，只有 `bytes=` 随产物大小走（`funcs=3921 … bytes=42215445 … unsupported_insns=0`；S6m 之前 `bytes=42215441`，S5f2 之前 `bytes=42203967`） |
+| 静态单模块产物 | `42,215,477` B（S6p 之后；S6p 之前 `42,215,445` B、S6m 之后；S6m 之前 `42,215,441` B、S5f2 之后；26 片之前是 `42,203,967` B） |
+| 静态产物 sha256 | `acb83c5575f62a0d55b1da8e590862a470a6c3cfa10ae64167374f51f059b11d`（S6p 之后，42,215,477 B）；沿革：S6p 之前 `113cb63655ed990c4a664ba5dfca72ebb31c3823e44eb971abecca4fea2efbc4`（S6m 之后，42,215,445 B）、S6m 之前 `43f6c48a…`（42,215,441 B）、S5f2 之前 `45e9b643…`（42,203,967 B）、S5g 之前 42,202,113 B / `7a6530ed…`（S5f 的重排），再之前 42,202,113 B / `fb2f5fa3…`。`d3-s5f-value-names` 没有动它（单模块时值命名返回 NONE，见 `docs/x64lang-s5-tcb-argv-plan.md` 4.2c） |
+| `--stats` | 5 行，只有 `bytes=` 随产物大小走（`funcs=3921 … bytes=42215477 … unsupported_insns=0`；S6p 之前 `bytes=42215445`，S6m 之前 `bytes=42215441`，S5f2 之前 `bytes=42203967`） |
 | guest `busybox --list` | `2,777` B、exit 0、字节不变（S5f/S5g/S5f2 三次都验过） |
 | 峰值 RSS（静态 `--list`） | `98.7 MiB`（646.6 → 98.7 的收敛见 `docs/x64lang-lifter-memory.md`） |
 | S3 fixture | `7,358` B、exit 7、stdout `42\n` |
-| 动态真实对（镜像自带 busybox + libc） | `--survey refused=0`、`refused=0` 不变；lift `unsupported_insns=0`，产物 `32,640,342` B（S5f 值命名之后；之前 `30,370,505` B）。S5f2 之后同一 argv 再 +327,650 B：`busybox,echo,hello` `32,739,610 → 33,067,260` B、`busybox,--list` `32,739,598 → 33,067,248` B（两者的 guest 输出仍是 6 B / 2,031 B，逐字节不变）。S6m 再各 +4 B：`33,377,183` / `33,377,171` B（见下面 S6m 那条） |
+| 动态真实对（镜像自带 busybox + libc） | `--survey refused=0`、`refused=0` 不变；lift `unsupported_insns=0`，产物 `32,640,342` B（S5f 值命名之后；之前 `30,370,505` B）。S5f2 之后同一 argv 再 +327,650 B：`busybox,echo,hello` `32,739,610 → 33,067,260` B、`busybox,--list` `32,739,598 → 33,067,248` B（两者的 guest 输出仍是 6 B / 2,031 B，逐字节不变）。S6m 再各 +4 B：`33,377,183` / `33,377,171` B（见下面 S6m 那条）。S6p 再各 +264 B（33 个 `fldcw`/`fldenv` 站点 × 8 B）：`33,377,447` / `33,377,435` B（见第 43 条） |
 
 产物 sha 变化不一律是回归，要按"谁动了什么"读：
 

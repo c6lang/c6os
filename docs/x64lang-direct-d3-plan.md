@@ -868,7 +868,7 @@ x64lang 侧要修的问题，不是 c6c 的分配器错。
   并进 `XF_ROUND` 的返回位（bit 5 / bit 9）。
 - **控制字（本题的"硬点"，实测结论：不需要新状态）**：direct 后端**早就建模了 x87 控制字**。
   `XM_CW = 0x980` 在模型低地址状态页里，`module.c6` 的复位镜像写 `0x037f`（nearest、64 位
-  精度、异常全屏蔽），`fldcw`/`fldenv` 按 `0x1f3f` 掩码写入（RC 在 bit 10..11，掩码保得住），
+  精度、异常全屏蔽），`fldcw`/`fldenv` 按 `0x1f3f` 掩码写入（RC 在 bit 10..11，掩码保得住；写本节时 bit 6 的强制尚缺，已由 S6p 补上，见 §9f.22），
   `fnstcw`/`fnstenv` 从同一字读回，`XF_ROUND` 的四条算术指令一直是从它取 RC 的。所以
   `frndint` **只是读同一个 `XM_CW`**：没有新增 guest 状态槽，也没有按向量造 RC。代价是
   **fixture 必须先用 `fldcw` 编程**（架构本来如此：`frndint` 没有逐指令舍入模式）。
@@ -1955,7 +1955,8 @@ IR 链一直在用），缺的是 direct 的**体**：这个模型没有"512 字
   bit 6），只有 `fxrstor` 用了完整规则。试过一起修：静态 busybox 钉值从
   `42,215,441` 变 `42,215,473`（+32 B，每个装控制字的点 +3 B），真实那一对
   +264 B——这条片没有资格动那些字节，所以回退了，记在这里交给管控制字的
-  那一片（`docs/semantics.md` §2.12.3 也点名了）。
+  那一片（`docs/semantics.md` §2.12.3 也点名了）。**收口：这条偏差已由 S6p
+  （`d3-s6p-fpu-control-bit6`，§9f.22）关闭**；上面的原文是写本片当时的状态，保留不改。
 
 #### 验证
 
@@ -2012,7 +2013,7 @@ IR 链一直在用），缺的是 direct 的**体**：这个模型没有"512 字
   `xend`、`xabort`、`tzcnt`，各一处。这五条都不在这一片里修。
 - **控制字的既有偏差**：`fldcw`/`fldenv` 的 bit 6（见上）。修它会让静态钉值
   移动 32 B、真实对移动 264 B，所以它需要一个明确说"这一片就是要动这些字节"
-  的补丁。
+  的补丁。**已由 S6p（§9f.22）关闭**：那一片就是明说要动这些字节的补丁。
 - **下一道最大的墙仍是 AVX**：VEX 的 L=1（YMM）与 EVEX 一律还在拒绝里（§9f.7
   的清点：uya-agent 1,148,438 条指令里 VEX 4,246、EVEX 1,637）。
 
@@ -3668,6 +3669,65 @@ uya-agent `96,571,789` B / `e368c860…` 且 guest 打印 `uya-agent 1.1.0` 16 B
 - **`_directDiagnostic` 尚未带 reason 文案**：直连路径的诊断输出仍不带这行文字，需要**另起一片补丁**。
 - `tests/run.sh` 完整回归**没跑**。
 - `build-wasm.sh` 完整链接**没跑**，所以上面的钉值是验收记录，不是本次落地重出的。
+
+### 9f.22 fldcw/fldenv 强制控制字 bit 6（`d3-s6p-fpu-control-bit6`，S6p）
+
+架构规定每次装载 x87 控制字时 bit 6 恒为 1：`fldcw 0x0000` 经 `fnstcw` 读回 `0x0040`，
+`fldcw 0x003f` 读回 `0x007f`，`fldcw 0xffff` 读回 `0x1f7f`（保留位 7 与 13–15 读回 0）。IR 模型
+（`x64.lower.x87` 的 `x87_fldcw`/`x87_fldenv`）与直连后端的 `fxrstor`（§9f.10）早就存
+`(v & 0x1f3f) | 0x0040`；直连后端的 `fldcw`/`fldenv` 却只存 `v & 0x1f3f`，所以装入
+`0x0000`/`0x003f`/`0xffff` 的程序读回 `0000`/`003f`/`1f3f`，硬件答 `0040`/`007f`/`1f7f`。这就是 §9f.10
+记下并回退的那条既有偏差。本片是"明说要动这些字节"的那一片：它**改了发射路径**，钉值会动。
+
+#### 改了什么
+
+| 文件 | 改动 |
+|---|---|
+| `src/x64/wasm/lower.c6` | `WX87_FLDCW`、`WX87_FLDENV` 两处在 `AND 0x1f3f` 后各加一行 `OR 0x0040`；顶部注释改为"三条装载路径都存 `(v & 0x1f3f) \| 0x0040`"，不再写"`fldcw`/`fldenv` 留着不动" |
+| `tests/fixtures/s6p_fpucw.c`（新增） | 差分夹具，原生 stdout 即 oracle。记录：`start`（`fninit` 读回 `037f`）、`fldcw` 7 个控制字、`fldenv` 4 个控制字（28 字节环境，cw@0）、`stenv`（`fldcw 0` 后 `fnstenv` 读环境里的 cw，存储路径不该变，必须仍是 `0040`）、`fstcw`（等待形式的读回） |
+| `tests/run.sh` | 两处新增：`build_fixture s6p_fpucw.c s6p_fpucw`（接在 `s6m_ztrap` 之后），`d6_case s6p_fpucw "$FIXTURES/s6p_fpucw"`（接在 `x87fist` 之后） |
+
+夹具构建参数：`gcc -nostdlib -static -no-pie -O1 -fcf-protection=none`。
+
+#### 钉值：每个站点 +8 B（验收记录）
+
+每个 `fldcw`/`fldenv` 站点多发 8 B（增量 = 站点数 × 8 B）；stdout 一位不动（6 B / 2,031 B），uya-agent 的 guest 输出 `uya-agent 1.1.0` 16 B、exit 0 与修复前逐字节相同。
+
+| 项 | old（S6m） | new（S6p） | 增量 | 站点数 |
+|---|---|---|---|---|
+| 静态 busybox `--soft-mmu` | `42,215,445` / `113cb636…` | **`42,215,477`** / `acb83c5575f62a0d55b1da8e590862a470a6c3cfa10ae64167374f51f059b11d` | +32 | 4 |
+| 静态 `--lift-all --soft-mmu` | `42,291,916` / `026b7f24…` | **`42,291,948`** / `ad764d3900762c81bdc26d812e493d7bf7b3d761c271c2a5ef06f933b91d0634` | +32 | 4 |
+| parity guest | `42,291,896` / `f81a8fd4…` | **`42,291,928`** / `8d6f55c3afe8353743e6a13e0dbc4430f76e637673ccf8a5560502ee4bfa13d1` | +32 | 4 |
+| uya-agent（`--lift-all --argv uya-agent,--version`） | `96,571,793` / `7f6111d1…` | **`96,571,817`** / `673dd4cea7b15d398aa13e31a9a2c20065b75d2ac8b86bc45d4f4cc3351bfe40` | +24 | 3 |
+| 真实对 `echo hello` | `33,377,183` / `4fda9771…` | **`33,377,447`** / `92add96a5d6bf678ec52bb52b61767159c3db000518a6b2f6028e50d3232d67e` | +264 | 33 |
+| 真实对 `--list` | `33,377,171` / `03241f3a…` | **`33,377,435`** / `8f6a52c800585b40d1229122f505e04ba5be30ff7c9b25f070f03d7767e924e5` | +264 | 33 |
+| goal-acceptance 的 lift（不带 `--argv`） | `33,377,180` | **`33,377,444`**（sha 未核对，不写） | +264 | 33 |
+
+- 静态 busybox 的 `--stats` 行（读自 `/tmp/v6p/build/pins/bb_soft.err`）：`funcs=3921 blocks=75178 instructions=273379 … bytes=42215477 … unsupported_insns=0`，只有 `bytes=` 动。
+- goal-acceptance 的 lift 命令不带 `--argv`，口径与"真实对"不同；同一条命令在 S6m 上是 `33,377,180`，也是 +264。
+- 同一输入（`/tmp/bb_static`、同一个 uya-agent ELF）上，S6m 基线的静态 busybox 与 uya-agent 值用未修复的 v6m 重出核对过，与文档钉值逐字节相同。
+- `web/x64-alpine/image/build-agent-image.mjs` 第 31 行注释里的 `96,571,793` 同步成 `96,571,817`（`~92 MiB` 不变）。
+- 上面是**验收记录，不是本次落地重出的**：落地时只对 `/tmp/v6p` 里已有的产物按大小找到，用 `sha256sum` 核对了大小与前缀（goal-acceptance 那一条除外），没有重跑构建。
+
+#### 补丁本身
+
+`tools/x64lang/patches/d3-s6p-fpu-control-bit6.patch`（8,310 B，与 `/tmp/v6p` 原件 `cmp` 逐字节相同）：**3 个文件、6 个 hunk**——`src/x64/wasm/lower.c6` 3、`tests/fixtures/s6p_fpucw.c` 1、`tests/run.sh` 2；+137 / −11 行。基线是 `/tmp/v6m`（已含 S6m、S6n、S6o）。与链上其它片不重叠：S6m 在 `lower.c6` 的最后一个 hunk 在 1372 行附近，本片在 6694、9305 附近；S6n 在 `run.sh` 的 hunk 在 7782 行之后，本片在 535、5805 附近；S6o 不碰这三个文件，所以追加在链末尾。在 `/tmp/v6m` 的干净副本上 `patch -p1 --dry-run -F0` 与真实应用都是 rc=0，无 `.rej`/`.orig`。
+
+#### 验证（施工侧实际跑过的）
+
+- **夹具**：修复前（v6m）直连输出与原生不同；修复后 `d6_case s6p_fpucw` 的 direct 输出与原生逐字节一致（`diff_rc=0`），`stenv`/`fstcw` 两条没被连带改坏。证明 bit 6 修复本身的是这个夹具。
+- **单测**（10 个模块全 0 failure）：`wasm/module` 207、`wasm/lower` 4、`wasm/blocks` 13、`wasm/encode` 4、`wasm/flags` 9、`wasm/alu` 23、`lift` 512、`link` 60、`decode` 143、`elf` 22。
+- **405/405**：`X64LANG_BIN=build/x64lang node tools/x64lang-parity.mjs suite --all-applets --backend direct --jobs 8` → `applets 405, cases 405, byte-identical 405, mismatched 0, excluded 184`，exit 0。
+- **第 4 道闸（x87 语料）**：direct 后端支持的 9 个值运算 0 失配（`f2xm1`/`fyl2x`/`fyl2xp1`/`fpatan` 200/200/276/200 行；`fsqrt`/`frndint`/`fscale`/`fprem`/`fprem1` 各 200 行）。
+- **goal-acceptance**：5/5 PASS，exit 0（`echo hello` 6 B、`--list` 2,031 B、`sh -c 'echo hi'` 3 B 与 Docker 逐字节相同）。
+
+#### 未做 / 如实说明
+
+- 完整 `tests/run.sh` 回归**没跑**；`build-wasm.sh` 完整链接**没跑**。
+- 第 4 道闸里 `fxtract`/`fdecstp`/`fincstp` 共 216 行被 direct 后端按既有子集限制拒绝，**未核对**（不是本片引入）。
+- 第 4 道闸**证明不了 bit 6 修复本身**：只有 `frndint` 用了 `fldcw`，而且那个控制字本来就带 bit 6（`0x037f | rc<<10`）；它只说明修复没有破坏 x87 值运算。
+- `df -h` 在 goal-acceptance 里原始字节行是 FAIL（67 B 对 6,023 B），由 §5.3.2 通道判 PASS；"修复前就有"是**推断**，没有拿 v6m 对照实测。
+- sub-165 的测试修复补丁也会改 `tests/run.sh`，但 hunk 位置不同；落地顺序在本片之后另行处理。
 
 ## 10. D5 step 0 实测（`tools/x64lang/patches/d5-s0-data-carve.patch`，基线 `51efc9f` + S1 + S2 + S3 + S4 + S4a）
 
