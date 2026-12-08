@@ -1,0 +1,187 @@
+#!/usr/bin/env node
+/*
+ * check-direct-window-node.mjs — the direct module's brk/mmap window answers
+ * -ENOMEM to the guest instead of killing the host.
+ *
+ * `uya-agent --selftest` bumps its own 16 MiB mmap window (the window table's
+ * kind-3 row) to 15,738,144 B of 16,777,216 B, and what the next request did
+ * was end the *host*, not the request: the refusal was written
+ *
+ *     return BigInt(-E.ENOMEM);
+ *
+ * while `E` had no ENOMEM entry.  `-undefined` is NaN, and `BigInt(NaN)`
+ * throws `RangeError: The number NaN cannot be converted to a BigInt`, which
+ * left the syscall import and was reported as a host SIGSEGV — the page saw a
+ * fault and the guest never saw an errno at all.  (Verified on
+ * `run-guest.mjs --argv uya-agent,--selftest`: `directMmap (...):3609:64`,
+ * `mmapUsed=16538144B mmapSize=16777216B`, `traps=1`, `exitCode=null`.)
+ *
+ * The window arithmetic now lives in `directWindowAlloc`, the pure function
+ * `directMmap` delegates to, and this suite pins its whole boundary so the
+ * regression cannot come back through the errno table or through an argument
+ * that is not an integer:
+ *
+ *   1. an exhausted window is -ENOMEM, never an exception;
+ *   2. an argument that is not an integer (NaN, undefined, null, a fraction, a
+ *      string) is -EINVAL, never an exception;
+ *   3. the bump contract: `{ rc, at, len }` on success, `table.mmapAt`
+ *      committed by the *caller* (the function is pure), a hint inside the
+ *      window honoured, a hint outside it -EINVAL;
+ *   4. a length longer than the window and a window longer than the memory the
+ *      module really has are both -ENOMEM, and zero length is -EINVAL;
+ *   5. a table with no mmap row is -ENOSYS.
+ *
+ * The errnos are pinned as *negative* numbers because the import's contract is
+ * `linux.syscall -> i64` with -errno on failure
+ * (docs/x64lang-wasm-backend-spec.md: "x86-64 编号、-errno 返回").  A positive
+ * 12 would be a mapped address to the guest, not an error, so the sign is part
+ * of the pin.
+ *
+ * Last stdout line on success: "PASS: direct window allocator (-ENOMEM)".
+ */
+import path from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const PAGE = path.resolve(HERE, '..');                    // web/x64-alpine
+
+let checks = 0;
+const failures = [];
+function check(label, ok, detail) {
+	checks += 1;
+	if (ok) {
+		console.log('ok   - ' + label + (detail ? '  (' + detail + ')' : ''));
+		return true;
+	}
+	failures.push(label + (detail ? ': ' + detail : ''));
+	console.log('FAIL - ' + label + (detail ? ': ' + detail : ''));
+	return false;
+}
+
+const ADAPTER = path.join(PAGE, 'web', 'adapter.mjs');
+const adapter = await import(pathToFileURL(ADAPTER).href);
+const { directWindowAlloc, windowU64 } = adapter;
+
+/* The errnos this suite is about, spelled once. */
+const ENOMEM = -12;
+const EINVAL = -22;
+const ENOSYS = -38;
+
+/* One 4 KiB mmap row at host offset 0x2000 — the shape `_readWindowTable`
+ * hands `directMmap`: `base`/`size` BigInt, `host` a linear-memory offset. */
+const ROW = Object.freeze({
+	base: 0x400000n, size: 4096n, host: 0x2000, kind: 3,
+});
+const MEM = 0x100000;
+function freshTable() {
+	return { rows: [ROW], mmap: ROW, brk: null, brkUsed: 0n, mmapAt: ROW.host };
+}
+/* One request, with a fresh table unless a caller passes its own. */
+function alloc(lenRaw, options = {}) {
+	const { hintRaw = 0n, memBytes = MEM, table = freshTable() } = options;
+	return directWindowAlloc(table, { hintRaw, lenRaw, memBytes });
+}
+/* Never let an exception stand in for a verdict: a throw here is the defect. */
+function allocQuietly(lenRaw, options) {
+	try {
+		return { value: alloc(lenRaw, options) };
+	} catch (err) {
+		return { threw: String((err && err.message) || err) };
+	}
+}
+
+/* ---- 1. success, and the bump the caller commits ------------------------ */
+const first = alloc(4096n);
+check('a whole-window mmap succeeds', first.rc === 0n,
+	'rc=' + String(first.rc));
+check('success names the host offset and the length',
+	first.at === ROW.host && first.len === 4096,
+	'at=' + first.at + ' len=' + first.len);
+check('the allocator is pure: mmapAt is still the caller\'s',
+	freshTable().mmapAt === ROW.host);
+
+const table = freshTable();
+const half = alloc(2048n, { table });
+table.mmapAt = half.at + half.len;
+const rest = alloc(2048n, { table });
+check('two halves fill the window exactly',
+	half.at === ROW.host && rest.at === ROW.host + 2048, 'rest.at=' + rest.at);
+
+/* ---- 2. the regression: exhaustion is -ENOMEM, not a RangeError -------- */
+const full = freshTable();
+const whole = alloc(4096n, { table: full });
+full.mmapAt = whole.at + whole.len;
+/* One line of detail for either outcome, so no verdict line has to spell
+ * the same ternary out by hand (and run past the width rule). */
+const describe = (r) => (r.threw
+	? 'threw ' + r.threw
+	: 'rc=' + String(r.value.rc));
+const exhausted = allocQuietly(1n, { table: full });
+check('an exhausted window answers -ENOMEM',
+	!exhausted.threw && exhausted.value.rc === BigInt(ENOMEM),
+	describe(exhausted));
+check('the errno is negative -12, not a mapped address 12',
+	!exhausted.threw && Number(exhausted.value.rc) === ENOMEM);
+const again = allocQuietly(1n, { table: full });
+check('asking again is still -ENOMEM and cannot throw',
+	!again.threw && Number(again.value.rc) === ENOMEM);
+check('an exhausted window did not move the bump pointer',
+	full.mmapAt === ROW.host + 4096, 'mmapAt=' + full.mmapAt);
+
+/* A bump pointer that ran past the end (a corrupt table) is -ENOMEM too. */
+const past = freshTable();
+past.mmapAt = ROW.host + 8192;
+check('a bump pointer past the window is -ENOMEM',
+	Number(alloc(1n, { table: past }).rc) === ENOMEM);
+
+/* ---- 3. non-integer arguments are -EINVAL, never an exception ---------- */
+/* `undefined` is deliberately absent: it takes the destructuring default, and
+ * for `hintRaw` that default is 0n — the guest asking for no particular
+ * address, which is a legal mmap(2).  Pinned separately below. */
+for (const bad of [NaN, null, 1.5, '4096', Infinity]) {
+	const got = allocQuietly(bad);
+	check('lenRaw ' + String(bad) + ' is -EINVAL and cannot throw',
+		!got.threw && Number(got.value.rc) === EINVAL, describe(got));
+}
+for (const bad of [NaN, 1.5, '0x400000']) {
+	const got = allocQuietly(16n, { hintRaw: bad });
+	check('hintRaw ' + String(bad) + ' is -EINVAL and cannot throw',
+		!got.threw && Number(got.value.rc) === EINVAL, describe(got));
+}
+check('a missing hint means "no address" and bumps normally',
+	alloc(16n, { hintRaw: undefined }).rc === 0n);
+
+/* ---- 4. the window's own edges ---------------------------------------- */
+check('zero length is -EINVAL', Number(alloc(0n).rc) === EINVAL);
+check('a length past the row is -ENOMEM', Number(alloc(4097n).rc) === ENOMEM);
+check('a window longer than the module\'s memory is -ENOMEM',
+	Number(alloc(4096n, { memBytes: ROW.host + 100 }).rc) === ENOMEM);
+check('a hint inside the window is honoured',
+	alloc(16n, { hintRaw: ROW.base + 8n }).at === ROW.host + 8);
+check('a hint at the window\'s end is -EINVAL',
+	Number(alloc(16n, { hintRaw: ROW.base + ROW.size }).rc) === EINVAL);
+check('a hint below the window is -EINVAL',
+	Number(alloc(16n, { hintRaw: ROW.base - 1n }).rc) === EINVAL);
+
+/* ---- 5. no mmap row at all -------------------------------------------- */
+check('a table with no mmap row is -ENOSYS',
+	Number(alloc(16n, { table: { rows: [] } }).rc) === ENOSYS);
+check('a null table is -ENOSYS, not a throw',
+	Number(directWindowAlloc(null, { lenRaw: 1n }).rc) === ENOSYS);
+
+/* ---- windowU64 is the guard the whole path goes through ---------------- */
+check('windowU64(NaN) is null', windowU64(NaN) === null);
+check('windowU64(1.5) is null', windowU64(1.5) === null);
+check('windowU64(undefined) is null', windowU64(undefined) === null);
+check('windowU64 keeps a BigInt', windowU64(7n) === 7n);
+check('windowU64 widens a Number', windowU64(7) === 7n);
+check('windowU64 masks a negative value to 64 bits',
+	windowU64(-1) === 0xffffffffffffffffn);
+
+console.log('');
+if (failures.length) {
+	console.log('FAIL: ' + failures.length + ' of ' + checks + ' check(s):');
+	for (const f of failures) console.log('  - ' + f);
+	process.exit(1);
+}
+console.log('PASS: direct window allocator (-ENOMEM)');
