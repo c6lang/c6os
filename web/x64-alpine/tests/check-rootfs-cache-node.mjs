@@ -125,7 +125,7 @@ class FakeWritable {
 		if (this.io.throwOnWrite) throw this.io.throwOnWrite;
 		if (chunk && typeof chunk === 'object' && chunk.data instanceof FakeHandle) {
 			/* WHAT CHROMIUM ACTUALLY DOES (measured, headless Chromium, against a
-			 * 6,456,775 B OPFS file): `write({type:'write', data: <handle>})` does
+			 * 8,983,782 B OPFS file): `write({type:'write', data: <handle>})` does
 			 * NOT throw and does NOT copy the file — it stores a ~29-byte
 			 * structured-clone stub.  The fake models that, so a publish path that
 			 * tried to be clever would fail HERE instead of only in a browser. */
@@ -688,7 +688,7 @@ test('SECOND boot: the version string matches, so ZERO asset requests', async ()
 
 test('the loader row for a cache hit says OPFS, never "received"', () => {
 	const row = formatAssetRow({
-		id: 'firmware', loaded: 6456775, total: 6456775, measured: false,
+		id: 'firmware', loaded: 8983782, total: 8983782, measured: false,
 		cached: true, done: true, ms: 12, rate: 0,
 	});
 	assert.match(row, /OPFS/, row);

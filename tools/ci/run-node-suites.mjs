@@ -334,6 +334,21 @@ const SUITES = [
 		why: 'the shipped guest really is the 48-applet BusyBox (the manifest is re-checked by check-wasm-provenance)',
 	},
 	{
+		id: 'seq',
+		file: 'web/x64-alpine/tests/check-seq-node.mjs',
+		args: [],
+		why: '`seq` is a BusyBox applet that formats every number ' +
+			'through musl\'s %f engine, so it gates the guest\'s x87 float path ' +
+			'end to end: `seq 1 5`, `seq 1 3`, `seq 5`, `busybox seq 1 5` and ' +
+			'`seq 1 100000 | tail -1` must print docker\'s bytes ' +
+			'(alpine:3.22-uya, re-measured when docker is here) and exit 0 with ' +
+			'no host diagnostic — today the product comes back from the lifted ' +
+			'x87 multiply as a zero with an unnormalised exponent, fmt_fp\'s limb ' +
+			'loop never converges, and the run-away store leaves the stack row as ' +
+			'`bad guest address 0x7fffff811010 width 0x4` (exit 134); a red row ' +
+			'names the x87 lowering, never the window check',
+	},
+	{
 		id: 'parity',
 		file: 'tools/x64lang-parity.test.mjs',
 		args: [],

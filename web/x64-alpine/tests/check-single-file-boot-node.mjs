@@ -69,9 +69,9 @@ const fakeOpfs = await load(path.join(HERE, 'fake-opfs.mjs'));
 /* ---- 0. the container, as committed ------------------------------------ */
 const CONTAINER_REL = 'image/image-uya.c6img.gz';
 const CONTAINER_GZ = path.join(PAGE, CONTAINER_REL);
-const GZ_BYTES = 15764215;
+const GZ_BYTES = 15850598;
 const GZ_SHA256 =
-	'9e832ace57c2616d8040eb9726de25dcd17bd8470effa66267505e3122a248e9';
+	'457dbfa289bb137e35f9728476531928010431fa8dc0207ca02093f30ed622c8';
 const IMAGE_ROW = '/bin/busybox';
 const PROGRAM_ROW = '/usr/local/bin/uya-agent';
 /* Every other `kind:"program"` row: the rootfs executables the container
