@@ -416,6 +416,16 @@ const SUITES = [
 			'sleep) and a frozen guest thread still escalates, so the rule is intact',
 	},
 	{
+		id: 'container-ping-interrupt',
+		file: 'web/x64-alpine/tests/check-container-ping-interrupt-node.mjs',
+		args: [],
+		why: 'the /2 container route (guest links no signal engine): `ping qq.com` ' +
+			'+ ^C ends in <=300 ms with $?=130, a ^C/kill -INT 1 at an idle prompt ' +
+			'is taken and dropped at pid 1 instead of killing the session, and an ' +
+			'8 s run without ^C shows no -EINTR storm (one recvfrom path, bounded ' +
+			'interrupts); probe >= 2 is the documented second stage',
+	},
+	{
 		id: 'shell-agent',
 		file: 'web/x64-alpine/tests/smoke-shell-agent-node.mjs',
 		args: ['--dist', 'web/x64-alpine'],
