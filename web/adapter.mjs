@@ -117,6 +117,12 @@ const S_PTY_CAP = 384;
 
 /* x86-64 signal numbers the adapter itself raises (tty ^C). */
 const SIGINT = 2;
+/* The tty line discipline's terminating signals: the ones whose *default
+ * action* is "terminate the foreground process", and therefore the only ones
+ * the adapter may execute on an image that links no signal engine (see
+ * _takeHostInterrupt).  VINTR->SIGINT, VQUIT->SIGQUIT, hangup->SIGHUP; VSTOP
+ * is deliberately absent (its default action is stop, not termination). */
+const TTY_DEFAULT_ACTIONS = new Set([1, 2, 3]);
 /* ITIMER_REAL expiry (setitimer(38)/alarm(37)) is delivered as SIGALRM. */
 const SIGALRM = 14;
 /* An interval timer can be armed for anything a guest likes; the host only
@@ -1744,6 +1750,12 @@ export class Runtime {
 			dropped: 0,     /* no kernel export / no target: honest no-op */
 			hostTakes: 0,   /* ^C bytes turned into a signal at a host poll point */
 			hostSends: 0,   /* ...of those, delivered to the running process */
+			/* ^C bytes the adapter executed itself because the image links
+			 * no signal delivery (see _takeHostInterrupt); `adoptedDropped`
+			 * counts the ones consumed at pid 1, where a terminal's default
+			 * action is "discard" (an idle interactive shell survives). */
+			adopted: 0,
+			adoptedDropped: 0,
 			winch: 0,       /* SAB RESIZE_SEQ moves turned into SIGWINCH */
 		};
 		/* Last SAB RESIZE_SEQ this adapter acted on (undefined = no baseline
@@ -2068,6 +2080,15 @@ export class Runtime {
 		const send = !!this._sigExport('wasm_proc_sig_send');
 		const groupSend = !!this._sigExport('wasm_proc_sig_group_send');
 		const take = !!this._sigExport('wasm_proc_sig_take');
+		/* "a queued signal reaches a *handler*": only a guest image that
+		 * imports env.__x64_host_signal_take runs the guest's own handler.
+		 * That is a fact about the IMAGE, not about the kernel -- the /2
+		 * container's guest is a direct module with linux.syscall plus the
+		 * two env.__x64 diagnostics, so its rt_sigaction() is a successful
+		 * no-op and takes would stay 0 forever.  Reporting `deliverable`
+		 * from the export list alone (the old code) promised a delivery
+		 * point that does not exist. */
+		const handlerDelivery = this.guestSignalImports === true;
 		return {
 			send,
 			groupSend,
@@ -2077,17 +2098,23 @@ export class Runtime {
 			pending: !!this._sigExport('wasm_proc_sig_pending'),
 			setIds: !!this._sigExport('wasm_proc_set_ids'),
 			setFore: !!this._sigExport('wasm_proc_set_fore'),
-			/* The staged guest wasm imports env.__x64_host_signal_take: only
-			 * then can a queued signal actually be consumed (and only then is
-			 * a blocking tty read allowed to report EINTR). */
-			runtimeImports: this.guestSignalImports === true,
-			interruptibleRead: this.guestSignalImports === true &&
+			runtimeImports: handlerDelivery,
+			interruptibleRead: handlerDelivery &&
 				!!this._sigExport('wasm_proc_sig_pending'),
 			/* "queue a signal at all": the minimum the tty path needs. */
 			available: send || groupSend,
-			/* "hand a queued signal to the guest": only exists with a runtime
-			 * that imports __x64_host_signal_* and a kernel delivery point. */
-			deliverable: take,
+			/* Does a queued signal reach a guest handler at all?  False for
+			 * the container route; the tty's own signals are then executed
+			 * by the adapter (see _takeHostInterrupt), which is a *terminal*
+			 * default action, not signal delivery. */
+			handlerDelivery,
+			/* "hand a queued signal to a consumer": the kernel can take one
+			 * AND something executes it -- a guest handler, or the
+			 * adapter's own terminal default action. */
+			deliverable: take && (handlerDelivery || send),
+			/* The same fact, spelled out, so a page can tell the two kinds
+			 * apart instead of reading one boolean. */
+			adoptedDelivery: take && !handlerDelivery && send,
 			forePgrp: this.forePgrp | 0,
 		};
 	}
@@ -2342,6 +2369,22 @@ export class Runtime {
 				t.deadline = 0;
 			}
 			t.expiries += 1;
+			/* An image that links no signal delivery has nobody to consume a
+			 * queued SIGALRM: the bit would stay pending forever, the
+			 * runtime answers -EINTR at every blocking wait because of it,
+			 * and BusyBox ping's `if (errno == EINTR) continue` turns that
+			 * into a pure spin -- probe #2 is never sent because the handler
+			 * that would send it never runs.  Count the expiry honestly and
+			 * queue nothing. */
+			if (this.guestSignalImports !== true) {
+				this.timerStats.dropped += 1;
+				if (this.options.trace) {
+					this.log(`[timer] pid=${p.pid} ITIMER_REAL expired at ` +
+						`${where || 'host point'} -> dropped (image links no ` +
+						'signal delivery)');
+				}
+				continue;
+			}
 			if (this._signalSend(p.kernelSlot, SIGALRM)) {
 				this.timerStats.fired += 1;
 				fired += 1;
@@ -3362,6 +3405,12 @@ export class Runtime {
 		/* A page resize is the tty's other asynchronous event (SIGWINCH); it
 		 * shares these poll points so nothing has to poll the SAB. */
 		this._raiseWinchIfResized(where);
+		/* A bit may already be queued with no ^C byte left in the ring: the
+		 * line discipline's normal drain, a pty raise, or a kill(2).  When
+		 * this image cannot consume it, execute it here (see
+		 * _drainHostInterrupts) -- otherwise it pins every later blocking
+		 * wait at -EINTR forever. */
+		this._drainHostInterrupts(where);
 		const tty = this.tty;
 		if (!tty || typeof tty.peekInterrupt !== 'function') return false;
 		if (this._takingInterrupt) return false;
@@ -3385,8 +3434,20 @@ export class Runtime {
 			if (this.options.trace) {
 				this.log(`[signal] ^C taken at ${where || 'host point'} for pid=${cur.pid} (slot ${cur.kernelSlot})`);
 			}
+			/* Nothing in this image can consume the bit that was just
+			 * queued: the adapter executes the terminal's default action
+			 * here instead of leaving it pending forever (see
+			 * _takeHostInterrupt).  GuestSignal unwinds this process and
+			 * _runProcessInner reports 128+sig / WIFSIGNALED to its parent.
+			 * pid 1 is guarded inside, so a ^C at the prompt cannot end the
+			 * session. */
+			this._drainHostInterrupts(where);
 			return true;
 		} catch (err) {
+			/* GuestSignal/GuestExit raised above are the exit path for this
+			 * process, not a failed tty read: the catch-all below swallowed
+			 * the first ^C and made the interrupt look like a no-op. */
+			if (err instanceof GuestSignal || err instanceof GuestExit) throw err;
 			this.log(`[signal] takeInterrupt failed: ${err && err.message}`);
 			return false;
 		} finally {
@@ -3395,15 +3456,97 @@ export class Runtime {
 		}
 	}
 
-	/* Wire the tty's blocking waits to the kernel's pending mask, but only
-	 * when the guest runtime can consume a signal (it imports
-	 * env.__x64_host_signal_take).  An old guest keeps the blocking read: a
-	 * queued SIGINT would otherwise turn read(2) into an -EINTR spin that
-	 * nothing ever takes. */
+	/* ---- adapter-side terminal delivery (an image with no signal engine) ---
+	 * The /2 container route's guest is a direct module: linux.syscall plus
+	 * env.__x64_bad_addr/env.__x64_trap, and NO runtime that imports
+	 * env.__x64_host_signal_take.  The tty path still *queues* SIGINT in the
+	 * kernel row (wasm_proc_sig_send) -- and the runtime then answers -EINTR
+	 * at every blocking wait because that bit is pending -- but nothing in
+	 * the guest ever takes it.  The bit stayed set forever, so:
+	 *   - `ping qq.com` spun on `if (errno == EINTR) continue`, the SIGALRM
+	 *     handler that sends probe #2 never re-armed, and one probe was all
+	 *     the user ever saw;
+	 *   - `^C` could not end it (the signal was queued, never delivered),
+	 *     and the process never yielded to _beat(), so the page's watchdog
+	 *     had nothing to escalate either.
+	 *
+	 * The adapter is the only actor left, so it performs the terminal's
+	 * default action itself: take the queued bit (wasm_proc_sig_take) and
+	 * unwind the process with GuestSignal -- which _runProcessInner already
+	 * turns into termSignal/exitCode = 128+sig, so the shell's wait4 reports
+	 * WIFSIGNALED and `$?` is 130.  Only the tty's own terminating signals
+	 * (VINTR/VQUIT/SIGHUP) have a default action here.  Anything else (a
+	 * SIGWINCH, a kill(2)-sent signal) has no handler either, so it is taken
+	 * and dropped rather than left queued -- queueing is what pins waits, and
+	 * this host must not invent a delivery it does not have.
+	 *
+	 * pid 1 is the shell itself: a ^C at the prompt consumes the bit and
+	 * drops it (Linux discards SIGINT for an idle interactive shell), so the
+	 * guard is what keeps "interrupt the prompt" from meaning "kill the
+	 * session".  A guest that does import the runtime's signal services
+	 * never reaches here -- its own handler runs, unchanged. */
+	_takeHostInterrupt(proc, where) {
+		if (!proc) return 0;
+		const sig = this._signalTake(proc);
+		if (!(sig > 0)) return 0;
+		this.signalStats.adopted += 1;
+		if (!TTY_DEFAULT_ACTIONS.has(sig)) {
+			/* No consumer for this one; leaving it queued is what pins the
+			 * next blocking call at -EINTR.  It is taken (and thereby
+			 * dropped), which is exactly what "nobody consumes it" already
+			 * meant. */
+			this.signalStats.adoptedDropped += 1;
+			if (this.options.trace) {
+				this.log(`[signal] adopted sig=${sig} pid=${proc.pid} at ` +
+					`${where || 'host point'}: no default action, dropped`);
+			}
+			return 0;
+		}
+		if (proc.pid === 1) {
+			this.signalStats.adoptedDropped += 1;
+			if (this.options.trace) {
+				this.log(`[signal] adopted sig=${sig} at ` +
+					`${where || 'host point'}: pid 1 keeps the session`);
+			}
+			return 0;
+		}
+		if (this.options.trace) {
+			this.log(`[signal] adopted sig=${sig} pid=${proc.pid} at ` +
+				`${where || 'host point'}: terminal default action`);
+		}
+		return sig;
+	}
+
+	/* Recompute "does this image link the runtime signal engine?" for the
+	 * module a process is about to run, and keep the runtime-level fact (and
+	 * the tty wiring that depends on it) in step.  Returns the new value so a
+	 * caller can read it without a second lookup. */
+	_noteImageSignalImports(module) {
+		let imports = null;
+		try {
+			imports = WebAssembly.Module.imports(module);
+		} catch (err) {
+			this.log(`[signal] module imports unavailable: ${err && err.message}`);
+		}
+		if (!imports) return this.guestSignalImports === true;
+		const next = imports.some((imp) =>
+			imp.module === 'env' && imp.name === '__x64_host_signal_take');
+		const changed = next !== (this.guestSignalImports === true);
+		this.guestSignalImports = next;
+		if (changed) this._wireTtyInterrupts();
+		return next;
+	}
+
+	/* Wire the tty's blocking waits to the kernel's pending mask.  A queued
+	 * bit needs a *consumer*, which need not be a guest handler: when the
+	 * image links no signal engine the adapter executes the terminal's
+	 * default action itself (_takeHostInterrupt), so the kernel's
+	 * pending/take exports are the lower bound.  What must never happen is a
+	 * pending bit with no consumer at all -- that is the -EINTR spin this
+	 * guard exists for. */
 	_wireTtyInterrupts() {
 		if (!this.tty || typeof this.tty !== 'object') return false;
-		const usable = this.guestSignalImports === true &&
-			!!this._sigExport('wasm_proc_sig_pending') &&
+		const usable = !!this._sigExport('wasm_proc_sig_pending') &&
 			!!this._sigExport('wasm_proc_sig_take');
 		this.tty.shouldInterrupt = usable
 			? () => this._signalWantsEintr()
@@ -3411,9 +3554,34 @@ export class Runtime {
 		return usable;
 	}
 
-	/* Pending & unblocked for the selected row: an interruptible wait aborts. */
+	/* Take and execute a bit that is queued for the *running* process when
+	 * the image links no signal delivery (see _takeHostInterrupt).  Every
+	 * blocking wait that can be interrupted passes through here, so a bit
+	 * can never outlive the wait it would pin at -EINTR: it is either
+	 * executed (GuestSignal unwinds the process) or, at pid 1 / for a signal
+	 * with no terminal default action, taken and dropped.
+	 *
+	 * The "is there anything?" question is asked of the kernel row itself
+	 * (wasm_proc_sig_pending), never of adapter bookkeeping: a bit can also
+	 * be queued inside the kernel by the guest's own kill(2)/alarm(2), which
+	 * no host-side send hook would ever see. */
+	_drainHostInterrupts(where) {
+		if (this.guestSignalImports === true) return 0;
+		const cur = this.currentProc;
+		if (!cur) return 0;
+		if (this._signalPending(cur) === 0n) return 0;
+		const sig = this._takeHostInterrupt(cur, where);
+		if (sig > 0) throw new GuestSignal(sig);
+		return sig;
+	}
+
+	/* Pending & unblocked for the selected row: an interruptible wait aborts.
+	 * This is also the one place every blocking wait asks before it gives up,
+	 * which makes it the right place to execute a bit this image cannot
+	 * deliver (see _drainHostInterrupts). */
 	_signalWantsEintr() {
 		if (!this.currentProc) return false;
+		this._drainHostInterrupts('eintr');
 		return this._signalPending(this.currentProc) !== 0n;
 	}
 
@@ -3481,6 +3649,12 @@ export class Runtime {
 		if (seq === this._resizeSeq) return false;
 		this._resizeSeq = seq;
 		this.signalStats.winch += 1;
+		/* An image that links no signal engine has no consumer for the bit
+		 * either (see _fireDueTimers for the same rule on the probe timer),
+		 * and a bit nobody takes only pins the next blocking call at
+		 * -EINTR.  The winsize itself is still updated below, so the box
+		 * re-lays-out from its next TIOCGWINSZ. */
+		const deliver = this.guestSignalImports === true;
 		/* The default boot's terminal is a pair: TIOCGWINSZ has to answer the
 		 * new size and its foreground group gets the SIGWINCH, not pid 1. */
 		if (this.consolePty && this.consolePty.pair) {
@@ -3490,17 +3664,27 @@ export class Runtime {
 			if (size.rows > 0 && size.cols > 0 && ttyFs &&
 				typeof ttyFs.ptySetWinsize === 'function' &&
 				ttyFs.ptySetWinsize(cp.pair, size.rows, size.cols)) {
-				if (typeof ttyFs.ptyRaise === 'function') {
+				if (deliver && typeof ttyFs.ptyRaise === 'function') {
 					ttyFs.ptyRaise(cp.pair, 28 /* SIGWINCH */);
 				}
 				if (this.options.trace) {
 					this.log(`[signal] SIGWINCH at ${where || 'host point'} -> pty${cp.pair.n} ` +
-						`(${size.cols}x${size.rows}, resize seq ${seq})`);
+						`(${size.cols}x${size.rows}, resize seq ${seq}` +
+						`${deliver ? '' : ', no consumer'})`);
 				}
+				if (!deliver) this.signalStats.dropped += 1;
 				return true;
 			}
 		}
 		const slot = this._procSlot();
+		if (!deliver) {
+			this.signalStats.dropped += 1;
+			if (this.options.trace) {
+				this.log(`[signal] SIGWINCH at ${where || 'host point'} -> ` +
+					'dropped (image links no signal delivery)');
+			}
+			return false;
+		}
 		if (slot >= 0 && this._signalSend(slot, 28 /* SIGWINCH */)) {
 			this.signalStats.slotSends += 1;
 			this.signalStats.hostSends += 1;
@@ -7594,7 +7778,9 @@ export class Runtime {
 		this.guestImports = guestImport;
 		/* Does this guest image link the runtime signal engine?  The four
 		 * host services are always supplied; only a rebuilt guest imports
-		 * them, and only then can a queued signal be taken. */
+		 * them, and only then can a queued signal be taken.  _createGuestProcess
+		 * recomputes the same fact for every image an execve swaps in, so the
+		 * boot guest is not assumed to be the only one. */
 		this.guestSignalImports = imports.some((imp) =>
 			imp.module === 'env' && imp.name === '__x64_host_signal_take');
 		this._wireTtyInterrupts();
@@ -7814,6 +8000,13 @@ export class Runtime {
 		 * module with the same imports, instead of the built-in guest.  fork()
 		 * and the initial process still use this.guestModule. */
 		const module = spec.module || this.guestModule;
+		/* The signal-import fact belongs to the IMAGE that is about to run,
+		 * not to the one that booted: execve swaps in a different module (the
+		 * /2 container's /usr/local/bin/uya-agent is one), and reading the
+		 * boot guest's imports there would misreport a future image that does
+		 * link the signal engine -- and, worse, promise delivery for one that
+		 * does not. */
+		this._noteImageSignalImports(module);
 		const instance = new WebAssembly.Instance(module, this.guestImports);
 		const memory = instance.exports.memory instanceof WebAssembly.Memory
 			? instance.exports.memory
@@ -9802,6 +9995,12 @@ export class Runtime {
 				 * the kernel accepted for the running row. */
 				hostTakes: this.signalStats.hostTakes,
 				hostSends: this.signalStats.hostSends,
+				/* ^C bytes the adapter executed itself because the image
+				 * links no signal delivery, and how many of those it took
+				 * and dropped instead (pid 1 at the prompt, a signal with
+				 * no terminal default action). */
+				adopted: this.signalStats.adopted,
+				adoptedDropped: this.signalStats.adoptedDropped,
 				ttySignalRaises: (this.tty && Number.isInteger(this.tty.signalRaises))
 					? this.tty.signalRaises : null,
 			},
