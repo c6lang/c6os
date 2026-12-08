@@ -312,14 +312,16 @@ const AT_EXECFN = 31n;
  *   39/102/104/107/108/110/115/121/124/186/199  identity: the child's image is
  *               the parent's at fork, so the parent's ids are what it saw
  *   62          kill(2): a replayed signal is not sent twice
+ *   4/5/6/262   stat/fstat/lstat/newfstatat: the record carries struct stat
+ *   96/201/228/318  time/gettimeofday/clock_gettime/getrandom: their bytes are
+ *               inputs to guest branches, so a live replay would diverge
  * and every path mutation (mkdir/rmdir/unlink/rename/link/symlink/chmod/
  * chown/mknod/utimes/truncate): the VFS already carries the result.
  *
- * Everything else runs for real -- stat/fstat/newfstatat, uname, getcwd,
- * fcntl, sigaction, lseek -- because those are pure queries: they change
- * nothing the parent would miss, and running them is what puts the parent's
- * own bytes (a struct stat, a cwd) in the child's image without recording
- * every shape.
+ * Everything else runs for real -- uname, getcwd, ioctl, fcntl, sigaction,
+ * lseek -- because those are pure queries: they change nothing the parent
+ * would miss, and running them is what puts the parent's own bytes (a
+ * winsize, a cwd) in the child's image without recording every shape.
  *
  * ioctl(2) is the exception among the queries: its answer is *host state*, and
  * some of that state is what the fork itself changed.  The four requests in
@@ -328,9 +330,10 @@ const AT_EXECFN = 31n;
 export const DIRECT_REPLAY_ANSWERED = new Set([
 	0, 1, 2, 3, 7, 9, 10, 11, 12, 17, 18, 19, 20, 22, 28, 32, 33, 35, 37, 39, 41,
 	43, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 61, 62, 74, 75, 76, 77, 78,
-	82, 83, 84, 85, 86, 87, 88, 90, 92, 93, 94, 102, 104, 107, 108, 110,
-	115, 121, 124, 133, 160, 186, 199, 213, 217, 230, 235, 254, 257, 258,
-	259, 260, 261, 263, 264, 265, 266, 268, 280, 288, 292, 293, 302, 316,
+	82, 83, 84, 85, 86, 87, 88, 90, 92, 93, 94, 96, 102, 104, 107, 108, 110,
+	115, 121, 124, 133, 160, 186, 199, 201, 213, 217, 228, 230, 235, 254, 257,
+	258, 259, 260, 261, 263, 264, 265, 266, 268, 280, 288, 292, 293, 302, 316,
+	318,
 ]);
 /**
  * Descriptor numbers a recorded history closes at some point.
@@ -7368,6 +7371,23 @@ export class Runtime {
 			if (ret > 0 && (nr === 0 || nr === 17 || nr === 78 || nr === 217)) {
 				return { ptrRaw: a[1], len: ret };
 			}
+			/* stat(2)/fstat(2)/lstat(2)/newfstatat(2) fill a `struct stat`.
+			 * A replayed child can reach one through a descriptor the parent
+			 * had already closed (answered from the record to avoid -EBADF);
+			 * without the bytes the child sees a zeroed stat, takes the "not
+			 * a regular file / no size" branch and the replay diverges. */
+			if (ret === 0 && (nr === 4 || nr === 5 || nr === 6 || nr === 262)) {
+				return { ptrRaw: nr === 262 ? a[2] : a[1], len: 144 };
+			}
+			/* Time and randomness are inputs to guest branches: replaying
+			 * them live gives the child a different clock/random stream than
+			 * its parent saw and sends it down a branch the record never
+			 * took.  Carry the bytes and answer from the record. */
+			if (ret === 0 && (nr === 96 || nr === 228)) {
+				return { ptrRaw: nr === 96 ? a[0] : a[1], len: 16 };
+			}
+			if (ret >= 0 && nr === 201 && a[0] !== 0n) return { ptrRaw: a[0], len: 8 };
+			if (ret > 0 && nr === 318) return { ptrRaw: a[0], len: ret };
 			/* poll(2)/ppoll(2): the answer is not only the count, it is the
 			 * revents word of every entry.  The child has to see the parent's
 			 * readiness, not today's: a replayed shell polls the terminal it is
@@ -8639,6 +8659,9 @@ export class Runtime {
 		const shellChild = proc.pid === 1 || pane !== null;
 		const childPgrp = shellChild ? childPid : (proc.pgrp || proc.pid);
 		const child = this._createGuestProcess({
+			/* fork(2) keeps the same image: a child of an exec'd module
+			 * must replay against that module, not the initial guest. */
+			module: proc.module,
 			pid: childPid,
 			ppid: proc.pid,
 			kernelSlot: childSlot,
@@ -8781,10 +8804,11 @@ export class Runtime {
 			sid: proc.sid | 0,
 			niceValue: proc.niceValue | 0,
 			personality: proc.personality >>> 0,
-			/* execve replaces the image, not the history: a direct-module
-			 * child that execs mid-replay keeps walking the same record, and a
-			 * later fork of this process replays everything before it too. */
-			sysLog: proc.sysLog || [],
+			/* A live execve starts a new image: its syscall history begins
+			 * at the new module's _start, so the old image's prefix can never
+			 * be a valid replay record.  An execve *inside* a replay keeps
+			 * walking the same record (the new image continues it). */
+			sysLog: proc.replay ? (proc.sysLog || []) : [],
 			stopAtExec: proc.stopAtExec,
 		});
 		/* The replay state follows the image, so an execve *inside* a replayed
