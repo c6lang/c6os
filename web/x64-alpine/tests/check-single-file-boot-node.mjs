@@ -44,6 +44,7 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { gunzipSync } from 'node:zlib';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { Worker } from 'node:worker_threads';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const PAGE = path.resolve(HERE, '..');
@@ -339,31 +340,33 @@ await load(path.join(PAGE, 'web', 'worker.js'));
 const rootfsDoc = JSON.parse(
 	fs.readFileSync(path.join(PAGE, 'rootfs-version.json'), 'utf8'));
 const rootfsRow = rootfsDoc.assets[0];
+/* The message page.js posts.  Both boots below (this process, and the
+ * threaded one in section 5) use it, so the two cannot drift. */
+const START_MESSAGE = {
+	type: 'start',
+	ctrlInts: ttyLayout.TTY_LAYOUT.ctrlInts,
+	cols: 100,
+	rows: 30,
+	debug: false,
+	requireSoftMmu: false,
+	c6osUrl: PAGE_BASE + 'c6os/build/wasm-load/c6os.wasm',
+	guestUrl: PAGE_BASE + 'build/busybox-sh-uya.wasm',
+	guestFromFirmware: true,
+	agentUrl: null,
+	agentGzUrl: null,
+	imageManifestUrl: PAGE_BASE + 'image/manifest.json',
+	imageBlobUrl: PAGE_BASE + 'image/image.bin',
+	rootfsVersionUrl: './rootfs-version.json',
+	rootfsSlot: 'default',
+	firmwareUrl: './' + CONTAINER_REL,
+	firmwareName: 'image-uya.c6img.gz',
+	imageSource: 'default',
+	progress: true,
+	failFirst: null,
+};
 const pageBootStarted = Date.now();
 await globalThis.self.onmessage({
-	data: {
-		type: 'start',
-		sab: pageSab,
-		ctrlInts: ttyLayout.TTY_LAYOUT.ctrlInts,
-		cols: 100,
-		rows: 30,
-		debug: false,
-		requireSoftMmu: false,
-		c6osUrl: PAGE_BASE + 'c6os/build/wasm-load/c6os.wasm',
-		guestUrl: PAGE_BASE + 'build/busybox-sh-uya.wasm',
-		guestFromFirmware: true,
-		agentUrl: null,
-		agentGzUrl: null,
-		imageManifestUrl: PAGE_BASE + 'image/manifest.json',
-		imageBlobUrl: PAGE_BASE + 'image/image.bin',
-		rootfsVersionUrl: './rootfs-version.json',
-		rootfsSlot: 'default',
-		firmwareUrl: './' + CONTAINER_REL,
-		firmwareName: 'image-uya.c6img.gz',
-		imageSource: 'default',
-		progress: true,
-		failFirst: null,
-	},
+	data: { ...START_MESSAGE, sab: pageSab },
 });
 const pageBootMs = Date.now() - pageBootStarted;
 
@@ -459,6 +462,190 @@ console.log('     page boot: ' + pageBootMs + ' ms through web/worker.js, '
  * pending, so give it the message the page sends when the tab goes away. */
 await globalThis.self.onmessage({ data: { type: 'close' } });
 
+/* ---- 5. a command typed at a REAL prompt leaves the shell alive --------
+ *
+ * Everything above types into the SAB *before* the guest starts, so the
+ * guest never waits for input.  The published page's shell is only ever
+ * used the other way round -- it waits, you type -- and that is where it
+ * died: after the first foreground child.  Typing `ls -lah` at the prompt
+ * printed the listing, then ash wrote its prompt, `\x1b[6n`, a bare newline,
+ * closed fd 255 and exit_group(0): the terminal went dead (page.js posted
+ * `{type:'exit'}` and the HUD stopped), which is the "page crashed" a user
+ * sees.
+ *
+ * The cause is the host side of poll(2).  The C6 kernel's poll ignores the
+ * timeout and asks `c6_wasm_poll_get` once per row, so the adapter owns the
+ * wait; it answered 0 ("nothing is ready") after one 1 s slice even when the
+ * caller asked for an infinite wait.  BusyBox ash's line editor reads that 0
+ * as "my terminal is gone" and exits.  A builtin or a background job does
+ * not re-enter that wait fresh, which is why only a foreground child
+ * (`ls`, `ls -lah`, `date`, `/bin/true` -- not `echo`, not `pwd`, not
+ * `sleep 100 &`) killed it.
+ *
+ * So this leg is the page's boot in its own thread (`boot-shell-thread.mjs`:
+ * the real web/worker.js, the real ring layout) and types one command at a
+ * time, waiting for the prompt in between.  On the unfixed adapter it fails
+ * four checks: `the shell survived 2.5 s of idle at the prompt`, the
+ * /bin/busybox row (nothing prints), `the shell ran the NEXT command after
+ * `ls -lah`` (no output) and `the guest did not exit on its own` (it posted
+ * {"type":"exit","rc":0} 3 s after boot, with pid 1 already `done`). */
+const shellWorker = new Worker(new URL('./boot-shell-thread.mjs',
+	import.meta.url), { workerData: { page: PAGE } });
+const shellSab = new SharedArrayBuffer(ttyLayout.TTY_LAYOUT.sabBytes);
+const shellViews = ttyLayout.attachTtyViews(shellSab);
+const shellPosts = [];
+shellWorker.on('message', (row) => {
+	if (row && row.ch === 'post') shellPosts.push(row.message);
+});
+const shellSleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+let shellOut = '';
+/* The page's own drain: pull whatever the guest wrote out of the OUT ring. */
+function drainShell() {
+	const head = Atomics.load(shellViews.ctrl, OUT_HEAD);
+	const tail = Atomics.load(shellViews.ctrl, OUT_TAIL);
+	if (head === tail) return;
+	const cap = ttyLayout.TTY_LAYOUT.outputCap;
+	const len = Math.min(head - tail, cap);
+	const start = tail & ttyLayout.TTY_LAYOUT.outputMask;
+	const bytes = Buffer.alloc(len);
+	const first = Math.min(len, cap - start);
+	bytes.set(shellViews.output.subarray(start, start + first), 0);
+	if (len > first) bytes.set(shellViews.output.subarray(0, len - first), first);
+	Atomics.store(shellViews.ctrl, OUT_TAIL, tail + len);
+	Atomics.notify(shellViews.ctrl, OUT_TAIL);
+	Atomics.store(shellViews.ctrl, ttyLayout.TTY_INDEX.OUT_ACK_BYTES,
+		tail + len);
+	shellOut += bytes.toString('utf8');
+}
+
+/* Strip the SGR/CSR sequences busybox's coloured `ls` and ash's prompt emit,
+ * so the assertions read the text a user reads. */
+const shellPlain = () => shellOut.replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, '');
+let shellSeen = 0;
+function shellSince() {
+	const plain = shellPlain();
+	const chunk = plain.slice(shellSeen);
+	shellSeen = plain.length;
+	return chunk;
+}
+/* Type into the IN ring exactly as page.js does: bytes, head, notify. */
+function shellType(text) {
+	const bytes = Buffer.from(text, 'utf8');
+	const mask = ttyLayout.TTY_LAYOUT.inputMask;
+	let head = Atomics.load(shellViews.ctrl, IN_HEAD);
+	for (const byte of bytes) shellViews.input[(head++) & mask] = byte;
+	Atomics.store(shellViews.ctrl, IN_HEAD, head);
+	Atomics.notify(shellViews.ctrl, IN_HEAD);
+}
+async function shellWaitFor(test, maxMs) {
+	const deadline = Date.now() + maxMs;
+	for (;;) {
+		drainShell();
+		if (test()) return true;
+		if (Date.now() > deadline) return false;
+		await shellSleep(25);
+	}
+}
+/* Drain until the guest has been quiet for `quietMs`: a command's output is
+ * complete before it is asserted, whatever the prompt looks like. */
+async function shellSettle(quietMs, maxMs) {
+	const deadline = Date.now() + maxMs;
+	let last = -1;
+	let lastAt = Date.now();
+	for (;;) {
+		drainShell();
+		if (shellOut.length !== last) {
+			last = shellOut.length;
+			lastAt = Date.now();
+		} else if (Date.now() - lastAt >= quietMs) {
+			return true;
+		}
+		if (Date.now() > deadline) return false;
+		await shellSleep(25);
+	}
+}
+/* One command typed at the prompt, then everything it printed. */
+async function shellCommand(cmd) {
+	shellSince();
+	shellType(cmd + '\r');
+	await shellSettle(700, 30000);
+	return shellSince();
+}
+/* `ls -l` rows: a permission string, a link count, then the rest. */
+const lsRows = (text) => text.split(/\r?\n/).filter((line) =>
+	/^[-dlbcps][-rwxsStT]{9}[.+@]?\s+[0-9]+\s/.test(line));
+
+shellWorker.postMessage({ ...START_MESSAGE, sab: shellSab });
+const shellBooted = await shellWaitFor(() => shellPosts.some((message) =>
+	message.type === 'stage' && message.stage === 'running'), 90000);
+const shellPrompt = await shellWaitFor(() => shellPlain().length > 0, 90000);
+check('typed prompt: the page booted this container as the guest',
+	shellBooted, JSON.stringify(shellPosts.filter(
+		(message) => message.type === 'error')));
+check('typed prompt: and the shell reached its prompt', shellPrompt,
+	JSON.stringify(shellOut.slice(-200)));
+await shellSettle(700, 30000);
+
+/* THE command from the report.  `-a` is what makes it a directory walk with
+ * `.`/`..`, `-h` the human sizes, `-l` the per-entry lstat. */
+const lsOut = await shellCommand('ls -lah');
+check('typed prompt: `ls -lah` printed a `total` line',
+	/^total \S+/m.test(lsOut), JSON.stringify(lsOut.slice(0, 200)));
+const rootRows = lsRows(lsOut);
+check('typed prompt: `-a` listed `.` and `..`',
+	rootRows.some((row) => /(^|\s)\.$/.test(row))
+	&& rootRows.some((row) => /(^|\s)\.\.$/.test(row)),
+	JSON.stringify(rootRows.slice(0, 3)));
+check('typed prompt: and the real root entries with it',
+	rootRows.length >= 18 && rootRows.some((row) => /(^|\s)bin$/.test(row)),
+	rootRows.length + ' row(s)');
+/* Nothing typed for 2.5 s: two of the adapter's 1 s terminal-wait slices,
+ * so an "I waited one slice, nothing is ready" answer has to show up here.
+ * This is the idle prompt the published page died in -- the assertion below
+ * is the gate, and typing early would hide it (a keystroke that arrives
+ * inside the slice makes the wait succeed). */
+await shellSettle(700, 30000);
+await shellSleep(2500);
+drainShell();
+check('typed prompt: the shell survived 2.5 s of idle at the prompt',
+	!shellPosts.some((message) => message.type === 'exit'),
+	JSON.stringify(shellPosts.filter((m) => m.type === 'exit')));
+/* The row the container is built around, by mode and by size: /bin/busybox
+ * is the `kind:"image"` module (808,712 B -> `789.8K` with -h), the same
+ * bytes the guest itself runs from. */
+const busyboxBytes = manifest.entries
+	.find((entry) => entry.path === IMAGE_ROW).size;
+const busyboxHuman = (busyboxBytes / 1024).toFixed(1) + 'K';
+const bbOut = await shellCommand('ls -lah ' + IMAGE_ROW);
+const bbRow = lsRows(bbOut)[0] || '';
+check('typed prompt: `' + IMAGE_ROW + '` is -rwxr-xr-x ' + busyboxHuman,
+	bbRow.startsWith('-rwxr-xr-x') && bbRow.includes(busyboxHuman)
+	&& /busybox\s*$/.test(bbRow), JSON.stringify(bbRow));
+/* The shell is still there: a child exited (ls) and the next prompt has to
+ * be a working one.  This is the assertion the unfixed adapter fails -- the
+ * guest had already posted its exit by now, and `LS-ALIVE-41` never
+ * appears. */
+const aliveOut = await shellCommand('echo LS-ALIVE-41');
+check('typed prompt: the shell ran the NEXT command after `ls -lah`',
+	/^LS-ALIVE-41$/m.test(aliveOut), JSON.stringify(aliveOut));
+check('typed prompt: the guest did not exit on its own',
+	!shellPosts.some((message) => message.type === 'exit'),
+	JSON.stringify(shellPosts.filter((m) => m.type === 'exit')));
+const shellErrors = shellPosts.filter((message) => message.type === 'error');
+check('typed prompt: the Worker posted no {type:"error"}',
+	shellErrors.length === 0, JSON.stringify(shellErrors));
+/* And the session ends the way a session should: `exit`, rc 0, no trap. */
+shellSince();
+shellType('exit\r');
+const shellEnded = await shellWaitFor(() => shellPosts.some((message) =>
+	message.type === 'exit'), 20000);
+const shellExit = shellPosts.find((message) => message.type === 'exit');
+eq('typed prompt: `exit` ends the session', shellEnded, true);
+eq('typed prompt: with rc 0', shellExit && shellExit.rc, 0);
+eq('typed prompt: and no trap in the trace',
+	((shellExit && shellExit.stats && shellExit.stats.traps) || []).length, 0);
+await shellWorker.terminate();
+
 /* ---- summary ---------------------------------------------------------- */
 console.log('\ncontainer: ' + CONTAINER_REL + ' ' + gz.length + ' B gz -> '
 	+ raw.length + ' B, rows: ' + IMAGE_ROW + ' (kind:"image", guest, '
@@ -467,6 +654,9 @@ console.log('\ncontainer: ' + CONTAINER_REL + ' ' + gz.length + ' B gz -> '
 console.log('agent:     `uya-agent --version` -> '
 	+ JSON.stringify(version.text.trim()) + ' exit ' + version.exitCode
 	+ ' (execve resolved through PATH=/usr/local/bin:...)');
+console.log('typed:     `ls -lah` at a real prompt (own thread, web/worker.js) '
+	+ '-> ' + rootRows.length + ' row(s), /bin/busybox ' + busyboxHuman
+	+ ', then `echo LS-ALIVE-41` and rc 0');
 console.log('busybox:   echo hello / --list ' + list.out.length + ' B sha '
 	+ sha256(list.out).slice(0, 8) + ' / sh -c "echo hi" / df -h '
 	+ df.out.length + ' B header, all docker-identical');

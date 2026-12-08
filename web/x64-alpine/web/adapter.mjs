@@ -54,6 +54,11 @@ const IDLE_SLICE_MS = 4;
  * Linux; the cap only exists so a wedged page fails loudly instead of hanging
  * the tab forever. */
 const PTY_BLOCK_MS = 120000;
+/* One wait slice of a blocking poll(2) on the console terminal.  The guest's
+ * own timeout decides how long the whole wait lasts (an infinite one really
+ * waits); the slice only sets how often the wait re-probes the pair and gives
+ * the host a turn, so a ^C, a resize or a kill is seen promptly. */
+const CONSOLE_POLL_SLICE_MS = 250;
 /* A blocked read/write on an adapter-owned socketpair waits for the *peer
  * guest process* (BusyBox wget forks a TLS copier that owns the other end), so
  * the wait is a bounded scheduler loop -- see _pairWaitReady() -- and never an
@@ -2778,6 +2783,57 @@ export class Runtime {
 		return false;
 	}
 
+	/* One poll(2) row on the console pair, waited out for the caller's own
+	 * timeout.
+	 *
+	 * The wait cannot happen anywhere else.  The C6 kernel's poll(2) ignores
+	 * the timeout (`(void)a2` in abi/wasm-linux/wasm_syscall.c6) and asks
+	 * c6_wasm_poll_get once per row, so the host is the only place a terminal
+	 * wait can block.  Answering 0 to a caller that asked for an *infinite*
+	 * wait is not "nothing yet": while the page is still there the terminal
+	 * cannot say that, Linux blocks, and BusyBox ash's line editor reads the 0
+	 * as "my terminal is gone" and exits.  That is how the page's shell died
+	 * right after the first foreground child -- `ls -lah` fork+wait4, then the
+	 * prompt's poll(fd 0, -1) answered 0 after one 1 s slice and the trace
+	 * ended with write(2, "/ # "), write(2, "\x1b[6n"), write(2, "\n"),
+	 * close(255), exit_group(0).
+	 *
+	 * A finite timeout keeps its deadline and still answers 0 when it really
+	 * expires; a 0 ms probe never waits; a hangup or a queued signal ends the
+	 * wait with the mask it produced, so the guest's next read answers EIO or
+	 * -EINTR exactly as on Linux. */
+	_pollConsolePty(fd) {
+		const pctx = this._pollCtx;
+		const probe = () => {
+			this._pumpConsolePty();
+			return this.fs.ptyPoll(fd);
+		};
+		let mask = probe();
+		/* Not a pty row (the fd went away under us): say so rather than
+		 * promise a writable terminal -- POLLNVAL ends the guest's wait, a
+		 * fabricated POLLOUT would keep an infinite one parked forever. */
+		if (mask === null) return POLLNVAL;
+		if (!pctx || pctx.nfds !== 1 || pctx.timeout === 0) return mask;
+		if (mask & (POLLIN | POLLHUP)) return mask;
+		const infinite = pctx.timeout < 0;
+		const deadline = infinite
+			? Infinity : Date.now() + Math.max(1, pctx.timeout);
+		const slice = infinite
+			? CONSOLE_POLL_SLICE_MS
+			: Math.min(pctx.timeout, CONSOLE_POLL_SLICE_MS);
+		for (;;) {
+			this._consolePtyWait(slice);
+			mask = probe();
+			if (mask === null) return POLLNVAL;
+			if (mask & (POLLIN | POLLHUP)) return mask;
+			/* poll(2) has no errno channel in this kernel, so a pending
+			 * signal is reported as "the terminal is readable": the guest
+			 * then reads, gets -EINTR, and its handler runs. */
+			if (this._signalWantsEintr()) return mask | POLLIN;
+			if (!infinite && Date.now() >= deadline) return mask;
+		}
+	}
+
 	/* A blocking read of the controlling terminal (/dev/tty): same contract as
 	 * SabTty.read -- park until the page types, the master hangs up, or a
 	 * signal interrupts. */
@@ -3543,20 +3599,10 @@ export class Runtime {
 				if (f === 0) {
 					if (self.consolePty) {
 						/* fd 0 is the pty slave now: readiness is the pair's,
-						 * after the page's raw bytes have been moved across. */
-						self._pumpConsolePty();
-						const mask = self.fs.ptyPoll(0);
-						if (mask !== null && (mask & 0x1)) return mask;
-						const pctx = self._pollCtx;
-						if (pctx && pctx.nfds === 1 && pctx.timeout !== 0) {
-							const waitMs = pctx.timeout < 0 ? 1000 : Math.min(pctx.timeout, 250);
-							if (self._consolePtyWait(waitMs)) {
-								self._pumpConsolePty();
-								return self.fs.ptyPoll(0) || 0x4;
-							}
-							return 0;
-						}
-						return mask === null ? 0x4 : mask;
+						 * after the page's raw bytes have been moved across,
+						 * and the wait is the caller's timeout (see
+						 * _pollConsolePty). */
+						return self._pollConsolePty(0);
 					}
 					if (!tty || typeof tty.poll !== 'function') return 0;
 					const ready = tty.poll(0);
@@ -3588,29 +3634,14 @@ export class Runtime {
 				/* The default boot's terminal is a pair, so the guest's poll
 				 * on 0/1/2 arrives here with the slave's *host* descriptor
 				 * (abi/wasm-linux/wasm_syscall.c6 polls OBJ_FILE rows by host
-				 * fd).  Move the page's raw bytes into the master first, and
-				 * make an empty answer wait on the page's ring: returning
-				 * "nothing is ready" to a guest that asked for an infinite
-				 * wait is what makes an interactive shell decide its input is
-				 * at EOF and exit. */
+				 * fd).  Same wait as fd 0 above: an empty answer to a guest
+				 * that asked for an infinite wait is what makes an
+				 * interactive shell decide its input is at EOF and exit. */
 				if (self.consolePty && self.fs &&
 					typeof self.fs.ptyFor === 'function') {
 					const ce = self.fs.ptyFor(f);
 					if (ce && ce.pair === self.consolePty.pair) {
-						self._pumpConsolePty();
-						const cmask = self.fs.ptyPoll(f);
-						if (cmask !== null && (cmask & 0x1)) return cmask;
-						const cctx = self._pollCtx;
-						if (cctx && cctx.nfds === 1 && cctx.timeout !== 0) {
-							const waitMs = cctx.timeout < 0 ? 1000
-								: Math.min(cctx.timeout, 250);
-							if (self._consolePtyWait(waitMs)) {
-								self._pumpConsolePty();
-								return self.fs.ptyPoll(f) || 0x4;
-							}
-							return 0;
-						}
-						return cmask === null ? 0x4 : cmask;
+						return self._pollConsolePty(f);
 					}
 				}
 				/* Character devices and pty ends own their readiness: `null` means
