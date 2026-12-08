@@ -185,9 +185,13 @@ node tools/ci/heavy-run.mjs --max 12G -- \
   scope 的 main pid，超限被内核 OOM 杀掉，rc=137）；没有 systemd-run
   （或 `HEAVY_RUN_FORCE_PLAIN=1`）时退化为普通 spawn，只串行 + 报峰值。
 * **峰值**：读子进程 `/proc/<pid>/status` 的 `VmHWM`（内核记的高水位，
-  100 ms 采样不会漏掉真实峰值），结束时打 `peak RSS`。同一个页面测试在
-  本机重跑会在 943–1251 MiB 之间跳（V8 堆增长时机不同），**以 VmHWM 为
-  准**；外部 1 s 采样容易只看到 ~950 MiB，别用采样值做预算。
+  轮询间隔 `SAMPLE_MS = 100`），结束时打 `peak RSS`。前提是 job 活过
+  **一个采样窗口**：`wall` 短于 100 ms 时高水位读不到峰值，工具会多打
+  一行 `[heavy] note: … peak RSS is a lower bound`，此时 `peak RSS` 只是
+  下界、`--max-rss` 对它不成立；重活闸自测因此让子进程在分配的峰值上
+  持有 `SAMPLE_MS × 12`，不让断言静默失效。同一个页面测试在本机重跑会
+  在 943–1251 MiB 之间跳（V8 堆增长时机不同），**以 VmHWM 为准**；外部
+  1 s 采样容易只看到 ~950 MiB，别用采样值做预算。
 
 ### 为什么不用 `ulimit -v`
 
