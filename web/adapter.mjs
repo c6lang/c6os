@@ -5884,13 +5884,85 @@ export class Runtime {
 			return BigInt(ret);
 		}
 
+		/* ---- setsockopt: the SOL_SOCKET options this host really owns -----
+		 * The c6os kernel's own validation (abi/wasm-linux/
+		 * wasm_linux_abi.c6, lx_setsockopt) knows exactly the four options
+		 * the relay can apply -- SOL_SOCKET/SO_KEEPALIVE,
+		 * IPPROTO_TCP/TCP_NODELAY, SOL_SOCKET/SO_RCVTIMEO and SO_SNDTIMEO --
+		 * and answers every other level/optname -ENOPROTOOPT.  That is the
+		 * right shape for "the kernel only forwards what the host can
+		 * honour", but it also rejected the first call any guest listener
+		 * makes:
+		 *
+		 *     setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one)
+		 *
+		 * so `nc -l`, httpd/telnetd and every "start a local server" path
+		 * died on -92 from the kernel round trip before it could reach
+		 * bind(2).  Measured in alpine:3.22-uya (the image this firmware is
+		 * built from) all five options below answer 0 on a plain socket.
+		 *
+		 * Each is answered here, before the kernel round trip, and only
+		 * because "accepted" is the true statement about this host:
+		 *
+		 *   SO_REUSEADDR(2)  the guest socket is one relay stream with no
+		 *                    local port of its own; whether a TIME_WAIT
+		 *                    address may be rebound is the host stack's call,
+		 *                    and Node already tunes its listeners that way.
+		 *   SO_REUSEPORT(15) the same bind-policy question, asked about
+		 *                    several listeners on one port -- a thing this
+		 *                    client-only bridge never does.
+		 *   SO_RCVBUF(8)     advisory buffer sizes.  Linux clamps them into
+		 *   SO_SNDBUF(7)     its own [min,max] and still succeeds; the real
+		 *                    buffering belongs to the relay socket.
+		 *   SO_BROADCAST(6)  a datagram send-permission bit; the relay's UDP
+		 *                    socket only ever talks to the DoH endpoint.
+		 *
+		 * Everything else keeps the kernel's own answer, because "accepted
+		 * and ignored" would be a lie: SO_LINGER (close semantics the relay
+		 * does not implement), SO_RCVLOWAT/SO_SNDLOWAT (they decide when
+		 * poll(2) reports a socket readable and the relay owns poll),
+		 * SO_OOBINLINE/SO_DONTROUTE (urgent data / routing the relay owns)
+		 * and every unknown optname stay -ENOPROTOOPT.  SO_KEEPALIVE,
+		 * TCP_NODELAY and both timeout options are deliberately absent: the
+		 * kernel already forwards those to the bridge.
+		 *
+		 * optlen/optval keep Linux's checks: shorter than sizeof(int) is
+		 * -EINVAL (not -ENOPROTOOPT), a bad pointer is -EFAULT, and a
+		 * non-socket fd falls through so the kernel answers its own -EBADF.
+		 */
+		const SOL_SOCKET = 1;
+		const SO_REUSEADDR = 2, SO_BROADCAST = 6, SO_SNDBUF = 7;
+		const SO_RCVBUF = 8, SO_REUSEPORT = 15;
+		const SOCKOPT_HOST_OWNED = new Set([
+			SO_REUSEADDR, SO_REUSEPORT, SO_SNDBUF, SO_RCVBUF, SO_BROADCAST,
+		]);
+
 		function sysSetsockopt(fd, levelRaw, optRaw, valRaw, lenRaw) {
 			if (socketIsControl(fd)) return BigInt(E.ENOSYS);
 			const val = ptrOf(valRaw);
 			const len = lenOf(lenRaw);
-			if (val === null || len === null) return BigInt(-E.EFAULT);
-			if (len < 0 || len > 64) return BigInt(-E.EINVAL);
-			if (!guestRangeOk(val, len)) return BigInt(-E.EFAULT);
+			/* Linux's own checks, with Linux's signing: these used to be
+			 * written -E.EFAULT/-E.EINVAL while E already holds the
+			 * *negative* numbers, so a bad optval came back as +14 and the
+			 * guest read it as a successful setsockopt.  NULL is only
+			 * EFAULT when there is something to copy (optlen > 0); with
+			 * optlen 0 Linux reaches the option handler and answers
+			 * -EINVAL there. */
+			if (val === null || len === null) return BigInt(E.EFAULT);
+			if (len < 0 || len > 64) return BigInt(E.EINVAL);
+			if (len && !val) return BigInt(E.EFAULT);
+			if (!guestRangeOk(val, len)) return BigInt(E.EFAULT);
+			const sfd = Number(BigInt.asIntN(32, BigInt(fd)));
+			const level = Number(BigInt.asIntN(32, BigInt(levelRaw)));
+			const opt = Number(BigInt.asIntN(32, BigInt(optRaw)));
+			if (level === SOL_SOCKET && SOCKOPT_HOST_OWNED.has(opt) &&
+				self.socketHost && self.socketHost.has(sfd)) {
+				/* Every one of these takes at least an int on Linux; a
+				 * shorter optlen is -EINVAL there, and the guest gets the
+				 * same answer instead of a silently swallowed call. */
+				if (len < 4) return BigInt(E.EINVAL);
+				return 0n;
+			}
 			if (len) kernelMem().set(guestBytes().subarray(val, val + len), S_AUX);
 			return BigInt(kernelCall(54, fd, levelRaw, optRaw, S_AUX, len));
 		}
