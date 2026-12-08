@@ -1987,6 +1987,11 @@ import { HostFsExecutor } from './hostdir-executor.mjs';
 			rows: status.rows,
 			debug: DEBUG,
 			requireSoftMmu: PAGE.requireSoftMmu === true,
+			/* `?term=<name>` is the one knob for the guest's TERM: the Worker
+			 * defaults to the browser terminal's own value (xterm-256color) and
+			 * only a shape-checked name gets through (see web/worker.js).  A
+			 * test harness posts the same field directly. */
+			term: query.get('term') || null,
 			relayUrl: window.__C6OS_PAGE && window.__C6OS_PAGE.relayUrl,
 			c6osUrl: LOAD_URLS.kernel,
 			/* The guest this tab resolved: a blob: URL of the validated

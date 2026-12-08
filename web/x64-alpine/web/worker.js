@@ -1153,6 +1153,14 @@ async function boot(message) {
 	 * while the guest is still booting): service it before the guest starts. */
 	pumpHostControl();
 	const image = { manifest, blob };
+	/* The terminal name the guest gets: `?term=` on the page (forwarded as
+	 * `message.term`, the tests use the same field) or the browser terminal's
+	 * own value.  The shape check is not cosmetic: envp is a list of strings
+	 * joined with `=`, so anything else could smuggle in a second entry. */
+	const termName = typeof message.term === 'string'
+		&& /^[A-Za-z0-9._-]{1,40}$/.test(message.term)
+		? message.term
+		: 'xterm-256color';
 	post({ type: 'stage', stage: 'instantiate' });
 	phaseBegin('instantiate');
 	const instantiateStarted = now();
@@ -1166,8 +1174,20 @@ async function boot(message) {
 		/* PATH must contain /usr/local/bin: the single container installs
 		 * `uya-agent` there, and that is the name a user types at the prompt.
 		 * The adapter's default (/bin:/sbin:/usr/bin:/usr/sbin) would make the
-		 * bare name "not found" and leave only the absolute path working. */
-		envp: ['PATH=/usr/local/bin:/bin:/sbin:/usr/bin:/usr/sbin'],
+		 * bare name "not found" and leave only the absolute path working.
+		 * The rest is what a real terminal hands its shell, and the image has
+		 * no /etc/profile to supply it: the TUI reads TERM for its colour
+		 * depth and its scroll gate (src/term/tui/frame.uya, mp4svg.uya), the
+		 * agent reads HOME for its session directory and SHELL for the
+		 * `/tty` pane's command.  With an empty TERM the agent still runs,
+		 * but it silently picks its 16-colour palette and the "no SU" scroll
+		 * path, which is wrong for the browser terminal it is drawn on. */
+		envp: ['PATH=/usr/local/bin:/bin:/sbin:/usr/bin:/usr/sbin',
+			'HOME=/root',
+			'SHELL=/bin/sh',
+			`TERM=${termName}`,
+			'COLORTERM=truecolor',
+		],
 		/* Installed modules from a /2 firmware: a store the adapter resolves
 		 * execve/dlopen through.  Undefined for every /1 image, which keeps the
 		 * old behaviour exactly. */

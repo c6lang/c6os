@@ -647,6 +647,10 @@ const pageEnv = {
 	PAGE: PAGE_CONFIG,
 	assetUrl: pageAsset,
 	location: { search: '' },
+	/* `query` is the page's own URLSearchParams over location.search; the
+	 * lifted region starts after `const query = ...`, so the sandbox has to
+	 * hand the same object in.  Empty here = the default boot (no `?term=`). */
+	query: new URLSearchParams(''),
 	window: { __C6OS_PAGE: PAGE_CONFIG },
 	parseBootQuery: () => ({}),
 	Object,
@@ -681,6 +685,20 @@ check('page config: this page boots the /2 container route',
 	!!(PAGE_CONFIG.firmwareUrl || PAGE_CONFIG.rootfsVersionUrl),
 	JSON.stringify({ firmwareUrl: PAGE_CONFIG.firmwareUrl,
 		rootfsVersionUrl: PAGE_CONFIG.rootfsVersionUrl }));
+/* `?term=` is the one knob for the guest's TERM, and it has to survive the
+ * trip page -> Worker: the page forwards the query value, the Worker shape-
+ * checks it and puts it in envp (the end-to-end proof is §6, where a typed
+ * `echo $TERM` reads it back from the guest).  Here the page side is pinned
+ * by running the SAME lifted code with a query that names a terminal. */
+const TERM_QUERY_MESSAGE = vm.runInNewContext(PAGE_START_SCRIPT,
+	{ ...pageEnv, query: new URLSearchParams('?term=vt220') },
+	{ timeout: 5000 });
+eq('start message: ?term=vt220 is forwarded to the Worker',
+	TERM_QUERY_MESSAGE.startMessage.term, 'vt220');
+eq('start message: with no ?term= the page forwards nothing (the Worker then '
+	+ 'picks the browser terminal\'s own value)',
+	START_MESSAGE.term, null);
+
 /* THE GATE for "为什么还要 uya_agent.gz，而且还要每次都下载？": on a container
  * page the page posts neither legacy module, so the Worker has nothing to
  * download for either of them. */
@@ -1646,6 +1664,361 @@ console.log('     second boot (OPFS hit): ' + warmMs + ' ms, '
  * process would otherwise never exit with it pending. */
 await globalThis.self.onmessage({ data: { type: 'close' } });
 fs.rmSync(OPFS_DIR, { recursive: true, force: true });
+
+/* A 100x30 screen model for the TUI's byte stream.  Only the sequences the
+ * TUI emits are implemented: CUP/EL/ED, CR/LF/BS/TAB, SGR (ignored) and OSC
+ * (ignored).  Rows are read back as visible text, so the tab-bar assertion is
+ * "row 0 says main and tty-1", not "tty-1 appears somewhere in the stream" --
+ * the latter also passes for a frame the TUI immediately overwrites. */
+const WIDE_CHAR = new RegExp('[' +
+	'\\u1100-\\u115f\\u2e80-\\ua4cf\\uac00-\\ud7a3' +
+	'\\uf900-\\ufaff\\ufe30-\\ufe4f\\uff00-\\uff60' +
+	'\\uffe0-\\uffe6]', 'u');
+class TuiScreen {
+	constructor(cols, rows) {
+		this.cols = cols;
+		this.rows = rows;
+		this.reset();
+		this.state = 'text';
+		this.seq = '';
+	}
+	reset() {
+		this.grid = Array.from({ length: this.rows },
+			() => Array(this.cols).fill(' '));
+		this.r = 0;
+		this.c = 0;
+		this.top = 0;
+		this.bot = this.rows - 1;
+	}
+	width(ch) { return WIDE_CHAR.test(ch) ? 2 : 1; }
+	scroll() {
+		for (let r = this.top; r < this.bot; r += 1) {
+			this.grid[r] = this.grid[r + 1].slice();
+		}
+		this.grid[this.bot] = Array(this.cols).fill(' ');
+	}
+	newline() {
+		this.r += 1;
+		if (this.r > this.bot) {
+			this.scroll();
+			this.r = this.bot;
+		}
+	}
+	put(ch) {
+		const w = this.width(ch);
+		if (this.c + w > this.cols) {
+			this.c = 0;
+			this.newline();
+		}
+		this.grid[this.r][this.c] = ch;
+		if (w === 2) this.grid[this.r][this.c + 1] = '';
+		this.c += w;
+	}
+	feed(text) {
+		for (const ch of text) {
+			if (this.state === 'osc') {
+				if (ch === '\x07') this.state = 'text';
+				else if (ch === '\x1b') this.state = 'osc-esc';
+				continue;
+			}
+			if (this.state === 'osc-esc') {
+				this.state = ch === '\\' ? 'text' : 'osc';
+				continue;
+			}
+			if (this.state === 'esc') {
+				if (ch === '[') { this.state = 'csi'; this.seq = ''; continue; }
+				if (ch === ']') { this.state = 'osc'; continue; }
+				this.state = 'text';
+				continue;
+			}
+			if (this.state === 'csi') {
+				this.seq += ch;
+				const code = ch.charCodeAt(0);
+				if (code >= 0x40 && code <= 0x7e) {
+					this.csi(this.seq.slice(0, -1), ch);
+					this.state = 'text';
+				}
+				continue;
+			}
+			if (ch === '\x1b') { this.state = 'esc'; continue; }
+			if (ch === '\r') { this.c = 0; continue; }
+			if (ch === '\n') { this.newline(); continue; }
+			if (ch === '\b') { if (this.c > 0) this.c -= 1; continue; }
+			if (ch === '\t') {
+				this.c = Math.min(this.cols - 1, (this.c + 8) & ~7);
+				continue;
+			}
+			if (ch < ' ') continue;
+			this.put(ch);
+		}
+	}
+	csi(raw, final) {
+		const priv = raw.startsWith('?') || raw.startsWith('>');
+		const nums = raw.replace(/^[?>]/, '').split(';')
+			.filter((part) => part !== '').map(Number);
+		const n = (i, d) => (Number.isFinite(nums[i]) ? nums[i] : d);
+		if (priv && final === 'h' && nums.includes(1049)) {
+			this.reset();
+			return;
+		}
+		if (final === 'H' || final === 'f') {
+			this.r = Math.max(0, Math.min(this.rows - 1, n(0, 1) - 1));
+			this.c = Math.max(0, Math.min(this.cols - 1, n(1, 1) - 1));
+			return;
+		}
+		if (final === 'A') { this.r = Math.max(this.top, this.r - n(0, 1)); return; }
+		if (final === 'B') { this.r = Math.min(this.bot, this.r + n(0, 1)); return; }
+		if (final === 'C') {
+			this.c = Math.min(this.cols - 1, this.c + n(0, 1));
+			return;
+		}
+		if (final === 'D') { this.c = Math.max(0, this.c - n(0, 1)); return; }
+		if (final === 'G') {
+			this.c = Math.max(0, Math.min(this.cols - 1, n(0, 1) - 1));
+			return;
+		}
+		if (final === 'd') {
+			this.r = Math.max(0, Math.min(this.rows - 1, n(0, 1) - 1));
+			return;
+		}
+		if (final === 'K') {
+			const mode = n(0, 0);
+			const row = this.grid[this.r];
+			if (mode === 0) { for (let c = this.c; c < this.cols; c += 1) row[c] = ' '; }
+			else if (mode === 1) { for (let c = 0; c <= this.c; c += 1) row[c] = ' '; }
+			else if (mode === 2) row.fill(' ');
+			return;
+		}
+		if (final === 'J') {
+			const mode = n(0, 0);
+			if (mode === 2 || mode === 3) {
+				for (const row of this.grid) row.fill(' ');
+			} else if (mode === 0) {
+				for (let c = this.c; c < this.cols; c += 1) {
+					this.grid[this.r][c] = ' ';
+				}
+				for (let r = this.r + 1; r < this.rows; r += 1) {
+					this.grid[r].fill(' ');
+				}
+			}
+			return;
+		}
+		if (final === 'r') {
+			this.top = Math.max(0, n(0, 1) - 1);
+			this.bot = Math.max(this.top, Math.min(this.rows - 1, n(1, this.rows) - 1));
+			this.r = this.top;
+			this.c = 0;
+			return;
+		}
+		if (final === 'S') {
+			for (let k = 0; k < n(0, 1); k += 1) this.scroll();
+			return;
+		}
+		if (final === 'T') {
+			for (let k = 0; k < n(0, 1); k += 1) {
+				for (let r = this.bot; r > this.top; r -= 1) {
+					this.grid[r] = this.grid[r - 1].slice();
+				}
+				this.grid[this.top] = Array(this.cols).fill(' ');
+			}
+		}
+	}
+	row(i) { return this.grid[i].join('').replace(/\s+$/, ''); }
+}
+
+/* A second threaded boot for the TUI legs.  The §5 session is a plain shell
+ * driven command by command; this one owns its own SAB and Worker so the
+ * agent can take the alternate screen without disturbing that transcript. */
+class TypedSession {
+	static async boot(extra = null) {
+		const session = new TypedSession(extra);
+		await session.start();
+		return session;
+	}
+	constructor(extra) {
+		/* Fields merged over the page's own start message: how a test says
+		 * `?term=` without a browser (`page.js` forwards the query). */
+		this.extra = extra;
+		this.sab = new SharedArrayBuffer(ttyLayout.TTY_LAYOUT.sabBytes);
+		this.views = ttyLayout.attachTtyViews(this.sab);
+		this.posts = [];
+		this.out = '';
+		this.seen = 0;
+		this.booted = false;
+		this.prompted = false;
+		this.worker = new Worker(new URL('./boot-shell-thread.mjs',
+			import.meta.url), { workerData: { page: PAGE } });
+		this.worker.on('message', (row) => {
+			if (row && row.ch === 'post') this.posts.push(row.message);
+		});
+	}
+	async start() {
+		this.worker.postMessage(
+			{ ...START_MESSAGE, sab: this.sab, ...(this.extra || {}) });
+		this.booted = await this.waitFor(() => this.posts.some((message) =>
+			message.type === 'stage' && message.stage === 'running'), 90000);
+		this.prompted = await this.waitFor(() => this.plain().length > 0, 90000);
+		await this.settle(700, 30000);
+	}
+	drain() {
+		const head = Atomics.load(this.views.ctrl, OUT_HEAD);
+		const tail = Atomics.load(this.views.ctrl, OUT_TAIL);
+		if (head === tail) return;
+		const cap = ttyLayout.TTY_LAYOUT.outputCap;
+		const len = Math.min(head - tail, cap);
+		const start = tail & ttyLayout.TTY_LAYOUT.outputMask;
+		const bytes = Buffer.alloc(len);
+		const first = Math.min(len, cap - start);
+		bytes.set(this.views.output.subarray(start, start + first), 0);
+		if (len > first) {
+			bytes.set(this.views.output.subarray(0, len - first), first);
+		}
+		Atomics.store(this.views.ctrl, OUT_TAIL, tail + len);
+		Atomics.notify(this.views.ctrl, OUT_TAIL);
+		Atomics.store(this.views.ctrl, ttyLayout.TTY_INDEX.OUT_ACK_BYTES,
+			tail + len);
+		this.out += bytes.toString('utf8');
+	}
+	plain() {
+		return this.out.replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, '');
+	}
+	type(text) {
+		const bytes = Buffer.from(text, 'utf8');
+		const mask = ttyLayout.TTY_LAYOUT.inputMask;
+		let head = Atomics.load(this.views.ctrl, IN_HEAD);
+		for (const byte of bytes) this.views.input[(head++) & mask] = byte;
+		Atomics.store(this.views.ctrl, IN_HEAD, head);
+		Atomics.notify(this.views.ctrl, IN_HEAD);
+	}
+	async waitFor(test, maxMs) {
+		const deadline = Date.now() + maxMs;
+		for (;;) {
+			this.drain();
+			if (test()) return true;
+			if (Date.now() > deadline) return false;
+			await shellSleep(25);
+		}
+	}
+	async settle(quietMs, maxMs) {
+		const deadline = Date.now() + maxMs;
+		let last = -1;
+		let lastAt = Date.now();
+		for (;;) {
+			this.drain();
+			if (this.out.length !== last) {
+				last = this.out.length;
+				lastAt = Date.now();
+			} else if (Date.now() - lastAt >= quietMs) {
+				return true;
+			}
+			if (Date.now() > deadline) return false;
+			await shellSleep(25);
+		}
+	}
+	since() {
+		const chunk = this.out.slice(this.seen);
+		this.seen = this.out.length;
+		return chunk;
+	}
+	async command(cmd) {
+		this.since();
+		this.type(cmd + '\r');
+		await this.settle(700, 30000);
+		return this.since();
+	}
+}
+
+/* ---- 6. the TUI on the page's Worker: TERM, geometry, tab bar ---------
+ *
+ * The user report was "the TUI's top tab bar is missing, and so is the one
+ * after /tty".  The terminal has to answer two questions to settle it:
+ *
+ *   - what `$TERM` the page hands the guest.  worker.js used to pass PATH
+ *     alone, so `TERM` was empty: the TUI then picked its 16-colour palette
+ *     and its "no SU/DECSTBM" scroll path (src/term/tui/frame.uya:534).  That
+ *     is a real defect and is asserted below (256-colour SGR must appear).
+ *   - whether an empty TERM is what hides the bar.  It is not: with only the
+ *     main tab `tabsbar_height()` is 0 by design (docs/tui-agent-tabs-design.md
+ *     §9 decision 1), so the first frame's row 0 is blank with or without
+ *     TERM -- kept as an assertion below so nobody "fixes" the report by
+ *     drawing a bar uya-agent never draws.  The bar's first frame is the one
+ *     `/tty` produces (a second tab), and it must land on ROW 0: the top of
+ *     the transcript area, which is where the user was looking.  Before the
+ *     direct fork replay fix in adapter.mjs the pane child died at its first
+ *     replay divergence ("recorded nr 9, replayed nr 3") and the bar was
+ *     cleared again within the same second.
+ *     This leg therefore checks the *stable* top row, not a transient frame:
+ *     a byte stream that mentions tty-1 once is not evidence the bar is there.
+ */
+const tui = await TypedSession.boot();
+check('tui: the page booted this container as the guest', tui.booted,
+	JSON.stringify(tui.posts.filter((message) => message.type === 'error')));
+check('tui: and the shell reached its prompt', tui.prompted,
+	JSON.stringify(tui.out.slice(-200)));
+const termOut = await tui.command('echo TERM=[$TERM]');
+check('tui: $TERM is a real terminal value, not empty',
+	/^TERM=\[xterm-256color\]$/m.test(termOut), JSON.stringify(termOut));
+const sizeOut = await tui.command('stty size');
+const size = /^(\d+) (\d+)$/m.exec(sizeOut);
+check('tui: TIOCGWINSZ reports the page geometry (30 rows, 100 cols)',
+	!!size && Number(size[1]) === 30 && Number(size[2]) === 100,
+	size ? size[0] : JSON.stringify(sizeOut));
+check('tui: and neither dimension is zero',
+	!!size && Number(size[1]) > 0 && Number(size[2]) > 0, size ? size[0] : '');
+/* The offline endpoint makes the agent draw its TUI without a network/key;
+ * it is the same triple `/2`'s installed-program execve needs (the page does
+ * not go through planAgentModuleArgv, so UYA_AGENT_OFFLINE does not apply). */
+for (const line of [
+	'export UYA_AGENT_BASE_URL=http://127.0.0.1:9/v1',
+	'export UYA_AGENT_API_KEY=sk-c6os-x4b-offline',
+	'export UYA_AGENT_MODEL=deepseek-chat',
+]) {
+	await tui.command(line);
+}
+tui.since();
+tui.type('uya-agent\r');
+const agentUp = await tui.waitFor(() => /Ask anything/.test(tui.plain()),
+	180000);
+await tui.settle(800, 30000);
+const agentRaw = tui.since();
+check('tui: the agent entered the alternate screen', agentUp
+	&& agentRaw.includes('\x1b[?1049h'), JSON.stringify(agentRaw.slice(0, 120)));
+check('tui: TERM=xterm-256color selects the 256-colour palette',
+	/\x1b\[[0-9;]*38;5;\d+/.test(agentRaw), '');
+const screen = new TuiScreen(100, 30);
+screen.feed(agentRaw);
+eq('tui: only the main tab exists, so tabsbar_height() is 0 and row 0 is blank',
+	screen.row(0).trim(), '');
+tui.since();
+tui.type('/tty\r');
+const ttyUp = await tui.waitFor(() => /tty-1/.test(tui.plain()), 30000);
+await tui.settle(1500, 30000);
+const ttyRaw = tui.since();
+screen.feed(ttyRaw);
+const topRow = screen.row(0);
+check('tui: /tty puts the tab bar on the top row',
+	/^\s*main\b/.test(topRow) && /\btty-1\b/.test(topRow), topRow);
+check('tui: and the bar is still there after the pane child settles',
+	ttyUp && /\btty-1\b/.test(screen.row(0)), screen.row(0));
+check('tui: /tty execve()d /bin/sh in the pane',
+	tui.posts.some((message) => /\[x4d\] exec pid=\d+ -> argv=\["\/bin\/sh"\]/
+		.test(String(message.line || ''))),
+	JSON.stringify(tui.posts.filter((message) => message.type === 'error')));
+/* The pane's shell is still driven by its own job-control loop, so there is
+ * no clean `exit` to type here; the worker is terminated instead. */
+await tui.worker.terminate();
+
+/* `?term=` has to reach the GUEST, not only the page: boot one more session
+ * with the field set and read the environment back.  One command is enough --
+ * this leg is about the value, not the TUI. */
+const altSession = await TypedSession.boot({ term: 'vt100' });
+check('tui: the second session reached its prompt', altSession.prompted,
+	JSON.stringify(altSession.out.slice(-200)));
+const altOut = await altSession.command('echo TERM=[$TERM]');
+check('tui: a `term` in the start message overrides the default',
+	/^TERM=\[vt100\]$/m.test(altOut), JSON.stringify(altOut));
+await altSession.worker.terminate();
+
 
 /* ---- summary ---------------------------------------------------------- */
 console.log('\ncontainer: ' + CONTAINER_REL + ' ' + gz.length + ' B gz -> '
