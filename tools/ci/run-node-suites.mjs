@@ -121,6 +121,21 @@ const SUITES = [
 			'docker)',
 	},
 	{
+		id: 'hosts',
+		file: 'web/x64-alpine/tests/check-hosts-node.mjs',
+		args: [],
+		why: 'the /etc/hosts record the page installs over docker\'s 0-byte ' +
+			'placeholder (`docker export` writes the run-time bind mount out ' +
+			'empty, so `getent hosts localhost` answered rc 2 and `ping ' +
+			'localhost` "bad address"): the installed bytes are ' +
+			'`127.0.0.1<TAB>localhost\\n` exactly, the guest reads 20 B and ' +
+			'`getent hosts localhost` / `getent hosts 127.0.0.1` answer ' +
+			'`127.0.0.1 localhost localhost` with rc 0, the record is read-only, ' +
+			'the container\'s own row is still the zero-byte export, and a REAL ' +
+			'image /etc/hosts (the minirootfs\'s 79 B file) is never replaced ' +
+			'(no browser, no docker)',
+	},
+	{
 		id: 'agent-cache',
 		file: 'web/x64-alpine/tests/check-agent-cache-node.mjs',
 		args: [],
@@ -160,6 +175,22 @@ const SUITES = [
 		file: 'web/x64-alpine/tests/test-net-host.mjs',
 		args: [],
 		why: 'adapter net imports: sockaddr encode/decode and the fd allocator contract',
+	},
+	{
+		id: 'sockopt',
+		file: 'web/x64-alpine/tests/check-sockopt-node.mjs',
+		args: [],
+		env: { GUEST },
+		why: 'setsockopt(2) on the options every guest listener sets first: ' +
+			'SO_REUSEADDR/SO_REUSEPORT/SO_SNDBUF/SO_RCVBUF/SO_BROADCAST answer 0 ' +
+			'like Linux (they were -92 ENOPROTOOPT from the kernel\'s four-option ' +
+			'allowlist, which killed every "start a server" path before bind), ' +
+			'optlen < sizeof(int) is -EINVAL and a bad optval -EFAULT (both used ' +
+			'to be returned with the wrong sign), unknown optnames and SO_LINGER/' +
+			'SO_RCVLOWAT stay -ENOPROTOOPT instead of a blanket 0, SO_KEEPALIVE/' +
+			'TCP_NODELAY still go through the kernel, bind+getsockname still work, ' +
+			'and when gcc + the alpine:3.22-uya image are present the same ' +
+			'option list is measured inside that image and must match',
 	},
 	{
 		id: 'heavy-run',
@@ -311,6 +342,21 @@ const SUITES = [
 		why: 'the shipped guest really is the 48-applet BusyBox (the manifest is re-checked by check-wasm-provenance)',
 	},
 	{
+		id: 'seq',
+		file: 'web/x64-alpine/tests/check-seq-node.mjs',
+		args: [],
+		why: '`seq` is a BusyBox applet that formats every number ' +
+			'through musl\'s %f engine, so it gates the guest\'s x87 float path ' +
+			'end to end: `seq 1 5`, `seq 1 3`, `seq 5`, `busybox seq 1 5` and ' +
+			'`seq 1 100000 | tail -1` must print docker\'s bytes ' +
+			'(alpine:3.22-uya, re-measured when docker is here) and exit 0 with ' +
+			'no host diagnostic — today the product comes back from the lifted ' +
+			'x87 multiply as a zero with an unnormalised exponent, fmt_fp\'s limb ' +
+			'loop never converges, and the run-away store leaves the stack row as ' +
+			'`bad guest address 0x7fffff811010 width 0x4` (exit 134); a red row ' +
+			'names the x87 lowering, never the window check',
+	},
+	{
 		id: 'parity',
 		file: 'tools/x64lang-parity.test.mjs',
 		args: [],
@@ -424,6 +470,16 @@ const SUITES = [
 			'sleep) and a frozen guest thread still escalates, so the rule is intact',
 	},
 	{
+		id: 'container-ping-interrupt',
+		file: 'web/x64-alpine/tests/check-container-ping-interrupt-node.mjs',
+		args: [],
+		why: 'the /2 container route (guest links no signal engine): `ping qq.com` ' +
+			'+ ^C ends in <=300 ms with $?=130, a ^C/kill -INT 1 at an idle prompt ' +
+			'is taken and dropped at pid 1 instead of killing the session, and an ' +
+			'8 s run without ^C shows no -EINTR storm (one recvfrom path, bounded ' +
+			'interrupts); probe >= 2 is the documented second stage',
+	},
+	{
 		id: 'shell-agent',
 		file: 'web/x64-alpine/tests/smoke-shell-agent-node.mjs',
 		args: ['--dist', 'web/x64-alpine'],
@@ -481,6 +537,21 @@ const SUITES = [
 			'with stats().syscalls proving socket(41)/connect(42)/sendto(44)/recvfrom(45)/' +
 			'setsockopt(54) and no -ENOSYS/-EINVAL/-EFAULT on that path — so ' +
 			'"网络或 TLS 校验" is never again guessed from a single page screenshot',
+	},
+	{
+		id: 'agent-tui-epoll',
+		file: 'web/x64-alpine/tests/check-agent-tui-epoll-node.mjs',
+		args: [],
+		env: { GUEST },
+		why: 'the uya-agent *TUI* — the program that puts the session on the async ' +
+			'runtime — boots inside the shipped x64 container, reaches a mock endpoint and ' +
+			'puts the reply on the screen: epoll_create1(291)/ctl(233)/wait(232) are answered ' +
+			'by the adapter (before the epoll rows the guest saw -ENOSYS at its first ' +
+			'epoll_create1, rt_run() returned RT_RC_FAILED and the TUI never opened a socket, ' +
+			'which is what "uya-agent 网络通了，TUI 里不行" was), then socket(41)/connect(42)/' +
+			'sendto(44)/sendmsg(46) with a streaming POST /v1/responses and no negative ' +
+			'syscall. check-agent-net-node.mjs stays green through that failure because ' +
+			'--probe never enters the event loop',
 	},
 	{
 		id: 'parity-applets',

@@ -175,19 +175,35 @@ import { HostFsExecutor } from './hostdir-executor.mjs';
 	/* One absolute URL per boot asset: the same values are handed to the
 	 * Worker, and the retry button replays exactly one of them, so a single
 	 * failed fetch never re-downloads the assets that already arrived. */
-	/* The uya-agent module is delivered gz-only (its raw form exceeds the
-	 * GitHub 100 MB per-file limit); keep the encoding next to the URL so the
-	 * Worker gets the right field and the retry button the right URL. */
+	/* The uya-agent module as a LEGACY gz-only transfer (its raw form exceeds
+	 * the GitHub 100 MB per-file limit); keep the encoding next to the URL so
+	 * the Worker gets the right field and the retry button the right URL. */
 	const LOAD_AGENT = PAGE.agentGzUrl === null
 		? (PAGE.agentUrl === null
 			? null
 			: { url: assetUrl(PAGE.agentUrl, '../build/uya-agent-tui.wasm'), gzip: false })
 		: { url: assetUrl(PAGE.agentGzUrl, '../build/uya-agent-tui.wasm.gz'), gzip: true };
 
+	/* A page that boots a CONTAINER (`firmwareUrl`/`rootfsVersionUrl`) already
+	 * holds both wasm modules INSIDE that container: the guest is its
+	 * `kind:"image"` row and uya-agent is its `kind:"program"` row.  Both legacy
+	 * transfers are dead weight there -- 11.0 MB for the guest and 15.7 MB (+ a
+	 * 172.9 MB inflate) for the agent, on every single boot, for bytes the boot
+	 * is about to unpack anyway -- so they are not sent to the Worker at all.
+	 * The user's report was exactly this: a boot plan that stalled on
+	 * "附加资源 (uya-agent gz) 112.3 KB / 15.0 MB" while the container that
+	 * already contained that module sat in the OPFS cache.
+	 *
+	 * The channel stays alive for the two cases that need it: a `/1` page (no
+	 * container at all) and an explicit `?guest=`/uploaded guest, which is the
+	 * user asking for a DIFFERENT module than the container's. */
+	const CONTAINER_BOOT = !!(PAGE.firmwareUrl || PAGE.rootfsVersionUrl);
+	const AGENT_URLS = CONTAINER_BOOT ? null : LOAD_AGENT;
+
 	const LOAD_URLS = {
 		kernel: assetUrl(PAGE.c6osUrl, '../c6os/build/wasm-load/c6os.wasm'),
 		guest: assetUrl(PAGE.guestUrl, '../build/busybox-sh-uya.wasm'),
-		agent: LOAD_AGENT ? LOAD_AGENT.url : null,
+		agent: AGENT_URLS ? AGENT_URLS.url : null,
 		/* The DEFAULT image of this page: ONE `c6os-x64-alpine-image/2`
 		 * container holding the whole rootfs AND the image's own lifted
 		 * `/bin/busybox` module (built by tools/x64-docker-guest.mjs --firmware
@@ -233,9 +249,14 @@ import { HostFsExecutor } from './hostdir-executor.mjs';
 	 * artifact) and every rejection code live in load-progress.mjs'
 	 * chooseBootSource()/validateGuestWasm(), which the Node gate pins. */
 	const bootQuery = parseBootQuery(location.search);
+	/* A container boot has no separate guest file to name: what runs is the
+	 * image's own module, and the label says so from the first boot line (it is
+	 * refined to the exact module path once the Worker reports it). */
 	const DEFAULT_GUEST = Object.freeze({
 		url: LOAD_URLS.guest,
-		label: 'bundled busybox-sh-uya.wasm',
+		label: CONTAINER_BOOT
+			? 'the container\'s own kind:"image" module'
+			: 'bundled busybox-sh-uya.wasm',
 	});
 	/* The default image, in its honest priority slot (last): an explicit
 	 * `?firmware=` wins, then a firmware uploaded/cached in this tab, then the
@@ -1550,6 +1571,14 @@ import { HostFsExecutor } from './hostdir-executor.mjs';
 					};
 				}
 				hostLine(`guest wasm ${message.wasm.guestBytes} B; kernel ${message.wasm.c6osBytes} B` +
+					/* Where the kernel came from: an OPFS restore costs no
+					 * network at all, and a download is now also a write to
+					 * the cache the next boot will read.  Without this the
+					 * line read the same on both, which is exactly the
+					 * "why is it downloading again?" report. */
+					(message.wasm.c6osCached
+						? ` (OPFS 缓存, 0 B 下载 · 还原 ${message.wasm.c6osRestoreMs || 0} ms)`
+						: ` (${message.wasm.c6osTransferBytes || 0} B 下载, 已写入 OPFS)`) +
 					(message.wasm.agentBytes
 						? `; agent module ${message.wasm.agentBytes} B via ${message.wasm.agentEncoding || 'raw'}` +
 							(message.wasm.agentEncoding === 'gzip'
@@ -1942,6 +1971,13 @@ import { HostFsExecutor } from './hostdir-executor.mjs';
 		 * the Worker takes the guest from the container and no separate
 		 * `busybox-sh-uya.wasm` is fetched at all. */
 		const guestOverridden = guestSource.kind === 'query' || guestSource.kind === 'upload';
+		/* A container boot takes the guest from the container, so `guestUrl` is
+		 * not sent (an overridden guest is the user's explicit choice and must
+		 * still be).  What IS still sent for a container boot is the legacy URL
+		 * as `guestFallbackUrl`: the Worker reaches for it only if the chosen
+		 * container turns out to carry no module table (`/1`), which is the one
+		 * case where nothing else can supply the guest. */
+		const guestChannel = guestOverridden || !CONTAINER_BOOT;
 		const defaultImage = !pendingImage && DEFAULT_FIRMWARE ? DEFAULT_FIRMWARE : null;
 		const startMessage = {
 			type: 'start',
@@ -1951,19 +1987,29 @@ import { HostFsExecutor } from './hostdir-executor.mjs';
 			rows: status.rows,
 			debug: DEBUG,
 			requireSoftMmu: PAGE.requireSoftMmu === true,
+			/* `?term=<name>` is the one knob for the guest's TERM: the Worker
+			 * defaults to the browser terminal's own value (xterm-256color) and
+			 * only a shape-checked name gets through (see web/worker.js).  A
+			 * test harness posts the same field directly. */
+			term: query.get('term') || null,
 			relayUrl: window.__C6OS_PAGE && window.__C6OS_PAGE.relayUrl,
 			c6osUrl: LOAD_URLS.kernel,
-			/* The guest this tab resolved: the bundled URL, or a blob: URL of
-			 * the validated `?guest=`/uploaded bytes (see prepareGuestSource).
-			 * For a `/2` container `guestFromFirmware` makes the Worker prefer
-			 * the container's own module; this URL stays as the honest fallback
-			 * for a `/1` container that carries no module table. */
-			guestUrl: guestSource.url,
+			/* The guest this tab resolved: a blob: URL of the validated
+			 * `?guest=`/uploaded bytes (see prepareGuestSource), or the bundled
+			 * URL of a `/1` page.  A container boot sends null: its own
+			 * `kind:"image"` row IS the guest, which is why the boot plan shows
+			 * that row as `carried` instead of downloading 11 MB.  A `/1`
+			 * container (no module table) gets the legacy URL back through
+			 * `guestFallbackUrl` below. */
+			guestUrl: guestChannel ? guestSource.url : null,
 			guestFromFirmware: !guestOverridden,
-			/* The Worker prefers the gz delivery; LOAD_URLS.agent is whichever
-			 * one is configured, which is what the retry button replays. */
-			agentUrl: LOAD_AGENT && !LOAD_AGENT.gzip ? LOAD_AGENT.url : null,
-			agentGzUrl: LOAD_AGENT && LOAD_AGENT.gzip ? LOAD_AGENT.url : null,
+			guestFallbackUrl: guestChannel ? null : LOAD_URLS.guest,
+			/* The legacy out-of-band agent module.  `AGENT_URLS` is null for
+			 * every container boot -- the agent is the container's
+			 * `kind:"program"` row -- so both fields are null and the Worker
+			 * never fetches (or inflates) 15.7 MB of bytes it already has. */
+			agentUrl: AGENT_URLS && !AGENT_URLS.gzip ? AGENT_URLS.url : null,
+			agentGzUrl: AGENT_URLS && AGENT_URLS.gzip ? AGENT_URLS.url : null,
 			imageManifestUrl: LOAD_URLS.manifest,
 			imageBlobUrl: LOAD_URLS.image,
 			/* The published rootfs comes from the VERSION MANIFEST, resolved by

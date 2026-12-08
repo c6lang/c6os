@@ -124,18 +124,18 @@ eq('container rootfs entry count (526 files/symlinks)',
 	manifest.entries.length, 526);
 check('the blob is exactly manifest.blobBytes', parsed.blob.length === manifest.blobBytes,
 	parsed.blob.length + ' B');
-eq('container is /2 with TWO rows (image + program)',
-	Array.isArray(manifest.modules) && manifest.modules.length, 2);
+eq('container is /2 with one image row + one row per promoted executable',
+	Array.isArray(manifest.modules) && manifest.modules.length, 6);
 const row = (manifest.modules || [])[0] || {};
 const agentRow = (manifest.modules || [])[1] || {};
 const AGENT_WASM_SHA256 =
-	'd3ab99bd833b2c96dbf471aa23177f7098f7ff2ffc81050b9af2e65161731fb3';
+	'67d1e9b558fd61c1263da35616c44e7d8a0493f4b5f246c05ce1824fa92464a6';
 const AGENT_ELF_SHA256 =
 	'bbff24cf1211ec702e4fbe3a4a326cdf85dc8d0c03483fbe08d0f16e85fe8f4e';
 eq('module row path', row.path, '/bin/busybox');
 eq('module row kind', row.kind, 'image');
 eq('module row needed', row.needed, ['libc.musl-x86_64.so.1']);
-eq('module row bytes', row.bytes, 33377152);
+eq('module row bytes', row.bytes, 33377440);
 check('module row elfSha256 is the docker image\'s own busybox',
 	row.elfSha256 === '6dcd5f0190e8f4b055c2823b3d97660704b97d70c60cd3d3cf9805922fde1302',
 	row.elfSha256);
@@ -146,7 +146,7 @@ check('module row elfSha256 is the docker image\'s own busybox',
  * container"), so a re-lift that changed either shows up here. */
 eq('program row path', agentRow.path, '/usr/local/bin/uya-agent');
 eq('program row kind', agentRow.kind, 'program');
-eq('program row bytes', agentRow.bytes, 98920566);
+eq('program row bytes', agentRow.bytes, 100203406);
 eq('program row argv (lifted with --argv uya-agent,--version)', agentRow.argv,
 	['uya-agent', '--version']);
 /* The two 64-hex digests below cannot be wrapped; they are content pins. */
@@ -553,9 +553,9 @@ check('the build REQUIRED list requires the single container and the manifest',
 	/'image\/image-uya\.c6img\.gz',\n\s*\/\*/.test(buildJs)
 	&& /'rootfs-version\.json',\n\]/.test(buildJs));
 const GZ_SHA_RE =
-	/4aa8dfa02b0082d3a1b0b0771761aa98aa59eaad7f9682c45dd4278c0a7c0f80/;
+	/457dbfa289bb137e35f9728476531928010431fa8dc0207ca02093f30ed622c8/;
 check('the build pins the container by gz size + sha256',
-	/gzBytes:\s*15086722/.test(buildJs) && GZ_SHA_RE.test(buildJs));
+	/gzBytes:\s*15850598/.test(buildJs) && GZ_SHA_RE.test(buildJs));
 check('pages.yml requires the single container in both gates',
 	pagesYml.split('\n')
 		.filter((line) => /^\s+image\/image-uya\.c6img\.gz\s*\\?$/.test(line))

@@ -54,6 +54,11 @@ const IDLE_SLICE_MS = 4;
  * Linux; the cap only exists so a wedged page fails loudly instead of hanging
  * the tab forever. */
 const PTY_BLOCK_MS = 120000;
+/* One wait slice of a blocking poll(2) on the console terminal.  The guest's
+ * own timeout decides how long the whole wait lasts (an infinite one really
+ * waits); the slice only sets how often the wait re-probes the pair and gives
+ * the host a turn, so a ^C, a resize or a kill is seen promptly. */
+const CONSOLE_POLL_SLICE_MS = 250;
 /* A blocked read/write on an adapter-owned socketpair waits for the *peer
  * guest process* (BusyBox wget forks a TLS copier that owns the other end), so
  * the wait is a bounded scheduler loop -- see _pairWaitReady() -- and never an
@@ -112,6 +117,12 @@ const S_PTY_CAP = 384;
 
 /* x86-64 signal numbers the adapter itself raises (tty ^C). */
 const SIGINT = 2;
+/* The tty line discipline's terminating signals: the ones whose *default
+ * action* is "terminate the foreground process", and therefore the only ones
+ * the adapter may execute on an image that links no signal engine (see
+ * _takeHostInterrupt).  VINTR->SIGINT, VQUIT->SIGQUIT, hangup->SIGHUP; VSTOP
+ * is deliberately absent (its default action is stop, not termination). */
+const TTY_DEFAULT_ACTIONS = new Set([1, 2, 3]);
 /* ITIMER_REAL expiry (setitimer(38)/alarm(37)) is delivered as SIGALRM. */
 const SIGALRM = 14;
 /* An interval timer can be armed for anything a guest likes; the host only
@@ -301,20 +312,28 @@ const AT_EXECFN = 31n;
  *   39/102/104/107/108/110/115/121/124/186/199  identity: the child's image is
  *               the parent's at fork, so the parent's ids are what it saw
  *   62          kill(2): a replayed signal is not sent twice
+ *   4/5/6/262   stat/fstat/lstat/newfstatat: the record carries struct stat
+ *   96/201/228/318  time/gettimeofday/clock_gettime/getrandom: their bytes are
+ *               inputs to guest branches, so a live replay would diverge
  * and every path mutation (mkdir/rmdir/unlink/rename/link/symlink/chmod/
  * chown/mknod/utimes/truncate): the VFS already carries the result.
  *
- * Everything else runs for real -- stat/fstat/newfstatat, uname, getcwd,
- * ioctl, fcntl, sigaction, lseek -- because those are pure queries: they
- * change nothing the parent would miss, and running them is what puts the
- * parent's own bytes (a struct stat, a winsize, a cwd) in the child's image
- * without recording every shape. */
+ * Everything else runs for real -- uname, getcwd, ioctl, fcntl, sigaction,
+ * lseek -- because those are pure queries: they change nothing the parent
+ * would miss, and running them is what puts the parent's own bytes (a
+ * winsize, a cwd) in the child's image without recording every shape.
+ *
+ * ioctl(2) is the exception among the queries: its answer is *host state*, and
+ * some of that state is what the fork itself changed.  The four requests in
+ * DIRECT_REPLAY_IOCTL_OUT carry their bytes in the record and are answered
+ * from it; every other request still runs live. */
 export const DIRECT_REPLAY_ANSWERED = new Set([
 	0, 1, 2, 3, 7, 9, 10, 11, 12, 17, 18, 19, 20, 22, 28, 32, 33, 35, 37, 39, 41,
 	43, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 61, 62, 74, 75, 76, 77, 78,
-	82, 83, 84, 85, 86, 87, 88, 90, 92, 93, 94, 102, 104, 107, 108, 110,
-	115, 121, 124, 133, 160, 186, 199, 213, 217, 230, 235, 254, 257, 258,
-	259, 260, 261, 263, 264, 265, 266, 268, 280, 288, 292, 293, 302, 316,
+	82, 83, 84, 85, 86, 87, 88, 90, 92, 93, 94, 96, 102, 104, 107, 108, 110,
+	115, 121, 124, 133, 160, 186, 199, 201, 213, 217, 228, 230, 235, 254, 257,
+	258, 259, 260, 261, 263, 264, 265, 266, 268, 280, 288, 292, 293, 302, 316,
+	318,
 ]);
 /**
  * Descriptor numbers a recorded history closes at some point.
@@ -352,6 +371,35 @@ export const DIRECT_SYSLOG_MAX = 20000;
  * the divergence check instead of continuing on wrong bytes). */
 export const DIRECT_REPLAY_DATA_MAX = 64 * 1024;
 export const DIRECT_REPLAY_DATA_TOTAL = 8 * 1024 * 1024;
+
+/* ioctl(2) requests whose answer is *state*, and the size of the buffer the
+ * guest's libc handed over for it.
+ *
+ * Most ioctls are pure queries and a replay may run them for real (see
+ * DIRECT_REPLAY_ANSWERED).  These four are not: they read state that the fork
+ * itself moved, so a replayed child that executed them would see today's host
+ * and branch where its parent did not.
+ *
+ * TIOCGPGRP is the one that breaks a pipeline.  BusyBox ash's setjobctl()
+ * reads the terminal's foreground group and compares it with getpgid(0); a
+ * mismatch means "I am a background job" and it calls killpg(0, SIGTTIN).  A
+ * fork child replays the parent's history, and the fork that created it
+ * already handed the pty to the *first* pipeline child -- so the live ioctl
+ * answered the other group, while getpgid(0) (answered from the record) still
+ * said the parent's.  The replay diverged on the very next call (recorded
+ * rt_sigaction, replayed kill) and the history filled up to
+ * DIRECT_SYSLOG_MAX: `ls / | head -3` printed nothing and never returned.
+ *
+ * So the answer travels in the record like read(2)'s bytes do.  The request
+ * numbers and shapes are the x86-64 ones the guest's own libc uses; a request
+ * that is not here has no output buffer this model can size and keeps running
+ * live. */
+export const DIRECT_REPLAY_IOCTL_OUT = new Map([
+	[0x5401, 36],   /* TCGETS: struct termios, kernel-uapi 36-byte shape */
+	[0x540f, 4],    /* TIOCGPGRP: the terminal's foreground pid_t */
+	[0x5413, 8],    /* TIOCGWINSZ: struct winsize {row, col, xpixel, ypixel} */
+	[0x541b, 4],    /* FIONREAD/TIOCINQ: int bytes readable */
+]);
 
 /* How many fork steps may nest inside one another.
  *
@@ -598,6 +646,15 @@ export function windowU64(value) {
 	return BigInt.asUintN(64, BigInt(value));
 }
 
+/* The guest's own page size: x86-64 Linux hands out 4 KiB pages, and every
+ * address mmap(2) returns is a multiple of this.  The window rows are linear
+ * memory offsets rather than real pages, but the *address* rule is load
+ * bearing for a guest allocator: musl's mallocng derives every slot pointer
+ * from the base of the mapping it just asked for and `a_crash()`es (an `hlt`,
+ * which the lifted module reports as `guest trap ... reason 5`) when the
+ * result is not 16-byte aligned.  See `directWindowAlloc`. */
+const DIRECT_MMAP_PAGE = 4096;
+
 /**
  * One bump allocation out of a direct module's mmap/brk window.
  *
@@ -608,6 +665,13 @@ export function windowU64(value) {
  * the caller writes the zero fill and commits `table.mmapAt` -- so the
  * boundary conditions can be pinned without a wasm instance (the same reason
  * `directStackRowGrowth` is pure).
+ *
+ * The bump honours the kernel's page rule: a mapping starts on a multiple of
+ * `DIRECT_MMAP_PAGE`.  Without it an odd-sized mapping left the pointer
+ * unaligned, the *next* mapping started at e.g. `0x6f9a94`, and every slot
+ * musl's mallocng carved out of it failed its 16-byte alignment check -- which
+ * is what killed `ps -h` (and every other BusyBox usage path) at the first
+ * write, before the banner and `Usage:` lines were ever produced.
  *
  * `rc` is the syscall result: `0n` on success (`at`/`len` are then the host
  * offsets to fill), otherwise the -errno to hand the guest -- `E.ENOMEM` when
@@ -632,11 +696,21 @@ export function directWindowAlloc(table, options = {}) {
 	let at = Number.isInteger(table.mmapAt) ? table.mmapAt : hostBase;
 	if (hint !== 0n) {
 		/* A non-zero hint is only usable inside the window; the module's
-		 * translation can reach nothing else. */
+		 * translation can reach nothing else.  It is honoured as asked: this
+		 * window is byte-addressed linear memory, not a real page table, and
+		 * the only caller that passes one here is a guest that named the
+		 * address itself. */
 		if (hint < row.base || hint >= row.base + row.size) {
 			return { rc: BigInt(E.EINVAL) };
 		}
 		at = hostBase + Number(hint - row.base);
+	} else {
+		/* mmap(2) with no hint starts a fresh mapping, and a fresh mapping
+		 * starts on a page boundary (see DIRECT_MMAP_PAGE).  Rounding the
+		 * *start* up (rather than every mapping's length up to a page) keeps
+		 * the window's byte budget honest: the slack of one alignment step is
+		 * the only waste, not a page per small mapping. */
+		at = Math.ceil(at / DIRECT_MMAP_PAGE) * DIRECT_MMAP_PAGE;
 	}
 	/* Bump allocation: the window is exhausted once the request runs past its
 	 * end (or past the memory the module really has), and the answer is
@@ -1272,7 +1346,8 @@ function normName(nr) {
 		56: 'clone', 57: 'fork', 58: 'vfork', 59: 'execve', 61: 'wait4',
 		60: 'exit', 63: 'uname', 72: 'fcntl', 79: 'getcwd', 83: 'mkdir',
 		0x434F5301: 'c6os_module_run',
-		96: 'gettimeofday', 99: 'sysinfo', 102: 'getuid', 104: 'getgid',
+		96: 'gettimeofday', 99: 'sysinfo', 102: 'getuid',
+		103: 'syslog', 104: 'getgid',
 		107: 'geteuid', 108: 'getegid', 110: 'getppid', 111: 'getpgrp', 157: 'prctl',
 		115: 'getgroups', 118: 'getresuid', 120: 'getresgid',
 		158: 'arch_prctl', 160: 'setrlimit', 186: 'gettid', 204: 'sched_getaffinity',
@@ -1280,6 +1355,7 @@ function normName(nr) {
 		230: 'clock_nanosleep', 231: 'exit_group', 257: 'openat',
 		262: 'newfstatat', 267: 'readlinkat', 273: 'set_robust_list',
 		292: 'dup3', 293: 'pipe2', 302: 'prlimit64', 318: 'getrandom', 332: 'statx',
+		232: 'epoll_wait', 233: 'epoll_ctl', 291: 'epoll_create1',
 		334: 'rseq', 439: 'faccessat2',
 		17: 'pread64', 80: 'chdir', 81: 'fchdir', 82: 'rename', 87: 'unlink',
 		88: 'symlink', 90: 'chmod', 91: 'fchmod', 95: 'umask',
@@ -1560,6 +1636,13 @@ export class Runtime {
 		 * are honest -ENOSYS for connect/send/recv.  With a relay, real
 		 * sockets stay on the kernel/net-bridge path. */
 		this.controlSockets = new Set();
+		/* Adapter-owned epoll descriptors (epoll_create1).  The kernel has no
+		 * object for an epoll fd, so the number comes out of the same recycled
+		 * pool as the control sockets, close(2) is intercepted for it, and the
+		 * watch set lives here (see sysEpollCreate1/sysEpollCtl/sysEpollWait
+		 * in the syscall block below).  A Map rather than a Set: the value is
+		 * the caller's own fd -> { events, data } table. */
+		this.epollFds = new Map();
 		/* Adapter-owned socket *names* (bind/getsockname/getpeername).
 		 * The wasm-linux ABI entry (abi/wasm-linux/wasm_syscall.c6) is a
 		 * closed list that stops at -ENOSYS and implements none of 49/51/52,
@@ -1678,6 +1761,12 @@ export class Runtime {
 			dropped: 0,     /* no kernel export / no target: honest no-op */
 			hostTakes: 0,   /* ^C bytes turned into a signal at a host poll point */
 			hostSends: 0,   /* ...of those, delivered to the running process */
+			/* ^C bytes the adapter executed itself because the image links
+			 * no signal delivery (see _takeHostInterrupt); `adoptedDropped`
+			 * counts the ones consumed at pid 1, where a terminal's default
+			 * action is "discard" (an idle interactive shell survives). */
+			adopted: 0,
+			adoptedDropped: 0,
 			winch: 0,       /* SAB RESIZE_SEQ moves turned into SIGWINCH */
 		};
 		/* Last SAB RESIZE_SEQ this adapter acted on (undefined = no baseline
@@ -1714,13 +1803,14 @@ export class Runtime {
 		 * vfs.mjs calls this hook; `_ptyRaiseSignal` resolves the pair's group
 		 * and counts what it did (a host with no pair group is a no-op). */
 		this.ptyStats = { sent: 0, group: 0, hup: 0, winch: 0, none: 0, autoCtty: 0 };
-		if (this.fs && typeof this.fs === 'object') {
-			this.fs.onPtySignal = (pair, sig) => this._ptyRaiseSignal(pair, sig);
+		const ttyFs = this._ttyFs();
+		if (ttyFs && typeof ttyFs === 'object') {
+			ttyFs.onPtySignal = (pair, sig) => this._ptyRaiseSignal(pair, sig);
 			/* Linux's tty_open() rule: a session leader that opens a tty
 			 * without O_NOCTTY acquires it as its controlling terminal.  This
 			 * is what makes `/dev/pts/N` usable by a shell that does not call
 			 * TIOCSCTTY itself (the agent's child does both). */
-			this.fs.onPtyOpen = (entry, flags) => this._ptyAutoCtty(entry, flags);
+			ttyFs.onPtyOpen = (entry, flags) => this._ptyAutoCtty(entry, flags);
 		}
 		/* ---- Phase D2: cooperative scheduling ---------------------------
 		 * `idleHook` is the page's frame slot: it is called when every runnable
@@ -1944,6 +2034,27 @@ export class Runtime {
 		return this.controlSockets.has(fd | 0);
 	}
 
+	/* An epoll descriptor is an adapter-owned number with no kernel object
+	 * behind it: the same recycled pool as the control sockets keeps it from
+	 * shadowing an open file, and close(2) gives the number back (see the
+	 * close arm of dispatchInner). */
+	_openEpoll() {
+		const fd = this._allocHostFd();
+		if (!(fd >= 0)) return fd;   /* -EMFILE: the pool is full */
+		this.epollFds.set(fd, { watches: new Map() });
+		this.log(`[epoll] epfd=${fd}`);
+		return fd;
+	}
+
+	_epollAt(fd) {
+		return this.epollFds.get(fd | 0) || null;
+	}
+
+	_releaseEpoll(fd) {
+		this.epollFds.delete(fd | 0);
+		return this._releaseHostFd(fd);
+	}
+
 	/* Reserve a *specific* descriptor number for an adapter-owned object.
 	 * dup2(2) can land a socketpair end on a number that already exists in the
 	 * guest's table (BusyBox moves its end onto fd 0/1 and onto the socket fd
@@ -2001,6 +2112,15 @@ export class Runtime {
 		const send = !!this._sigExport('wasm_proc_sig_send');
 		const groupSend = !!this._sigExport('wasm_proc_sig_group_send');
 		const take = !!this._sigExport('wasm_proc_sig_take');
+		/* "a queued signal reaches a *handler*": only a guest image that
+		 * imports env.__x64_host_signal_take runs the guest's own handler.
+		 * That is a fact about the IMAGE, not about the kernel -- the /2
+		 * container's guest is a direct module with linux.syscall plus the
+		 * two env.__x64 diagnostics, so its rt_sigaction() is a successful
+		 * no-op and takes would stay 0 forever.  Reporting `deliverable`
+		 * from the export list alone (the old code) promised a delivery
+		 * point that does not exist. */
+		const handlerDelivery = this.guestSignalImports === true;
 		return {
 			send,
 			groupSend,
@@ -2010,17 +2130,23 @@ export class Runtime {
 			pending: !!this._sigExport('wasm_proc_sig_pending'),
 			setIds: !!this._sigExport('wasm_proc_set_ids'),
 			setFore: !!this._sigExport('wasm_proc_set_fore'),
-			/* The staged guest wasm imports env.__x64_host_signal_take: only
-			 * then can a queued signal actually be consumed (and only then is
-			 * a blocking tty read allowed to report EINTR). */
-			runtimeImports: this.guestSignalImports === true,
-			interruptibleRead: this.guestSignalImports === true &&
+			runtimeImports: handlerDelivery,
+			interruptibleRead: handlerDelivery &&
 				!!this._sigExport('wasm_proc_sig_pending'),
 			/* "queue a signal at all": the minimum the tty path needs. */
 			available: send || groupSend,
-			/* "hand a queued signal to the guest": only exists with a runtime
-			 * that imports __x64_host_signal_* and a kernel delivery point. */
-			deliverable: take,
+			/* Does a queued signal reach a guest handler at all?  False for
+			 * the container route; the tty's own signals are then executed
+			 * by the adapter (see _takeHostInterrupt), which is a *terminal*
+			 * default action, not signal delivery. */
+			handlerDelivery,
+			/* "hand a queued signal to a consumer": the kernel can take one
+			 * AND something executes it -- a guest handler, or the
+			 * adapter's own terminal default action. */
+			deliverable: take && (handlerDelivery || send),
+			/* The same fact, spelled out, so a page can tell the two kinds
+			 * apart instead of reading one boolean. */
+			adoptedDelivery: take && !handlerDelivery && send,
 			forePgrp: this.forePgrp | 0,
 		};
 	}
@@ -2275,6 +2401,22 @@ export class Runtime {
 				t.deadline = 0;
 			}
 			t.expiries += 1;
+			/* An image that links no signal delivery has nobody to consume a
+			 * queued SIGALRM: the bit would stay pending forever, the
+			 * runtime answers -EINTR at every blocking wait because of it,
+			 * and BusyBox ping's `if (errno == EINTR) continue` turns that
+			 * into a pure spin -- probe #2 is never sent because the handler
+			 * that would send it never runs.  Count the expiry honestly and
+			 * queue nothing. */
+			if (this.guestSignalImports !== true) {
+				this.timerStats.dropped += 1;
+				if (this.options.trace) {
+					this.log(`[timer] pid=${p.pid} ITIMER_REAL expired at ` +
+						`${where || 'host point'} -> dropped (image links no ` +
+						'signal delivery)');
+				}
+				continue;
+			}
 			if (this._signalSend(p.kernelSlot, SIGALRM)) {
 				this.timerStats.fired += 1;
 				fired += 1;
@@ -2426,8 +2568,10 @@ export class Runtime {
 		this.ptyStats.sent += 1;
 		if (s === 1) this.ptyStats.hup += 1;
 		if (s === 28) this.ptyStats.winch += 1;
-		const fore = pair && typeof pair === 'object'
-			? this.fs.ptyForeground(pair) : 0;
+		const ttyFs = this._ttyFs();
+		const fore = pair && typeof pair === 'object' && ttyFs &&
+			typeof ttyFs.ptyForeground === 'function'
+			? ttyFs.ptyForeground(pair) : 0;
 		if (fore > 0) {
 			const n = this._signalGroupSend(fore, s);
 			if (n > 0) {
@@ -2473,7 +2617,8 @@ export class Runtime {
 		proc.sid = proc.pid | 0;
 		proc.pgrp = proc.pid | 0;
 		/* A new session has no controlling terminal. */
-		for (const pair of this.fs && this.fs.ptys ? this.fs.ptys : []) {
+		const ttyFs = this._ttyFs();
+		for (const pair of ttyFs && ttyFs.ptys ? ttyFs.ptys : []) {
 			if (pair && pair.ctty && pair.ctty.sid !== proc.sid &&
 				pair.ctty.holder === proc.pid) pair.ctty = null;
 		}
@@ -2531,6 +2676,33 @@ export class Runtime {
 		return (target.sid || target.pid) | 0;
 	}
 
+	/* ---- which object owns the terminal state ---------------------------
+	 * The page hands the adapter a MountedFs facade (web/hostdir-mount.mjs):
+	 * the image VFS is `fs.inner`, and the facade delegates path/fd
+	 * operations to it but *not* the terminal plumbing.  The hooks the pty
+	 * line discipline and the `/dev/tty` node actually read (`onPtyOpen`,
+	 * `onPtySignal`, `onPtySlaveWrite`, `consoleTty`), the pair table
+	 * (`ptys`) and the ctty calls (`ptyAcquireCtty`, `ptyForeground`,
+	 * `ptySetForeground`, `ptyHeldBy`, `ptyRaise`) all live on the inner
+	 * VFS.  Installing them on the facade left them unread, so the page's
+	 * console pair never acquired a controlling terminal and ash reported
+	 *     sh: can't access tty; job control turned off
+	 * even though the direct-createRuntime path (plain ImageFs) was green.
+	 * Every terminal call goes through this accessor; file I/O keeps using
+	 * `this.fs`, so the host-directory mounts are untouched.  (The facade
+	 * could forward these instead -- it already does so for procfs/procPid --
+	 * but that file is the host-mount layer, so the terminal plumbing is
+	 * resolved here, where it is installed.) */
+	_ttyFs() {
+		const fs = this.fs;
+		if (!fs) return null;
+		const inner = fs.inner;
+		if (inner && inner !== fs && typeof inner.ptyFor === 'function') {
+			return inner;
+		}
+		return fs;
+	}
+
 	/* Linux tty_open(): the first tty a session leader opens without
 	 * O_NOCTTY becomes the controlling terminal of its session, and its
 	 * process group becomes the foreground group. */
@@ -2539,13 +2711,14 @@ export class Runtime {
 		if ((flags & O_NOCTTY) !== 0) return false;
 		const caller = this.currentProc;
 		if (!caller) return false;
-		if (!this.fs || entry.role !== 'slave') return false;
+		const fs = this._ttyFs();
+		if (!fs || entry.role !== 'slave') return false;
 		const pair = entry.pair;
 		if (pair.ctty) return false;                    /* already attached */
 		const sid = this._ensureSession(caller) || caller.pid;
 		if ((caller.pid | 0) !== sid) return false;     /* not a session leader */
-		if (typeof this.fs.ptyHeldBy === 'function' && this.fs.ptyHeldBy(caller.pid)) return false;
-		const rc = this.fs.ptyAcquireCtty(pair, {
+		if (typeof fs.ptyHeldBy === 'function' && fs.ptyHeldBy(caller.pid)) return false;
+		const rc = fs.ptyAcquireCtty(pair, {
 			sid, pid: caller.pid, pgrp: caller.pgrp || caller.pid, steal: false,
 		});
 		if (rc < 0) return false;
@@ -2587,12 +2760,21 @@ export class Runtime {
 		if (this.consolePty) return false;
 		/* A caller-supplied stdin is not a terminal; it wins. */
 		if (this.stdinBytes !== null) return false;
-		const fs = this.fs;
+		const fs = this._ttyFs();
 		const tty = this.tty;
-		if (!fs || !tty || typeof fs.openPtyMaster !== 'function' ||
-			typeof tty.takeRawInput !== 'function' ||
+		/* Name the piece that is missing.  This guard used to answer "host tty
+		 * has no raw input ring" for a VFS facade without the pty plumbing,
+		 * which pointed the first diagnosis of the page's bug the wrong way. */
+		let missing = '';
+		if (!fs) missing = 'no VFS';
+		else if (typeof fs.openPtyMaster !== 'function') missing = 'this VFS has no pty pairs';
+		else if (!tty) missing = 'no host tty';
+		else if (typeof tty.takeRawInput !== 'function' ||
 			typeof tty.waitRawInput !== 'function') {
-			this.log('[console-pty] host tty has no raw input ring; keeping the console');
+			missing = 'the host tty has no raw input ring';
+		}
+		if (missing) {
+			this.log(`[console-pty] ${missing}; keeping the console`);
 			return false;
 		}
 		const slot = this._procSlot(proc);
@@ -2737,6 +2919,57 @@ export class Runtime {
 		return false;
 	}
 
+	/* One poll(2) row on the console pair, waited out for the caller's own
+	 * timeout.
+	 *
+	 * The wait cannot happen anywhere else.  The C6 kernel's poll(2) ignores
+	 * the timeout (`(void)a2` in abi/wasm-linux/wasm_syscall.c6) and asks
+	 * c6_wasm_poll_get once per row, so the host is the only place a terminal
+	 * wait can block.  Answering 0 to a caller that asked for an *infinite*
+	 * wait is not "nothing yet": while the page is still there the terminal
+	 * cannot say that, Linux blocks, and BusyBox ash's line editor reads the 0
+	 * as "my terminal is gone" and exits.  That is how the page's shell died
+	 * right after the first foreground child -- `ls -lah` fork+wait4, then the
+	 * prompt's poll(fd 0, -1) answered 0 after one 1 s slice and the trace
+	 * ended with write(2, "/ # "), write(2, "\x1b[6n"), write(2, "\n"),
+	 * close(255), exit_group(0).
+	 *
+	 * A finite timeout keeps its deadline and still answers 0 when it really
+	 * expires; a 0 ms probe never waits; a hangup or a queued signal ends the
+	 * wait with the mask it produced, so the guest's next read answers EIO or
+	 * -EINTR exactly as on Linux. */
+	_pollConsolePty(fd) {
+		const pctx = this._pollCtx;
+		const probe = () => {
+			this._pumpConsolePty();
+			return this.fs.ptyPoll(fd);
+		};
+		let mask = probe();
+		/* Not a pty row (the fd went away under us): say so rather than
+		 * promise a writable terminal -- POLLNVAL ends the guest's wait, a
+		 * fabricated POLLOUT would keep an infinite one parked forever. */
+		if (mask === null) return POLLNVAL;
+		if (!pctx || pctx.nfds !== 1 || pctx.timeout === 0) return mask;
+		if (mask & (POLLIN | POLLHUP)) return mask;
+		const infinite = pctx.timeout < 0;
+		const deadline = infinite
+			? Infinity : Date.now() + Math.max(1, pctx.timeout);
+		const slice = infinite
+			? CONSOLE_POLL_SLICE_MS
+			: Math.min(pctx.timeout, CONSOLE_POLL_SLICE_MS);
+		for (;;) {
+			this._consolePtyWait(slice);
+			mask = probe();
+			if (mask === null) return POLLNVAL;
+			if (mask & (POLLIN | POLLHUP)) return mask;
+			/* poll(2) has no errno channel in this kernel, so a pending
+			 * signal is reported as "the terminal is readable": the guest
+			 * then reads, gets -EINTR, and its handler runs. */
+			if (this._signalWantsEintr()) return mask | POLLIN;
+			if (!infinite && Date.now() >= deadline) return mask;
+		}
+	}
+
 	/* A blocking read of the controlling terminal (/dev/tty): same contract as
 	 * SabTty.read -- park until the page types, the master hangs up, or a
 	 * signal interrupts. */
@@ -2761,8 +2994,9 @@ export class Runtime {
 	 * dup'd number that still carries the console pair, and the console pair's
 	 * slave itself. */
 	_ptyAt(fd) {
-		if (!this.fs || typeof this.fs.ptyFor !== 'function') return null;
-		const direct = this.fs.ptyFor(fd);
+		const ttyFs = this._ttyFs();
+		if (!ttyFs || typeof ttyFs.ptyFor !== 'function') return null;
+		const direct = ttyFs.ptyFor(fd);
 		if (direct) return direct;
 		if (this.ptyAliases && this.ptyAliases.size) {
 			const alias = this.ptyAliases.get(fd | 0);
@@ -2773,8 +3007,8 @@ export class Runtime {
 		 * tcgetpgrp() answer -ENOTTY, which is exactly how BusyBox ash decides
 		 * the shell has no tty. */
 		if (this.consolePty && this.consolePty.slave &&
-			this.fs.fds && typeof this.fs.fds.get === 'function') {
-			const e = this.fs.fds.get(fd | 0);
+			ttyFs.fds && typeof ttyFs.fds.get === 'function') {
+			const e = ttyFs.fds.get(fd | 0);
 			if (e && e.kind === 'chr' && e.dev === 'tty') return this.consolePty.slave;
 		}
 		return null;
@@ -3166,8 +3400,9 @@ export class Runtime {
 
 	/* The pair a process holds as its controlling terminal (or null). */
 	_ptyOf(proc) {
-		if (!proc || !this.fs || typeof this.fs.ptyHeldBy !== 'function') return null;
-		return this.fs.ptyHeldBy(proc.pid);
+		const ttyFs = this._ttyFs();
+		if (!proc || !ttyFs || typeof ttyFs.ptyHeldBy !== 'function') return null;
+		return ttyFs.ptyHeldBy(proc.pid);
 	}
 
 	/* A ^C the page queued in the SAB input ring while the worker was inside
@@ -3202,6 +3437,12 @@ export class Runtime {
 		/* A page resize is the tty's other asynchronous event (SIGWINCH); it
 		 * shares these poll points so nothing has to poll the SAB. */
 		this._raiseWinchIfResized(where);
+		/* A bit may already be queued with no ^C byte left in the ring: the
+		 * line discipline's normal drain, a pty raise, or a kill(2).  When
+		 * this image cannot consume it, execute it here (see
+		 * _drainHostInterrupts) -- otherwise it pins every later blocking
+		 * wait at -EINTR forever. */
+		this._drainHostInterrupts(where);
 		const tty = this.tty;
 		if (!tty || typeof tty.peekInterrupt !== 'function') return false;
 		if (this._takingInterrupt) return false;
@@ -3225,8 +3466,20 @@ export class Runtime {
 			if (this.options.trace) {
 				this.log(`[signal] ^C taken at ${where || 'host point'} for pid=${cur.pid} (slot ${cur.kernelSlot})`);
 			}
+			/* Nothing in this image can consume the bit that was just
+			 * queued: the adapter executes the terminal's default action
+			 * here instead of leaving it pending forever (see
+			 * _takeHostInterrupt).  GuestSignal unwinds this process and
+			 * _runProcessInner reports 128+sig / WIFSIGNALED to its parent.
+			 * pid 1 is guarded inside, so a ^C at the prompt cannot end the
+			 * session. */
+			this._drainHostInterrupts(where);
 			return true;
 		} catch (err) {
+			/* GuestSignal/GuestExit raised above are the exit path for this
+			 * process, not a failed tty read: the catch-all below swallowed
+			 * the first ^C and made the interrupt look like a no-op. */
+			if (err instanceof GuestSignal || err instanceof GuestExit) throw err;
 			this.log(`[signal] takeInterrupt failed: ${err && err.message}`);
 			return false;
 		} finally {
@@ -3235,15 +3488,97 @@ export class Runtime {
 		}
 	}
 
-	/* Wire the tty's blocking waits to the kernel's pending mask, but only
-	 * when the guest runtime can consume a signal (it imports
-	 * env.__x64_host_signal_take).  An old guest keeps the blocking read: a
-	 * queued SIGINT would otherwise turn read(2) into an -EINTR spin that
-	 * nothing ever takes. */
+	/* ---- adapter-side terminal delivery (an image with no signal engine) ---
+	 * The /2 container route's guest is a direct module: linux.syscall plus
+	 * env.__x64_bad_addr/env.__x64_trap, and NO runtime that imports
+	 * env.__x64_host_signal_take.  The tty path still *queues* SIGINT in the
+	 * kernel row (wasm_proc_sig_send) -- and the runtime then answers -EINTR
+	 * at every blocking wait because that bit is pending -- but nothing in
+	 * the guest ever takes it.  The bit stayed set forever, so:
+	 *   - `ping qq.com` spun on `if (errno == EINTR) continue`, the SIGALRM
+	 *     handler that sends probe #2 never re-armed, and one probe was all
+	 *     the user ever saw;
+	 *   - `^C` could not end it (the signal was queued, never delivered),
+	 *     and the process never yielded to _beat(), so the page's watchdog
+	 *     had nothing to escalate either.
+	 *
+	 * The adapter is the only actor left, so it performs the terminal's
+	 * default action itself: take the queued bit (wasm_proc_sig_take) and
+	 * unwind the process with GuestSignal -- which _runProcessInner already
+	 * turns into termSignal/exitCode = 128+sig, so the shell's wait4 reports
+	 * WIFSIGNALED and `$?` is 130.  Only the tty's own terminating signals
+	 * (VINTR/VQUIT/SIGHUP) have a default action here.  Anything else (a
+	 * SIGWINCH, a kill(2)-sent signal) has no handler either, so it is taken
+	 * and dropped rather than left queued -- queueing is what pins waits, and
+	 * this host must not invent a delivery it does not have.
+	 *
+	 * pid 1 is the shell itself: a ^C at the prompt consumes the bit and
+	 * drops it (Linux discards SIGINT for an idle interactive shell), so the
+	 * guard is what keeps "interrupt the prompt" from meaning "kill the
+	 * session".  A guest that does import the runtime's signal services
+	 * never reaches here -- its own handler runs, unchanged. */
+	_takeHostInterrupt(proc, where) {
+		if (!proc) return 0;
+		const sig = this._signalTake(proc);
+		if (!(sig > 0)) return 0;
+		this.signalStats.adopted += 1;
+		if (!TTY_DEFAULT_ACTIONS.has(sig)) {
+			/* No consumer for this one; leaving it queued is what pins the
+			 * next blocking call at -EINTR.  It is taken (and thereby
+			 * dropped), which is exactly what "nobody consumes it" already
+			 * meant. */
+			this.signalStats.adoptedDropped += 1;
+			if (this.options.trace) {
+				this.log(`[signal] adopted sig=${sig} pid=${proc.pid} at ` +
+					`${where || 'host point'}: no default action, dropped`);
+			}
+			return 0;
+		}
+		if (proc.pid === 1) {
+			this.signalStats.adoptedDropped += 1;
+			if (this.options.trace) {
+				this.log(`[signal] adopted sig=${sig} at ` +
+					`${where || 'host point'}: pid 1 keeps the session`);
+			}
+			return 0;
+		}
+		if (this.options.trace) {
+			this.log(`[signal] adopted sig=${sig} pid=${proc.pid} at ` +
+				`${where || 'host point'}: terminal default action`);
+		}
+		return sig;
+	}
+
+	/* Recompute "does this image link the runtime signal engine?" for the
+	 * module a process is about to run, and keep the runtime-level fact (and
+	 * the tty wiring that depends on it) in step.  Returns the new value so a
+	 * caller can read it without a second lookup. */
+	_noteImageSignalImports(module) {
+		let imports = null;
+		try {
+			imports = WebAssembly.Module.imports(module);
+		} catch (err) {
+			this.log(`[signal] module imports unavailable: ${err && err.message}`);
+		}
+		if (!imports) return this.guestSignalImports === true;
+		const next = imports.some((imp) =>
+			imp.module === 'env' && imp.name === '__x64_host_signal_take');
+		const changed = next !== (this.guestSignalImports === true);
+		this.guestSignalImports = next;
+		if (changed) this._wireTtyInterrupts();
+		return next;
+	}
+
+	/* Wire the tty's blocking waits to the kernel's pending mask.  A queued
+	 * bit needs a *consumer*, which need not be a guest handler: when the
+	 * image links no signal engine the adapter executes the terminal's
+	 * default action itself (_takeHostInterrupt), so the kernel's
+	 * pending/take exports are the lower bound.  What must never happen is a
+	 * pending bit with no consumer at all -- that is the -EINTR spin this
+	 * guard exists for. */
 	_wireTtyInterrupts() {
 		if (!this.tty || typeof this.tty !== 'object') return false;
-		const usable = this.guestSignalImports === true &&
-			!!this._sigExport('wasm_proc_sig_pending') &&
+		const usable = !!this._sigExport('wasm_proc_sig_pending') &&
 			!!this._sigExport('wasm_proc_sig_take');
 		this.tty.shouldInterrupt = usable
 			? () => this._signalWantsEintr()
@@ -3251,9 +3586,34 @@ export class Runtime {
 		return usable;
 	}
 
-	/* Pending & unblocked for the selected row: an interruptible wait aborts. */
+	/* Take and execute a bit that is queued for the *running* process when
+	 * the image links no signal delivery (see _takeHostInterrupt).  Every
+	 * blocking wait that can be interrupted passes through here, so a bit
+	 * can never outlive the wait it would pin at -EINTR: it is either
+	 * executed (GuestSignal unwinds the process) or, at pid 1 / for a signal
+	 * with no terminal default action, taken and dropped.
+	 *
+	 * The "is there anything?" question is asked of the kernel row itself
+	 * (wasm_proc_sig_pending), never of adapter bookkeeping: a bit can also
+	 * be queued inside the kernel by the guest's own kill(2)/alarm(2), which
+	 * no host-side send hook would ever see. */
+	_drainHostInterrupts(where) {
+		if (this.guestSignalImports === true) return 0;
+		const cur = this.currentProc;
+		if (!cur) return 0;
+		if (this._signalPending(cur) === 0n) return 0;
+		const sig = this._takeHostInterrupt(cur, where);
+		if (sig > 0) throw new GuestSignal(sig);
+		return sig;
+	}
+
+	/* Pending & unblocked for the selected row: an interruptible wait aborts.
+	 * This is also the one place every blocking wait asks before it gives up,
+	 * which makes it the right place to execute a bit this image cannot
+	 * deliver (see _drainHostInterrupts). */
 	_signalWantsEintr() {
 		if (!this.currentProc) return false;
+		this._drainHostInterrupts('eintr');
 		return this._signalPending(this.currentProc) !== 0n;
 	}
 
@@ -3321,25 +3681,42 @@ export class Runtime {
 		if (seq === this._resizeSeq) return false;
 		this._resizeSeq = seq;
 		this.signalStats.winch += 1;
+		/* An image that links no signal engine has no consumer for the bit
+		 * either (see _fireDueTimers for the same rule on the probe timer),
+		 * and a bit nobody takes only pins the next blocking call at
+		 * -EINTR.  The winsize itself is still updated below, so the box
+		 * re-lays-out from its next TIOCGWINSZ. */
+		const deliver = this.guestSignalImports === true;
 		/* The default boot's terminal is a pair: TIOCGWINSZ has to answer the
 		 * new size and its foreground group gets the SIGWINCH, not pid 1. */
 		if (this.consolePty && this.consolePty.pair) {
 			const cp = this.consolePty;
 			const size = this._winSize();
-			if (size.rows > 0 && size.cols > 0 &&
-				typeof this.fs.ptySetWinsize === 'function' &&
-				this.fs.ptySetWinsize(cp.pair, size.rows, size.cols)) {
-				if (typeof this.fs.ptyRaise === 'function') {
-					this.fs.ptyRaise(cp.pair, 28 /* SIGWINCH */);
+			const ttyFs = this._ttyFs();
+			if (size.rows > 0 && size.cols > 0 && ttyFs &&
+				typeof ttyFs.ptySetWinsize === 'function' &&
+				ttyFs.ptySetWinsize(cp.pair, size.rows, size.cols)) {
+				if (deliver && typeof ttyFs.ptyRaise === 'function') {
+					ttyFs.ptyRaise(cp.pair, 28 /* SIGWINCH */);
 				}
 				if (this.options.trace) {
 					this.log(`[signal] SIGWINCH at ${where || 'host point'} -> pty${cp.pair.n} ` +
-						`(${size.cols}x${size.rows}, resize seq ${seq})`);
+						`(${size.cols}x${size.rows}, resize seq ${seq}` +
+						`${deliver ? '' : ', no consumer'})`);
 				}
+				if (!deliver) this.signalStats.dropped += 1;
 				return true;
 			}
 		}
 		const slot = this._procSlot();
+		if (!deliver) {
+			this.signalStats.dropped += 1;
+			if (this.options.trace) {
+				this.log(`[signal] SIGWINCH at ${where || 'host point'} -> ` +
+					'dropped (image links no signal delivery)');
+			}
+			return false;
+		}
 		if (slot >= 0 && this._signalSend(slot, 28 /* SIGWINCH */)) {
 			this.signalStats.slotSends += 1;
 			this.signalStats.hostSends += 1;
@@ -3499,20 +3876,10 @@ export class Runtime {
 				if (f === 0) {
 					if (self.consolePty) {
 						/* fd 0 is the pty slave now: readiness is the pair's,
-						 * after the page's raw bytes have been moved across. */
-						self._pumpConsolePty();
-						const mask = self.fs.ptyPoll(0);
-						if (mask !== null && (mask & 0x1)) return mask;
-						const pctx = self._pollCtx;
-						if (pctx && pctx.nfds === 1 && pctx.timeout !== 0) {
-							const waitMs = pctx.timeout < 0 ? 1000 : Math.min(pctx.timeout, 250);
-							if (self._consolePtyWait(waitMs)) {
-								self._pumpConsolePty();
-								return self.fs.ptyPoll(0) || 0x4;
-							}
-							return 0;
-						}
-						return mask === null ? 0x4 : mask;
+						 * after the page's raw bytes have been moved across,
+						 * and the wait is the caller's timeout (see
+						 * _pollConsolePty). */
+						return self._pollConsolePty(0);
 					}
 					if (!tty || typeof tty.poll !== 'function') return 0;
 					const ready = tty.poll(0);
@@ -3544,29 +3911,14 @@ export class Runtime {
 				/* The default boot's terminal is a pair, so the guest's poll
 				 * on 0/1/2 arrives here with the slave's *host* descriptor
 				 * (abi/wasm-linux/wasm_syscall.c6 polls OBJ_FILE rows by host
-				 * fd).  Move the page's raw bytes into the master first, and
-				 * make an empty answer wait on the page's ring: returning
-				 * "nothing is ready" to a guest that asked for an infinite
-				 * wait is what makes an interactive shell decide its input is
-				 * at EOF and exit. */
+				 * fd).  Same wait as fd 0 above: an empty answer to a guest
+				 * that asked for an infinite wait is what makes an
+				 * interactive shell decide its input is at EOF and exit. */
 				if (self.consolePty && self.fs &&
 					typeof self.fs.ptyFor === 'function') {
 					const ce = self.fs.ptyFor(f);
 					if (ce && ce.pair === self.consolePty.pair) {
-						self._pumpConsolePty();
-						const cmask = self.fs.ptyPoll(f);
-						if (cmask !== null && (cmask & 0x1)) return cmask;
-						const cctx = self._pollCtx;
-						if (cctx && cctx.nfds === 1 && cctx.timeout !== 0) {
-							const waitMs = cctx.timeout < 0 ? 1000
-								: Math.min(cctx.timeout, 250);
-							if (self._consolePtyWait(waitMs)) {
-								self._pumpConsolePty();
-								return self.fs.ptyPoll(f) || 0x4;
-							}
-							return 0;
-						}
-						return cmask === null ? 0x4 : cmask;
+						return self._pollConsolePty(f);
 					}
 				}
 				/* Character devices and pty ends own their readiness: `null` means
@@ -3734,8 +4086,10 @@ export class Runtime {
 			this.fs.procPid = 1;
 			/* /dev/tty is the console behind fd 0/1/2: the VFS reads and writes
 			 * through the same SabTty, so `cat /dev/tty` waits on the page's
-			 * keyboard ring instead of inventing a second terminal. */
-			this.fs.consoleTty = this.tty || null;
+			 * keyboard ring instead of inventing a second terminal.  It has to
+			 * land on the VFS that serves the node (_ttyFs), not on a facade. */
+			const ttyFs = this._ttyFs();
+			if (ttyFs) ttyFs.consoleTty = this.tty || null;
 		}
 		this.envImports = imports.length;
 		return this;
@@ -4198,7 +4552,17 @@ export class Runtime {
 					if (w !== 'ready') break;
 					ret = Number(kernelCall(1, fd, S_DATA, chunk));
 					if (ret === E.EPIPE) {
+						/* Same answer as the first write above, and the same
+						 * Linux rule: the signal is what the writer sees, not
+						 * EPIPE.  This is the branch a *blocked* writer takes
+						 * (the pipe was full when it wrote, the reader left
+						 * while it waited), so without this `yes | head -2`
+						 * printed its two lines and then
+						 * `yes: : Broken pipe` -- BusyBox's xwrite saw the
+						 * EPIPE and reported it because no SIGPIPE killed the
+						 * process first.  Linux exits 141 and says nothing. */
 						raiseSigpipe();
+						if (self.currentProc) throw new GuestSignal(13);
 						return BigInt(done > 0 ? done : ret);
 					}
 				}
@@ -5370,6 +5734,167 @@ export class Runtime {
 			return BigInt(ret);
 		}
 
+		/* ---- sendmsg(46)/recvmsg(47) for a direct module -----------------
+		 * The x64lang IR runtime folds these two numbers onto sendto(44)/
+		 * recvfrom(45) in-guest (docs/x64lang-sendmsg-recvmsg-dns.md), so a
+		 * DNS answer is read as a recvfrom.  A direct module has no
+		 * x64_runtime.c to do that conversion: musl's resolver's recvmsg(47)
+		 * reached the kernel as `syscall_47` and came back -ENOSYS, the page
+		 * answered the UDP:53 query but the guest never read the reply, and
+		 * `ping qq.com` printed `bad address`.  A direct module's window
+		 * rows translate every guest address, so the adapter can do the
+		 * same gather/scatter the IR runtime does and re-enter 44/45.
+		 *
+		 * x86-64 `struct msghdr` is 56 B: msg_name@0, msg_namelen@8,
+		 * msg_iov@16, msg_iovlen@24, msg_control@32, msg_controllen@40,
+		 * msg_flags@48.  `struct iovec` is 16 B: base@0, len@8. */
+		const MSGHDR_BYTES = 56;
+		/* Same bounded bounce buffer the IR runtime documents (8 KiB; the
+		 * largest resolver read is 4800 B + the 2-byte TCP prefix). */
+		const MSG_SCRATCH_BYTES = 8192;
+
+		/* A scratch window in the *current process's* guest memory.  The
+		 * mmap row belongs to the process, so a fork child gets its own on
+		 * first use instead of scribbling through the parent's table. */
+		function msgScratchVA(size) {
+			const proc = self.currentProc;
+			if (!proc || !self.directWindows) return null;
+			const want = Math.max(MSG_SCRATCH_BYTES, size);
+			const have = proc.msgScratch;
+			if (have && have.table === self.directWindows && have.size >= want) {
+				return have.va;
+			}
+			const va = directMmap(self.directWindows, 0n, BigInt(want));
+			if (typeof va !== 'bigint' || va < 0n) return null;
+			proc.msgScratch = { va, size: want, table: self.directWindows };
+			return va;
+		}
+
+		function msgReadHeader(raw) {
+			if (BigInt.asUintN(64, BigInt(raw)) === 0n) return null;
+			const at = ptrOf(raw);
+			if (at === null || !guestRangeOk(at, MSGHDR_BYTES)) return null;
+			const dv = new DataView(guestBytes().buffer);
+			const iovlenRaw = dv.getBigUint64(at + 24, true);
+			if (iovlenRaw > BigInt(IOV_MAX)) return null;
+			return {
+				at,
+				raw: BigInt.asUintN(64, BigInt(raw)),
+				name: dv.getBigUint64(at, true),
+				namelen: dv.getUint32(at + 8, true),
+				iov: dv.getBigUint64(at + 16, true),
+				iovlen: Number(iovlenRaw),
+				control: dv.getBigUint64(at + 32, true),
+				controllen: dv.getBigUint64(at + 40, true),
+			};
+		}
+
+		function msgIovAt(iovRaw, index) {
+			const at = ptrOf(BigInt.asUintN(64, BigInt(iovRaw)) +
+				BigInt(index * IOVEC_BYTES));
+			if (at === null || !guestRangeOk(at, IOVEC_BYTES)) return null;
+			const dv = new DataView(guestBytes().buffer);
+			return {
+				base: dv.getBigUint64(at, true),
+				len: dv.getBigUint64(at + 8, true),
+			};
+		}
+
+		/* Sum the iovecs and refuse the shapes the bounce buffer cannot
+		 * carry.  A UDP datagram must stay one piece, so an oversized
+		 * sendmsg is -EMSGSIZE, exactly the IR runtime's boundary. */
+		function msgIovTotal(h) {
+			let total = 0;
+			for (let i = 0; i < h.iovlen; i += 1) {
+				const iov = msgIovAt(h.iov, i);
+				if (!iov) return { err: -E.EFAULT };
+				if (iov.len > BigInt(MSG_SCRATCH_BYTES)) {
+					return { err: -E.EMSGSIZE };
+				}
+				total += Number(iov.len);
+				if (total > MSG_SCRATCH_BYTES) return { err: -E.EMSGSIZE };
+			}
+			return { total };
+		}
+
+		function sysSendmsg(fdRaw, msgRaw, flagsRaw) {
+			if (!self.directWindows) {
+				return BigInt(kernelCall(46, fdRaw, msgRaw, flagsRaw));
+			}
+			const fd = Number(BigInt.asIntN(32, BigInt(fdRaw)));
+			if (socketIsControl(fd)) return BigInt(E.ENOSYS);
+			const h = msgReadHeader(msgRaw);
+			if (!h) return BigInt(-E.EFAULT);
+			if (h.control !== 0n && h.controllen > 0n) {
+				return BigInt(-E.EOPNOTSUPP);
+			}
+			const shape = msgIovTotal(h);
+			if (shape.err) return BigInt(shape.err);
+			const scratch = msgScratchVA(shape.total || 1);
+			if (scratch === null) return BigInt(-E.ENOMEM);
+			const dst = ptrOf(scratch);
+			if (dst === null) return BigInt(-E.EFAULT);
+			let at = 0;
+			for (let i = 0; i < h.iovlen; i += 1) {
+				const iov = msgIovAt(h.iov, i);
+				if (!iov) return BigInt(-E.EFAULT);
+				const n = Number(iov.len);
+				const base = ptrOf(iov.base);
+				if (n > 0 && (base === null || !guestRangeOk(base, n))) {
+					return BigInt(-E.EFAULT);
+				}
+				if (n > 0) {
+					guestBytes().set(guestBytes().subarray(base, base + n), dst + at);
+				}
+				at += n;
+			}
+			return sysSendto(fdRaw, scratch, BigInt(shape.total), flagsRaw,
+				h.name, BigInt(h.namelen));
+		}
+
+		function sysRecvmsg(fdRaw, msgRaw, flagsRaw) {
+			if (!self.directWindows) {
+				return BigInt(kernelCall(47, fdRaw, msgRaw, flagsRaw));
+			}
+			const fd = Number(BigInt.asIntN(32, BigInt(fdRaw)));
+			if (socketIsControl(fd)) return BigInt(E.ENOSYS);
+			const h = msgReadHeader(msgRaw);
+			if (!h) return BigInt(-E.EFAULT);
+			const shape = msgIovTotal(h);
+			if (shape.err) return BigInt(shape.err);
+			const scratch = msgScratchVA(shape.total || 1);
+			if (scratch === null) return BigInt(-E.ENOMEM);
+			/* re-enter recvfrom with the whole iovec as one buffer; its
+			 * blocking/timer semantics are the ones the resolver needs. */
+			const ret = sysRecvfrom(fdRaw, scratch, BigInt(shape.total), flagsRaw,
+				h.name, h.name !== 0n ? h.raw + 8n : 0n);
+			if (ret > 0n) {
+				const want = Number(ret);
+				const src = ptrOf(scratch);
+				if (src === null) return BigInt(-E.EFAULT);
+				let done = 0;
+				for (let i = 0; i < h.iovlen && done < want; i += 1) {
+					const iov = msgIovAt(h.iov, i);
+					if (!iov) return BigInt(-E.EFAULT);
+					const n = Math.min(Number(iov.len), want - done);
+					if (n > 0) {
+						const base = ptrOf(iov.base);
+						if (base === null || !guestRangeOk(base, n)) {
+							return BigInt(-E.EFAULT);
+						}
+						guestBytes().set(
+							guestBytes().subarray(src + done, src + done + n), base);
+					}
+					done += n;
+				}
+			}
+			/* recvmsg's output fields: no ancillary data, no flags. */
+			const dv = new DataView(guestBytes().buffer);
+			dv.setBigUint64(h.at + 40, 0n, true);   // msg_controllen
+			dv.setInt32(h.at + 48, 0, true);        // msg_flags
+			return ret;
+		}
+
 		function sysGetsockopt(fd, levelRaw, optRaw, valRaw, lenpRaw) {
 			if (socketIsControl(fd)) return BigInt(E.ENOSYS);
 			const hasVal = BigInt.asUintN(64, BigInt(valRaw)) !== 0n;
@@ -5391,13 +5916,85 @@ export class Runtime {
 			return BigInt(ret);
 		}
 
+		/* ---- setsockopt: the SOL_SOCKET options this host really owns -----
+		 * The c6os kernel's own validation (abi/wasm-linux/
+		 * wasm_linux_abi.c6, lx_setsockopt) knows exactly the four options
+		 * the relay can apply -- SOL_SOCKET/SO_KEEPALIVE,
+		 * IPPROTO_TCP/TCP_NODELAY, SOL_SOCKET/SO_RCVTIMEO and SO_SNDTIMEO --
+		 * and answers every other level/optname -ENOPROTOOPT.  That is the
+		 * right shape for "the kernel only forwards what the host can
+		 * honour", but it also rejected the first call any guest listener
+		 * makes:
+		 *
+		 *     setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one)
+		 *
+		 * so `nc -l`, httpd/telnetd and every "start a local server" path
+		 * died on -92 from the kernel round trip before it could reach
+		 * bind(2).  Measured in alpine:3.22-uya (the image this firmware is
+		 * built from) all five options below answer 0 on a plain socket.
+		 *
+		 * Each is answered here, before the kernel round trip, and only
+		 * because "accepted" is the true statement about this host:
+		 *
+		 *   SO_REUSEADDR(2)  the guest socket is one relay stream with no
+		 *                    local port of its own; whether a TIME_WAIT
+		 *                    address may be rebound is the host stack's call,
+		 *                    and Node already tunes its listeners that way.
+		 *   SO_REUSEPORT(15) the same bind-policy question, asked about
+		 *                    several listeners on one port -- a thing this
+		 *                    client-only bridge never does.
+		 *   SO_RCVBUF(8)     advisory buffer sizes.  Linux clamps them into
+		 *   SO_SNDBUF(7)     its own [min,max] and still succeeds; the real
+		 *                    buffering belongs to the relay socket.
+		 *   SO_BROADCAST(6)  a datagram send-permission bit; the relay's UDP
+		 *                    socket only ever talks to the DoH endpoint.
+		 *
+		 * Everything else keeps the kernel's own answer, because "accepted
+		 * and ignored" would be a lie: SO_LINGER (close semantics the relay
+		 * does not implement), SO_RCVLOWAT/SO_SNDLOWAT (they decide when
+		 * poll(2) reports a socket readable and the relay owns poll),
+		 * SO_OOBINLINE/SO_DONTROUTE (urgent data / routing the relay owns)
+		 * and every unknown optname stay -ENOPROTOOPT.  SO_KEEPALIVE,
+		 * TCP_NODELAY and both timeout options are deliberately absent: the
+		 * kernel already forwards those to the bridge.
+		 *
+		 * optlen/optval keep Linux's checks: shorter than sizeof(int) is
+		 * -EINVAL (not -ENOPROTOOPT), a bad pointer is -EFAULT, and a
+		 * non-socket fd falls through so the kernel answers its own -EBADF.
+		 */
+		const SOL_SOCKET = 1;
+		const SO_REUSEADDR = 2, SO_BROADCAST = 6, SO_SNDBUF = 7;
+		const SO_RCVBUF = 8, SO_REUSEPORT = 15;
+		const SOCKOPT_HOST_OWNED = new Set([
+			SO_REUSEADDR, SO_REUSEPORT, SO_SNDBUF, SO_RCVBUF, SO_BROADCAST,
+		]);
+
 		function sysSetsockopt(fd, levelRaw, optRaw, valRaw, lenRaw) {
 			if (socketIsControl(fd)) return BigInt(E.ENOSYS);
 			const val = ptrOf(valRaw);
 			const len = lenOf(lenRaw);
-			if (val === null || len === null) return BigInt(-E.EFAULT);
-			if (len < 0 || len > 64) return BigInt(-E.EINVAL);
-			if (!guestRangeOk(val, len)) return BigInt(-E.EFAULT);
+			/* Linux's own checks, with Linux's signing: these used to be
+			 * written -E.EFAULT/-E.EINVAL while E already holds the
+			 * *negative* numbers, so a bad optval came back as +14 and the
+			 * guest read it as a successful setsockopt.  NULL is only
+			 * EFAULT when there is something to copy (optlen > 0); with
+			 * optlen 0 Linux reaches the option handler and answers
+			 * -EINVAL there. */
+			if (val === null || len === null) return BigInt(E.EFAULT);
+			if (len < 0 || len > 64) return BigInt(E.EINVAL);
+			if (len && !val) return BigInt(E.EFAULT);
+			if (!guestRangeOk(val, len)) return BigInt(E.EFAULT);
+			const sfd = Number(BigInt.asIntN(32, BigInt(fd)));
+			const level = Number(BigInt.asIntN(32, BigInt(levelRaw)));
+			const opt = Number(BigInt.asIntN(32, BigInt(optRaw)));
+			if (level === SOL_SOCKET && SOCKOPT_HOST_OWNED.has(opt) &&
+				self.socketHost && self.socketHost.has(sfd)) {
+				/* Every one of these takes at least an int on Linux; a
+				 * shorter optlen is -EINVAL there, and the guest gets the
+				 * same answer instead of a silently swallowed call. */
+				if (len < 4) return BigInt(E.EINVAL);
+				return 0n;
+			}
 			if (len) kernelMem().set(guestBytes().subarray(val, val + len), S_AUX);
 			return BigInt(kernelCall(54, fd, levelRaw, optRaw, S_AUX, len));
 		}
@@ -5531,6 +6128,12 @@ export class Runtime {
 			 * assertions in tests/check-pty-node.mjs pin. */
 			const pty = self._ptyAt(fd);
 			if (pty) {
+				/* Every pty ioctl acts on the VFS that owns the pair: the
+				 * page's `fs` is the MountedFs facade, which does not carry
+				 * ptyCtty/ptyForeground/ptySetForeground/ptyAcquireCtty —
+				 * ash's setjobctl(1) calls exactly those, and a facade call
+				 * took the whole guest down with a TypeError. */
+				const tfs = self._ttyFs() || self.fs;
 				const TIOCSPTLCK = 0x40045431;   /* _IOW('T', 0, int) */
 				const TIOCGPTN = 0x80045430;     /* _IOR('T', 0, unsigned int) */
 				const TIOCSCTTY = 0x540e;
@@ -5556,7 +6159,7 @@ export class Runtime {
 					if (p === null) return BigInt(E.EFAULT);
 					/* unlockpt(3): 0 unlocks, nonzero re-locks (Linux semantics,
 					 * and a locked pair refuses /dev/pts/N with -EIO). */
-					self.fs.ptySetLocked(pty.pair, gdv().getInt32(p, true) === 0);
+					tfs.ptySetLocked(pty.pair, gdv().getInt32(p, true) === 0);
 					return 0n;
 				}
 				if (req === TIOCGPTN) {
@@ -5578,7 +6181,7 @@ export class Runtime {
 					if (!caller) return BigInt(E.EINVAL);
 					const sid = self._ensureSession(caller) || caller.pid;
 					if ((caller.pid | 0) !== sid) return BigInt(E.EPERM);
-					const rc = self.fs.ptyAcquireCtty(pty.pair, {
+					const rc = tfs.ptyAcquireCtty(pty.pair, {
 						sid,
 						pid: caller.pid,
 						pgrp: caller.pgrp || caller.pid,
@@ -5596,7 +6199,7 @@ export class Runtime {
 					const caller = self.currentProc;
 					const leader = !!caller && (caller.pid | 0) ===
 						(self._ensureSession(caller) || caller.pid);
-					const rc = self.fs.ptyReleaseCtty(pty.pair, {
+					const rc = tfs.ptyReleaseCtty(pty.pair, {
 						sessionLeader: leader,
 						pid: caller ? caller.pid : 0,
 					});
@@ -5608,17 +6211,17 @@ export class Runtime {
 					const p = ptyArg(4);
 					if (p === null) return BigInt(E.EFAULT);
 					const gv = gdv();
-					const ctty = self.fs.ptyCtty(pty.pair);
+					const ctty = tfs.ptyCtty(pty.pair);
 					if (!ctty) return BigInt(E.ENOTTY);   /* no controlling terminal */
 					if (req === TIOCGPGRP) {
-						gv.setInt32(p, self.fs.ptyForeground(pty.pair), true);
+						gv.setInt32(p, tfs.ptyForeground(pty.pair), true);
 						return 0n;
 					}
 					const caller = self.currentProc;
 					const pgrp = gv.getInt32(p, true);
 					if (!(pgrp > 0)) return BigInt(E.EINVAL);
 					const sid = caller ? (self._ensureSession(caller) || caller.sid || 0) : ctty.sid;
-					const rc = self.fs.ptySetForeground(pty.pair, pgrp, sid);
+					const rc = tfs.ptySetForeground(pty.pair, pgrp, sid);
 					if (rc < 0) return BigInt(E.EPERM);
 					if (caller) {
 						caller.forePgrp = pgrp;
@@ -5637,12 +6240,12 @@ export class Runtime {
 						/* Master change propagates to the slave (one per-pair
 						 * winsize) and a real change sends SIGWINCH to the
 						 * foreground group, like Linux's tiocswinsz. */
-						if (self.fs.ptySetWinsize(pty.pair, rows, cols)) {
-							self.fs.ptyRaise(pty.pair, 28 /* SIGWINCH */);
+						if (tfs.ptySetWinsize(pty.pair, rows, cols)) {
+							tfs.ptyRaise(pty.pair, 28 /* SIGWINCH */);
 						}
 						return 0n;
 					}
-					const ws = self.fs.ptyWinsize(pty.pair);
+					const ws = tfs.ptyWinsize(pty.pair);
 					gv.setUint16(p, ws.rows, true);
 					gv.setUint16(p + 2, ws.cols, true);
 					gv.setUint16(p + 4, 0, true);
@@ -5655,15 +6258,15 @@ export class Runtime {
 					const p = ptyArg(36);
 					if (p === null) return BigInt(E.EFAULT);
 					if (req === TCGETS) {
-						guestBytes().set(self.fs.ptyGetTermios(pty.pair).subarray(0, 36), p);
+						guestBytes().set(tfs.ptyGetTermios(pty.pair).subarray(0, 36), p);
 						return 0n;
 					}
 					/* TCSETSF drops queued input first (Linux: the change is
 					 * applied after the input queue is flushed). */
-					if (req === TCSETSF) self.fs.ptyFlush(pty.pair, pty.role, 'if');
+					if (req === TCSETSF) tfs.ptyFlush(pty.pair, pty.role, 'if');
 					const kb = new Uint8Array(60);
 					kb.set(guestBytes().subarray(p, p + 36));
-					if (!self.fs.ptySetTermios(pty.pair, kb)) {
+					if (!tfs.ptySetTermios(pty.pair, kb)) {
 						return BigInt(E.EINVAL);
 					}
 					return 0n;
@@ -5672,14 +6275,14 @@ export class Runtime {
 					/* arg is the queue by value: 0 in, 1 out, 2 both. */
 					const q = Number(BigInt.asIntN(32, BigInt(argRaw)));
 					if (q < 0 || q > 2) return BigInt(E.EINVAL);
-					self.fs.ptyFlush(pty.pair, pty.role, q === 0 ? 'if' : (q === 1 ? 'of' : 'io'));
+					tfs.ptyFlush(pty.pair, pty.role, q === 0 ? 'if' : (q === 1 ? 'of' : 'io'));
 					return 0n;
 				}
 				if (req === TIOCINQ) {
 					/* FIONREAD / TIOCINQ: bytes a read would return now. */
 					const p = ptyArg(4);
 					if (p === null) return BigInt(E.EFAULT);
-					gdv().setInt32(p, self.fs.ptyInq(pty.pair, pty.role), true);
+					gdv().setInt32(p, tfs.ptyInq(pty.pair, pty.role), true);
 					return 0n;
 				}
 				/* Anything else on a pty end: the kernel answers -ENOTTY for a
@@ -5838,6 +6441,38 @@ export class Runtime {
 			dv.setBigUint64(96, 0n, true);      /* freehigh */
 			dv.setUint32(104, 1, true);         /* mem_unit */
 			return 0n;
+		}
+
+		/* syslog(2) (x86-64 nr 103, also called klogctl): BusyBox `dmesg`
+		 * asks action 10 (SIZE_BUFFER) and then action 3 (READ_ALL).  This
+		 * kernel keeps no ring buffer, and the guest runs without
+		 * CAP_SYSLOG, so the honest answer is the same -EPERM a default
+		 * Docker container gives -- never invented log text.  Linux v6.12
+		 * kernel/printk/printk.c check_syslog_permissions() only exempts
+		 * READ_ALL/SIZE_BUFFER when dmesg_restrict=0; CLOSE, OPEN and every
+		 * other action need CAP_SYSLOG.  This host also models
+		 * dmesg_restrict=1 (there is no ring buffer to expose), so all of
+		 * 0..10 answer -EPERM; anything outside that range is -EINVAL, the
+		 * kernel's own switch default. */
+		function sysSyslog(typeRaw) {
+			const type = Number(BigInt.asIntN(32, BigInt(typeRaw)));
+			bump(103);
+			switch (type) {
+			case 0:  /* CLOSE */
+			case 1:  /* OPEN */
+			case 2:  /* READ */
+			case 3:  /* READ_ALL */
+			case 4:  /* READ_CLEAR */
+			case 5:  /* CLEAR */
+			case 6:  /* CONSOLE_OFF */
+			case 7:  /* CONSOLE_ON */
+			case 8:  /* CONSOLE_LEVEL */
+			case 9:  /* SIZE_UNREAD */
+			case 10: /* SIZE_BUFFER */
+				return BigInt(E.EPERM);
+			default:
+				return BigInt(E.EINVAL);
+			}
 		}
 
 		/* ---- poll(2) and adapter-only control sockets ---------------------
@@ -6184,6 +6819,193 @@ export class Runtime {
 				else if (timeoutMs < 0) pollSpendVirtualTime(250);
 			}
 			return BigInt(total);
+		}
+
+		/* ---- epoll(7): 291 create1 / 233 ctl / 232 wait --------------------
+		 * The event loop of a lifted async runtime is built on exactly this
+		 * triple.  uya-agent's rtloop is the case that matters here, and the
+		 * native x86-64 reference confirms the surface: strace of
+		 * `uya-agent --version` shows epoll_create1/epoll_ctl/epoll_wait and
+		 * no eventfd, no timerfd, no memfd, no sched_getaffinity, no prctl.
+		 *
+		 * The c6os kernel answers none of the three (abi/wasm-linux's
+		 * linux_syscall() is a closed list and stops at -ENOSYS), so a lifted
+		 * guest that reaches epoll dies at its first epoll_create1, before it
+		 * ever calls connect() -- which is what "the agent's network works on
+		 * the host but not in the TUI" looked like from the outside.
+		 *
+		 * Readiness itself is *not* re-implemented here.  The watched numbers
+		 * are packed into one kernel pollfd array in the scratch buffer -- the
+		 * same array sysPoll copies out of guest memory -- and the kernel
+		 * answers them, so a pipe, a pty and a relay socket are ready exactly
+		 * when poll(2) says so, net-bridge rows included.  The two descriptor
+		 * kinds the kernel has no object for (a socketpair end, a control
+		 * socket) are polled adapter-side with the same helpers sysPoll uses.
+		 * epoll's event mask shares poll's bit values (EPOLLIN == POLLIN,
+		 * EPOLLOUT == POLLOUT, EPOLLERR/HUP == POLLERR/HUP), which is what
+		 * makes the translation a mask rather than a table.
+		 *
+		 * Only level-triggered delivery is implemented: EPOLLET and
+		 * EPOLLONESHOT are accepted and recorded but not acted on.  Level
+		 * triggering is a superset (a caller that drains until EAGAIN sees the
+		 * same events), so an edge-triggered caller still makes progress; it
+		 * simply is not spared wakeups.
+		 *
+		 * Timeouts follow the house rule every other wait in this adapter
+		 * follows (see sysPoll and _schedWaitReady): the kernel is handed the
+		 * caller's timeout first, the cooperative re-probe loop gets what is
+		 * left of it, an infinite wait spends one bounded slice, and the
+		 * virtual clock is charged once so a caller looping on
+		 * epoll_wait + clock_gettime reaches its own deadline. */
+		const EPOLLIN = 0x1;
+		const EPOLLPRI = 0x2;
+		const EPOLLOUT = 0x4;
+		const EPOLLERR = 0x8;
+		const EPOLLHUP = 0x10;
+		const EPOLLRDHUP = 0x2000;
+		/* poll(2)'s "no such descriptor" bit; epoll reports it as EPOLLERR. */
+		const POLLNVAL_BIT = 0x20;
+		const EPOLL_CTL_ADD = 1;
+		const EPOLL_CTL_DEL = 2;
+		const EPOLL_CTL_MOD = 3;
+		/* struct epoll_event is __attribute__((packed)): u32 events + u64
+		 * data, 12 bytes.  The kernel copies exactly that. */
+		const EPOLL_EVENT_SIZE = 12;
+		/* An infinite epoll_wait spends one bounded slice, like every other
+		 * infinite wait here, so the worker thread keeps reading the tty. */
+		const EPOLL_INF_SLICE_MS = 250;
+
+		function sysEpollCreate1(flagsRaw) {
+			const flags = Number(BigInt.asIntN(32, BigInt(flagsRaw)));
+			bump(291);
+			/* EPOLL_CLOEXEC is the only flag there is; the kernel answers
+			 * -EINVAL for any other bit, and so does this. */
+			if ((flags & ~1) !== 0) return BigInt(E.EINVAL);
+			const fd = self._openEpoll();
+			if (!(fd >= 0)) return BigInt(E.EMFILE);
+			return BigInt(fd);
+		}
+
+		function sysEpollCtl(epfdRaw, opRaw, fdRaw, eventRaw) {
+			const epfd = Number(BigInt.asIntN(32, BigInt(epfdRaw)));
+			const op = Number(BigInt.asIntN(32, BigInt(opRaw)));
+			const fd = Number(BigInt.asIntN(32, BigInt(fdRaw)));
+			bump(233);
+			const ep = self._epollAt(epfd);
+			if (!ep) return BigInt(E.EBADF);
+			if (fd < 0) return BigInt(E.EBADF);
+			if (op === EPOLL_CTL_DEL) {
+				if (!ep.watches.has(fd)) return BigInt(E.ENOENT);
+				ep.watches.delete(fd);
+				return 0n;
+			}
+			if (op !== EPOLL_CTL_ADD && op !== EPOLL_CTL_MOD)
+				return BigInt(E.EINVAL);
+			/* The event is an *input* for ADD/MOD (DEL never reads it, which
+			 * is why it is handled above). */
+			const ev = ptrOf(eventRaw);
+			if (ev === null) return BigInt(E.EFAULT);
+			if (!guestRangeOk(ev, EPOLL_EVENT_SIZE)) return BigInt(E.EFAULT);
+			if (op === EPOLL_CTL_ADD && ep.watches.has(fd)) return BigInt(E.EEXIST);
+			const dv = new DataView(guestBytes().buffer);
+			ep.watches.set(fd, {
+				events: dv.getUint32(ev, true),
+				data: dv.getBigUint64(ev + 4, true),
+			});
+			return 0n;
+		}
+
+		/* One readiness pass over a watch set: the kernel's answer for its own
+		 * descriptors, the adapter's for the ones it owns.  `timeoutBig` is
+		 * what the kernel poll(2) is given (0n is a probe). */
+		function epollReady(ep, timeoutBig) {
+			const ready = [];
+			for (const [fd, w] of ep.watches) {
+				const pe = pairEndAt(fd);
+				if (!pe) continue;
+				const rev = pairRevents(pe, w.events);
+				if (rev) ready.push({ fd, revents: rev });
+			}
+			const kv = new DataView(kernelMem().buffer);
+			const rows = [];
+			for (const [fd, w] of ep.watches) {
+				if (pairEndAt(fd) || self._isControlSocket(fd)) continue;
+				if ((rows.length + 1) * 8 > S_DATA_CAP) break;
+				const at = S_DATA + rows.length * 8;
+				kv.setInt32(at, fd, true);
+				kv.setInt16(at + 4, w.events & (EPOLLIN | EPOLLOUT | EPOLLPRI), true);
+				kv.setInt16(at + 6, 0, true);
+				rows.push(fd);
+			}
+			if (rows.length > 0) {
+				const n = Number(kernelCall(7, S_DATA, rows.length, timeoutBig));
+				if (n > 0) {
+					for (let i = 0; i < rows.length; i += 1) {
+						const rev = kv.getInt16(S_DATA + i * 8 + 6, true);
+						if (rev) ready.push({ fd: rows[i], revents: rev });
+					}
+				}
+			}
+			return ready;
+		}
+
+		function sysEpollWait(epfdRaw, eventsRaw, maxRaw, timeoutRaw) {
+			const epfd = Number(BigInt.asIntN(32, BigInt(epfdRaw)));
+			const maxEvents = Number(BigInt.asIntN(32, BigInt(maxRaw)));
+			const timeoutMs = Number(BigInt.asIntN(32, BigInt(timeoutRaw)));
+			bump(232);
+			const ep = self._epollAt(epfd);
+			if (!ep) return BigInt(E.EBADF);
+			if (maxEvents <= 0 || maxEvents > S_DATA_CAP / EPOLL_EVENT_SIZE)
+				return BigInt(E.EINVAL);
+			const out = ptrOf(eventsRaw);
+			if (out === null) return BigInt(E.EFAULT);
+			if (!guestRangeOk(out, maxEvents * EPOLL_EVENT_SIZE))
+				return BigInt(E.EFAULT);
+			if (ep.watches.size === 0) {
+				/* Nothing is registered, so nothing can become ready: spend the
+				 * time the caller asked for (a 0 ms probe spends nothing) so a
+				 * clock-based deadline stays reachable, and report a timeout. */
+				if (timeoutMs > 0) pollSpendVirtualTime(timeoutMs);
+				else if (timeoutMs < 0) pollSpendVirtualTime(EPOLL_INF_SLICE_MS);
+				return 0n;
+			}
+			const started = Date.now();
+			let list = epollReady(ep, BigInt(timeoutMs));
+			if (list.length === 0 && timeoutMs !== 0) {
+				const budget = timeoutMs > 0 ? timeoutMs : EPOLL_INF_SLICE_MS;
+				/* The kernel's poll above already spent real time on a relay
+				 * socket, so the cooperative loop gets only the remainder --
+				 * the same arithmetic sysPoll does. */
+				const left = Math.max(1, budget - (Date.now() - started));
+				const why = self._schedWaitReady(self.currentProc, () => {
+					list = epollReady(ep, 0n);
+					return list.length > 0;
+				}, 'epoll', left);
+				if (list.length === 0) {
+					pollSpendVirtualTime(budget);
+					return why === 'intr' ? BigInt(E.EINTR) : 0n;
+				}
+			}
+			const dv = new DataView(guestBytes().buffer);
+			let n = 0;
+			for (const row of list) {
+				if (n >= maxEvents) break;
+				const w = ep.watches.get(row.fd);
+				if (!w) continue;
+				/* Linux reports the requested bits plus ERR/HUP whatever was
+				 * asked for; a descriptor the kernel no longer knows (closed
+				 * behind the epoll's back) is an error, not silence. */
+				let rev = row.revents & (w.events |
+					(EPOLLERR | EPOLLHUP | EPOLLRDHUP));
+				if (row.revents & POLLNVAL_BIT) rev |= EPOLLERR;
+				if (rev === 0) rev = EPOLLERR;
+				const at = out + n * EPOLL_EVENT_SIZE;
+				dv.setUint32(at, rev >>> 0, true);
+				dv.setBigUint64(at + 4, w.data, true);
+				n += 1;
+			}
+			return BigInt(n);
 		}
 
 		/* fcntl(2).  The c6os wasm-load kernel's legacy dispatcher (the one the
@@ -6745,6 +7567,15 @@ export class Runtime {
 		 * child's image is its own, and re-reading a stream the parent already
 		 * consumed is exactly what the answer rule forbids. */
 		const filledBuffer = (nr, a, ret) => {
+			/* ioctl(2): only the requests whose answer is a filled buffer, and
+			 * only the ones whose bytes can change between the parent's call
+			 * and the child's replay (see DIRECT_REPLAY_IOCTL_OUT). */
+			if (nr === 16) {
+				if (ret !== 0) return null;
+				const len = DIRECT_REPLAY_IOCTL_OUT.get(
+					Number(BigInt.asUintN(32, a[1])));
+				return len ? { ptrRaw: a[2], len } : null;
+			}
 			if (nr === 22 || nr === 293) return ret === 0 ? { ptrRaw: a[0], len: 8 } : null;
 			if (nr === 53) return ret === 0 ? { ptrRaw: a[3], len: 8 } : null;
 			/* getsockname(2)/getpeername(2) fill a `struct sockaddr_in`: the
@@ -6756,6 +7587,23 @@ export class Runtime {
 			if (ret > 0 && (nr === 0 || nr === 17 || nr === 78 || nr === 217)) {
 				return { ptrRaw: a[1], len: ret };
 			}
+			/* stat(2)/fstat(2)/lstat(2)/newfstatat(2) fill a `struct stat`.
+			 * A replayed child can reach one through a descriptor the parent
+			 * had already closed (answered from the record to avoid -EBADF);
+			 * without the bytes the child sees a zeroed stat, takes the "not
+			 * a regular file / no size" branch and the replay diverges. */
+			if (ret === 0 && (nr === 4 || nr === 5 || nr === 6 || nr === 262)) {
+				return { ptrRaw: nr === 262 ? a[2] : a[1], len: 144 };
+			}
+			/* Time and randomness are inputs to guest branches: replaying
+			 * them live gives the child a different clock/random stream than
+			 * its parent saw and sends it down a branch the record never
+			 * took.  Carry the bytes and answer from the record. */
+			if (ret === 0 && (nr === 96 || nr === 228)) {
+				return { ptrRaw: nr === 96 ? a[0] : a[1], len: 16 };
+			}
+			if (ret >= 0 && nr === 201 && a[0] !== 0n) return { ptrRaw: a[0], len: 8 };
+			if (ret > 0 && nr === 318) return { ptrRaw: a[0], len: ret };
 			/* poll(2)/ppoll(2): the answer is not only the count, it is the
 			 * revents word of every entry.  The child has to see the parent's
 			 * readiness, not today's: a replayed shell polls the terminal it is
@@ -6956,6 +7804,8 @@ export class Runtime {
 				case 217: return sysGetdents64(a[0], a[1], a[2]);
 				case 16: return sysIoctl(a[0], a[1], a[2]);
 				case 99: return sysSysinfo(a[0]);
+				/* dmesg's klogctl: no ring buffer, no CAP_SYSLOG -> EPERM. */
+				case 103: return sysSyslog(a[0]);
 				case 280: return sysUtimensat(a[0], a[1], a[2], a[3]);
 				case 41: return sysSocket(a[0], a[1], a[2]);
 				case 42: return sysConnect(a[0], a[1], a[2]);
@@ -6976,9 +7826,22 @@ export class Runtime {
 						? E.ENOSYS : kernelCall(nr, a[0], a[1], a[2]));
 				case 44: return sysSendto(a[0], a[1], a[2], a[3], a[4], a[5]);
 				case 45: return sysRecvfrom(a[0], a[1], a[2], a[3], a[4], a[5]);
+				/* A direct module has no IR runtime to fold 46/47 onto the
+				 * 44/45 path (see sysSendmsg/sysRecvmsg above). */
+				case 46: return sysSendmsg(a[0], a[1], a[2]);
+				case 47: return sysRecvmsg(a[0], a[1], a[2]);
 				case 54: return sysSetsockopt(a[0], a[1], a[2], a[3], a[4]);
 				case 55: return sysGetsockopt(a[0], a[1], a[2], a[3], a[4]);
 				case 7: return sysPoll(a[0], a[1], a[2]);
+				/* epoll(7): the kernel's linux_syscall() has no row for any of
+				 * the three numbers (its closed list stops at -ENOSYS), so the
+				 * adapter answers them -- with poll(2)'s own readiness, which
+				 * is what makes a relay socket, a pipe and the tty all
+				 * observable through one wait.  See the epoll block above
+				 * sysFcntl. */
+				case 291: return sysEpollCreate1(a[0]);
+				case 233: return sysEpollCtl(a[0], a[1], a[2], a[3]);
+				case 232: return sysEpollWait(a[0], a[1], a[2], a[3]);
 				/* ppoll(2): BusyBox's read_key()/safe_poll() use ppoll, not
 				 * poll.  The fixed x64 guest runtime converts the timespec to
 				 * milliseconds before forwarding, so this is the same
@@ -7042,6 +7905,12 @@ export class Runtime {
 						 * back (the kernel never marked it, so there is no
 						 * fd_close_desc for it). */
 						self._releaseHostFd(fd);
+						return 0n;
+					}
+					if (self.epollFds.has(fd)) {
+						/* Same for an adapter-owned epoll descriptor: the watch
+						 * set dies with the number. */
+						self._releaseEpoll(fd);
 						return 0n;
 					}
 					return BigInt(kernelCall(3, a[0]));
@@ -7232,7 +8101,9 @@ export class Runtime {
 		this.guestImports = guestImport;
 		/* Does this guest image link the runtime signal engine?  The four
 		 * host services are always supplied; only a rebuilt guest imports
-		 * them, and only then can a queued signal be taken. */
+		 * them, and only then can a queued signal be taken.  _createGuestProcess
+		 * recomputes the same fact for every image an execve swaps in, so the
+		 * boot guest is not assumed to be the only one. */
 		this.guestSignalImports = imports.some((imp) =>
 			imp.module === 'env' && imp.name === '__x64_host_signal_take');
 		this._wireTtyInterrupts();
@@ -7452,6 +8323,13 @@ export class Runtime {
 		 * module with the same imports, instead of the built-in guest.  fork()
 		 * and the initial process still use this.guestModule. */
 		const module = spec.module || this.guestModule;
+		/* The signal-import fact belongs to the IMAGE that is about to run,
+		 * not to the one that booted: execve swaps in a different module (the
+		 * /2 container's /usr/local/bin/uya-agent is one), and reading the
+		 * boot guest's imports there would misreport a future image that does
+		 * link the signal engine -- and, worse, promise delivery for one that
+		 * does not. */
+		this._noteImageSignalImports(module);
 		const instance = new WebAssembly.Instance(module, this.guestImports);
 		const memory = instance.exports.memory instanceof WebAssembly.Memory
 			? instance.exports.memory
@@ -7874,8 +8752,11 @@ export class Runtime {
 		 * just reaped. */
 		{
 			const pane = this._ptyOf(parent);
-			if (pane && pane.ctty && this.fs.ptyForeground(pane) === (child.pgrp | 0)) {
-				this.fs.ptySetForeground(pane, parent.pgrp || parent.pid, pane.ctty.sid);
+			const ttyFs = this._ttyFs();
+			if (pane && pane.ctty && ttyFs &&
+				ttyFs.ptyForeground(pane) === (child.pgrp | 0)) {
+				ttyFs.ptySetForeground(pane, parent.pgrp || parent.pid,
+					pane.ctty.sid);
 				parent.forePgrp = parent.pgrp || parent.pid;
 				this._registerProcessIds(parent);
 			}
@@ -8009,6 +8890,9 @@ export class Runtime {
 		const shellChild = proc.pid === 1 || pane !== null;
 		const childPgrp = shellChild ? childPid : (proc.pgrp || proc.pid);
 		const child = this._createGuestProcess({
+			/* fork(2) keeps the same image: a child of an exec'd module
+			 * must replay against that module, not the initial guest. */
+			module: proc.module,
 			pid: childPid,
 			ppid: proc.pid,
 			kernelSlot: childSlot,
@@ -8063,8 +8947,9 @@ export class Runtime {
 		 * stopped inside this syscall: the replay has to see the host state the
 		 * parent saw, and a later step would see a different VFS. */
 		this._stepForkChild(child);
-		if (shellChild && pane && pane.ctty) {
-			this.fs.ptySetForeground(pane, childPgrp, pane.ctty.sid);
+		const forkTtyFs = this._ttyFs();
+		if (shellChild && pane && pane.ctty && forkTtyFs) {
+			forkTtyFs.ptySetForeground(pane, childPgrp, pane.ctty.sid);
 			proc.forePgrp = childPgrp;
 			this._registerProcessIds(proc);
 		} else if (shellChild) {
@@ -8150,10 +9035,11 @@ export class Runtime {
 			sid: proc.sid | 0,
 			niceValue: proc.niceValue | 0,
 			personality: proc.personality >>> 0,
-			/* execve replaces the image, not the history: a direct-module
-			 * child that execs mid-replay keeps walking the same record, and a
-			 * later fork of this process replays everything before it too. */
-			sysLog: proc.sysLog || [],
+			/* A live execve starts a new image: its syscall history begins
+			 * at the new module's _start, so the old image's prefix can never
+			 * be a valid replay record.  An execve *inside* a replay keeps
+			 * walking the same record (the new image continues it). */
+			sysLog: proc.replay ? (proc.sysLog || []) : [],
 			stopAtExec: proc.stopAtExec,
 		});
 		/* The replay state follows the image, so an execve *inside* a replayed
@@ -8453,11 +9339,12 @@ export class Runtime {
 		/* Phase E: a pane whose controlling-terminal holder dies is hung up
 		 * (Linux: the session leader's exit disassociates the tty and the
 		 * foreground group gets SIGHUP). */
-		if (this.fs && typeof this.fs.ptyHeldBy === 'function') {
-			const pair = this.fs.ptyHeldBy(proc.pid);
+		const exitTtyFs = this._ttyFs();
+		if (exitTtyFs && typeof exitTtyFs.ptyHeldBy === 'function') {
+			const pair = exitTtyFs.ptyHeldBy(proc.pid);
 			if (pair && pair.ctty) {
-				if (this.fs.ptyForeground(pair) > 0) {
-					this.fs.ptyRaise(pair, 1 /* SIGHUP */);
+				if (exitTtyFs.ptyForeground(pair) > 0) {
+					exitTtyFs.ptyRaise(pair, 1 /* SIGHUP */);
 				}
 				pair.ctty = null;
 			}
@@ -8791,11 +9678,12 @@ export class Runtime {
 				}
 				proc.forkReturn = childPid;
 				proc.children.push(child);
-				if (shellChild && pane && pane.ctty) {
+				const cloneTtyFs = this._ttyFs();
+				if (shellChild && pane && pane.ctty && cloneTtyFs) {
 					/* The pane shell hands its terminal to the job it just
 					 * started (what an interactive shell does with
 					 * tcsetpgrp), so the job's group owns the foreground. */
-					this.fs.ptySetForeground(pane, childPgrp, pane.ctty.sid);
+					cloneTtyFs.ptySetForeground(pane, childPgrp, pane.ctty.sid);
 					proc.forePgrp = childPgrp;
 					this._registerProcessIds(proc);
 				} else if (shellChild) {
@@ -9434,6 +10322,12 @@ export class Runtime {
 				 * the kernel accepted for the running row. */
 				hostTakes: this.signalStats.hostTakes,
 				hostSends: this.signalStats.hostSends,
+				/* ^C bytes the adapter executed itself because the image
+				 * links no signal delivery, and how many of those it took
+				 * and dropped instead (pid 1 at the prompt, a signal with
+				 * no terminal default action). */
+				adopted: this.signalStats.adopted,
+				adoptedDropped: this.signalStats.adoptedDropped,
 				ttySignalRaises: (this.tty && Number.isInteger(this.tty.signalRaises))
 					? this.tty.signalRaises : null,
 			},

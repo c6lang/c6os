@@ -163,7 +163,7 @@ const FILES = [
    * `./image/...` path, so the fetch is same-origin and needs no CORS), and it
    * is the whole image: the `kind:"image"` /bin/busybox row is the guest and
    * the `kind:"program"` /usr/local/bin/uya-agent row is what that shell
-   * execve()s.  The older `image/image.c6img.gz` (rootfs-only, 6.5 MB) and
+   * execve()s.  The older `image/image.c6img.gz` (rootfs-only, 9.0 MB) and
    * `image/image-agent.c6img.gz` (opt-in agent image, 14.9 MB) stay in the tree
    * as build inputs for this container and for the node suites, but neither is
    * staged any more: one container, one download, no opt-in variant to keep in
@@ -323,26 +323,28 @@ const PROGRAM_ROW_ARGV = ['uya-agent', '--version'];
  * expanded bytes match the expected size + sha256.  The uya-agent module is
  * gz-only: its 172.9 MB raw form exceeds GitHub's 100 MB per-file limit, so no
  * raw sibling exists (or is allowed) to compare against.  The container is
- * gz-only for the same reason: it inflates to 148,859,253 B (142 MiB). */
+ * gz-only for the same reason: it inflates to 178,258,248 B (170 MiB). */
 const GZIP_ASSETS = {
   'build/uya-agent-tui.wasm.gz': {
     minBytes: 1000000,
     expandedBytes: 172940902,
     expandedSha256: '5857692cb7732d476d92128a896abdd66f66bacbe10a04bd0619442ce5bf0067',
   },
-  /* THE SINGLE-FILE CONTAINER, pinned byte-for-byte: 15,086,722 B gz inflating
-   * to 148,859,253 B.  This is what the page downloads on a cold boot, so a
+  /* THE SINGLE-FILE CONTAINER, pinned byte-for-byte: 15,850,598 B gz inflating
+   * to 178,258,248 B.  This is what the page downloads on a cold boot, so a
    * re-packed rootfs, a re-lifted module row or a truncated upload must fail
    * HERE instead of shipping bytes the manifest vouches for.  Re-baselining
    * means re-running web/x64-alpine/image/build-uya-image.mjs and
-   * tools/x64-rootfs-publish.mjs, in that order, and updating this pin. */
+   * tools/x64-rootfs-publish.mjs, in that order, and updating this pin.
+   * (The drop from 18,843,293 B is the rootfs no longer carrying a second copy
+   * of every module's ELF: those rows are 0-byte file rows now.) */
   'image/image-uya.c6img.gz': {
     minBytes: 1000000,
     /* 行宽豁免：sha256/字节数常量是单个不可断的字面量。 */
-    gzBytes: 15086722,
-    gzSha256: '4aa8dfa02b0082d3a1b0b0771761aa98aa59eaad7f9682c45dd4278c0a7c0f80',
-    expandedBytes: 148859253,
-    expandedSha256: 'f513f97fe0b0dbfd4c6005390abef12e551ec8372f94492c5a4483eeed03ed34',
+    gzBytes: 15850598,
+    gzSha256: '457dbfa289bb137e35f9728476531928010431fa8dc0207ca02093f30ed622c8',
+    expandedBytes: 178258248,
+    expandedSha256: 'ef1e939fb032871a33adb6564a53e4d5d4c3528473d81370469fe8c2129bc622',
   },
 };
 

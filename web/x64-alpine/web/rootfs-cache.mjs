@@ -1,7 +1,15 @@
 /*
- * rootfs-cache.mjs — the DISTRIBUTION layer for the published rootfs: read the
- * version manifest, compare it with what OPFS already holds, and download the
- * asset only when the version actually moved.
+ * rootfs-cache.mjs — the DISTRIBUTION layer for the published boot assets: read
+ * the version manifest, compare it with what OPFS already holds, and download
+ * an asset only when it actually moved.
+ *
+ * It owns two assets, for the same reason and with the same shape:
+ *   - the ROOTFS CONTAINER (`image/image-uya.c6img.gz`, 18.8 MB), decided by the
+ *     `version` string in `rootfs-version.json` -- 0 bytes on a warm visit;
+ *   - the KERNEL (`c6os/build/wasm-load/c6os.wasm`, 543.7 KB), decided by an
+ *     HTTP validator (one conditional request, 304 => 0 body bytes) or, when
+ *     the host sends none, by the sha256 of the stored bytes.  It is the last
+ *     section of this file; see "THE KERNEL'S OPFS COPY" below.
  *
  * Why this module exists: the page used to boot the default image out of
  * `image/image.c6img.gz` shipped inside the Pages artifact.  That makes every
@@ -722,7 +730,7 @@ export function createRootfsCache(options = {}) {
 			 * handle-to-handle copy is NOT used: Chromium accepts
 			 * `write({type:'write', data: <FileSystemFileHandle>})` without
 			 * throwing but stores a ~29-byte structured-clone stub instead of the
-			 * file (measured in headless Chromium against this exact 6,456,775 B
+			 * file (measured in headless Chromium against this exact 15,850,598 B
 			 * container), so it would silently publish garbage.  The re-verify
 			 * below is what makes that class of host bug a typed failure instead
 			 * of a corrupt cache. */
@@ -1071,4 +1079,593 @@ async function downloadAsset({ asset, fetchAsset, note, warn, devUrls = false, b
 		}
 	}
 	return { error: lastError || rootfsError('EDOWNLOAD', 'rootfs download failed'), received: 0 };
+}
+
+/* ======================================================================= *
+ * The KERNEL: `c6os.wasm` in OPFS too.
+ *
+ * Same problem as the container above, one asset smaller: 543.7 KB of
+ * deterministic wasm that was re-downloaded in full on every boot, even a
+ * reload that restored the container from OPFS.  Same shape of solution:
+ * an OPFS copy, an index.json commit point, and a cheap validation compare
+ * (a conditional request whose 304 costs 0 body bytes, or a sha256 of the
+ * stored bytes when the host sends no validators).
+ *
+ * `createKernelCache()` owns the storage; `loadKernelBytes()` owns the
+ * policy and the one network decision a boot makes for it.
+ * ======================================================================= */
+/*
+ * THE KERNEL'S OPFS COPY (section of rootfs-cache.mjs): keep the c6os kernel
+ * (`c6os/build/wasm-load/c6os.wasm`, 543.7 KB) in Origin Private File
+ * System (OPFS), so a reload restores it from disk instead of downloading
+ * the whole 543.7 KB again.
+ *
+ * Why this module exists: the rootfs container already boots from OPFS on a
+ * warm visit (web/rootfs-cache.mjs, `version` compare => 0 asset bytes), but
+ * the kernel was still fetched in full on every single boot — the one warm-up
+ * transfer a user could see crossing the network after the "来自 OPFS 缓存"
+ * container row.  The kernel is a build artifact of this deploy: deterministic
+ * bytes for a given URL, 543.7 KB of `application/wasm`, identical on every
+ * reload.  Re-downloading it is pure waste, and it is small enough that OPFS
+ * holds it without a quota conversation.
+ *
+ * THE VALIDATION IS CHEAP, THE DECISION IS A VERSION OF ONE FILE
+ * ------------------------------------------------------------
+ * The delivery URL is NOT content-addressed (`./c6os/build/wasm-load/
+ * c6os.wasm`), so "there is a file on disk" is not proof that it is still the
+ * file this deploy ships.  `decideKernel()` is the whole policy and it is
+ * pure:
+ *
+ *   no row                          -> 'download'   ('no-cache')
+ *   row with etag/last-modified     -> 'revalidate' ('conditional')
+ *   row with no validator           -> 'cache'      ('sha256')
+ *
+ *   - 'revalidate' costs ONE conditional request: `If-None-Match` /
+ *     `If-Modified-Since` built from the validators the row recorded.  A 304
+ *     means "unchanged": the cached bytes are booted and ZERO body bytes
+ *     crossed the network.  A 200 means the asset moved: the response body IS
+ *     the new kernel and is streamed once and re-stored.  GitHub Pages sends
+ *     an `etag` for wasm, which is why this is the normal path — but nothing
+ *     here depends on it existing.
+ *   - 'cache' is the no-validator fallback: the row's `sha256` is recomputed
+ *     over the stored bytes (556 KB hashes in about a millisecond) and a match
+ *     is a hit.  No request at all.  The digest is what makes "the bytes on
+ *     disk are the bytes we stored" a fact instead of a hope.
+ *   - a revalidation PROBE that fails (offline, a network error) boots the
+ *     stored kernel and says so: the bytes are a real, digest-verified kernel,
+ *     and a warm visit with no connectivity must not sit on a 重试 button when
+ *     a usable kernel is already on disk.
+ *
+ * A ROW IS ONLY AS REVALIDATABLE AS WHAT THE PRODUCER RECORDED
+ * -----------------------------------------------------------
+ * `store()` writes exactly what `decideKernel()` will later branch on:
+ * `etag`/`lastModified` from the response (possibly empty), the byte length
+ * and the sha256 of the bytes written.  A producer that dropped the validators
+ * would silently turn every boot into the 'sha256' path — still correct, but
+ * blind to a deploy.  See agent-cache.mjs for the same trap with the inflated
+ * agent module (it cost every reload a re-download).
+ *
+ * ATOMIC PUBLISH, NO HALF-WRITTEN KERNEL
+ * --------------------------------------
+ * OPFS has no rename primitive in the shipped File System Access API, so the
+ * commit order is the equivalent: write the bytes file, verify THAT file on
+ * disk (length + sha256 of what a later boot will actually read), then write
+ * `index.json` LAST.  The index is the commit point: anything that dies before
+ * it leaves an unreferenced file (swept by the next store), and a row whose
+ * file is missing/truncated/is not the recorded digest is pruned and treated
+ * as "nothing cached", never as "boot these bytes".
+ *
+ * Storage layout inside the origin-private directory `c6os-kernel/`:
+ *   kernel-<key>.wasm   the kernel bytes (`key` = sha256 of the URL: the
+ *                       delivery SLOT, so two URLs cannot collide)
+ *   index.json          { version, updated, entries: [ ... ] }, written last
+ *
+ * It lives HERE, next to the rootfs container cache, instead of in a module
+ * of its own: `tools/wasm-browser/build-x64-alpine.mjs` carries the
+ * deployed module graph as an explicit FILES list, so a new `web/*.mjs`
+ * would 404 on the published page until that list (and VERSION_SOURCES)
+ * learned about it.  The mechanism is the rootfs one: an index.json commit
+ * point, an atomic publish, and a `version`/validator compare instead of a
+ * content negotiation.  No network, no DOM, no side effects at import time:
+ * it runs unchanged in the page, in the Worker and in Node (the tests pass
+ * a fake OPFS).
+ */
+
+
+/** Schema version of index.json / of every row.  Bump only with a migration. */
+export const KERNEL_CACHE_VERSION = 1;
+
+/** The OPFS directory this module owns (separate from rootfs/agents/images). */
+export const KERNEL_DIR_NAME = 'c6os-kernel';
+
+const KERNEL_INDEX_NAME = 'index.json';
+const KERNEL_FILE_PREFIX = 'kernel-';
+const KERNEL_FILE_SUFFIX = '.wasm';
+
+/* One delivery slot: the single kernel this page boots.  A second URL must
+ * not silently double the disk use. */
+const KERNEL_MAX_ENTRIES = 1;
+
+/* A kernel is ~544 KB.  Refuse anything absurd before it reaches the disk: a
+ * mis-configured URL that serves an HTML error page or a huge blob must not
+ * land in OPFS under the kernel's name. */
+export const MAX_KERNEL_BYTES = 16 * 1024 * 1024;
+
+const KERNEL_HEX64 = /^[0-9a-f]{64}$/;
+
+const kernelEncoder = new TextEncoder();
+
+/* ---- small helpers ------------------------------------------------------- */
+
+function kernelAsBytes(value, what) {
+	if (value instanceof Uint8Array) return value;
+	if (ArrayBuffer.isView(value)) {
+		return new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+	}
+	if (value instanceof ArrayBuffer) return new Uint8Array(value);
+	throw new Error(`${what} must be a Uint8Array/ArrayBuffer`);
+}
+
+/** Monotonic-ish clock for durations; falls back to Date.now() off-DOM. */
+function clockMs() {
+	return typeof performance !== 'undefined'
+		&& typeof performance.now === 'function'
+		? performance.now()
+		: Date.now();
+}
+
+function kernelInt(value, fallback = 0) {
+	const n = Number(value);
+	return Number.isSafeInteger(n) && n >= 0 ? n : fallback;
+}
+
+/** A row is usable only when every field it will be used for is sane. */
+function validateKernelRow(raw) {
+	if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+	const url = typeof raw.url === 'string' ? raw.url : '';
+	const key = typeof raw.key === 'string' ? raw.key : '';
+	const file = typeof raw.file === 'string' ? raw.file : '';
+	const bytes = kernelInt(raw.bytes);
+	const sha256 = typeof raw.sha256 === 'string' ? raw.sha256 : '';
+	if (!url || !KERNEL_HEX64.test(key) || !file || !(bytes > 0)) return null;
+	if (!KERNEL_HEX64.test(sha256)) return null;
+	return {
+		url,
+		key,
+		file,
+		bytes,
+		sha256,
+		etag: typeof raw.etag === 'string' ? raw.etag : '',
+		lastModified: typeof raw.lastModified === 'string' ? raw.lastModified : '',
+		savedAt: kernelInt(raw.savedAt),
+	};
+}
+
+/** A stable, filesystem-safe slot name for a delivery URL. */
+export async function kernelCacheKey({ url = '' } = {}) {
+	return sha256Hex(kernelEncoder.encode('kernel:' + String(url || '')));
+}
+
+/* ---- the policy (pure) --------------------------------------------------- */
+
+/**
+ * What a boot should do with the kernel, from the cache row alone.
+ *
+ * @param {{row?: object|null}} input  a row from `lookup()`, or null
+ * @returns {{source:'download'|'revalidate'|'cache', reason:string}}
+ */
+export function decideKernel(input = {}) {
+	const { row = null } = input || {};
+	if (!row) return { source: 'download', reason: 'no-cache' };
+	if (row.etag || row.lastModified) {
+		return { source: 'revalidate', reason: 'conditional' };
+	}
+	return { source: 'cache', reason: 'sha256' };
+}
+
+/** The conditional request headers for one row (empty when it has none). */
+export function kernelValidatorHeaders(row) {
+	const headers = {};
+	if (row && row.etag) headers['If-None-Match'] = String(row.etag);
+	if (row && row.lastModified) {
+		headers['If-Modified-Since'] = String(row.lastModified);
+	}
+	return headers;
+}
+
+/* ---- the OPFS cache ----------------------------------------------------- */
+
+/**
+ * Create the cache handle.  `storage` is a StorageManager (`navigator.storage`
+ * in a page or a Worker); pass `null` for the "no OPFS" behaviour, where every
+ * read returns null and every write is dropped — the caller then downloads
+ * exactly as it did before this module existed.
+ */
+export function createKernelCache(options = {}) {
+	const {
+		storage = globalThis.navigator?.storage ?? null,
+		dirName = KERNEL_DIR_NAME,
+		maxEntries = KERNEL_MAX_ENTRIES,
+		cacheVersion = KERNEL_CACHE_VERSION,
+	} = options;
+	const accepted = Number.isSafeInteger(cacheVersion) && cacheVersion > 0
+		? cacheVersion
+		: KERNEL_CACHE_VERSION;
+	const cap = Number.isSafeInteger(maxEntries) && maxEntries > 0
+		? maxEntries
+		: KERNEL_MAX_ENTRIES;
+	let cachedDir = null;
+
+	async function dirForRead() {
+		if (!storage || typeof storage.getDirectory !== 'function') return null;
+		if (cachedDir) return cachedDir;
+		try {
+			const root = await storage.getDirectory();
+			cachedDir = await root.getDirectoryHandle(dirName);
+			return cachedDir;
+		} catch {
+			return null;
+		}
+	}
+
+	async function dirForWrite() {
+		if (!storage || typeof storage.getDirectory !== 'function') return null;
+		const root = await storage.getDirectory();
+		cachedDir = await root.getDirectoryHandle(dirName, { create: true });
+		return cachedDir;
+	}
+
+	/* index.json is the commit point: a corrupt or foreign-schema index is
+	 * "nothing cached" (and is cleared), never "boot these bytes". */
+	async function readIndex(dir) {
+		let text;
+		try {
+			const handle = await dir.getFileHandle(KERNEL_INDEX_NAME);
+			text = await (await handle.getFile()).text();
+		} catch {
+			return { compatible: true, rows: [] };
+		}
+		let parsed;
+		try {
+			parsed = JSON.parse(text);
+		} catch {
+			return { compatible: false, rows: [] };
+		}
+		if (
+			parsed === null || typeof parsed !== 'object' || Array.isArray(parsed) ||
+			parsed.version !== accepted || !Array.isArray(parsed.entries)
+		) {
+			return { compatible: false, rows: [] };
+		}
+		const rows = [];
+		for (const raw of parsed.entries) {
+			const row = validateKernelRow(raw);
+			if (row) rows.push(row);
+		}
+		return { compatible: true, rows };
+	}
+
+	async function writeIndex(dir, rows) {
+		const handle = await dir.getFileHandle(KERNEL_INDEX_NAME, { create: true });
+		const writable = await handle.createWritable();
+		try {
+			await writable.write(kernelEncoder.encode(JSON.stringify({
+				version: accepted,
+				updated: Date.now(),
+				entries: rows,
+			})));
+		} finally {
+			await writable.close();
+		}
+	}
+
+	async function readFile(dir, name) {
+		try {
+			const handle = await dir.getFileHandle(name);
+			return new Uint8Array(await (await handle.getFile()).arrayBuffer());
+		} catch {
+			return null;
+		}
+	}
+
+	async function removeAll(dir) {
+		try {
+			const names = [];
+			for await (const name of dir.keys()) names.push(String(name));
+			for (const name of names) {
+				try {
+					await dir.removeEntry(name);
+				} catch { /* a raced deletion is not a problem */ }
+			}
+		} catch { /* nothing to sweep */ }
+	}
+
+	/* Everything the index references, except the files still referenced by a
+	 * surviving row.  A store sweeps this before committing. */
+	async function sweep(dir, rows) {
+		const keep = new Set([KERNEL_INDEX_NAME]);
+		for (const row of rows) keep.add(row.file);
+		try {
+			const names = [];
+			for await (const name of dir.keys()) names.push(String(name));
+			for (const name of names) {
+				if (keep.has(name)) continue;
+				try {
+					await dir.removeEntry(name);
+				} catch { /* ignore */ }
+			}
+		} catch { /* the directory is not enumerable: nothing to sweep */ }
+	}
+
+	/**
+	 * The cached kernel for `url`, or null.
+	 *
+	 * The stored bytes are re-hashed on every read (556 KB, about a
+	 * millisecond): that is the "no validator was recorded" proof, and it also
+	 * catches a truncated/corrupted file.  A row that fails it is pruned and
+	 * reported as a miss.
+	 *
+	 * @returns {Promise<null|{bytes:Uint8Array, meta:object, restoreMs:number}>}
+	 */
+	async function lookup({ url = '' } = {}) {
+		const wanted = String(url || '');
+		if (!wanted) return null;
+		const dir = await dirForRead();
+		if (!dir) return null;
+		const started = clockMs();
+		const index = await readIndex(dir);
+		if (!index.compatible) {
+			await removeAll(dir);
+			return null;
+		}
+		const row = index.rows.filter((item) => item.url === wanted).pop();
+		if (!row) return null;
+		const bytes = await readFile(dir, row.file);
+		if (!bytes || bytes.byteLength !== row.bytes) {
+			await prune(dir, row);
+			return null;
+		}
+		let digest;
+		try {
+			digest = await sha256Hex(bytes);
+		} catch {
+			/* No WebCrypto here: the row cannot be verified, so it is not
+			 * used.  The caller downloads (exactly the old behaviour). */
+			return null;
+		}
+		if (digest !== row.sha256) {
+			await prune(dir, row);
+			return null;
+		}
+		return {
+			bytes,
+			meta: row,
+			restoreMs: clockMs() - started,
+		};
+	}
+
+	/* Drop one row (and its file) without disturbing the others. */
+	async function prune(dir, row) {
+		try {
+			const index = await readIndex(dir);
+			if (!index.compatible) return;
+			const rows = index.rows.filter((item) => item.key !== row.key);
+			await writeIndex(dir, rows);
+			await dir.removeEntry(row.file);
+		} catch { /* ignore */ }
+	}
+
+	/**
+	 * Publish `bytes` as the kernel for `url`.  Never throws: a failure is
+	 * "not cached", which the next boot simply re-downloads.
+	 *
+	 * @param {{url:string, bytes:Uint8Array, etag?:string,
+	 *          lastModified?:string}} input
+	 * @returns {Promise<object|null>} the row written, or null
+	 */
+	async function store(input = {}) {
+		try {
+			const url = String(input.url || '');
+			const bytes = kernelAsBytes(input.bytes, 'kernel bytes');
+			if (!url || !(bytes.byteLength > 0)
+				|| bytes.byteLength > MAX_KERNEL_BYTES) {
+				return null;
+			}
+			const dir = await dirForWrite();
+			if (!dir) return null;
+			const key = await kernelCacheKey({ url });
+			const file = KERNEL_FILE_PREFIX + key + KERNEL_FILE_SUFFIX;
+			const sha256 = await sha256Hex(bytes);
+			const handle = await dir.getFileHandle(file, { create: true });
+			const writable = await handle.createWritable();
+			try {
+				await writable.write(bytes);
+			} finally {
+				await writable.close();
+			}
+			/* Verify what a LATER boot will read, not the bytes still in
+			 * memory: a short write would otherwise be published as good. */
+			const onDisk = await readFile(dir, file);
+			if (!onDisk || onDisk.byteLength !== bytes.byteLength
+				|| (await sha256Hex(onDisk)) !== sha256) {
+				try {
+					await dir.removeEntry(file);
+				} catch { /* ignore */ }
+				return null;
+			}
+			const row = {
+				url,
+				key,
+				file,
+				bytes: bytes.byteLength,
+				sha256,
+				etag: String(input.etag || ''),
+				lastModified: String(input.lastModified || ''),
+				savedAt: Date.now(),
+			};
+			const index = await readIndex(dir);
+			const rows = index.compatible ? index.rows : [];
+			const kept = rows.filter((item) => item.key !== key);
+			kept.push(row);
+			await sweep(dir, kept.slice(-cap));
+			await writeIndex(dir, kept.slice(-cap));
+			return row;
+		} catch {
+			return null;
+		}
+	}
+
+	/** The recorded row for `url` without reading the bytes (a cheap "is
+	 * anything cached" check for the caller's revalidation probe). */
+	async function has({ url = '' } = {}) {
+		const wanted = String(url || '');
+		if (!wanted) return false;
+		const dir = await dirForRead();
+		if (!dir) return false;
+		const index = await readIndex(dir);
+		if (!index.compatible) return false;
+		return index.rows.some((row) => row.url === wanted);
+	}
+
+	/** Remove everything this module owns; true when the directory is gone. */
+	async function clear() {
+		const dir = await dirForRead();
+		if (!dir) return false;
+		await removeAll(dir);
+		return true;
+	}
+
+	return { lookup, store, has, clear };
+}
+
+/* ---- the one call a boot makes ----------------------------------------- */
+
+/**
+ * Resolve the kernel bytes for `url` through the cache.
+ *
+ * The whole network policy lives here so it is testable without a Worker:
+ *
+ *   - nothing cached            -> `fetchBytes(url)` (a streamed, retryable
+ *                                  download), then `store()`;
+ *   - cached + validator        -> ONE conditional request: 304 is a hit (0
+ *                                  body bytes), 200's body is the new kernel
+ *                                  (stored); a probe ERROR boots the cached
+ *                                  bytes with a notice (offline);
+ *   - cached + no validator     -> the digest checked by `lookup()` IS the
+ *                                  validation: no request at all.
+ *
+ * @param {{url:string, cache?:object|null,
+ *          fetchBytes:Function, revalidate:Function}} options
+ *   `fetchBytes(url)` streams the asset and resolves to
+ *   `{bytes, etag, lastModified, ms}`; `revalidate(url, headers)` issues the
+ *   conditional request and resolves to
+ *   `{notModified:boolean, bytes?:Uint8Array, etag?, lastModified?}`.
+ * @returns {Promise<{bytes:Uint8Array, source:string, reason:string,
+ *   transferBytes:number, ms:number, restoreMs:number, validated:string,
+ *   etag:string, lastModified:string, notice:string}>}
+ */
+export async function loadKernelBytes(options = {}) {
+	const {
+		url = '',
+		cache = null,
+		fetchBytes = null,
+		revalidate = null,
+	} = options;
+	if (typeof fetchBytes !== 'function') {
+		throw new Error('loadKernelBytes needs a fetchBytes(url) function');
+	}
+	const started = clockMs();
+	const hit = cache ? await cache.lookup({ url }) : null;
+	const decision = decideKernel({ row: hit ? hit.meta : null });
+	const base = {
+		source: 'download',
+		reason: decision.reason,
+		transferBytes: 0,
+		/* A cache hit restores bytes without a transfer, so `measured` is
+		 * false there and the caller's row must not show a byte ratio; a
+		 * download keeps the streaming fetch's own verdict. */
+		measured: false,
+		restoreMs: hit ? hit.restoreMs : 0,
+		validated: '',
+		etag: hit ? hit.meta.etag : '',
+		lastModified: hit ? hit.meta.lastModified : '',
+		notice: '',
+		stored: false,
+	};
+	const cached = (notice) => ({
+		...base,
+		bytes: hit.bytes,
+		source: notice ? 'cache-stale' : 'cache',
+		transferBytes: 0,
+		measured: false,
+		ms: clockMs() - started,
+		validated: decision.reason === 'conditional' ? 'conditional' : 'sha256',
+		notice: notice || '',
+	});
+
+	if (decision.source === 'cache') return cached('');
+	if (decision.source === 'revalidate') {
+		if (typeof revalidate !== 'function') return cached('');
+		let probe;
+		try {
+			probe = await revalidate(url, kernelValidatorHeaders(hit.meta));
+		} catch (err) {
+			const why = String((err && err.message) || err);
+			return cached('revalidation failed (' + why + '); booted the '
+				+ 'digest-verified OPFS copy');
+		}
+		if (probe && probe.notModified) {
+			return {
+				...cached(''),
+				etag: String(probe.etag || base.etag),
+				lastModified: String(probe.lastModified || base.lastModified),
+			};
+		}
+		/* The body of the 200 IS the kernel: stream it and re-publish. */
+		if (probe && probe.bytes && probe.bytes.byteLength) {
+			const stored = cache
+				? await cache.store({
+					url,
+					bytes: probe.bytes,
+					etag: probe.etag || '',
+					lastModified: probe.lastModified || '',
+				})
+				: null;
+			return {
+				...base,
+				bytes: probe.bytes,
+				transferBytes: probe.bytes.byteLength,
+				measured: probe.measured === true,
+				ms: clockMs() - started,
+				validated: 'body',
+				etag: probe.etag || '',
+				lastModified: probe.lastModified || '',
+				stored: !!stored,
+			};
+		}
+		return cached('revalidation returned neither 304 nor bytes');
+	}
+
+	/* Nothing cached: the ordinary download, streamed and retryable. */
+	const fetched = await fetchBytes(url);
+	const bytes = kernelAsBytes(fetched.bytes, 'kernel bytes');
+	const stored = cache
+		? await cache.store({
+			url,
+			bytes,
+			etag: fetched.etag || '',
+			lastModified: fetched.lastModified || '',
+		})
+		: null;
+	return {
+		...base,
+		bytes,
+		transferBytes: bytes.byteLength,
+		measured: fetched.measured === true,
+		ms: clockMs() - started,
+		validated: 'body',
+		etag: String(fetched.etag || ''),
+		lastModified: String(fetched.lastModified || ''),
+		stored: !!stored,
+	};
 }

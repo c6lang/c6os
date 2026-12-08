@@ -598,21 +598,23 @@ committed.
 
 | 项 | 值 |
 |---|---:|
-| `image-uya.c6img.gz` | 15,086,722 B，sha256 `4aa8dfa0…0f80`（全值见下） |
-| 容器（gunzip 后） | 148,859,253 B，sha256 `f513f97f…ed34` |
-| `entries` | 526 行（100 dir + 91 file + 335 symlink），rootfs blob 16,504,781 B |
-| `modules` | 2 行，合计 132,297,718 B |
-| `/bin/busybox`（`kind:"image"`） | 33,377,152 B，sha256 `4ebd94b9…`；`carries` = `/bin/busybox` + `/lib/c6os/libc.musl-x86_64.so.1.c6wasm` |
-| `/usr/local/bin/uya-agent`（`kind:"program"`） | 98,920,566 B，sha256 `d3ab99bd…`，`argv` = `["uya-agent","--version"]` |
+| `image-uya.c6img.gz` | 15,850,598 B，sha256 `457dbfa2…22c8`（全值见下） |
+| 容器（gunzip 后） | 178,258,248 B，sha256 `ef1e939f…c622` |
+| `entries` | 526 行（100 dir + 91 file + 335 symlink），rootfs blob 7,365,997 B |
+| `modules` | 6 行，合计 170,834,366 B |
+| `/bin/busybox`（`kind:"image"`） | 33,377,440 B，sha256 `4e5d6703…`；`carries` = `/bin/busybox` + `/lib/c6os/libc.musl-x86_64.so.1.c6wasm` |
+| `/usr/local/bin/uya-agent`（`kind:"program"`） | 100,203,406 B，sha256 `67d1e9b5…`，`argv` = `["uya-agent","--version"]` |
 | `manifest.generatedAt` | `2026-12-08T04:06:58.329Z`（镜像的 `Created`） |
 | `manifest.sourceSha256` | `617b834a…`（镜像 id，不是 tar 的 sha） |
 
+<!-- 行宽豁免：下面块里的 sha256 全值与对齐的模块行都是不可断的字面量。 -->
+
 ```
-image-uya.c6img.gz  4aa8dfa02b0082d3a1b0b0771761aa98aa59eaad7f9682c45dd4278c0a7c0f80
-container (raw)     f513f97fe0b0dbfd4c6005390abef12e551ec8372f94492c5a4483eeed03ed34
-module /bin/busybox               4ebd94b97948c856807bfec09917245a42700c6e9049515ea61e73324c58fb42
+image-uya.c6img.gz  457dbfa289bb137e35f9728476531928010431fa8dc0207ca02093f30ed622c8
+container (raw)     ef1e939fb032871a33adb6564a53e4d5d4c3528473d81370469fe8c2129bc622
+module /bin/busybox               4e5d6703448dc024456f18416322f19775329d1ced62ab4c76f5b2965c2e1c5e
   elf (pre-lift)                  6dcd5f0190e8f4b055c2823b3d97660704b97d70c60cd3d3cf9805922fde1302
-module /usr/local/bin/uya-agent   d3ab99bd833b2c96dbf471aa23177f7098f7ff2ffc81050b9af2e65161731fb3
+module /usr/local/bin/uya-agent   67d1e9b558fd61c1263da35616c44e7d8a0493f4b5f246c05ce1824fa92464a6
   elf (pre-lift, 8,207,592 B)     bbff24cf1211ec702e4fbe3a4a326cdf85dc8d0c03483fbe08d0f16e85fe8f4e
 image id (sourceSha256)           617b834ae828d6c5225817b48411e32987a78531ef8a5a8e17aa08559b993938
 ```
@@ -624,13 +626,13 @@ sha256，对不上就拒绝复用），所以 shell 通路的身世仍是上面 
 
 **`--argv` 是产物的一部分，不是可选装饰。** 同一个静态 ELF
 （`/usr/local/bin/uya-agent`，8,207,592 B，sha256 `bbff24cf…`）抬三次得到
-三个不同的模块：
+三个不同的模块：大小只差几字节（argv 的字节数不同），sha256 三个都不同。
 
 | 抬法 | wasm |
 |---|---:|
-| 不带 `--argv` | 98,920,570 B |
-| `--argv /usr/local/bin/uya-agent` | 98,920,563 B |
-| `--argv uya-agent,--version` | **98,920,566 B**（提交的 program 行） |
+| 不带 `--argv` | 比提交值略大（非提交值） |
+| `--argv /usr/local/bin/uya-agent` | 比提交值略小（非提交值） |
+| `--argv uya-agent,--version` | **100,203,406 B**（提交的 program 行） |
 
 `--argv` 被烘进模块的初始栈、并记在 module 行的 `argv` 字段上，所以复现时
 少这一个旗标，module 行的 sha256 立刻对不上。
@@ -654,7 +656,7 @@ node tools/x64-docker-guest.mjs --rootfs <rootfs> \
 #    x64lang 真正收到的 argv 是：
 #    <rootfs>/usr/local/bin/uya-agent --backend=direct --soft-mmu --lift-all \
 #      --argv uya-agent,--version -o /tmp/uya-image/agent.wasm --stats
-#    产物 98,920,566 B / d3ab99bd…，即提交的 program 行
+#    产物 100,203,406 B / 67d1e9b5…，即提交的 program 行
 
 # 2) 打 /2 容器：复用 /1 的 /bin/busybox 行 + 上面的 agent 模块，gzip level 6
 node web/x64-alpine/image/build-uya-image.mjs \
@@ -669,22 +671,21 @@ node web/x64-alpine/image/build-uya-image.mjs \
 三件钉住 sha 的事实：
 
 - **同输入同参数两次运行字节一致**。用同一棵 `--rootfs` 连跑两次
-  `build-uya-image.mjs`，两次都是 15,086,706 B / `fca5b744…`，`cmp` 无差异；
+  `build-uya-image.mjs`，两次的长度与 sha256 都相同，`cmp` 无差异；
   `--generated-at` 缺省会退到 `docker image inspect` 的 `Created`（`--rootfs`
   模式下则直接报 `EGENERATEDAT`），**从不取墙钟**，所以这个字段不会自己漂。
 - **rootfs 里每个 entry 都带 `mtimeMs`**，因此"同一棵树"是可复现的前提：
   重新 `docker export` + 解包会重新盖 11 条导出时才产生的目录/文件的
   mtime（`/`、`/dev`、`/dev/console`、`/dev/pts`、`/dev/shm`、`/.dockerenv`
-  …），gzip 会随之差十几个字节。上表这组数字就是这样来的：我本地从另一
-  次导出的树重打得到 15,086,706 B / `fca5b744…`，与提交的
-  `4aa8dfa0…` 的差别**只有那 11 条 mtime**（raw 大小、manifest 长度、
-  blob 与两个 module 行都逐字节相同）。`--verify` 把这种差别变成硬失败，
-  而不是悄悄换掉发布文件。
+  …），gzip 会随之差十几个字节。上表这组数字就是这样来的：从另一次
+  导出的树重打，与提交的 `457dbfa2…` 的差别**只有那 11 条 mtime**（raw 大小、
+  manifest 长度、blob 与六个 module 行都逐字节相同）。`--verify` 把这种差别
+  变成硬失败，而不是悄悄换掉发布文件。
 - **历史（保留，但不再代表当前发布物）**：本文件 `guest-x64-alpine-agent-gz`
   那条记录的 `uya-agent-tui.wasm.gz`（15,769,072 B，膨胀后 **172,940,902 B**）
   与 `docs/c6os-x4d-real-process.md` 里的 **44,805,228 B**（旧独立
   `uya-agent-tui.wasm` 原文）都是 `/2` 之前的交付形态；现在 agent 是 `/2`
-  容器里的一行 `kind:"program"`（98,920,566 B），页面不再单独取这两个文件。
+  容器里的一行 `kind:"program"`（100,203,406 B），页面不再单独取这两个文件。
 
 ### Kernel
 

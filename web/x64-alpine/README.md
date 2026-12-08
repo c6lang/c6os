@@ -29,7 +29,7 @@ Pages root page and is served under the repository project prefix:
     build/busybox-sh-uya.wasm           /1 fallback guest wasm, 48 applets, soft MMU (pinned in docs/PROVENANCE.md)
                                         -- NOT fetched by a default boot any more
     build/uya-agent-tui.wasm.gz         gzip-only uya-agent TUI, soft MMU (pinned in docs/PROVENANCE.md)
-    rootfs-version.json                 THE ROOTFS VERSION MANIFEST: 626 B, ONE `default` slot whose
+    rootfs-version.json                 THE ROOTFS VERSION MANIFEST: 683 B, ONE `default` slot whose
                                         urls[0] is the same-origin path ./image/image-uya.c6img.gz
                                         (tools/x64-rootfs-publish.mjs writes it; Pages ships both)
     web/rootfs-cache.mjs                manifest parse + version compare + atomic OPFS rootfs cache
@@ -82,25 +82,44 @@ gets `crossOriginIsolated === true` and `SharedArrayBuffer` on the reload.
 There is no page-side command API: every byte typed in xterm travels through
 the shared-memory IN ring to the c6os tty host and the guest's `read(2)`.
 
-## The single-file firmware: ONE container, two rows
+## The single-file firmware: ONE container, six rows
 
 The published page boots **one** file, `image/image-uya.c6img.gz`.  It is a
 `c6os-x64-alpine-image/2` container built from the `alpine:3.22-uya` docker
-image's **own rootfs**, plus exactly two module rows:
+image's **own rootfs**, plus six module rows: the guest, the agent, and every
+other executable the lifter can take today:
 
 <!-- 行宽豁免：GFM 表格一行就是一整行，断行会破坏表格；列宽由内容决定。 -->
 
 | row | kind | path | bytes | what it is for |
 | --- | --- | --- | ---: | --- |
-| 0 | `image` | `/bin/busybox` | 33,377,152 | THE guest. `firmwareGuestModule()` returns this row, so a boot downloads **no** separate guest wasm |
-| 1 | `program` | `/usr/local/bin/uya-agent` | 98,920,566 | the agent. `execve("/usr/local/bin/uya-agent")` in the guest swaps this module in, so `uya-agent` typed at the prompt is the image's own file |
+| 0 | `image` | `/bin/busybox` | 33,377,440 | THE guest. `firmwareGuestModule()` returns this row, so a boot downloads **no** separate guest wasm |
+| 1 | `program` | `/usr/local/bin/uya-agent` | 100,203,406 | the agent. `execve("/usr/local/bin/uya-agent")` in the guest swaps this module in, so `uya-agent` typed at the prompt is the image's own file |
+| 2 | `program` | `/usr/bin/getent` | 9,186,213 | `getent` lifted direct (`libc.musl` linked in), argv `["getent"]` |
+| 3 | `program` | `/usr/bin/iconv` | 9,069,450 | `iconv`, same shape |
+| 4 | `program` | `/usr/bin/getconf` | 9,091,719 | `getconf`, same shape |
+| 5 | `program` | `/usr/bin/scanelf` | 9,906,138 | `scanelf`, same shape |
 
 Row 0 is the image's own `/bin/busybox` with `libc.musl-x86_64.so.1` linked into
 the *same* wasm module (lifted by `tools/x64-docker-guest.mjs`, direct backend,
 `--soft-mmu --lift-all`), and it is reused **byte-identically** from
 `image/image.c6img.gz` — the two containers therefore cannot disagree about
-`busybox --list`.  Row 1 is a `kind:"program"` row: it is not the guest, it is
-what the shell's `execve()` resolves to.
+`busybox --list`.  Rows 1-5 are `kind:"program"` rows: they are not the guest,
+they are what the shell's `execve()` resolves to.
+
+**The file row of every module path carries no bytes at all.**
+`build-uya-image.mjs` zeroes the blob window of each module path after
+`packRootfs()`: `path`, `mode` and `mtimeMs` stay, `size` becomes 0.
+`execve()` resolves a path to its module row without ever reading the file
+(`_installedProgramFor()`; `/proc/self/exe` is mapped back to `execPath`),
+so the rootfs copy was 9,138,784 B of dead weight and 3,079,078 B of gzip.
+`ls -l` therefore shows `0` for `/bin/busybox` and the five programs — by
+design, and pinned by §2b of `check-single-file-boot-node.mjs`.
+
+Programs the lifter cannot take yet keep their bytes: `/sbin/apk` and
+`/usr/bin/ssl_client` on this image both link `libcrypto.so.3`, which carries
+AVX-512 encodings the lifter does not decode, and `/sbin/apk --list`-style
+dispatch already works through busybox's own applets.
 
 Recorded facts, pinned by `web/x64-alpine/tests/check-default-image-node.mjs`,
 `check-single-file-boot-node.mjs` and the deploy gate:
@@ -113,11 +132,13 @@ Recorded facts, pinned by `web/x64-alpine/tests/check-default-image-node.mjs`,
 | `manifest.source` | `alpine:3.22-uya (COPY-only: alpine:3.22 + the prebuilt static uya-agent)` |
 | `manifest.sourceSha256` | the docker image id, `617b834ae828…` |
 | `manifest.generatedAt` | `2026-12-08T04:06:58.329Z` (the image's `Created`, UTC, ms) |
-| rootfs | 526 entries (91 files, 335 symlinks), 16,504,781 B blob |
-| row 0 | `/bin/busybox`, `kind: image`, `needed: ["libc.musl-x86_64.so.1"]`, wasm sha256 `4ebd94b9…`, lifted from `6dcd5f01…` |
-| row 1 | `/usr/local/bin/uya-agent`, `kind: program`, wasm sha256 `d3ab99bd…`, lifted from `bbff24cf…`, `argv: ["uya-agent","--version"]` |
-| container | 148,859,253 B uncompressed (sha256 `f513f97f…`), 15,086,722 B gzip (sha256 `4aa8dfa0…`) |
-| version manifest | `rootfs-version.json`, 626 B, one slot, version `alpine3.22-uya-20261208-4aa8dfa02b00` |
+| rootfs | 526 entries (100 dirs, 91 files, 335 symlinks), 7,365,997 B blob |
+| row 0 | `/bin/busybox`, `kind: image`, `needed: ["libc.musl-x86_64.so.1"]`, wasm sha256 `4e5d6703…`, lifted from `6dcd5f01…` |
+| row 1 | `/usr/local/bin/uya-agent`, `kind: program`, wasm sha256 `67d1e9b5…`, lifted from `bbff24cf…`, `argv: ["uya-agent","--version"]` |
+| rows 2-5 | `getent` `ed8e82bc…`, `iconv` `5468ad6d…`, `getconf` `245ccfd6…`, `scanelf` `89f31478…` (`kind: program`, `argv: [basename]`) |
+| modules blob | 170,834,366 B (all six rows, the container's bulk) |
+| container | 178,258,248 B uncompressed (sha256 head `ef1e939f…` / tail `d4c35284…`), 15,850,598 B gzip (sha256 `457dbfa2…`) |
+| version manifest | `rootfs-version.json`, 683 B, one slot, version `alpine3.22-uya-20261208-457dbfa289bb` |
 
 The container digest is carried as **two 32-hex keys**,
 `containerSha256Head` + `containerSha256Tail`: one 64-hex `containerSha256`
@@ -138,7 +159,8 @@ host-local static `uya-agent`) and the x64lang lifter:
 # 0. the image: alpine:3.22 + the host's uya-agent at /usr/local/bin/uya-agent
 #    docker build --platform linux/amd64 -t alpine:3.22-uya <context>
 
-# 1. the container: docker export -> pack -> two rows -> gzip level 6
+# 1. the container: docker export -> pack -> lift PROGRAMS -> zero their file bytes
+#    -> gzip level 6
 node web/x64-alpine/image/build-uya-image.mjs \
     --agent ~/.local/bin/uya-agent \
     --x64lang /tmp/v6k/build/x64lang
@@ -146,7 +168,7 @@ node web/x64-alpine/image/build-uya-image.mjs \
 # 2. the version manifest, then the gate that re-checks both
 node tools/x64-rootfs-publish.mjs \
     --file web/x64-alpine/image/image-uya.c6img.gz --slot default \
-    --version alpine3.22-uya-20261208-4aa8dfa02b00 \
+    --version alpine3.22-uya-20261208-457dbfa289bb \
     --source alpine:3.22-uya --url ./image/image-uya.c6img.gz
 node tools/wasm-browser/build-x64-alpine.mjs --root web/dist
 
@@ -162,9 +184,9 @@ The one lift the build runs, verbatim — `--argv` is part of the artifact:
             --lift-all --argv uya-agent,--version -o agent.wasm --stats
 
 The same ELF lifted with a different argv is a different module, so the flag is
-not a cosmetic default: without `--argv` the module is 98,920,570 B, with
-`--argv /usr/local/bin/uya-agent` it is 98,920,563 B, and with
-`--argv uya-agent,--version` — the shipped one — 98,920,566 B.  That is why the
+not a cosmetic default: the shipped `--argv uya-agent,--version` module is
+100,203,406 B, and the other two argv spellings land a few bytes either side of
+it (each is its own module with its own sha256).  That is why the
 producer keeps `--agent-argv` (default `uya-agent,--version`) and why the row
 records the argv it was lifted with.
 
@@ -175,14 +197,17 @@ from the same inputs reproduces the committed bytes.  Both halves can be
 checked without rebuilding the image:
 
 ```sh
-# repack from an already-exported rootfs + an already-lifted module
+# repack from an already-exported rootfs + an already-lifted agent module; the
+# four PROGRAMS entries are re-lifted from that same tree, so --x64lang is still
+# required, and the strip of their file bytes happens again from the same input
 node web/x64-alpine/image/build-uya-image.mjs \
     --rootfs /tmp/rootfs --agent-wasm /tmp/uya-agent.wasm \
+    --x64lang /tmp/v6k/build/x64lang \
     --generated-at 2026-12-08T12:06:58.329666033+08:00 \
     --source-sha256 617b834ae828d6c5225817b48411e32987a78531ef8a5a8e17aa08559b993938 \
     --out /tmp/check/image-uya.c6img.gz --verify
-# verify  byte-identical to web/x64-alpine/image/image-uya.c6img.gz: 15086722 B
-#         sha 4aa8dfa02b0082d3a1b0b0771761aa98aa59eaad7f9682c45dd4278c0a7c0f80
+# verify  byte-identical to web/x64-alpine/image/image-uya.c6img.gz: 15850598 B
+#         sha 457dbfa289bb137e35f9728476531928010431fa8dc0207ca02093f30ed622c8
 ```
 
 (`--generated-at` is normalised through `new Date(...).toISOString()`, so the
@@ -201,17 +226,21 @@ available there).
 
 | transfer | before (`/1` pair + guest wasm + opt-in agent container) | after (one file) |
 | --- | ---: | ---: |
-| `rootfs-version.json` | 824 B | 626 B |
-| `image/image-uya.c6img.gz` | — | 15,086,722 B |
+| `rootfs-version.json` | 824 B | 683 B |
+| `c6os/build/wasm-load/c6os.wasm` | 556,732 B every boot | 556,732 B once, then **0 B** (OPFS, conditional 304) |
+| `image/image-uya.c6img.gz` | — | 15,850,598 B once, then 0 B (OPFS) |
 | `image/image.c6img.gz` (the old default) | 6,456,775 B | 0 B (no longer booted) |
 | `build/busybox-sh-uya.wasm` | 11,346,777 B | 0 B (the `kind:"image"` row is the guest) |
 | `build/uya-agent-tui.wasm.gz` | 15,769,072 B | 0 B on the shell path (`uya-agent` is now the container's own row) |
-| **image + guest + agent** | **33.6 MB, plus a 14.9 MB opt-in** | **15.1 MB, one container** |
+| **image + guest + agent** | **33.6 MB, plus a 14.9 MB opt-in** | **15.9 MB, one container** |
 
-A cold boot pays ~15.1 MB once (manifest + container); every later boot pays the
-626 B manifest and reads OPFS.  The shell path no longer fetches the 172.9 MB
-`uya-agent` TUI module: `uya-agent` at the prompt execve()s the container's
-98.9 MB program row, which the container already carried.
+A cold boot pays ~16.4 MB once (manifest + kernel + container).  Every later
+boot pays the **683 B** manifest alone: the kernel comes out of OPFS after one
+conditional request that answers `304` (zero body bytes), the container comes
+out of OPFS after the version compare, and the guest is a row *inside* those
+bytes, so nothing else is fetched at all.  The shell path no longer fetches the
+172.9 MB `uya-agent` TUI module either: `uya-agent` at the prompt execve()s the
+container's 100.2 MB program row, which the container already carried.
 
 ### The busybox four do not regress
 
@@ -234,7 +263,7 @@ why `worker.js` hands the guest
 ## The container and its manifest ship together (same origin)
 
 Nothing about the firmware comes from GitHub storage any more.  The Pages
-artifact carries the container itself, and `rootfs-version.json` (626 B)
+artifact carries the container itself, and `rootfs-version.json` (683 B)
 names it with a **same-origin relative path**:
 
     ./image/image-uya.c6img.gz
@@ -263,12 +292,34 @@ what decides which container boots.
    `web/rootfs-cache.mjs`), verify length + sha256, inflate + parse **before**
    caching, publish atomically, boot.
 
+### The kernel is cached too
+
+`c6os.wasm` used to be the one boot asset with no OPFS copy, so every warm boot
+streamed all 556,732 B again.  `createKernelCache()` (same module, same atomic
+publish: write the bytes, verify them on disk, write `index.json` last) keeps
+`c6os-kernel/kernel-<sha256(url)>.wasm` plus a row carrying the response's
+`etag`/`last-modified`; `loadKernelBytes()` is the whole policy:
+
+- row with a validator → **one conditional request** (`If-None-Match` /
+  `If-Modified-Since`): `304` is a hit with zero body bytes, a `200` is a new
+  kernel and is re-stored;
+- row without a validator → the sha256 of the stored bytes is the validation and
+  **no request is sent**;
+- the probe itself fails (offline) → boot the digest-verified copy with a
+  notice.
+
+A warm boot therefore transfers the 683 B manifest and nothing else: the kernel
+row reports `cached: true, measured: false, transferBytes: 0` and the HUD says
+`内核 (c6os.wasm, OPFS 缓存)` with the restore time.  `LOAD_ASSETS` in
+`web/load-progress.mjs` lists only the four assets this page really requests
+(kernel, guest, firmware, rootfs), so no plan row can sit on `等待` forever.
+
 ### Publishing a new container
 
 ```sh
 node tools/x64-rootfs-publish.mjs \
     --file web/x64-alpine/image/image-uya.c6img.gz --slot default \
-    --version alpine3.22-uya-20261208-4aa8dfa02b00 --source alpine:3.22-uya \
+    --version alpine3.22-uya-20261208-457dbfa289bb --source alpine:3.22-uya \
     --url ./image/image-uya.c6img.gz
 node tools/wasm-browser/build-x64-alpine.mjs --root web/dist   # re-checks it
 node tools/ci/check-rootfs-manifest.mjs --dist web/dist        # the deploy gate
@@ -338,11 +389,12 @@ primitive in the shipped File System Access API (`FileSystemFileHandle.move()` i
 not cross-browser), so the commit is this two-step copy.  The copy deliberately
 writes the bytes it already holds rather than handing the staging handle to
 `write({data: fileHandle})`: headless Chromium **accepts** that call without
-throwing and stores a ~29-byte structured-clone stub instead of the 15,086,722-byte
-file, which would publish garbage on every browser.  The Node fake OPFS models
-that behaviour, so a regression fails in the suite and not only in a browser.
+throwing and stores a ~29-byte structured-clone stub instead of the
+15,850,598-byte file, which would publish garbage on every browser.  The Node
+fake OPFS models that behaviour, so a regression fails in the suite and not
+only in a browser.
 
-Delivered (gzip) bytes are cached rather than the 148.9 MB container on purpose:
+Delivered (gzip) bytes are cached rather than the 178.3 MB container on purpose:
 the manifest's sha256 then describes exactly the bytes on disk, the OPFS
 footprint stays the size of the asset, and a warm reload pays one inflate
 instead of a download.
@@ -389,8 +441,9 @@ boot's download set was unchanged and only
 
 The single-file firmware above **replaces it**: the same two rows
 (`/bin/busybox` as `kind:"image"`, `/usr/local/bin/uya-agent` as
-`kind:"program"`) now live in the default container, without `apk add nodejs`,
-which is why a default boot has the agent and pays 15.1 MB instead of
+`kind:"program"`, plus four more lifted programs) now live in the default
+container, without `apk add nodejs`,
+which is why a default boot has the agent and pays 15.9 MB instead of
 6.4 MB + a 14.9 MB opt-in.  `image-agent.c6img.gz`, `Dockerfile.agent` and
 `build-agent-image.mjs` stay in the tree as fixtures (their suite
 `check-agent-image-node.mjs` still boots them and still passes), but nothing
@@ -434,9 +487,9 @@ agent ELF and the same x64lang build.
 | format | `c6os-x64-alpine-image/2` |
 | source image | `alpine:3.22` (`apk add --no-cache nodejs` → nodejs 22.23.5-r0) |
 | rootfs | 534 entries (91 files, 336 symlinks), 16,323,130 B blob |
-| row 0 | `kind:"image"` `/bin/busybox` 33,377,152 B, sha256 `4ebd94b9…`, elf `6dcd5f01…` |
+| row 0 | `kind:"image"` `/bin/busybox` 33,377,440 B, sha256 `4e5d6703…`, elf `6dcd5f01…` |
 | row 1 | `kind:"program"` `/usr/local/bin/uya-agent` 96,571,789 B, sha256 `e368c860…`, elf `7ad1a05e…`, `argv:["uya-agent","--version"]` |
-| gz file | 14,914,732 B (raw 146,349,702 B), sha256 `37d38e5e…` |
+| gz file | 14,914,959 B (raw 146,350,008 B), sha256 `cdacff82…` |
 | `notLifted` | node, with the lifter's own refusal line (below) |
 | `withheld` | 141 file(s) + 251 symlink(s), 71,567,169 B — recorded in `manifest.withheld.paths` |
 
@@ -475,10 +528,10 @@ agent runs.
 
 So this container was **~14.9 MB over the wire and ~146 MB inflated** on top of
 the then-default ~6.4 MB, which is why it was opt-in rather than the default.
-The single-file firmware above replaces both: one 15.1 MB container carrying the
-same two rows, so nothing here is fetched any more.  The inflation still matters
+The single-file firmware above replaces both: one 15.9 MB container carrying the
+same six rows, so nothing here is fetched any more.  The inflation still matters
 as much as the download: a `/2` module is one flat wasm, and exec is
-synchronous, so the whole 98.9 MB agent module is fetched and compiled even if
+synchronous, so the whole 100.2 MB agent module is fetched and compiled even if
 the user never types `uya-agent`, and a cached second boot pays that inflate
 again.  There is no per-module lazy fetch in the page today; the corpus now pays
 it once, in the one container the page would have fetched anyway.  A smaller row
@@ -635,8 +688,8 @@ the build id
 ### What the HUD says
 
 `#guest-source` sits next to the build id (the boot overlay repeats it):
-`guest: image /bin/busybox (.c6wasm, the container's own module) · 33377152 B
-· sha256 4ebd94b9…` by default, `guest: ?guest=/tmp/busybox-dyn.wasm ·
+`guest: image /bin/busybox (.c6wasm, the container's own module) · 33377440 B
+· sha256 4e5d6703…` by default, `guest: ?guest=/tmp/busybox-dyn.wasm ·
 11346841 B · sha256 a1b2c3d4…` or `guest: uploaded my-guest.wasm …`, in the
 warning colour while the last override was rejected.  The full text (including
 the Worker's `guestUrl`) is in the element's tooltip, and
@@ -917,7 +970,7 @@ the same file list the builder's `REQUIRED` list names, then
 `node tools/ci/check-rootfs-manifest.mjs --dist web/dist`, then force-pushes
 `web/dist` to `gh-pages`.  It ships **two** rootfs files and nothing else:
 `rootfs-version.json` and the one container it names,
-`image/image-uya.c6img.gz` (15.1 MB, well under GitHub's 100 MB per-file
+`image/image-uya.c6img.gz` (15.9 MB, well under GitHub's 100 MB per-file
 limit).  Both gates ban `image/image.c6img.gz`, `image/image-agent.c6img.gz`,
 `image/image.bin`, `image/manifest.json` and a stray `image/image.c6img.gz`, and
 both fail if the manifest disagrees with the container in this tree — the

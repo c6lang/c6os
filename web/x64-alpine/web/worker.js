@@ -36,7 +36,12 @@ import {
 	now,
 	streamFetchBytes,
 } from './load-progress.mjs';
-import { createRootfsCache, loadRootfsImage } from './rootfs-cache.mjs';
+import {
+	createKernelCache,
+	createRootfsCache,
+	loadKernelBytes,
+	loadRootfsImage,
+} from './rootfs-cache.mjs';
 
 /* Host logging is opt-in: the page passes `debug: true` in the start message
  * (window.__C6OS_PAGE.debug or `?debug=1`).  Off by default: no [worker] /
@@ -229,6 +234,10 @@ async function measurePhase(phase, fn) {
 
 const ASSET_LABELS = {
 	kernel: '内核 (c6os.wasm)',
+	/* Shown only on an OPFS cache hit: the kernel row renamed to what actually
+	 * happened on that load (restored from disk, no network).  See
+	 * loadKernelAsset. */
+	'kernel-cached': '内核 (c6os.wasm, OPFS 缓存)',
 	guest: '客户机 (busybox wasm)',
 	agent: '附加资源 (uya-agent gz)',
 	'agent-inflate': '解压 uya-agent (inflate)',
@@ -248,8 +257,15 @@ const ASSET_LABELS = {
 
 /* Stream one URL, reporting bytes, and keep retrying it (and only it) until
  * the page says the asset is reachable again.  Returns the same shape as
- * streamFetchBytes(). */
-async function fetchAsset(id, url, phase) {
+ * streamFetchBytes().
+ *
+ * `finalRow: false` keeps the in-flight progress samples but suppresses the
+ * closing `done` row: the kernel's done row is the OPFS-aware one posted by
+ * `postKernelRow()`, and an asset must not report two different done rows
+ * (the second one silently wins in the overlay, so the row would say
+ * "measured download" on a boot that restored from disk). */
+async function fetchAsset(id, url, phase, options = {}) {
+	const { finalRow = true } = options;
 	const label = ASSET_LABELS[id] || id;
 	let target = url;
 	let first = true;
@@ -268,13 +284,15 @@ async function fetchAsset(id, url, phase) {
 					});
 				},
 			});
-			post({
-				type: 'asset', id, label, url: target, phase,
-				loaded: result.bytes.byteLength, total: result.total,
-				measured: result.measured, done: true,
-				ms: result.ms, rate: result.rate,
-				status: result.status,
-			});
+			if (finalRow) {
+				post({
+					type: 'asset', id, label, url: target, phase,
+					loaded: result.bytes.byteLength, total: result.total,
+					measured: result.measured, done: true,
+					ms: result.ms, rate: result.rate,
+					status: result.status,
+				});
+			}
 			return result;
 		} catch (err) {
 			const status = Number(err && err.status) || 0;
@@ -521,6 +539,32 @@ async function loadDefaultFirmware(message) {
 	return firmware;
 }
 
+/* The container's `kind:"program"` row, i.e. a wasm module the image installs
+ * into its own VFS for execve() (the single-file container's uya-agent).  Its
+ * presence means the boot ALREADY has that program: nothing else has to arrive
+ * over the network for `uya-agent` to run.  `null` for a `/1` container (no
+ * module table) or an image whose rows are all `kind:"image"`.
+ *
+ * @returns {{path:string, bytes:number, sha256:string}|null}
+ */
+function firmwareApplicationRow(firmware) {
+	const rows = firmware && firmware.manifest && firmware.modules
+		&& Array.isArray(firmware.manifest.modules)
+		? firmware.manifest.modules
+		: null;
+	if (!rows || firmware.modules.size === 0) return null;
+	const row = rows.find((entry) => entry && entry.kind === 'program');
+	if (!row) return null;
+	const key = row.path || row.module;
+	const bytes = key ? firmware.modules.get(key) : null;
+	if (!bytes || !bytes.byteLength) return null;
+	return {
+		path: String(key),
+		bytes: bytes.byteLength,
+		sha256: typeof row.sha256 === 'string' ? row.sha256 : '',
+	};
+}
+
 /* Whichever image this boot uses: bytes from the page (HUD upload, a cached
  * upload, `?firmware=`), the published rootfs resolved through the version
  * manifest, or the container URL this page ships by itself.  `null` means "no
@@ -600,9 +644,25 @@ async function loadRootfsFirmware(message) {
 			/* ONE attempt: a failure is expected (offline, a first paint while the
 			 * CDN still serves an old page) and rootfs-cache.mjs then decides
 			 * between "boot the cached version with a notice" and "there is
-			 * nothing to boot". */
-			fetchManifest: async (url) => new TextDecoder().decode(
-				(await streamFetchBytes(url)).bytes),
+			 * nothing to boot".
+			 *
+			 * This is the WARM path (OPFS already holds the container), and the
+			 * version manifest is then the one request the whole boot still
+			 * makes -- a few hundred bytes that decide between "cache hit" and
+			 * "download 14.9 MB".  It is reported as a measured row on both
+			 * paths (the cold one goes through `fetchManifestRetry` below), so
+			 * the boot plan never leaves a planned row on "等待". */
+			fetchManifest: async (url) => {
+				const result = await streamFetchBytes(url);
+				post({
+					type: 'asset', id: 'rootfs',
+					label: ASSET_LABELS.rootfs, url, phase: 'firmware',
+					loaded: result.bytes.byteLength, total: result.total,
+					measured: result.measured, done: true,
+					ms: result.ms, rate: result.rate, status: result.status,
+				});
+				return new TextDecoder().decode(result.bytes);
+			},
 			/* Deployed, a cold visitor has no cache to fall back to, so the
 			 * manifest goes through the shared measured/retryable asset path
 			 * (`?fail=rootfs`, one row, and the 重试 button replays this URL).
@@ -684,6 +744,98 @@ function rootfsDevAllowed() {
 	} catch {
 		return false;
 	}
+}
+
+/* ---- the kernel, out of OPFS on a warm boot -----------------------------
+ *
+ * `c6os.wasm` is 543.7 KB of deterministic bytes for a given URL, and it used
+ * to be downloaded in full on EVERY boot -- including a reload that restored
+ * the 14.9 MB container from OPFS, so the loader showed "来自 OPFS 缓存" for
+ * the container and then pulled 543.7 KB of network for the kernel.
+ * `web/rootfs-cache.mjs` (its kernel section) keeps the bytes in OPFS and
+ * re-validates them for the
+ * price of one conditional request (304 => 0 body bytes); the policy and the
+ * atomic publish live there, this file only sequences the step and reports the
+ * row.
+ *
+ * The 重试 path is unchanged for the one case that can fail visibly (a real
+ * download): `fetchAsset('kernel', ...)` still parks on `waitForRetry()`.  A
+ * failed *revalidation probe* is not a failed boot -- the cached kernel is
+ * digest-verified -- so it boots from disk and says why. */
+let kernelCache = null;
+function getKernelCache() {
+	if (kernelCache === null) {
+		try {
+			kernelCache = createKernelCache();
+		} catch {
+			kernelCache = false;
+		}
+	}
+	return kernelCache || null;
+}
+
+/* The one conditional request the kernel cache asks for: 304 means the cached
+ * bytes are still what the host serves (no body, nothing to stream), 200 means
+ * the asset moved and this response's body IS the new kernel. */
+async function revalidateKernel(url, headers) {
+	const probe = await streamFetchBytes(url, { headers });
+	if (probe.notModified) return probe;
+	return {
+		notModified: false,
+		bytes: probe.bytes,
+		measured: probe.measured === true,
+		etag: probe.etag || '',
+		lastModified: probe.lastModified || '',
+	};
+}
+
+/* The kernel row in the loading overlay.  A cache hit must not read like a
+ * download (see formatAssetRow in load-progress.mjs): the row is renamed,
+ * `measured:false` and `cached:true`, and `transferBytes` is 0 -- the number
+ * the page's HUD and window.__C6OS_load show. */
+function postKernelRow(url, result) {
+	const hit = result.source === 'cache' || result.source === 'cache-stale';
+	post({
+		type: 'asset', id: 'kernel',
+		label: hit ? ASSET_LABELS['kernel-cached'] : ASSET_LABELS.kernel,
+		url, phase: 'kernel',
+		loaded: result.bytes.byteLength, total: result.bytes.byteLength,
+		measured: hit ? false : result.measured === true,
+		done: true, cached: hit,
+		ms: hit ? result.restoreMs : result.ms,
+		rate: 0, status: hit ? 304 : 200,
+		transferBytes: hit ? 0 : result.transferBytes,
+	});
+}
+
+/* Fetch (or restore) the kernel.  Returns the same `{bytes}` shape the call
+ * sites used before, plus the provenance the meta message and the HUD need:
+ * `source`, `transferBytes`, `restoreMs`, the validators and `notice`. */
+async function loadKernelAsset(message) {
+	const url = String(message.c6osUrl || '');
+	const result = await loadKernelBytes({
+		url,
+		cache: getKernelCache(),
+		/* The shared measured/retryable path: one row, `?fail=kernel`, and the
+		 * 重试 button replays this URL. */
+		fetchBytes: async (target) => fetchAsset('kernel', target, 'kernel',
+			/* The OPFS-aware done row is postKernelRow's; see fetchAsset. */
+			{ finalRow: false }),
+		revalidate: revalidateKernel,
+	});
+	postKernelRow(url, result);
+	if (result.source === 'cache' || result.source === 'cache-stale') {
+		log('kernel restored from OPFS cache: ' + result.bytes.byteLength
+			+ ' B in ' + Math.round(result.restoreMs) + ' ms, 0 B transferred ('
+			+ result.validated + ')'
+			+ (result.notice ? '; ' + result.notice : ''));
+	} else {
+		log('kernel downloaded: ' + result.transferBytes + ' B ('
+			+ result.validated + ')'
+			+ (result.stored ? ', cached in OPFS' : ', not cached'));
+	}
+	if (result.notice) post({ type: 'log', line: '[kernel] ' + result.notice });
+	return result;
 }
 
 async function startNetBridge(message) {
@@ -777,15 +929,52 @@ async function boot(message) {
 	const fwGuest = firmware && message.guestFromFirmware !== false
 		? firmwareGuestModule(firmware)
 		: null;
+	/* The agent module the container already installs (`kind:"program"`): when
+	 * that row exists, an out-of-band `agentGzUrl`/`agentUrl` is a duplicate of
+	 * bytes this boot is holding anyway, so it is ignored -- and SAID so, with
+	 * the row and the URL, instead of silently staging 172.9 MB twice.  A page
+	 * that boots a container sends neither field (web/page.js), so this only
+	 * fires for a stale config or a hand-made start message. */
+	const fwProgram = firmwareApplicationRow(firmware);
+	const legacyAgentUrl = String(message.agentGzUrl || message.agentUrl || '');
+	const agentFromContainer = !!fwProgram && !!legacyAgentUrl;
+	/* The guest URL: the page's own (a `?guest=`/uploaded blob:, or a `/1`
+	 * page's configured wasm), or -- when a container boot withheld it -- the
+	 * legacy fallback reached for ONLY if the container carries no module
+	 * table.  A `/2` container therefore makes zero guest requests. */
+	const guestUrl = fwGuest
+		? ''
+		: String(message.guestUrl || message.guestFallbackUrl || '');
+	if (fwGuest && message.guestFallbackUrl) {
+		post({
+			type: 'log',
+			line: 'guest: ' + fwGuest.path + ' from the container; the legacy '
+				+ message.guestFallbackUrl + ' fallback was not requested',
+		});
+	}
+	if (agentFromContainer) {
+		post({
+			type: 'log',
+			line: 'agent module: the container already installs ' + fwProgram.path
+				+ ' (kind:"program", ' + fwProgram.bytes + ' B); ignoring the '
+				+ 'out-of-band ' + legacyAgentUrl,
+		});
+	}
 	/* Phase order is the user-visible order (see load-progress.mjs):
 	 * kernel download -> kernel compile -> guest download -> guest compile ->
 	 * image -> instantiate -> shell.  Downloads are streamed and measured;
 	 * the compile/instantiate steps are real, unobservable-to-percent steps
 	 * whose elapsed time is reported honestly instead of a fake bar. */
 	phaseBegin('kernel');
-	const kernelFetch = await fetchAsset('kernel', message.c6osUrl, 'kernel');
+	const kernelStarted = now();
+	/* The kernel comes out of OPFS on a warm boot (0 bytes transferred, one
+	 * conditional request at most) and is streamed + cached on a cold one; the
+	 * row it reports says which (see loadKernelAsset). */
+	const kernelFetch = await loadKernelAsset(message);
 	const c6osBytes = kernelFetch.bytes;
-	phaseDone('kernel', kernelFetch.ms);
+	phaseDone('kernel', kernelFetch.ms || (now() - kernelStarted));
+	const kernelCached = kernelFetch.source === 'cache'
+		|| kernelFetch.source === 'cache-stale';
 
 	await measurePhase('kernel-compile', async () => {
 		await WebAssembly.compile(c6osBytes);
@@ -806,9 +995,18 @@ async function boot(message) {
 			measured: false, carried: true, done: true, ms: 0, rate: 0, status: 0,
 		});
 	}
+	if (!fwGuest && !guestUrl) {
+		/* Nothing can supply the guest wasm: no module table in whatever image
+		 * this boot has, and no URL from the page.  Failing here is honest --
+		 * the alternative is fetchAsset(undefined), which would loop on the
+		 * retry gate forever. */
+		throw new Error('no guest module: the image carries no kind:"image" '
+			+ 'module table and the page sent no guestUrl '
+			+ '(a /1 page must configure PAGE.guestUrl)');
+	}
 	const [guestFetch, agentAsset] = await Promise.all([
-		fwGuest ? Promise.resolve(null) : fetchAsset('guest', message.guestUrl, 'guest'),
-		loadAgentAsset(message),
+		fwGuest ? Promise.resolve(null) : fetchAsset('guest', guestUrl, 'guest'),
+		agentFromContainer ? Promise.resolve(null) : loadAgentAsset(message),
 	]);
 	const guestBytes = fwGuest ? fwGuest.bytes : guestFetch.bytes;
 	phaseDone('guest', fwGuest ? 0 : now() - guestStarted);
@@ -875,6 +1073,16 @@ async function boot(message) {
 		},
 		wasm: {
 			c6osBytes: c6osBytes.length,
+			/* How the kernel reached this boot: `c6osCached` is the OPFS hit,
+			 * `c6osTransferBytes` the network bytes it cost (0 on a hit), and
+			 * `c6osKernelSource` why (`cache` / `cache-stale` / `download`).
+			 * The HUD and window.__C6OS_load read these, so a warm boot can
+			 * say "kernel restored from disk" instead of implying a download. */
+			c6osCached: kernelCached,
+			c6osTransferBytes: kernelFetch.transferBytes || 0,
+			c6osRestoreMs: Math.round(kernelFetch.restoreMs || 0),
+			c6osKernelSource: kernelFetch.source,
+			c6osKernelValidated: kernelFetch.validated || '',
 			guestBytes: guestBytes.length,
 			agentBytes: agentBytes ? agentBytes.length : 0,
 			agentEncoding: agentAsset ? agentAsset.encoding : null,
@@ -891,7 +1099,16 @@ async function boot(message) {
 			}
 			: { source: 'url', path: null, bytes: guestBytes.length, sha256: '', elfSha256: '', needed: [] },
 	});
-	post({ type: 'log', line: `c6os kernel: ${c6osBytes.length} B (canonical linux_syscall ABI)` });
+	post({
+		type: 'log',
+		line: `c6os kernel: ${c6osBytes.length} B (canonical linux_syscall ABI)`
+			+ (kernelCached
+				? `, restored from OPFS cache in `
+					+ `${Math.round(kernelFetch.restoreMs || 0)} ms (0 B transferred`
+					+ `${kernelFetch.validated ? ', ' + kernelFetch.validated : ''})`
+				: `, ${kernelFetch.transferBytes} B downloaded`)
+			+ (kernelFetch.notice ? `; ${kernelFetch.notice}` : ''),
+	});
 	post({
 		type: 'log',
 		line: fwGuest
@@ -942,6 +1159,14 @@ async function boot(message) {
 	 * while the guest is still booting): service it before the guest starts. */
 	pumpHostControl();
 	const image = { manifest, blob };
+	/* The terminal name the guest gets: `?term=` on the page (forwarded as
+	 * `message.term`, the tests use the same field) or the browser terminal's
+	 * own value.  The shape check is not cosmetic: envp is a list of strings
+	 * joined with `=`, so anything else could smuggle in a second entry. */
+	const termName = typeof message.term === 'string'
+		&& /^[A-Za-z0-9._-]{1,40}$/.test(message.term)
+		? message.term
+		: 'xterm-256color';
 	/* One additive field on the existing stage message: the page ignores it, a
 	 * reader (and the arch acceptance) gets the descriptor of exactly the
 	 * module that built this boot's host bindings. */
@@ -958,8 +1183,20 @@ async function boot(message) {
 		/* PATH must contain /usr/local/bin: the single container installs
 		 * `uya-agent` there, and that is the name a user types at the prompt.
 		 * The adapter's default (/bin:/sbin:/usr/bin:/usr/sbin) would make the
-		 * bare name "not found" and leave only the absolute path working. */
-		envp: ['PATH=/usr/local/bin:/bin:/sbin:/usr/bin:/usr/sbin'],
+		 * bare name "not found" and leave only the absolute path working.
+		 * The rest is what a real terminal hands its shell, and the image has
+		 * no /etc/profile to supply it: the TUI reads TERM for its colour
+		 * depth and its scroll gate (src/term/tui/frame.uya, mp4svg.uya), the
+		 * agent reads HOME for its session directory and SHELL for the
+		 * `/tty` pane's command.  With an empty TERM the agent still runs,
+		 * but it silently picks its 16-colour palette and the "no SU" scroll
+		 * path, which is wrong for the browser terminal it is drawn on. */
+		envp: ['PATH=/usr/local/bin:/bin:/sbin:/usr/bin:/usr/sbin',
+			'HOME=/root',
+			'SHELL=/bin/sh',
+			`TERM=${termName}`,
+			'COLORTERM=truecolor',
+		],
 		/* Installed modules from a /2 firmware: a store the adapter resolves
 		 * execve/dlopen through.  Undefined for every /1 image, which keeps the
 		 * old behaviour exactly. */
