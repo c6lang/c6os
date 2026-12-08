@@ -146,9 +146,12 @@ uya-agent 都实例化成 wasm，峰值 RSS 以 GB 计。本机（64 GB / 44 核
 
 | 跑法 | 峰值 RSS | 墙钟 |
 |---|---:|---:|
-| `check-single-file-boot-node.mjs`（单跑页面测试） | **≈ 952 MiB** | 2.1 s |
+| `check-single-file-boot-node.mjs`（单跑页面测试） | **966.7 MiB** | 2.2 s |
 | guest 里跑 uya-agent 自测 ASYNC 轮（`run-guest.mjs`） | **8,347 MiB** | 12.3 s |
 | 上面两个并行 | **≈ 17 GB** | — |
+| `check-proc-slot-node.mjs`（默认：只跑内核表那腿） | **132.9 MiB** | 0.4 s |
+| 同上 + `C6OS_HEAVY_TESTS=1`（1,264 个 guest 进程） | **1,941 MiB** | 37 s |
+| `check-child-instance-cap-node.mjs`（上限自测） | **331 MiB**（子进程内） | 29 s |
 
 最后一行就是事故现场：两个重活叠在一起，再挂一个别的测试，64 GB 机器直接
 进 swap（当时 swap 用掉 9 GB，整机卡死）。所以规定：
@@ -195,7 +198,66 @@ node tools/ci/heavy-run.mjs --max 12G -- \
 （`MemoryMax`）。用 `ulimit -v 12G` 跑上面那个页面测试会直接红，不是
 「跑得慢一点」。
 
-`tools/ci/check-heavy-run-node.mjs` 是这个闸自己的自测（36 条断言：并发
-第二个 rc=75 且不启动子进程、正常退出后锁清掉、非 0 退出码透传、
-`--max` 非法值 rc=2、peak/wall/rc 三行都在、死锁被回收、真实后端
-systemd-run 那一腿）。
+`tools/ci/check-heavy-run-node.mjs` 是这个闸自己的自测（并发第二个
+rc=75 且不启动子进程、正常退出后锁清掉、非 0 退出码透传、`--max` 非法值
+rc=2、`--max-rss` 超限 rc=99 且那行写明实测峰值与阈值、peak/wall/rc 三行
+都在、死锁被回收、真实后端 systemd-run 那一腿）。
+
+### 内存断言：`--max-rss <MB>`
+
+`--max` 是 **cgroup 硬闸**（超了被内核杀，rc=137），`--max-rss` 是
+**预算断言**（跑完读 `/proc/<pid>/status` 的 `VmHWM`，超了 rc=99）。两者
+互补：前者防止把机器带走，后者防止重活悄悄膨胀。默认关闭——每个套件都带
+一个阈值只会让闸变脆；预算明确的套件自己声明：
+
+```sh
+node tools/ci/heavy-run.mjs --max 12G --max-rss 1200 -- \
+    node web/x64-alpine/tests/check-single-file-boot-node.mjs
+# [heavy] rss cap 1200 MiB (--max-rss)
+# [heavy] peak RSS 966.7 MiB
+# [heavy] rc 0
+# 超了则多一行，且 rc 变成 99：
+# [heavy] rss over: peak 1300.2 MiB > --max-rss 1200 MiB (rc 99)
+```
+
+### 同时存活的 guest 实例上限（`C6OS_MAX_CHILD_INSTANCES`）
+
+上面那个 8,347 MiB 的根子不是「编译大模块」，而是**一个活着的 guest
+进程就是一个 `WebAssembly.Instance` 加一份完整线性内存**（shipped
+busybox：约 11 MB wasm + 约 41 MB 内存），而 fork 在页面模型里真的是整份
+内存拷贝。此前没有任何东西限制「同时活几个」，于是一个跑几百进程的套件
+能吃光整机；`ulimit -v` 又不能用来限（见上）。
+
+现在 adapter 数着活着的镜像：`_liveInstances`，**上限默认 16**
+（`C6OS_MAX_CHILD_INSTANCES=<n>` 覆盖，`0` = 不限）。到上限后 fork 得到
+**-EAGAIN**（`fork()` 返回 -1、errno EAGAIN，ash 打
+`can't fork: Resource temporarily unavailable`），而不是继续吃内存；
+`wait4` 收尸时 `_retireProcessMemory()` 立刻把 instance / 内存 / 快照
+（含 replay 自己那份父镜像拷贝）一并放开并从集合里摘掉——这是让 GC 真能
+把 RSS 还回去的关键（Map/数组留着引用，GC 收不回）。
+
+上限数的是**同时**活着的实例，不是 fork 次数：`for i in …; do sh -c true;
+done` 这种一次一个的循环永远碰不到上限（实测 1,000 次 fork 后活实例回到
+0、RSS 只多 88 MiB），而被 co-resident 撑开进程树的才会被拒。页面上真会
+用到的并发（一条管道 + 每个 pane 一两个 `cmd &`）离 16 还很远；真需要更多
+的套件显式放宽（`check-proc-slot-node.mjs` 的 64 并发腿就是
+`{ maxChildInstances: 0 }`，因为它测的是**内核行**而不是宿主镜像）。
+
+自测：`node web/x64-alpine/tests/check-child-instance-cap-node.mjs`
+（34 条断言：resolver、纯谓词、guest 内 N+8 次 fork 只成 N 个且拿到
+EAGAIN、1,000 次顺序 fork 后无残留实例且 RSS 回落、环境变量真的生效）。
+
+### 重活套件门控：`C6OS_HEAVY_TESTS=1`
+
+**在 guest 里跑大套件**的腿（几百上千次 fork）统一 opt-in：
+
+* 未设 `C6OS_HEAVY_TESTS=1`：每条腿打一行
+  `skip (heavy: set C6OS_HEAVY_TESTS=1) <腿名>`，套件仍然 **exit 0**；
+* 设了：腿照旧跑，仍然必须走 `heavy-run.mjs`（一次一个）。
+
+页面默认路径（`check-single-file-boot-node.mjs` 那类 ~1 GB 的）不在门控
+里——它是页面本身的验收，默认必须跑。门控的是「负载在 guest 里」的腿：
+目前是 `check-proc-slot-node.mjs` 的 churn / concurrency / long-loop 三腿
+（默认 0.4 s / 132.9 MiB，全开 37 s / 1,941 MiB）；helper 在
+`web/x64-alpine/tests/heavy-gate.mjs`，新腿直接
+`if (heavyGate('<腿名>')) await someLeg();`。

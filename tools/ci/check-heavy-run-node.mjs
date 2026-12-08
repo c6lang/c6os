@@ -181,6 +181,53 @@ check('a missing command is refused with rc 2',
 	(await tool(['--max', '1G'])).code === 2);
 check('no lock is left behind by a usage error', !fs.existsSync(LOCK));
 
+/* ---- 4b. --max-rss: the budget assertion ------------------------------
+ *
+ * Off by default (a cap that fired on every suite would make the gate flaky),
+ * so the legs below pass it explicitly: over the threshold the run must exit
+ * 99 AND say what it measured, under it the child's own status passes through
+ * unchanged.  A malformed value is a usage error before any child starts. */
+const rssOverMarker = marker('rss-over');
+const rssOver = await tool(['--max', '1G', '--max-rss', '16', '--',
+	process.execPath, CHILD, rssOverMarker, '0', '0', 'rss']);
+check('a run over --max-rss exits 99', rssOver.code === 99,
+	'rc ' + rssOver.code + ' ' + JSON.stringify(rssOver.out.slice(-200)));
+check('the over-budget report names the measured peak and the threshold',
+	/\[heavy\] rss over: peak [\d.]+ MiB > --max-rss 16 MiB/.test(rssOver.out),
+	JSON.stringify(rssOver.out));
+check('the measured peak in that line is the real one',
+	peakMiB(rssOver.out) > 16, peakMiB(rssOver.out) + ' MiB');
+check('the rss cap is announced up front',
+	/\[heavy\] rss cap 16 MiB \(--max-rss\)/.test(rssOver.out),
+	JSON.stringify(rssOver.out.slice(0, 200)));
+check('the command really ran before the budget was judged',
+	fs.existsSync(rssOverMarker));
+check('the lock is released after an over-budget run',
+	!fs.existsSync(LOCK));
+
+const rssUnderMarker = marker('rss-under');
+const rssUnder = await tool(['--max', '1G', '--max-rss', '4000', '--',
+	process.execPath, CHILD, rssUnderMarker, '0', '0', 'rss']);
+check('a run under --max-rss passes the child status through',
+	rssUnder.code === 0, 'rc ' + rssUnder.code);
+check('an under-budget run prints no over line',
+	!/rss over:/.test(rssUnder.out), JSON.stringify(rssUnder.out));
+const rssPassMarker = marker('rss-pass');
+const rssPass = await tool(['--max', '1G', '--max-rss=4000', '--',
+	process.execPath, CHILD, rssPassMarker, '0', '3']);
+check('a non-zero child status still passes through under the budget',
+	rssPass.code === 3, 'rc ' + rssPass.code);
+check('--max-rss=<MB> is accepted as one argument', rssPass.code === 3
+	&& /rss cap 4000 MiB/.test(rssPass.out), JSON.stringify(rssPass.out));
+const rssBadMarker = marker('rss-bad');
+for (const bad of ['banana', '0', '-5', '1.5', '']) {
+	const r = await tool(['--max', '1G', '--max-rss', bad, '--',
+		process.execPath, CHILD, rssBadMarker, '0', '0']);
+	check('--max-rss ' + JSON.stringify(bad) + ' is refused with rc 2',
+		r.code === 2, 'rc ' + r.code + ' ' + JSON.stringify(r.err));
+}
+check('a refused --max-rss starts no command', !fs.existsSync(rssBadMarker));
+
 /* ---- 5. a dead holder is reclaimed, not waited on --------------------- */
 const deadPid = await new Promise((resolve) => {
 	const c = spawn(process.execPath, ['-e', 'process.exit(0)']);
@@ -214,4 +261,4 @@ if (failures) {
 	process.exit(1);
 }
 console.log('\nPASS: heavy-run gate (mutex, release, passthrough, --max, ' +
-	'report, stale reclaim)');
+	'--max-rss budget, report, stale reclaim)');

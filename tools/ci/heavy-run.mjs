@@ -12,10 +12,17 @@
  *   cap    — systemd-run --user --scope -p MemoryMax=<--max> when that
  *            works here, a plain spawn otherwise.
  *   report — peak RSS / wall / rc, so a log says what the job cost.
+ *   assert — optional `--max-rss <MB>`: the job's peak RSS must stay under
+ *            that many MiB, or the run exits 99 after the child is gone.  Off
+ *            by default (a cap that silently fired on every suite would turn
+ *            a measurement into a flaky gate); a suite whose budget is known
+ *            states it, and the log then carries the number that broke.
  *
- * Usage: node tools/ci/heavy-run.mjs --max 12G -- node <test.mjs> [args...]
+ * Usage: node tools/ci/heavy-run.mjs --max 12G [--max-rss 1200] -- \
+ *            node <test.mjs> [args...]
  * Env: TMPDIR (lock dir), HEAVY_RUN_FORCE_PLAIN=1 (skip systemd-run).
- * Exit: the command's status (137 = OOM kill), 75 = lock held, 2 = usage.
+ * Exit: the command's status (137 = OOM kill), 75 = lock held, 2 = usage,
+ *       99 = the run finished but its peak RSS passed --max-rss.
  */
 import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -24,6 +31,7 @@ import path from 'node:path';
 
 const EX_TEMPFAIL = 75;
 const EX_USAGE = 2;
+const EX_RSS = 99;
 const LOCK_NAME = 'c6os-heavy.lock';
 const SAMPLE_MS = 100;
 const UNITS = { '': 1, K: 1024, M: 1024 ** 2, G: 1024 ** 3 };
@@ -40,6 +48,17 @@ function parseMax(text) {
 	const n = Number(m[1]);
 	if (!(n > 0)) die('--max "' + text + '" must be greater than zero');
 	return { max: n + unit, bytes: n * UNITS[unit] };
+}
+
+/* `--max-rss` is a plain MiB count: it is an assertion about this suite's
+ * budget, not a cgroup size, so it takes no unit suffix and no fraction. */
+function parseMaxRss(text) {
+	if (!/^[0-9]+$/.test(String(text || ''))) {
+		die('--max-rss "' + text + '" is not a whole number of MiB (e.g. 1200)');
+	}
+	const mib = Number(text);
+	if (!(mib > 0)) die('--max-rss "' + text + '" must be greater than zero');
+	return mib;
 }
 
 function readLock(file) {
@@ -115,6 +134,7 @@ function pickBackend() {
 
 const argv = process.argv.slice(2);
 let max = null;
+let maxRssText = null;
 let command = null;
 for (let i = 0; i < argv.length; i += 1) {
 	const a = argv[i];
@@ -124,6 +144,8 @@ for (let i = 0; i < argv.length; i += 1) {
 	}
 	if (a === '--max') max = argv[++i];
 	else if (a.startsWith('--max=')) max = a.slice(6);
+	else if (a === '--max-rss') maxRssText = argv[++i];
+	else if (a.startsWith('--max-rss=')) maxRssText = a.slice(10);
 	else if (a === '-h' || a === '--help') {
 		process.stdout.write('usage: node tools/ci/heavy-run.mjs ' +
 			'--max 12G -- <command> [args...]\n  75: lock held\n');
@@ -133,6 +155,7 @@ for (let i = 0; i < argv.length; i += 1) {
 if (max == null) die('--max is required (e.g. --max 12G)');
 if (!command || command.length === 0) die('no command: put it after --');
 const cap = parseMax(max);
+const maxRss = maxRssText === null ? null : parseMaxRss(maxRssText);
 const backend = pickBackend();
 const lock = acquireLock();
 let holding = true;
@@ -154,6 +177,9 @@ process.stdout.write(backend.kind === 'systemd-run'
 		' GiB) via systemd-run --user --scope\n'
 	: '[heavy] cap none (' + backend.why + '); serialised only\n');
 process.stdout.write('[heavy] cmd ' + command.join(' ') + '\n');
+if (maxRss !== null) {
+	process.stdout.write('[heavy] rss cap ' + maxRss + ' MiB (--max-rss)\n');
+}
 
 let file = command[0];
 let args = command.slice(1);
@@ -193,8 +219,17 @@ child.on('close', (code, signal) => {
 	sample();
 	const wall = Number(process.hrtime.bigint() - started) / 1e9;
 	const rc = code !== null ? code : 128 + (os.constants.signals[signal] || 0);
-	process.stdout.write('[heavy] peak RSS ' + (peak / 1024 ** 2).toFixed(1) +
+	const peakMiB = peak / 1024 ** 2;
+	process.stdout.write('[heavy] peak RSS ' + peakMiB.toFixed(1) +
 		' MiB\n[heavy] wall ' + wall.toFixed(1) + ' s\n[heavy] rc ' + rc +
 		(signal ? ' (' + signal + ')' : '') + '\n');
+	/* The budget check is reported before the exit either way: a passing run
+	 * has to show how close it was, or the next suite's number means
+	 * nothing. */
+	if (maxRss !== null && peakMiB > maxRss) {
+		process.stdout.write('[heavy] rss over: peak ' + peakMiB.toFixed(1) +
+			' MiB > --max-rss ' + maxRss + ' MiB (rc ' + EX_RSS + ')\n');
+		process.exit(EX_RSS);
+	}
 	process.exit(rc);
 });

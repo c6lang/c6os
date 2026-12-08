@@ -46,10 +46,21 @@
  * Usage:
  *   node web/x64-alpine/tests/check-proc-slot-node.mjs
  *   CHURN=200 CONC=64 LOOP=1000 node web/x64-alpine/tests/check-proc-slot-node.mjs
+ *
+ * The three guest legs (churn, concurrency, long loop) fork 1,264 processes
+ * between them and cost ~2,000 MiB of host RSS, so they are OPT-IN: without
+ * `C6OS_HEAVY_TESTS=1` each one prints
+ * `skip (heavy: set C6OS_HEAVY_TESTS=1)` and the suite still exits 0.  The
+ * kernel-table memory leg (4) needs no guest process and always runs.  Run the
+ * heavy form through the wrapper, one at a time:
+ *
+ *   C6OS_HEAVY_TESTS=1 node tools/ci/heavy-run.mjs --max 12G -- \
+ *       node web/x64-alpine/tests/check-proc-slot-node.mjs
  */
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { heavyEnabled, heavyGate } from './heavy-gate.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO = path.resolve(HERE, '..', '..', '..');
@@ -99,8 +110,11 @@ const manifest = JSON.parse(fs.readFileSync(path.join(IMAGE_DIR, 'manifest.json'
 const blob = fs.readFileSync(path.join(IMAGE_DIR, manifest.blob || 'image.bin'));
 const guestBytes = fs.statSync(GUEST).size;
 
-/* Boot one runtime and run `script` through `busybox sh -c`. */
-async function runGuest(script) {
+/* Boot one runtime and run `script` through `busybox sh -c`.  `options` is
+ * merged over the boot arguments: the concurrency leg uses it to lift the
+ * host-side child-instance ceiling, because what it measures is the *kernel*
+ * row count, not how many images the host is willing to hold. */
+async function runGuest(script, options = {}) {
 	const tty = new IdleTty();
 	const rt = await createRuntime({
 		c6osWasm: fs.readFileSync(C6OS),
@@ -110,6 +124,7 @@ async function runGuest(script) {
 		argv: ['busybox', 'sh', '-c', script],
 		envp: ['PATH=/bin:/sbin:/usr/bin:/usr/sbin'],
 		log: () => {},
+		...options,
 	});
 	const t0 = Date.now();
 	let rc = null;
@@ -139,6 +154,9 @@ function numbers(n) {
 /* ------------------------------------------------------------------------- */
 /* 1. CHURN: 200 sequential fork+exec+wait, all rc 0, slot high-water flat.  */
 /* ------------------------------------------------------------------------- */
+/* The body is a function, so gating it is one call: re-indenting
+ * the block would rewrite lines this change is not about. */
+async function churnLeg() {
 console.log(`== churn: ${CHURN} x \`sh -c true\``);
 const churn = await runGuest(
 	`for i in ${numbers(CHURN)}; do sh -c true || echo "CHURNFAIL $i"; done\n` +
@@ -155,16 +173,26 @@ check(churn.stats.kernelSlots.max <= 3,
 	`churn: slot high-water ${churn.stats.kernelSlots.max} grew with session length`);
 check(churn.stats.kernelSlots.reuses >= CHURN - 1,
 	`churn: only ${churn.stats.kernelSlots.reuses} slot reuses for ${CHURN} processes`);
+}
 
+if (heavyGate(`churn: ${CHURN} forks inside the guest`)) await churnLeg();
 /* ------------------------------------------------------------------------- */
 /* 2. CONCURRENCY: N live children at once -> kernel tables past 32 slots.   */
 /* ------------------------------------------------------------------------- */
+/* The body is a function, so gating it is one call: re-indenting
+ * the block would rewrite lines this change is not about. */
+async function concLeg() {
 console.log(`== concurrency: ${CONC} x \`sleep 1 &\` + wait`);
 const conc = await runGuest(
 	`for i in ${numbers(CONC)}; do sleep 1 & done\n` +
 	'ls /proc >/dev/null\n' +
 	'wait\n' +
-	'echo CONC_DONE\n');
+	'echo CONC_DONE\n',
+	/* This leg's subject is the KERNEL row count, so the host-side
+	 * child-image ceiling is lifted: 64 co-resident guest images is
+	 * exactly what `C6OS_MAX_CHILD_INSTANCES=0` exists for (the default
+	 * 16 is a page default, not a kernel limit). */
+	{ maxChildInstances: 0 });
 const cs = conc.stats.kernelSlots;
 console.log(`   rc=${conc.rc} forks=${conc.stats.forkCount} execs=${conc.stats.execCount} ` +
 	`ms=${conc.ms} maxSlot=${cs.max} fdCap=${cs.fdCap} sigCap=${cs.sigCap} ` +
@@ -189,10 +217,17 @@ check(cs.released >= CONC - 1,
 note(`concurrent children are co-resident (runnable) but not running in ` +
 	`parallel: the adapter is a single-threaded cooperative scheduler and this ` +
 	`guest's sleep(1) advances a virtual clock, so it returns without blocking.`);
+}
 
+if (heavyGate(`concurrency: ${CONC} live children in the guest`)) {
+	await concLeg();
+}
 /* ------------------------------------------------------------------------- */
 /* 3. LONG LOOP: 1000 fork+exec+wait with a constant slot high-water mark.   */
 /* ------------------------------------------------------------------------- */
+/* The body is a function, so gating it is one call: re-indenting
+ * the block would rewrite lines this change is not about. */
+async function loopLeg() {
 console.log(`== long loop: ${LOOP} fork+exec+wait`);
 const loop = await runGuest(
 	`for i in ${numbers(LOOP)}; do sh -c true || echo "LOOPFAIL $i"; done\n` +
@@ -209,7 +244,9 @@ check(loop.stats.execCount === LOOP, `long loop: execCount ${loop.stats.execCoun
 check(ls2.max <= 3, `long loop: slot high-water ${ls2.max} grew to the process count`);
 note(`after ${LOOP} processes the kernel still uses slots 0..${ls2.max - 1} ` +
 	`(next=${ls2.next}, freed=${ls2.released}, reused=${ls2.reuses})`);
+}
 
+if (heavyGate(`long loop: ${LOOP} forks inside the guest`)) await loopLeg();
 /* ------------------------------------------------------------------------- */
 /* 4. MEMORY: per-slot kernel cost, grown through the exports only.          */
 /* ------------------------------------------------------------------------- */
@@ -284,6 +321,9 @@ if (failures.length > 0) {
 	for (const f of failures) console.error('  - ' + f);
 	process.exitCode = 1;
 } else {
-	console.log('PASS: kernel slots are dynamic and recycled ' +
-		`(${CHURN} churn, ${CONC} concurrent, ${LOOP} loop, 1024-slot tables)`);
+	const heavy = heavyEnabled()
+		? `(${CHURN} churn, ${CONC} concurrent, ${LOOP} loop, 1024-slot tables)`
+		: '(kernel tables only; the guest legs were skipped, '
+			+ 'C6OS_HEAVY_TESTS=1 runs them)';
+	console.log('PASS: kernel slots are dynamic and recycled ' + heavy);
 }

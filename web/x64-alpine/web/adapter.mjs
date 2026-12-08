@@ -368,10 +368,44 @@ export const DIRECT_REPLAY_DATA_TOTAL = 8 * 1024 * 1024;
  * resources. */
 export const DIRECT_FORK_STEP_MAX = 32;
 
+/* How many guest images may be live at the same time.
+ *
+ * One live guest process is one `WebAssembly.Instance` of the guest module
+ * with its own linear memory (~11 MB module + ~41 MB memory for the shipped
+ * busybox), and a direct fork copies the parent's whole image into the child
+ * (see `_snapshotProcess`).  Nothing bounded how many of those exist at once:
+ * the shipped `uya-agent --selftest` ASYNC round forks 407 processes and
+ * reached 8,347 MiB RSS, and two runs like it at the same time put this host
+ * into swap twice -- one of the two had the agent process itself OOM-killed.
+ *
+ * The ceiling counts *live* images, not forks: a shell loop of a thousand
+ * `fork+exec+wait` iterations has one child at a time and never reaches it,
+ * while a process tree that keeps its children co-resident is refused with
+ * -EAGAIN once it does -- the same answer Linux gives at its own limits, and
+ * a fork the caller can retry instead of a host that dies.  16 leaves room
+ * for what a page really runs (a pipeline plus a `cmd &` pair per pane);
+ * `C6OS_MAX_CHILD_INSTANCES=<n>` overrides it, and 0 lifts it for a suite
+ * whose subject *is* the live count. */
+export const DIRECT_MAX_LIVE_INSTANCES = 16;
+
+/**
+ * The live-image ceiling in force, read from `C6OS_MAX_CHILD_INSTANCES`.
+ *
+ * A positive integer is used as is, 0 means "no ceiling", and anything else
+ * (unset, empty, negative, not a number) falls back to
+ * `DIRECT_MAX_LIVE_INSTANCES`: an unreadable limit must never quietly mean
+ * "unlimited".
+ */
+export function resolveMaxLiveInstances(raw) {
+	const text = raw === undefined || raw === null ? '' : String(raw).trim();
+	if (!/^[0-9]+$/.test(text)) return DIRECT_MAX_LIVE_INSTANCES;
+	return Number(text);
+}
+
 /**
  * Why a direct-module process may not fork, or null when it may.
  *
- * Two conditions, both of them "the fork is refused, it is never faked":
+ * Three conditions, all of them "the fork is refused, it is never faked":
  *
  * - `replay-lost`: the process was a replay child and its replay diverged from
  *   the recorded history.  From that point on `proc.sysLog` is the parent's
@@ -383,9 +417,14 @@ export const DIRECT_FORK_STEP_MAX = 32;
  *   `UYA_SELFTEST_ASYNC_ONLY=1`: the regress ran 1,406 forks in 90 s and was
  *   only ever stopped by the host stack dying (see DIRECT_FORK_STEP_MAX).
  * - `nesting`: the host stack is the limit; -EAGAIN, not a crash.
+ * - `instances`: the fork would put more guest images in memory than the host
+ *   ceiling allows (`live` against `cap`, see DIRECT_MAX_LIVE_INSTANCES);
+ *   -EAGAIN, and the fork may be retried once a child has been reaped.  A
+ *   `cap` of 0 is "no ceiling", which is what a caller that does not track
+ *   live images passes.
  *
  * `errno` is negative, like every errno the syscall arms return. */
-export function directForkRefusal(proc, depth) {
+export function directForkRefusal(proc, depth, live = 0, cap = 0) {
 	/* `!== undefined`, not truthiness: a replay can diverge at index 0, and
 	 * that is as unreproducible as one that diverged at index 281. */
 	if (proc && proc.replayLost !== undefined) {
@@ -393,6 +432,9 @@ export function directForkRefusal(proc, depth) {
 	}
 	if ((depth | 0) >= DIRECT_FORK_STEP_MAX) {
 		return { errno: E.EAGAIN, why: 'nesting' };
+	}
+	if (cap > 0 && (live | 0) >= cap) {
+		return { errno: E.EAGAIN, why: 'instances' };
 	}
 	return null;
 }
@@ -1472,6 +1514,20 @@ export class Runtime {
 		 * row size, so rewriting its process image for another argv/envp is
 		 * idempotent (see _applyDirectProcessImage). */
 		this._directImages = new WeakMap();
+		/* Live guest images: one record per process that still owns a
+		 * `WebAssembly.Instance` plus its linear memory, the initial shell
+		 * excluded.  This set is what makes the ceiling real -- it is also the
+		 * only reference the adapter keeps, so `_retireProcessMemory()`
+		 * removing a record is what lets V8 collect the instance and its
+		 * memory (a Map left holding it would pin the image and GC could
+		 * never give the RSS back).  See DIRECT_MAX_LIVE_INSTANCES. */
+		this._liveInstances = new Set();
+		const ceiling = options.maxChildInstances !== undefined
+			? options.maxChildInstances
+			: (typeof process !== 'undefined' && process.env
+				? process.env.C6OS_MAX_CHILD_INSTANCES : '');
+		this.maxChildInstances = resolveMaxLiveInstances(ceiling);
+		this.childInstanceRefusals = 0;
 		if (!options.c6osWasm || !options.guestWasm) {
 			throw new Error('createRuntime needs c6osWasm and guestWasm');
 		}
@@ -7185,7 +7241,7 @@ export class Runtime {
 		this._guestMemRef = guestMemoryRef;
 		this._guestDispatch = dispatch;
 		this._initialProcess = this._createGuestProcess({
-			pid: 1, ppid: 0, kernelSlot: 0,
+			pid: 1, ppid: 0, kernelSlot: 0, initial: true,
 			argv: this.processArgv, envp: this.processEnvp, startMode: 'normal',
 		});
 		this.guest = this._initialProcess.instance;
@@ -7515,6 +7571,9 @@ export class Runtime {
 			if (actual >= 0) proc.kernelSlot = actual;
 		}
 		this.processes.set(pid, proc);
+		/* Count the live image.  The initial shell is not a child image and
+		 * does not count against the ceiling. */
+		if (!spec.initial) this._liveInstances.add(proc);
 		/* Publish pid/pgrp/foreground pgrp to the kernel's signal rows.  The
 		 * export is optional: an older kernel keeps its single-process
 		 * fallback (self pid, pgrp == pid) and this call is a no-op. */
@@ -7528,16 +7587,29 @@ export class Runtime {
 
 	/* Drop the guest image of a process that can never run again (fork+exec
 	 * churn).  The proc record itself stays: pid/exitCode/pid-slot bookkeeping
-	 * and the parent's children[] list still reference it. */
+	 * and the parent's children[] list still reference it.
+	 *
+	 * Everything that could keep the `WebAssembly.Instance` and its linear
+	 * memory alive is cleared here, because the ceiling in
+	 * `_childInstanceRefusal` is only a real bound if the reap actually gives
+	 * the memory back: the instance, its exports object, its snapshot, the
+	 * replay's own copy of the parent image (a child that execs before it
+	 * reaches its fork never takes it), and the live-image set itself. */
 	_retireProcessMemory(proc) {
 		if (!proc) return false;
 		if (proc === this._initialProcess || proc === this.currentProc) return false;
-		if (!proc.instance) return false;
+		if (!proc.instance) {
+			this._liveInstances.delete(proc);
+			return false;
+		}
 		proc.instance = null;
 		proc.memory = null;
 		proc.exports = null;
 		proc.snapshot = null;
 		proc.asyncBuf = 0;
+		proc.windows = null;
+		if (proc.replay) proc.replay.snapshot = null;
+		this._liveInstances.delete(proc);
 		return true;
 	}
 
@@ -7722,6 +7794,9 @@ export class Runtime {
 			proc.exports.asyncify_stop_rewind();
 			return BigInt(proc.forkReturn);
 		}
+		/* The host-side ceiling, answered while the guest is still inside the
+		 * call: no unwind, no snapshot, no child (see _refuseLiveFork). */
+		if (this._refuseLiveFork(proc)) return BigInt(E.EAGAIN);
 		/* The Asyncify-instrumented import unwinds here.  `_runProcess` sees
 		 * forkRequests after `_start` returns, snapshots the parent, then
 		 * rewinds this same process with forkReturn=child pid. */
@@ -7829,6 +7904,57 @@ export class Runtime {
 	/* Direct-module fork: replay the parent's history in a fresh instance    */
 	/* --------------------------------------------------------------------- */
 
+	/* The one place a direct fork may be refused, and the one place the
+	 * live-image ceiling is charged.  Two answers, in this order:
+	 *
+	 *   instances -- `this._liveInstances` already holds `maxChildInstances`
+	 *               guest images, so this fork would put one more
+	 *               `WebAssembly.Instance` + linear memory in the host
+	 *               (DIRECT_MAX_LIVE_INSTANCES; a ceiling of 0 means the host
+	 *               asked for none).  The fork gets -EAGAIN and is counted as
+	 *               `childInstanceRefusals`, so a log says how often the host
+	 *               said no instead of only that the guest looked broken;
+	 *   everything else `directForkRefusal` already refuses.
+	 *
+	 * The charge is taken by `_createGuestProcess` and given back by
+	 * `_retireProcessMemory` when the parent reaps the child, so a loop of
+	 * `fork+exec+wait` iterations never accumulates. */
+	_childInstanceRefusal(proc) {
+		const live = this._liveInstances.size;
+		/* One predicate, not two: `directForkRefusal` decides (that is also
+		 * what a unit test drives), this only charges the counter so a log
+		 * says how often the host said no. */
+		const refusal = directForkRefusal(proc, this._forkStepDepth, live,
+			this.maxChildInstances);
+		if (refusal && refusal.why === 'instances') {
+			this.childInstanceRefusals += 1;
+		}
+		return refusal;
+	}
+
+	/* The same ceiling for the Asyncify fork bridge, charged *before* the
+	 * guest is unwound (see `_hostFork`).
+	 *
+	 * The refusal must not be delivered after the unwind: the parent is then
+	 * mid-rewind, and a rewind that does not produce the child it was started
+	 * for is a wasm call-stack state this backend cannot describe -- measured
+	 * on the shipped guest, `wait` in such a parent spun forever after the
+	 * second refused fork.  Answering the import at the moment it is called
+	 * is the same thing the direct arm does with a syscall: the guest gets
+	 * `-EAGAIN` from `fork()` and its own libc turns that into `-1` with
+	 * errno EAGAIN, with no child, no snapshot of the parent image and
+	 * nothing added to the process table. */
+	_refuseLiveFork(proc) {
+		const live = this._liveInstances.size;
+		if (!(this.maxChildInstances > 0 && live >= this.maxChildInstances)) {
+			return false;
+		}
+		this.childInstanceRefusals += 1;
+		this.log(`[x4d] fork pid=${proc.pid} refused: instances ` +
+			`(live ${live}/${this.maxChildInstances})`);
+		return true;
+	}
+
 	/* clone(56)/fork(57)/vfork(58) for a guest whose module has no runtime to
 	 * own them (see sysForkDirect).  The child is a real process: its own
 	 * instance of the same module, its own pid/pgrp/kernel slot, its own copy
@@ -7864,12 +7990,13 @@ export class Runtime {
 		 * host stack cannot take an unbounded chain of nested fork steps: both
 		 * refuse the fork here, with an errno and a log line, instead of
 		 * creating a process (see `directForkRefusal`). */
-		const refusal = directForkRefusal(proc, this._forkStepDepth);
+		const refusal = this._childInstanceRefusal(proc);
 		if (refusal) {
 			const lostAt = proc.replayLost !== undefined
 				? `, replay lost at ${proc.replayLost}` : '';
 			this.log(`[x4d] fork pid=${proc.pid} refused: ${refusal.why} ` +
-				`(step depth ${this._forkStepDepth}${lostAt})`);
+				`(step depth ${this._forkStepDepth}, ` +
+				`live ${this._liveInstances.size}/${this.maxChildInstances}${lostAt})`);
 			return BigInt(refusal.errno);
 		}
 		const snap = this._snapshotProcess(proc);
@@ -8037,6 +8164,12 @@ export class Runtime {
 				`(${installed.bytes} B module, sha256 ${installed.entry.moduleSha256 || installed.entry.sha256 || '?'})`);
 		}
 		next.children = proc.children;
+		/* execve replaces the image, so the live-image ceiling must follow the
+		 * replacement: `next` was just counted by _createGuestProcess and the
+		 * record it replaces stops owning one here.  Not releasing it would
+		 * make the ceiling shrink once per exec and refuse forks a shell can
+		 * afford. */
+		this._liveInstances.delete(proc);
 		/* execve(2) disarms interval timers (POSIX: the new image starts with
 		 * none).  `next` is a fresh process record, so it already has no
 		 * timer; the explicit clear documents the rule and keeps it true if
@@ -9248,6 +9381,17 @@ export class Runtime {
 				arenaPages: kstat('wasm_arena_pages'),
 				kernelMemoryBytes: this.kernelMemory && this.kernelMemory.buffer
 					? this.kernelMemory.buffer.byteLength : null,
+			},
+			/* The host-side ceiling on live guest images, and what it did:
+			 * `live` is the count right now (the initial shell excluded),
+			 * `max` the ceiling in force (0 = none), `refused` how many forks
+			 * answered -EAGAIN because of it.  A page or a gate can read this
+			 * to see that a guest was refused for host memory and not because
+			 * it asked something impossible (see _childInstanceRefusal). */
+			childInstances: {
+				live: this._liveInstances.size,
+				max: this.maxChildInstances,
+				refused: this.childInstanceRefusals,
 			},
 			/* Additive capability surface: 'soft' when the guest exports the
 			 * software-MMU API, 'none' otherwise.  This is a claim from the
