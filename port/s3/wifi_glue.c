@@ -1250,7 +1250,19 @@ static u32 glue_ret0(void)
 static u32 g_ext_heap[S3_EXT_HEAP_WORDS] __attribute__((section(".extheap"), aligned(16)));
 static u32 g_ext_off = 0u;
 static u32 g_ext_used = 0u;
-static u32 g_wifi_heap_mem[16000];   /* §2033 14336->14320：给 .bss 匀出 64 字节 */      /* §1626 56KB->96KB：_bss_end 与 DRAM 顶之间还有约 91KB 空闲 */
+/* §2033 14336->14320：给 .bss 匀出 64 字节；§1626 56KB->96KB：_bss_end 与
+ * DRAM 顶之间还有约 91KB 空闲。
+ *
+ * ★ 基线构建（S3_WITH_WIFI 未定义）把它收到 8KB：闭源 WiFi 库没链进来时不
+ * 会有 WiFi 私有堆的分配，而 62.5KB 会顶穿 DRAM —— 实测 `.bss` 越过
+ * `.extheap` 起点（link.ld 的 DRAM 只有 0x4F000，帧缓冲 115200B 就在 .bss
+ * 里），链接直接 `section .extheap VMA overlaps section .bss`。WiFi 构建
+ * 仍用 16000 字，行为不变。 */
+#ifdef S3_WITH_WIFI
+static u32 g_wifi_heap_mem[16000];
+#else
+static u32 g_wifi_heap_mem[2048];
+#endif
 #define S3_WIFI_HEAP_BASE ((u32)g_wifi_heap_mem)
 /* §1773：**最后 128 字节留给 WPA 回调表**（见 s3_wpa_cb_install），
  * 这样表不需要新的 BSS（DRAM 已零余量），也不占 IRAM。 */
@@ -6691,6 +6703,20 @@ void s3_late_walk(void)
 }
 #endif
 
+/* §3272/§3721 ★★★★★ **`[z]` / `[w2]dh` 取证格式串：无条件定义。**
+ *
+ * 这两个串原来定义在 `S3_RX_REARM` 块里，但端口 RX 走链会**无条件**打这两
+ * 行（19315..、20171）—— 没开 `S3_RX_REARM` 的构建（含默认 `s3` 与
+ * `S3_LEAN=1`）会把那些使用点编译成 undeclared。定义提到本 guard 之前：
+ * 所有使用点都在它之后，且任何配置里都只有一份定义。
+ * 第一个字段是行类型：3 安装回读 / 1 ppRxPkt 回调 / 2 帧头 /
+ * 4 sta_recv_mgmt / 6 [rx6] / 7 [rx7]；`[w2]dh` 是数据帧 LLC 取证行
+ * （LLC 偏移 / 帧长 / csi / tgt / EAPOL 头 8 字节）。 */
+static const char s3_zfmt[] = "[z]%x %x %x %x %x %x %x %x %x\n";
+static const char s3_dhf[]
+    __attribute__((section(".flash.rodata"))) =
+    "[w2]dh o=%x len=%u csi=%u tgt=%u e=%02x %02x %02x %02x %02x %02x %02x %02x\n";
+
 #ifdef S3_RX_REARM
 /* §2744 ★★★★★★★★★ **像 IDF 驱动那样消费并重新装备 RX 描述符。**
  *
@@ -6844,15 +6870,6 @@ void s3_rx_rearm(void)
  *   [rx4] `ppRxPkt` 调用数 / 读过的帧数 / 最近一帧 FC / AUTH 的 addr1,addr2
  *   [rx5] `sta_recv_mgmt` 次数 / 收到的 AUTH 应答帧数 / 其状态码
  * 只读内存，不改行为；`wDevCtrl_ptr` 越界时按 0 处理，绝不自己引 TRAP。 */
-/* §3272 **所有新取证行共用的唯一格式串（30 字节，放在这里是因为
- * `s3_rx_diag_print` 在 §3272 的探针块之前就要用）。第一个字段是行类型：
- *   3 安装回读 / 1 ppRxPkt 回调 / 2 帧头 / 4 sta_recv_mgmt / 6 [rx6] / 7 [rx7]。 */
-static const char s3_zfmt[] = "[z]%x %x %x %x %x %x %x %x %x\n";
-/* §3721 数据帧 LLC 取证行：LLC 偏移 / 帧长 / csi / tgt / EAPOL 头 8 字节 */
-static const char s3_dhf[]
-    __attribute__((section(".flash.rodata"))) =
-    "[w2]dh o=%x len=%u csi=%u tgt=%u e=%02x %02x %02x %02x %02x %02x %02x %02x\n";
-
 __attribute__((section(".flash.text"), noinline))
 void s3_rx_diag_print(u32 n, u32 ev)
 {
@@ -8590,6 +8607,46 @@ void s3_eb_reset_counts(void)
         *(volatile u16 *)(void *)(b + i * 20u + 14u) = 0u;
     }
 }
+
+/* ★★★ **诊断计数/格式串的唯一定义点：无条件（guard 之外）。**
+ *
+ * 这一组变量原来声明在下面这个大 `#ifdef S3_WITH_WIFI` 块内部，但使用点
+ * 分在 guard 两侧：
+ *   · guard 内部 —— probe 发送/回收、直连循环、TX 提交链、`s3_cs_frame`；
+ *   · guard 之外 —— 端口 RX 走链里**无条件编译**的取证函数（19300 起）。
+ * guard 一关（基线 `make s3`、`make S3_LEAN=1 s3`），外面那些使用点就报
+ * undeclared。定义放在 guard **之前**而不是之后，是因为 guard 内部的早期
+ * 使用点（如 `s3_cs_frame` 之前的 P0 计数）本来就在文件中间；放在后面会
+ * 让 WiFi 构建反而看不到声明。这样任何配置里都只有一份定义。
+ * 属性/初值/static 全部保持原样。 */
+__attribute__((section(".flash.rodata"), used))
+static const char s3_pk[] = "[pk] kick eb=%x\n";
+static u32 s_pt_d0, s_pt_d1;
+__attribute__((section(".flash.rodata"), used))
+static const char s3_pt_rsf[] = "[pt] resp rssi=%d\n";
+__attribute__((section(".flash.rodata"), used))
+static const char s3_rx_mgf[] =
+    "[rx] fc=%04x a1=%08x%04x a2=%08x%04x len=%u rssi=%d\n";
+__attribute__((section(".flash.rodata"), used))
+static const char s3_rx_auf[] = "[rx] AUTH st=%u\n";
+static volatile u32 s_pt_watch;      /* 1 = 正在等本机定向 probe 的应答 */
+static volatile u32 s_rx_win;        /* 1 = 打印窗口内每个 mgmt 帧 */
+static u32 s_rx_win_n;              /* 已打印行数（上限 60） */
+static u32 s_rx_dedup_n;            /* 去重环写指针 */
+static u32 s_rx_dedup[8];           /* 最近 8 帧签名（泵会重复看到同一描述符） */
+__attribute__((section(".bss")))
+static volatile u32 s_pr_prev_type;      /* 上一帧分配 type + 1；0 = 未知 */
+__attribute__((section(".bss")))
+static volatile u32 s_p0_alloc_type;     /* probe 实际分配 type；>10 = 未探到 */
+__attribute__((section(".bss")))
+static u16 s_eb_used_snap[11];           /* send 前 desc[0..10].used 快照 */
+__attribute__((section(".bss"))) static u32 s_tx_mode;   /* 0/1/2，见上 */
+__attribute__((section(".bss"))) static u32 s_rt_n;      /* [rt] 限流 */
+__attribute__((section(".bss"))) static u32 s_ack_n;     /* [ack] 限流 */
+__attribute__((section(".bss"))) static u32 s_im_n;      /* ic_tx_pkt 里"入队即发"次数 */
+__attribute__((section(".flash.rodata"), used))
+static const char s3_rtf[] =
+    "[rt] m=%u eb=%x lm=%x d0=%x d4=%x d16=%x rc=%u rcf=%u e36=%x bw=%u ch=%u st=%x s=%u qh=%x\n";
 
 #ifdef S3_WITH_WIFI
 #ifdef S3_EB_REBUILD
@@ -10914,13 +10971,6 @@ static const char s3_prs[] = "[pr] done tx=%u hit=%u\n";
 __attribute__((section(".flash.rodata"), used))
 static const char s3_p0rf[] =
     "[p0r] RESP da=%08x%04x bssid=%08x%04x ssid=%s rssi=%d n=%u\n";
-__attribute__((section(".flash.rodata"), used))
-static const char s3_pk[] = "[pk] kick eb=%x\n";
-
-/* 本机 MAC（probe 的 SA = 任何应答的 DA）。**声明提前到 `s3_cs_frame`
- * 之前**：P0 的接收侧计数（§4480）直接在 RX 走链上比较 DA，不能等
- * 到 10395 行才定义。 */
-static u32 s_pt_d0, s_pt_d1;
 /* §4480 **接收侧计数器：无条件**（必须在 `s3_cs_frame` 之前）。
  * 计数只读 rxinfo/帧字节，不改描述符、不改派发闸门。
  * `s_p0_rsp` 是"DA=本机 MAC 的 probe response"条数 = 有人回应我们；
@@ -11210,20 +11260,7 @@ static void s3_cs_frame(u32 b, u32 off, u32 len)
  * ========================================================================== */
 __attribute__((section(".flash.rodata"), used))
 static const char s3_pt_txf[] = "[pt] n=%u r=%u\n";
-__attribute__((section(".flash.rodata"), used))
-static const char s3_pt_rsf[] = "[pt] resp rssi=%d\n";
-__attribute__((section(".flash.rodata"), used))
-static const char s3_rx_mgf[] =
-    "[rx] fc=%04x a1=%08x%04x a2=%08x%04x len=%u rssi=%d\n";
-__attribute__((section(".flash.rodata"), used))
-static const char s3_rx_auf[] = "[rx] AUTH st=%u\n";
-
-static volatile u32 s_pt_watch;      /* 1 = 正在等本机定向 probe 的应答 */
 /* `s_pt_d0/s_pt_d1` 的**定义**已提前到 `s3_cs_frame` 之前（P0 计数要用）。 */
-static volatile u32 s_rx_win;        /* 1 = 打印窗口内每个 mgmt 帧 */
-static u32 s_rx_win_n;              /* 已打印行数（上限 60） */
-static u32 s_rx_dedup_n;            /* 去重环写指针 */
-static u32 s_rx_dedup[8];           /* 最近 8 帧签名（泵会重复看到同一描述符） */
 
 /* §3920 发一条**带目标 SSID 的定向 probe request**（广播 DA/BSSID）。
  *
@@ -12067,12 +12104,6 @@ static void s3_hunt_tune(u32 ch)
  *     就能从同一条链上弹回这个 eb ⇒ **净耗堆 = 0**。
  * `s_pr_prev_type` 存 `type + 1`（0 = 未知），未知时仍回落到 eb+26 的
  * 旧行为（保证不倒退）。 */
-__attribute__((section(".bss")))
-static volatile u32 s_pr_prev_type;      /* 上一帧分配 type + 1；0 = 未知 */
-__attribute__((section(".bss")))
-static volatile u32 s_p0_alloc_type;     /* probe 实际分配 type；>10 = 未探到 */
-__attribute__((section(".bss")))
-static u16 s_eb_used_snap[11];           /* send 前 desc[0..10].used 快照 */
 static void s3_eb_used_snapshot(void);
 /* 泄漏自测（-DS3_LEAK_TEST）的判据行：n=条数 f=私有堆 t=探测到的 type。 */
 __attribute__((section(".flash.rodata"), used))
@@ -13239,10 +13270,6 @@ static void s3_p2_mmio(u32 tag)
  * （读改写 `0x60033cac`，W1C）。采样在 send 之后立刻做 ⇒ `st=0` 就是
  * "MAC 连发送完成都没报"。
  * ========================================================================== */
-__attribute__((section(".bss"))) static u32 s_tx_mode;   /* 0/1/2，见上 */
-__attribute__((section(".bss"))) static u32 s_rt_n;      /* [rt] 限流 */
-__attribute__((section(".bss"))) static u32 s_ack_n;     /* [ack] 限流 */
-__attribute__((section(".bss"))) static u32 s_im_n;      /* ic_tx_pkt 里"入队即发"次数 */
 __attribute__((section(".bss"))) static u32 s_d6_cap;    /* 启动期 AUTH 轮数上限 */
 #ifdef S3_PG_DUMP
 __attribute__((section(".bss"))) static u32 s_pg_n;      /* [pg] 限流 */
@@ -13270,9 +13297,6 @@ static const char s3_txbf[] = "[txb] a=%02x raw=%d g0=%08x g1=%08x\n";
 __attribute__((section(".flash.rodata"), used))
 static const u8 s3_txp_arms[3] = { 0x04u, 0x05u, 0x07u };
 #endif
-__attribute__((section(".flash.rodata"), used))
-static const char s3_rtf[] =
-    "[rt] m=%u eb=%x lm=%x d0=%x d4=%x d16=%x rc=%u rcf=%u e36=%x bw=%u ch=%u st=%x s=%u qh=%x\n";
 __attribute__((section(".flash.rodata"), used))
 static const char s3_ackf[] =
     "[ack] m=%u w=%u st=%x q=%u pmd=%x s=%u im=%u dr=%u us=%u\n";
@@ -15750,6 +15774,92 @@ int s3_wifi_wait_connected(int ms)
     (void)ms;
     return 0;
 }
+#endif
+
+#if !defined(S3_WITH_WIFI)
+/* ---- 基线构建（没链闭源 WiFi 库）的符号兜底 -------------------------------
+ *
+ * `S3_WITH_WIFI` 块里还定义了闭源库的 ABI 桥、`s3_ap_note`/`s3_wpa_cb_install`
+ * 这类胶水函数、以及 `__real_*`（--wrap 目标），而本文件后半段的端口 RX 走链、
+ * TX 提交链、注册域/扫描诊断**无条件**引用它们 ⇒ 基线 `make s3` 与
+ * `make S3_LEAN=1 s3` 在链接期报 undefined reference。
+ *
+ * 这里按引用点的声明补齐同类型定义。基线镜像不会走到这些路径（没有 WiFi 就
+ * 没有 RX/TX 帧，也不传 --wrap），语义与 port/s3/wifi_stub.c 一致；那份文件
+ * 本该放这些桩，本次施工边界只允许改本文件，故集中在此。关掉闭源库的构建
+ * 只有这一份定义，`S3_WITH_WIFI` 构建用真实现（本块整段排除）。
+ * 注意：`s3_cs_frame` 的 BCN/PRB 计数实现同样在 `S3_WITH_WIFI` 里，而端口
+ * RX 走链的调用点（§3910）无条件编译，空实现与“不计数”等价。 */
+
+static void s3_cs_frame(u32 b, u32 off, u32 len)
+{
+    (void)b;
+    (void)off;
+    (void)len;
+}
+
+/* 胶水函数：实现本来在 guard 内，引用点在 guard 外。 */
+void s3_ap_note(u32 fr, u32 ch, int rssi, int r0) { (void)fr; (void)ch; (void)rssi; (void)r0; }
+#if !defined(S3_TXCHAN)
+u32 s3_tx_chan_probe(void) { return 0xFFu; }
+#endif
+#if !defined(S3_WPA_CB_DUMMY)
+void s3_wpa_cb_install(void) { }
+#endif
+int wifi_nvs_cfg_init(void) { return -1; }
+int esp_wifi_connect_internal(void) { return -1; }
+
+/* 闭源库（libnet80211 / libpp / libphy）入口：不链库时明确失败。 */
+int phy_get_rssi(void) { return -1; }
+void phy_wifi_enable_set(unsigned char enable) { (void)enable; }
+int ieee80211_send_mgmt(void *node, int type, int arg) { (void)node; (void)type; (void)arg; return -1; }
+int ieee80211_output_raw_process(int iface, void *eb) { (void)iface; (void)eb; return -1; }
+void lmacTxFrame(void *eb, int q) { (void)eb; (void)q; }
+void mac_rxbuf_init(void) { }
+void scan_pm_channel_op_cb(void) { }
+void wdev_process_beacon_filter(void) { }
+void sta_input(void) { }
+void sta_rx_cb(void *a, int b, int c) { (void)a; (void)b; (void)c; }
+void cnx_connect_next_ap(void) { }
+int cnx_start_handoff_cb(void *arg) { (void)arg; return -1; }
+int esp_wifi_80211_tx(int iface, void *buf, unsigned short len, unsigned char en_sys_seq)
+{ (void)iface; (void)buf; (void)len; (void)en_sys_seq; return -1; }
+int esp_wifi_internal_tx(int iface, void *buffer, unsigned short len)
+{ (void)iface; (void)buffer; (void)len; return -1; }
+int esp_wifi_auth_done_internal(void) { return -1; }
+int esp_wifi_register_wpa2_cb_internal(void *cb) { (void)cb; return -1; }
+int esp_wifi_set_promiscuous_rx_cb(void *cb) { (void)cb; return -1; }
+int esp_wifi_set_sta_key_internal(int alg, u8 *addr, int key_idx, int set_tx, u8 *seq,
+                                  unsigned int seq_len, u8 *key, unsigned int key_len,
+                                  int key_flag)
+{
+    (void)alg; (void)addr; (void)key_idx; (void)set_tx; (void)seq;
+    (void)seq_len; (void)key; (void)key_len; (void)key_flag;
+    return -1;
+}
+
+/* `--wrap` 目标：基线不传 --wrap，计数壳不会被调用，桩只为补符号。 */
+int __real_cnx_auth_timeout(void *arg) { (void)arg; return -1; }
+int __real_cnx_auth_timeout_process(void *arg) { (void)arg; return -1; }
+int __real_current_task_is_wifi_task(void) { return 0; }
+void __real_lmacTxDone(void) { }
+void __real_ppProcTxDone(void) { }
+void __real_ppRxPkt(void *pkt, void *rxinfo, int is_ampdu) { (void)pkt; (void)rxinfo; (void)is_ampdu; }
+void __real_sta_recv_mgmt(void) { }
+int __real_wDev_Rxbuf_Init(void *arg) { (void)arg; return -1; }
+int __real_wifi_nvs_init(void) { return -1; }
+int __real_wifi_nvs_set(unsigned int type, void *arg) { (void)type; (void)arg; return -1; }
+
+/* 闭源库的状态量：零填充内存（基线路径不读写）。 */
+unsigned char eb_space[64];
+unsigned char g_cnxMgr[64];
+unsigned char g_mesh_is_root;
+unsigned char g_mesh_self_organized;
+volatile u32 g_s3_ap_ch;
+volatile unsigned int g_s3_auth_frm[8];
+u8 g_sta_connected_flag;
+unsigned char pp_sig_cnt[16];
+unsigned short scannum;
 #endif
 
 #ifdef S3_WIFI_ASSOC_GATE

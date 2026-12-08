@@ -32,6 +32,19 @@ c6os-linux-abi 是 **x86_64 Linux ABI 的一个严格子集**：
 | Linux 原生 ELF 二进制 | **否** | 必须重新编译；不是 x86_64 ELF 二进制兼容 |
 | wasm32 二进制 | **是** | 只导入 `linux.syscall` 的 wasm32 模块；用 x64 号/结构 |
 
+### 2.1 单地址空间（MMU-less）端
+
+门的完整形式是 `C6OS_CAP_MMU|USER|IRQ_USER`（`include/c6os/caps.h` 的
+`C6OS_CAP_LINUX_ABI_FULL`）。没有 MMU 但有用户态/陷入/可被打断的端
+（`C6OS_CAP_LINUX_ABI_FLAT = USER|IRQ_USER`，目前是 ESP32-S3/Xtensa）
+可以支持本文的**同一套号、参数、返回、结构与语义**，但必须如实声明：
+
+- **没有地址空间隔离**：用户态与内核同一地址空间，客机被默认为受信；
+- 客机必须**重新编译到该架构**（§2 的“Linux 原生 ELF 二进制：否”），
+  本文不承诺 x86_64 二进制可执行；
+- 陷入/传参的**寄存器绑定**由端口定义（见 `docs/c6os-s3-linux-abi.md`）：
+  本文规定的 7 个 64-bit 字的语义不变，只规定它们如何搬运。
+
 ## 3. 调用约定
 
 ### 3.1 入口

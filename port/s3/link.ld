@@ -62,6 +62,16 @@ SECTIONS
     *c6_lwip_port.o(.rodata .rodata.*)
     *win_island.o(.rodata .rodata.*)
     _flash_rodata_end = .;
+    /* 把 DROM 用零填到 IROM 的 LMA：否则 esptool elf2image 为了 64KB 对齐会在
+     * DROM 和 IROM 之间插一个 "load addr 0" 的 PADDING 段。ROM 真的会去加载
+     * 那个段并往地址 0 写数据 —— 实测就是 StoreProhibited 复位循环
+     * （load:0x00000000,len:0x3ef0 → EXCVADDR 0x00000000）。
+     * 代价是约 61KB 的零 flash，16MB 的片子完全无所谓。
+     * 注意：输出段里的 `.` 是**相对段首的偏移**（不是绝对地址）。镜像文件里
+     * DROM 数据从 0x20 开始，IROM 的 8 字节段头必须正好落在 0xFFF8
+     * （这样 IROM 数据才在 0x10000，段头+数据=(f.tell()+8) 对齐 64KB），
+     * 所以 DROM 长度 = (0x10000 + __app_base) - 0x20 - 8。 */
+    . = (0x10000 + __app_base) - 0x28;
   }
 
   /* flash 代码段：虚拟地址 0x42010000 / LMA 0x10000（IDF 的标准 IROM 布局）。

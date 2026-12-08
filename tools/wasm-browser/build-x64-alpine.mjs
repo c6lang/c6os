@@ -92,6 +92,14 @@ const VERSION_SOURCES = [
   'web/net-host.mjs',
   'web/net-bridge.mjs',
   'web/agent-cache.mjs',
+  /* The arch layer (docs/c6os-arch.md): the Worker builds its host bindings
+   * through web/c6os-arch-browser.mjs, which is the browser face of the shared
+   * contract web/c6os-arch-contract.mjs.  Both ship next to worker.js: a
+   * missing copy is a module-graph 404 inside the Worker (the page itself
+   * would still load, which is exactly how this fails silently), so they are
+   * staged AND hashed into the page build id. */
+  'web/c6os-arch-contract.mjs',
+  'web/c6os-arch-browser.mjs',
 ];
 /* Files whose staged text gets the id substituted into the placeholder. */
 const VERSIONED_FILES = ['index.html'];
@@ -163,6 +171,13 @@ const FILES = [
   ['rootfs-version.json', 'rootfs-version.json'],
   ['image/image-uya.c6img.gz', 'image/image-uya.c6img.gz'],
   ['c6os/build/wasm-load/c6os.wasm', 'c6os/build/wasm-load/c6os.wasm'],
+  /* The arch layer (docs/c6os-arch.md §4.1).  web/worker.js imports
+   * web/c6os-arch-browser.mjs, which builds this page's SAB tty / net bridge /
+   * image VFS; web/c6os-arch-contract.mjs is the shared contract v1 module the
+   * arch tools and the page graph resolve.  A missing copy is a 404 inside the
+   * Worker's module graph, so both are staged here (and versioned above). */
+  ['web/c6os-arch-contract.mjs', 'web/c6os-arch-contract.mjs'],
+  ['web/c6os-arch-browser.mjs', 'web/c6os-arch-browser.mjs'],
 ];
 
 /* Full-feature wasm32 Alpine page: web/alpine source files copied under

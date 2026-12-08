@@ -38,6 +38,8 @@ TLS 1.2/HTTPS 客户端）仍在推进，记录见 docs/wifi-plan.md。
 | [docs/oci-microvm-design.md](docs/oci-microvm-design.md) | OCI 镜像 → 微虚机 + runtime shim（变现主线：bzImage 壳、virtio、`docker run --runtime=c6r`、containerd shim v2） |
 | [docs/linux-abi-gui-chrome.md](docs/linux-abi-gui-chrome.md) | Linux ABI GUI 与 Chrome：fb0/evdev 设备层、kiosk 与最小 Wayland 合成器、Chrome 所需 syscall 缺口、G0–G8 TDD 里程碑 |
 | [docs/screenshots/README.md](docs/screenshots/README.md) | 已跑通的验收截图（G2 fb0、G3 host CDP、G4 Wayland 合成器）；Chrome 客户机页面截图仍待 G5 |
+| [docs/c6os-arch.md](docs/c6os-arch.md) | 多端 arch 适配层：`c6os-arch-{browser,node,x64,esp32s3}` 的契约、四端真跑证据、内核复用度量、S3 的 linux-ABI 边界 |
+| [docs/c6os-s3-linux-abi.md](docs/c6os-s3-linux-abi.md) | ESP32-S3 上的 c6os-linux-abi（MMU-less / FLAT personality 端口）：能力档位、端口面、syscall 陷入绑定、范围与非目标 |
 
 ## 已知硬件（实测）
 
