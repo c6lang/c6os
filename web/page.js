@@ -195,6 +195,12 @@ import { HostFsExecutor } from './hostdir-executor.mjs';
 		 * downloaded).  It replaces the /1 `image/manifest.json` +
 		 * `image/image.bin` pair, which the deployed tree no longer ships. */
 		firmware: PAGE.firmwareUrl ? assetUrl(PAGE.firmwareUrl, '../image/image.c6img.gz') : null,
+		/* The rootfs VERSION MANIFEST: the only rootfs file the Pages deploy
+		 * ships, and the only request a warm boot makes.  The Worker resolves it
+		 * through web/rootfs-cache.mjs (version compare -> OPFS hit, or download
+		 * + sha256 + atomic write), so `firmware` above is the dev/fallback URL,
+		 * not the published byte source. */
+		rootfs: PAGE.rootfsVersionUrl ? assetUrl(PAGE.rootfsVersionUrl, '../rootfs-version.json') : null,
 		/* Kept as the explicit /1 fallback: used only by a page whose config
 		 * has no `firmwareUrl` (a self-hosted tree that still stages the pair). */
 		manifest: assetUrl(PAGE.imageManifestUrl, '../image/manifest.json'),
@@ -231,15 +237,23 @@ import { HostFsExecutor } from './hostdir-executor.mjs';
 		url: LOAD_URLS.guest,
 		label: 'bundled busybox-sh-uya.wasm',
 	});
-	/* The bundled image, in its honest priority slot (last): an explicit
-	 * `?firmware=` wins, then a firmware uploaded/cached in this tab, then this
-	 * container.  The Worker downloads and measures it itself, so the overlay's
-	 * 重试 button and `?fail=firmware` reach it like any other asset. */
-	const DEFAULT_FIRMWARE = LOAD_URLS.firmware
+	/* The default image, in its honest priority slot (last): an explicit
+	 * `?firmware=` wins, then a firmware uploaded/cached in this tab, then the
+	 * published rootfs resolved through `rootfs-version.json` (with the
+	 * in-tree container as the dev fallback).  The Worker does the version
+	 * compare, the download and the OPFS bookkeeping, so the overlay's 重试
+	 * button and `?fail=firmware` still reach the image transfer. */
+	const DEFAULT_FIRMWARE = LOAD_URLS.rootfs || LOAD_URLS.firmware
 		? Object.freeze({
+			/* `url` stays the container itself (the dev fallback the Worker may
+			 * boot when there is no manifest and no cache); `manifestUrl` is what
+			 * a published boot reads first. */
 			url: LOAD_URLS.firmware,
-			name: 'image.c6img.gz',
-			label: 'bundled image/image.c6img.gz (/2 container)',
+			manifestUrl: LOAD_URLS.rootfs || null,
+			name: LOAD_URLS.rootfs ? 'rootfs-version.json' : 'image.c6img.gz',
+			label: LOAD_URLS.rootfs
+				? 'published rootfs (rootfs-version.json + OPFS cache)'
+				: 'bundled image/image.c6img.gz (/2 container)',
 		})
 		: null;
 
@@ -1503,9 +1517,18 @@ import { HostFsExecutor } from './hostdir-executor.mjs';
 						blobBytes: message.image.blobBytes,
 						modules: fw.modules,
 						source: 'default',
-						cache: 'not cached',
+						/* The published rootfs is cached in its own OPFS slot
+						 * (web/rootfs-cache.mjs), keyed by the manifest version --
+						 * not in the upload cache, so a version bump can never be
+						 * shadowed by an uploaded image. */
+						cache: fw.version
+							? (fw.transferBytes
+								? 'rootfs ' + fw.version + ' downloaded'
+								: 'rootfs ' + fw.version + ' from OPFS (no download)')
+							: 'not cached',
 					};
 					status.uploadError = null;
+					if (fw.notice) note('rootfs: ' + fw.notice);
 				}
 				/* A `/2` container carries the guest itself: say so, with the
 				 * evidence (module sha256 + the sha256 of the native ELF it was
@@ -1943,6 +1966,14 @@ import { HostFsExecutor } from './hostdir-executor.mjs';
 			agentGzUrl: LOAD_AGENT && LOAD_AGENT.gzip ? LOAD_AGENT.url : null,
 			imageManifestUrl: LOAD_URLS.manifest,
 			imageBlobUrl: LOAD_URLS.image,
+			/* The published rootfs comes from the VERSION MANIFEST, resolved by
+			 * the Worker in web/rootfs-cache.mjs: fetch the manifest, compare its
+			 * `version` with the OPFS row, and only download the asset when the
+			 * version moved.  `firmwareUrl` below then stays the dev/fallback URL
+			 * (a working tree that has the container but no release), which the
+			 * Worker uses only when the manifest cannot be read at all. */
+			rootfsVersionUrl: defaultImage ? defaultImage.manifestUrl : null,
+			rootfsSlot: String(PAGE.rootfsSlot || 'default'),
 			/* Only when the page has no container bytes of its own: the Worker
 			 * then downloads exactly this URL (measured, retryable). */
 			firmwareUrl: defaultImage ? defaultImage.url : null,

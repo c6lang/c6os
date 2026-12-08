@@ -419,14 +419,25 @@ window.__C6OS_PAGE = {
 	agentUrl: null,
 	agentGzUrl: './build/uya-agent-tui.wasm.gz',
 	c6osUrl: './c6os/build/wasm-load/c6os.wasm',
-	/* THE DEFAULT IMAGE.  One `c6os-x64-alpine-image/2` container built from
-	 * the `alpine:3.22` docker image's own rootfs with
-	 * tools/x64-docker-guest.mjs --firmware: rootfs blob + the image's own
-	 * /bin/busybox (and libc.musl-x86_64.so.1 linked into it) lifted to one
-	 * wasm module.  The Worker downloads and measures it; the module store it
-	 * carries is what execve/dlopen resolve through.  Regenerate with the
-	 * command in README.md ("the default image"). */
-	firmwareUrl: './image/image.c6img.gz',
+	/* THE DEFAULT IMAGE, and how it reaches this page.  ONE `/2` container
+	 * (`image/image-uya.c6img.gz`): the alpine:3.22 rootfs, its own busybox as
+	 * the `kind:"image"` row (that row IS the guest, so no separate guest wasm
+	 * is downloaded) and the prebuilt uya-agent as a `kind:"program"` row (what
+	 * `uya-agent` in the shell execve()s).  The Worker fetches
+	 * `rootfs-version.json` (a few hundred bytes), compares its `version` string
+	 * with the copy already in OPFS (web/rootfs-cache.mjs), and downloads the
+	 * container ONLY when that string moved: a first visit pays the 15 MB once,
+	 * every later visit boots from disk with zero container requests.
+	 * Regenerate the manifest with tools/x64-rootfs-publish.mjs. */
+	rootfsVersionUrl: './rootfs-version.json',
+	rootfsSlot: 'default',
+	/* The same container by its own URL: the manifest names it with this
+	 * relative path, so this key is (a) the dev fallback a local server serves
+	 * straight from the working tree, (b) the explicit path for a self-hosted
+	 * tree, and (c) the URL the page retries when the manifest itself cannot be
+	 * read.  Build it with web/x64-alpine/image/build-uya-image.mjs (command in
+	 * README.md). */
+	firmwareUrl: './image/image-uya.c6img.gz',
 	/* The /1 pair: NOT deployed any more (the container replaces it, and the
 	 * two files are ~8.4 MB of transfer).  They stay as the explicit fallback
 	 * for a page whose config has no `firmwareUrl` (a self-hosted tree that
@@ -475,10 +486,10 @@ window.__C6OS_PAGE = {
 <script type="importmap">
 {
 	"imports": {
-		"./web/tty-layout.mjs": "./web/tty-layout.mjs?v=a4e34ba006d1"
+		"./web/tty-layout.mjs": "./web/tty-layout.mjs?v=edcf21b80373"
 	}
 }
 </script>
-<script type="module" src="./web/page.js?v=a4e34ba006d1"></script>
+<script type="module" src="./web/page.js?v=edcf21b80373"></script>
 </body>
 </html>

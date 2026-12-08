@@ -36,7 +36,7 @@ export const LOAD_PHASES = [
 	 * that also carries the guest, so it is downloaded/parsed before the kernel
 	 * row.  It is a real transfer (or a real 0-byte page hand-over), measured by
 	 * the Worker, never a placeholder that advances on a timer. */
-	{ id: 'firmware', label: '镜像 (image.c6img.gz)', kind: 'download' },
+	{ id: 'firmware', label: '镜像 (rootfs)', kind: 'download' },
 	{ id: 'kernel', label: '内核 (c6os.wasm)', kind: 'download' },
 	{ id: 'kernel-compile', label: '编译内核', kind: 'spinner' },
 	{ id: 'guest', label: '客户机 (busybox wasm)', kind: 'download' },
@@ -55,9 +55,14 @@ export const LOAD_ASSETS = [
 	{ id: 'guest', label: '客户机 (busybox wasm)', phase: 'guest' },
 	{ id: 'agent', label: '附加资源 (uya-agent gz)', phase: 'guest' },
 	{ id: 'agent-inflate', label: '解压 uya-agent (inflate)', phase: 'guest' },
-	/* The default image container: the only image row the published page
-	 * fills, and the one that carries the guest module. */
-	{ id: 'firmware', label: '镜像 (image.c6img.gz)', phase: 'firmware' },
+	/* The default image: the rootfs container named by `rootfs-version.json`.
+	 * It is the only image row a published boot fills, and the one that carries
+	 * the guest module.  On a version match this row is an OPFS hit (0 bytes
+	 * transferred, `cached`), not a download. */
+	{ id: 'firmware', label: '镜像 (rootfs 容器)', phase: 'firmware' },
+	/* The version manifest itself: a few hundred bytes, fetched once per boot,
+	 * and the ONLY rootfs request a warm boot makes. */
+	{ id: 'rootfs', label: '版本清单 (rootfs-version.json)', phase: 'firmware' },
 	{ id: 'manifest', label: '镜像清单 (manifest.json)', phase: 'image' },
 	{ id: 'image', label: '镜像 (image.bin)', phase: 'image' },
 ];

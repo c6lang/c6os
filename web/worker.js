@@ -34,6 +34,7 @@ import {
 	now,
 	streamFetchBytes,
 } from './load-progress.mjs';
+import { createRootfsCache, loadRootfsImage } from './rootfs-cache.mjs';
 
 /* Host logging is opt-in: the page passes `debug: true` in the start message
  * (window.__C6OS_PAGE.debug or `?debug=1`).  Off by default: no [worker] /
@@ -232,10 +233,11 @@ const ASSET_LABELS = {
 	'agent-inflate-cached': '附加资源 (从 OPFS 缓存恢复, 免解压)',
 	manifest: '镜像清单 (manifest.json)',
 	image: '镜像 (image.bin)',
-	/* The default image of the published page: one `c6os-x64-alpine-image/2`
-	 * container holding the whole rootfs AND the image's own lifted
-	 * `/bin/busybox` module (see firmwareGuestModule). */
-	firmware: '镜像 (image.c6img.gz)',
+	/* The default image of the published page: the rootfs container named by
+	 * `rootfs-version.json` (web/rootfs-cache.mjs), versioned and cached in
+	 * OPFS instead of staged into web/dist. */
+	firmware: '镜像 (rootfs 容器)',
+	rootfs: '版本清单 (rootfs-version.json)',
 };
 
 /* Stream one URL, reporting bytes, and keep retrying it (and only it) until
@@ -514,13 +516,161 @@ async function loadDefaultFirmware(message) {
 }
 
 /* Whichever image this boot uses: bytes from the page (HUD upload, a cached
- * upload, `?firmware=`) or the default container downloaded here.  `null`
- * means "no firmware": the /1 `image/manifest.json` + `image/image.bin` path,
- * which a page only takes when it has no `firmwareUrl` configured. */
+ * upload, `?firmware=`), the published rootfs resolved through the version
+ * manifest, or the container URL this page ships by itself.  `null` means "no
+ * firmware": the /1 `image/manifest.json` + `image/image.bin` path, which a
+ * page only takes when it configures neither. */
 async function loadFirmwareAsset(message) {
 	if (message.imageFirmwareBytes) return loadUploadedFirmware(message);
+	if (message.rootfsVersionUrl) return loadRootfsFirmware(message);
 	if (message.firmwareUrl) return loadDefaultFirmware(message);
 	return null;
+}
+
+/* The published rootfs, through web/rootfs-cache.mjs: ONE manifest fetch, then
+ * either the OPFS container (version match -> zero rootfs requests) or the
+ * versioned GitHub asset (verified, atomically published, then used).  The
+ * download goes through `fetchAsset('firmware', ...)`, so the overlay's row,
+ * `?fail=firmware` and the 重试 button behave exactly as they did when the
+ * container was a Pages file.  A manifest that cannot be read while OPFS holds
+ * a container boots that container with a loud notice; a manifest that cannot
+ * be read with nothing cached falls back to `message.firmwareUrl` only on a dev
+ * origin (see rootfsDevAllowed), and otherwise reports a typed failure. */
+let rootfsCache = null;
+function getRootfsCache() {
+	if (rootfsCache === null) {
+		try {
+			rootfsCache = createRootfsCache({ verifyCached: rootfsVerifyRequested() });
+		} catch {
+			rootfsCache = false;
+		}
+	}
+	return rootfsCache || null;
+}
+
+function rootfsVerifyRequested() {
+	try {
+		return new URLSearchParams(self.location && self.location.search).has('rootfs_verify');
+	} catch {
+		return false;
+	}
+}
+
+/* The manifest URL, resolved to an ABSOLUTE one and made unique per boot.
+ *
+ * Absolute, because the manifest's container URL is a same-origin relative path
+ * (`./image/image-uya.c6img.gz`) and resolving it needs a real base; and unique
+ * per boot, because GitHub Pages serves the manifest with
+ * `cache-control: max-age=600`.  `streamFetchBytes` already sends
+ * `cache: 'no-store'` (that covers the browser's own cache), but a shared/CDN
+ * copy that still honours max-age would keep an old `version` string for ten
+ * minutes after a deploy -- and a stale version string is exactly what makes
+ * the page boot the previous container. */
+function rootfsManifestUrl(rel) {
+	const raw = String(rel || '');
+	if (!raw) return '';
+	try {
+		const url = new URL(raw, self.location.href);
+		url.searchParams.set('boot', String(Date.now()) + '-'
+			+ Math.floor(Math.random() * 1e6).toString(36));
+		return url.href;
+	} catch {
+		return raw;
+	}
+}
+
+async function loadRootfsFirmware(message) {
+	const name = String(message.firmwareName || 'rootfs.c6img.gz');
+	const cache = getRootfsCache();
+	const devFallback = rootfsDevAllowed() && !!message.firmwareUrl;
+	const started = now();
+	const manifestUrl = rootfsManifestUrl(message.rootfsVersionUrl);
+	let loaded;
+	try {
+		loaded = await loadRootfsImage({
+			manifestUrl,
+			slot: String(message.rootfsSlot || 'default'),
+			cache,
+			/* ONE attempt: a failure is expected (offline, a first paint while the
+			 * CDN still serves an old page) and rootfs-cache.mjs then decides
+			 * between "boot the cached version with a notice" and "there is
+			 * nothing to boot". */
+			fetchManifest: async (url) => new TextDecoder().decode(
+				(await streamFetchBytes(url)).bytes),
+			/* Deployed, a cold visitor has no cache to fall back to, so the
+			 * manifest goes through the shared measured/retryable asset path
+			 * (`?fail=rootfs`, one row, and the 重试 button replays this URL).
+			 * On a dev origin the in-tree container is the fallback instead --
+			 * an endless retry loop there would be a lie about a missing release. */
+			fetchManifestRetry: devFallback
+				? null
+				: async (url) => new TextDecoder().decode(
+					(await fetchAsset('rootfs', url, 'firmware')).bytes),
+			fetchAsset: (url) => fetchAsset('firmware', url, 'firmware'),
+			/* The manifest's same-origin dev paths are candidates only off a Pages
+			 * origin -- see rootfsDevAllowed(). */
+			allowDevUrls: rootfsDevAllowed(),
+			inspect: (bytes) => parseFirmwareStart(name, firmwareStartBytes({
+				imageFirmwareBytes: bytes,
+			})),
+			note: (line) => log(line),
+			warn: (line) => post({ type: 'log', line: '[rootfs] ' + line }),
+		});
+	} catch (err) {
+		if (!err || err.code !== 'ENOROOTFS') throw err;
+		if (!devFallback) throw err;
+		post({
+			type: 'log',
+			line: '[rootfs] ' + err.message + '; dev origin: booting the in-tree '
+				+ 'container ' + message.firmwareUrl,
+		});
+		return loadDefaultFirmware(message);
+	}
+	const firmware = loaded.container
+		|| await parseFirmwareStart(name, firmwareStartBytes({ imageFirmwareBytes: loaded.bytes }));
+	firmware.transferBytes = loaded.transferBytes;
+	firmware.url = loaded.url;
+	firmware.version = loaded.version;
+	firmware.rootfs = loaded.source;
+	firmware.notice = loaded.notice;
+	firmware.ms = now() - started;
+	post({
+		type: 'stage',
+		stage: 'rootfs-' + loaded.source,
+		version: loaded.version,
+		bytes: loaded.bytes.byteLength,
+		transferBytes: loaded.transferBytes,
+		url: loaded.url,
+	});
+	post({
+		type: 'asset',
+		id: 'firmware',
+		label: '镜像 (rootfs ' + loaded.version + ')',
+		url: loaded.url,
+		phase: 'firmware',
+		loaded: loaded.bytes.byteLength,
+		total: loaded.bytes.byteLength,
+		measured: loaded.source !== 'cache',
+		cached: loaded.source === 'cache',
+		done: true,
+		ms: firmware.ms,
+		rate: 0,
+		status: 0,
+	});
+	return firmware;
+}
+
+/* Only a tree that actually serves the container next to the page may use it as
+ * a fallback: same-origin, and not the deployed Pages origin.  A github.io
+ * deploy has no container staged, so this can never silently resurrect it. */
+function rootfsDevAllowed() {
+	try {
+		const here = new URL(self.location.href);
+		if (here.protocol !== 'http:' && here.protocol !== 'https:') return true;
+		return /(^|\.)github\.io$/i.test(here.hostname) === false;
+	} catch {
+		return false;
+	}
 }
 
 async function startNetBridge(message) {
@@ -597,11 +747,12 @@ async function boot(message) {
 
 	post({ type: 'stage', stage: 'fetch' });
 	/* The image: a page-supplied container (HUD upload / cached upload /
-	 * `?firmware=`) or the published page's default container, downloaded here
-	 * under its own measured phase.  Either way it replaces the fetched
-	 * image/manifest.json + image/image.bin pair entirely; only a page with no
-	 * `firmwareUrl` at all still takes that pair. */
-	const hasFirmware = !!(message.imageFirmwareBytes || message.firmwareUrl);
+	 * `?firmware=`), the published rootfs resolved through the version manifest
+	 * (web/rootfs-cache.mjs), or the container URL this page ships by itself.
+	 * Any of the three replaces the fetched image/manifest.json +
+	 * image/image.bin pair entirely; only a page with neither still takes it. */
+	const hasFirmware = !!(message.imageFirmwareBytes || message.firmwareUrl
+		|| message.rootfsVersionUrl);
 	phaseBegin('firmware');
 	const firmwareStarted = now();
 	const firmware = await loadFirmwareAsset(message);
@@ -697,6 +848,13 @@ async function boot(message) {
 					url: firmware.url || '',
 					encoding: firmware.encoding,
 					transferBytes: firmware.transferBytes,
+					/* The rootfs identity of this boot: the manifest version and
+					 * how the bytes reached us ('cache' = zero requests,
+					 * 'download' = a version move, 'cache-stale' = offline with
+					 * an older version, '' = a page-supplied container). */
+					version: firmware.version || '',
+					rootfs: firmware.rootfs || '',
+					notice: firmware.notice || '',
 					containerBytes: firmware.container.byteLength,
 					modules: firmware.modules ? firmware.modules.size : 0,
 				}
@@ -781,6 +939,11 @@ async function boot(message) {
 		agentWasmEncoding: agentAsset ? agentAsset.encoding : undefined,
 		agentWasmTransferBytes: agentAsset ? agentAsset.transferBytes : 0,
 		image,
+		/* PATH must contain /usr/local/bin: the single container installs
+		 * `uya-agent` there, and that is the name a user types at the prompt.
+		 * The adapter's default (/bin:/sbin:/usr/bin:/usr/sbin) would make the
+		 * bare name "not found" and leave only the absolute path working. */
+		envp: ['PATH=/usr/local/bin:/bin:/sbin:/usr/bin:/usr/sbin'],
 		/* Installed modules from a /2 firmware: a store the adapter resolves
 		 * execve/dlopen through.  Undefined for every /1 image, which keeps the
 		 * old behaviour exactly. */

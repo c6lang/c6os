@@ -1,8 +1,9 @@
 # x64-alpine — c6os + x64lang Alpine shell + uya-agent TUI
 
-One self-contained static page that boots the canonical c6os wasm kernel and a
-real x64lang-lifted x86_64 Alpine BusyBox `ash`, with the prebuilt `uya-agent`
-TUI loadable from the guest shell's `uya-agent` builtin.  It is the GitHub
+One self-contained static page that boots ONE firmware file: a
+`c6os-x64-alpine-image/2` container holding the `alpine:3.22-uya` rootfs, its
+own x64lang-lifted `/bin/busybox` as the guest row, and the prebuilt
+`uya-agent` as a program row the guest shell can `execve()`.  It is the GitHub
 Pages root page and is served under the repository project prefix:
 
     https://<user>.github.io/c6os/
@@ -25,14 +26,22 @@ Pages root page and is served under the repository project prefix:
     build/busybox-sh-uya.wasm           /1 fallback guest wasm, 48 applets, soft MMU (pinned in docs/PROVENANCE.md)
                                         -- NOT fetched by a default boot any more
     build/uya-agent-tui.wasm.gz         gzip-only uya-agent TUI, soft MMU (pinned in docs/PROVENANCE.md)
-    image/image.c6img.gz                THE DEFAULT IMAGE: a c6os-x64-alpine-image/2 container built from the
-                                        alpine:3.22 docker image's own rootfs, carrying the image's own
-                                        /bin/busybox (+ libc.musl-x86_64.so.1) lifted to one wasm module
-    image/image-agent.c6img.gz          THE OPT-IN AGENT IMAGE: a second /2 container (alpine:3.22 + nodejs +
-                                        uya-agent as a kind:"program" row).  Staged and deployed, but only
-                                        ?firmware=./image/image-agent.c6img.gz ever fetches it
+    rootfs-version.json                 THE ROOTFS VERSION MANIFEST: 592 B, ONE `default` slot whose
+                                        urls[0] is the same-origin path ./image/image-uya.c6img.gz
+                                        (tools/x64-rootfs-publish.mjs writes it; Pages ships both)
+    web/rootfs-cache.mjs                manifest parse + version compare + atomic OPFS rootfs cache
+    image/image-uya.c6img.gz            THE SINGLE-FILE FIRMWARE: one c6os-x64-alpine-image/2 container,
+                                        the alpine:3.22-uya rootfs + TWO module rows — /bin/busybox
+                                        kind:"image" (that row IS the guest) and
+                                        /usr/local/bin/uya-agent kind:"program" (what execve() swaps
+                                        in).  Staged and deployed; producer: image/build-uya-image.mjs
+    image/image.c6img.gz                the base /2 container: the byte-identical busybox row source
+                                        and the rootfs-only build input.  Source file only, NOT staged
+    image/image-agent.c6img.gz          the SUPERSEDED opt-in agent container (alpine:3.22 + nodejs).
+                                        Build fixture only, NOT staged (see below)
     image/manifest.json                 c6os-x64-alpine-image/1 manifest (520 entries): /1 fallback + node
     image/image.bin                     suites, NOT staged into web/dist any more
+    image/build-uya-image.mjs           producer of image/image-uya.c6img.gz (commands below)
     c6os/build/wasm-load/c6os.wasm      shipped c6os wasm kernel (pinned in docs/PROVENANCE.md)
 
 The shell path is the **X4d real process model**: ash uses real
@@ -70,128 +79,304 @@ gets `crossOriginIsolated === true` and `SharedArrayBuffer` on the reload.
 There is no page-side command API: every byte typed in xterm travels through
 the shared-memory IN ring to the c6os tty host and the guest's `read(2)`.
 
-## The default image: one `/2` container built from the docker image
+## The single-file firmware: ONE container, two rows
 
-The published page boots **one** image file, `image/image.c6img.gz`, and gets
-the guest out of it.  This replaces the old `/1` pair (`image/manifest.json` +
-`image/image.bin`) *and* the separate `build/busybox-sh-uya.wasm` download: the
-container is a `c6os-x64-alpine-image/2` build of the `alpine:3.22` docker
-image's **own rootfs**, and its single module row is the image's **own**
-`/bin/busybox` with its `libc.musl-x86_64.so.1` linked into the *same* wasm
-module by the repo's own tool (`tools/x64-docker-guest.mjs`, direct backend,
-`--soft-mmu --lift-all`).  `worker.js` boots that module as the guest
-(`firmwareGuestModule()` in `web/image-firmware.mjs`), so the default path is
-"the image's own shell", not a lookalike build.
+The published page boots **one** file, `image/image-uya.c6img.gz`.  It is a
+`c6os-x64-alpine-image/2` container built from the `alpine:3.22-uya` docker
+image's **own rootfs**, plus exactly two module rows:
 
-Recorded facts — pinned by `web/x64-alpine/tests/check-default-image-node.mjs`
-and re-checked by the deploy gate:
+| row | kind | path | bytes | what it is for |
+| --- | --- | --- | ---: | --- |
+| 0 | `image` | `/bin/busybox` | 33,377,152 | THE guest. `firmwareGuestModule()` returns this row, so a boot downloads **no** separate guest wasm |
+| 1 | `program` | `/usr/local/bin/uya-agent` | 98,920,566 | the agent. `execve("/usr/local/bin/uya-agent")` in the guest swaps this module in, so `uya-agent` typed at the prompt is the image's own file |
+
+Row 0 is the image's own `/bin/busybox` with `libc.musl-x86_64.so.1` linked into
+the *same* wasm module (lifted by `tools/x64-docker-guest.mjs`, direct backend,
+`--soft-mmu --lift-all`), and it is reused **byte-identically** from
+`image/image.c6img.gz` — the two containers therefore cannot disagree about
+`busybox --list`.  Row 1 is a `kind:"program"` row: it is not the guest, it is
+what the shell's `execve()` resolves to.
+
+Recorded facts, pinned by `web/x64-alpine/tests/check-default-image-node.mjs`,
+`check-single-file-boot-node.mjs` and the deploy gate:
 
 | fact | value |
 | --- | --- |
 | container format | `c6os-x64-alpine-image/2` |
-| `manifest.source` | `alpine:3.22` (the **image reference**, never a `/tmp` path) |
-| rootfs | 525 entries (90 files, 335 symlinks), 8,297,189 B blob |
-| module row | `/bin/busybox`, `kind: image`, `needed: ["libc.musl-x86_64.so.1"]` |
-| module bytes | 33,377,152 B, sha256 `4ebd94b97948c856…` |
-| lifted from | the image's own ELF, `elfSha256 6dcd5f0190e8f4b0…` |
-| container | 41,730,525 B uncompressed, 6,456,775 B gzip |
+| `manifest.source` | `alpine:3.22-uya (COPY-only: alpine:3.22 + the prebuilt static uya-agent)` |
+| `manifest.sourceSha256` | the docker image id, `617b834ae828…` |
+| `manifest.generatedAt` | `2026-12-08T04:06:58.329Z` (the image's `Created`, UTC, ms) |
+| rootfs | 526 entries (91 files, 335 symlinks), 16,504,781 B blob |
+| row 0 | `/bin/busybox`, `kind: image`, `needed: ["libc.musl-x86_64.so.1"]`, wasm sha256 `4ebd94b9…`, lifted from `6dcd5f01…` |
+| row 1 | `/usr/local/bin/uya-agent`, `kind: program`, wasm sha256 `d3ab99bd…`, lifted from `bbff24cf…`, `argv: ["uya-agent","--version"]` |
+| container | 148,859,253 B uncompressed (sha256 `f513f97f…`), 15,086,722 B gzip (sha256 `4aa8dfa0…`) |
+| version manifest | `rootfs-version.json`, 592 B, one slot, version `alpine3.22-uya-20261208-4aa8dfa02b00` |
 
-### Regenerating it
+### Building it
+
+The producer is committed: `web/x64-alpine/image/build-uya-image.mjs`.  It needs
+docker (the `alpine:3.22-uya` image = `alpine:3.22` plus one `COPY` of the
+host-local static `uya-agent`) and the x64lang lifter:
 
 ```sh
-# 1. the container (needs docker + the x64lang lifter; the chain is built per
-#    docs/x64lang-patch-chain.md §2/§1 -- this tree's reference lifter is
-#    /tmp/ch27/build/x64lang)
-node tools/x64-docker-guest.mjs alpine:3.22 --backend=direct \
-    --x64lang /tmp/ch27/build/x64lang \
-    --out /tmp/guest.wasm \
-    --firmware web/x64-alpine/image/image.c6img.gz
+# 0. the image: alpine:3.22 + the host's uya-agent at /usr/local/bin/uya-agent
+#    docker build --platform linux/amd64 -t alpine:3.22-uya <context>
 
-# 2. validate + stage the page (the same gate CI runs; it inflates the
-#    container, parses it with web/image-firmware.mjs, and fails if the format,
-#    source, module row, wasm magic or expanded digest moved)
+# 1. the container: docker export -> pack -> two rows -> gzip level 6
+node web/x64-alpine/image/build-uya-image.mjs \
+    --agent ~/.local/bin/uya-agent \
+    --x64lang /tmp/v6k/build/x64lang
+
+# 2. the version manifest, then the gate that re-checks both
+node tools/x64-rootfs-publish.mjs \
+    --file web/x64-alpine/image/image-uya.c6img.gz --slot default \
+    --version alpine3.22-uya-20261208-4aa8dfa02b00 \
+    --source alpine:3.22-uya --url ./image/image-uya.c6img.gz
 node tools/wasm-browser/build-x64-alpine.mjs --root web/dist
 
-# 3. the node suite (no docker, no browser)
+# 3. the suites (no docker, no browser)
+node web/x64-alpine/tests/check-single-file-boot-node.mjs
 node web/x64-alpine/tests/check-default-image-node.mjs
-node tools/ci/run-node-suites.mjs --only default-image
+node web/x64-alpine/tests/check-rootfs-cache-node.mjs
 ```
 
+The one lift the build runs, verbatim — `--argv` is part of the artifact:
+
+    x64lang <rootfs>/usr/local/bin/uya-agent --backend=direct --soft-mmu \
+            --lift-all --argv uya-agent,--version -o agent.wasm --stats
+
+The same ELF lifted with a different argv is a different module, so the flag is
+not a cosmetic default: without `--argv` the module is 98,920,570 B, with
+`--argv /usr/local/bin/uya-agent` it is 98,920,563 B, and with
+`--argv uya-agent,--version` — the shipped one — 98,920,566 B.  That is why the
+producer keeps `--agent-argv` (default `uya-agent,--version`) and why the row
+records the argv it was lifted with.
+
+Reproducible by construction: `manifest.generatedAt` comes from
+`docker image inspect --format '{{.Created}}' alpine:3.22-uya` (never the wall
+clock) and every other input is the image or the base container, so a rebuild
+from the same inputs reproduces the committed bytes.  Both halves can be
+checked without rebuilding the image:
+
+```sh
+# repack from an already-exported rootfs + an already-lifted module
+node web/x64-alpine/image/build-uya-image.mjs \
+    --rootfs /tmp/rootfs --agent-wasm /tmp/uya-agent.wasm \
+    --generated-at 2026-12-08T12:06:58.329666033+08:00 \
+    --source-sha256 617b834ae828d6c5225817b48411e32987a78531ef8a5a8e17aa08559b993938 \
+    --out /tmp/check/image-uya.c6img.gz --verify
+# verify  byte-identical to web/x64-alpine/image/image-uya.c6img.gz: 15086722 B
+#         sha 4aa8dfa02b0082d3a1b0b0771761aa98aa59eaad7f9682c45dd4278c0a7c0f80
+```
+
+(`--generated-at` is normalised through `new Date(...).toISOString()`, so the
+docker string above becomes the manifest's `2026-12-08T04:06:58.329Z` — the same
+instant, and the only form that repacks to the committed bytes.)
+
 A regenerated container has to be re-baselined deliberately: `GZIP_ASSETS` in
-`tools/wasm-browser/build-x64-alpine.mjs` pins its expanded size + sha256, and
-`check-default-image-node.mjs` pins the entries, the module row and the
-`busybox --list` reference.  Nothing regenerates it in CI (docker and x64lang
-are not available there).
+`tools/wasm-browser/build-x64-alpine.mjs` pins its gz size + sha256 ∧ its
+expanded size + sha256, `rootfs-version.json` pins the published bytes, and the
+suites pin the rows.  Nothing rebuilds it in CI (docker and x64lang are not
+available there).
 
-### What it changed for a default boot
+### What a default boot transfers
 
-| transfer | before (`/1` pair + guest wasm) | after (`/2` container) |
+| transfer | before (`/1` pair + guest wasm + opt-in agent container) | after (one file) |
 | --- | ---: | ---: |
-| `build/busybox-sh-uya.wasm` | 11,346,777 B | 0 B (not fetched) |
-| `image/image.bin` | 8,297,278 B | 0 B (not deployed) |
-| `image/manifest.json` | 71,879 B | 0 B (not deployed) |
-| `image/image.c6img.gz` | 0 B | 6,456,775 B |
-| **image + guest total** | **19,715,934 B** | **6,456,775 B** |
-| `build/uya-agent-tui.wasm.gz` (unchanged) | 15,769,072 B | 15,769,072 B |
+| `rootfs-version.json` | 824 B | 592 B |
+| `image/image-uya.c6img.gz` | — | 15,086,722 B |
+| `image/image.c6img.gz` (the old default) | 6,456,775 B | 0 B (no longer booted) |
+| `build/busybox-sh-uya.wasm` | 11,346,777 B | 0 B (the `kind:"image"` row is the guest) |
+| `build/uya-agent-tui.wasm.gz` | 15,769,072 B | 0 B on the shell path (`uya-agent` is now the container's own row) |
+| **image + guest + agent** | **33.6 MB, plus a 14.9 MB opt-in** | **15.1 MB, one container** |
 
-So a default boot transfers ~13.26 MB less for the image + guest and makes one
-container request instead of three (guest wasm + manifest + blob).  The
-`uya-agent` module is staged exactly as before (fetched at boot, inflated only
-when the guest builtin runs `uya-agent`) — its transfer is unchanged.
+A cold boot pays ~15.1 MB once (manifest + container); every later boot pays the
+592 B manifest and reads OPFS.  The shell path no longer fetches the 172.9 MB
+`uya-agent` TUI module: `uya-agent` at the prompt execve()s the container's
+98.9 MB program row, which the container already carried.
 
-`build/busybox-sh-uya.wasm` is still **published**: it is the guest of a `/1`
-container (and the `?guest=` override path), so `/1` still boots — it is just
-no longer part of a default boot.  `uya-agent` is untouched at its pinned
-`413d1823…` sha256 and is still started by **typing `uya-agent`** at the shell
-prompt; nothing about it became automatic.
+### The busybox four do not regress
+
+`check-single-file-boot-node.mjs` boots the committed bytes through the page's
+own `createRuntime()` and compares the answer with the docker image's own
+`/bin/busybox`:
+
+| command | guest | `alpine:3.22-uya` |
+| --- | --- | --- |
+| `busybox echo hello` | `hello\n`, exit 0 | identical |
+| `busybox --list` | 2,031 B, sha256 `7a85e4b7…` | identical |
+| `busybox sh -c 'echo hi'` | `hi\n`, exit 0 | identical |
+| `busybox df -h` | the 67 B header, no data row | the same header (the guest's /proc has no mount table — see "`df -h` before / after") |
+
+and `uya-agent --version` typed at the prompt prints `uya-agent 1.1.0` and exits
+0.  The counter-check lives in the same suite: with the adapter's default
+`PATH=/bin:/sbin:/usr/bin:/usr/sbin` the bare name is **not** found, which is
+why `worker.js` hands the guest
+`PATH=/usr/local/bin:/bin:/sbin:/usr/bin:/usr/sbin`.
+## The container and its manifest ship together (same origin)
+
+Nothing about the firmware comes from GitHub storage any more.  The Pages
+artifact carries the container itself, and `rootfs-version.json` (592 B) names it
+with a **same-origin relative path**:
+
+    ./image/image-uya.c6img.gz
+
+so there is no CORS negotiation and no third-party address to trust: the browser
+fetches the bytes next to the page.  Measured on the deployed site, same-origin
+responses carry `access-control-allow-origin: *` and
+`cache-control: max-age=600` — which is why the Worker asks for the manifest
+with `cache: 'no-store'` **and** a per-boot `?boot=` parameter
+(`rootfsManifestUrl()` in `web/worker.js`).  `no-store` covers the browser's own
+cache; the parameter covers a shared copy that still honours max-age, because a
+ten-minute-old manifest keeps an old `version` string and that string is exactly
+what decides which container boots.
+
+### How a boot resolves the image
+
+1. `GET rootfs-version.json` (absolute, cache-busted — one request);
+2. compare its `version` string with the OPFS row for this slot.  That
+   comparison is the whole policy, and it is pure: `decideRootfs()`;
+3. version equal → read `rootfs-<sha256>.c6img.gz` from disk, inflate, parse.
+   **Zero container requests.**  The loader row says `来自 OPFS 缓存 · 无需下载`,
+   and the Node suite counts the requests ("SECOND boot: the version string
+   matches, so ZERO asset requests");
+4. version moved, or nothing cached → fetch the manifest's `./` URL, resolved
+   against the **manifest URL** and never the page origin (`downloadAsset()` in
+   `web/rootfs-cache.mjs`), verify length + sha256, inflate + parse **before**
+   caching, publish atomically, boot.
+
+### Publishing a new container
+
+```sh
+node tools/x64-rootfs-publish.mjs \
+    --file web/x64-alpine/image/image-uya.c6img.gz --slot default \
+    --version alpine3.22-uya-20261208-4aa8dfa02b00 --source alpine:3.22-uya \
+    --url ./image/image-uya.c6img.gz
+node tools/wasm-browser/build-x64-alpine.mjs --root web/dist   # re-checks it
+node tools/ci/check-rootfs-manifest.mjs --dist web/dist        # the deploy gate
+```
+
+`urls[0]` must be a `./` path that stays inside the deployed tree (`..`, a query
+and a fragment are refused) and it must name a staged file whose length + sha256
+match the manifest exactly; `build-x64-alpine.mjs` and
+`tools/ci/check-rootfs-manifest.mjs` both enforce that, and `pages.yml` runs the
+latter in both of its gates.  `https` mirrors are still accepted after it (a
+CORS-readable host only), so a self-hosted tree can list more than one address —
+but the same-origin path is the default and the only one that needs no CORS at
+all.
+
+**The CORS fact behind the refusal.**  A GitHub Release *download* URL answers
+302 → `release-assets.githubusercontent.com`, and that final response carries no
+`Access-Control-Allow-Origin`, so a `fetch()` from `https://<user>.github.io/…`
+fails for every visitor.  Measured 2026-12-08 with `curl -L -w
+'%{http_code} %{header_json}'` (`Origin: https://c6lang.github.io`), headers of
+the **final** hop:
+
+| URL form | ACAO on the final hop | usable from the page |
+| --- | --- | --- |
+| `github.com/<o>/<r>/releases/download/<tag>/<f>` | none | no (curl/CI only) — refused by the tool |
+| `api.github.com/repos/<o>/<r>/releases/assets/<id>` | 302 yes, final none | no — refused by the tool |
+| `raw.githubusercontent.com/<o>/<r>/<ref>/<path>` | `*` | yes (mirror only; unreachable from this host on 2026-12-08) |
+| `media.githubusercontent.com/<o>/<r>/<ref>/<path>` (LFS) | `*` | yes |
+| `cdn.jsdelivr.net/gh/<o>/<r>@<ref>/<path>` | `*` | yes |
+| `<user>.github.io/…` (same origin) | `*` | yes — and no CORS check happens at all |
+
+`x64-rootfs-publish.mjs` refuses a Release-download / assets-API URL outright,
+and `build-x64-alpine.mjs` refuses any slot with no same-origin or CORS-readable
+URL, because such a manifest would describe bytes nobody can fetch.
+
+`urls` entries must be `./` paths or anonymous `https:` (no credentials, no
+query).  The one exception is a **loopback** `http:` URL — `127.x.x.x`,
+`localhost`, `[::1]` — accepted so a locally generated manifest can point at
+`python3 -m http.server`: plain http on a routable host is still refused with
+`EMANIFESTURL`, because a mixed-content download from a `https://*.github.io`
+page would fail anyway and the loader must not pretend otherwise.
+### Failure semantics
+
+| situation | what happens |
+| --- | --- |
+| version unchanged | boot from OPFS; 0 rootfs asset requests |
+| version moved, download ok | download once, verify, publish, boot |
+| manifest unreachable, cache present | boot the CACHED version, with a notice naming the version and saying it is unconfirmed |
+| manifest unreachable, nothing cached, dev origin | boot the in-tree `image/image-uya.c6img.gz` and say so (`[rootfs] … dev origin: booting …`) |
+| manifest unreachable, nothing cached, deployed | loader row + 重试; `ENOROOTFS` if it stays unreachable |
+| download fails, cache present | boot the cached version with a `download failed` notice |
+| download fails, nothing cached | typed error; **no** silent fallback to any in-tree artifact |
+| sha256/length mismatch | `EHASH`/`ESIZE`; nothing is committed, the next boot retries |
+| OPFS missing or full | boot still works (it downloads every time) and warns why |
+
+Nothing half-cached is possible: the bytes are written to `staging-<nonce>.part`
+first, verified **on disk** (length + sha256 of what a later boot will read, not
+of what is in memory), then written again under their content-addressed name and
+*that* file is re-read and re-checked (length + sha256) before `index.json` is
+written — that last write is the commit point, so an interrupted publish leaves
+an unreferenced file (swept on the next write) and a host that mangles the second
+write fails with `EPUBLISH` instead of poisoning the cache.  OPFS has no rename
+primitive in the shipped File System Access API (`FileSystemFileHandle.move()` is
+not cross-browser), so the commit is this two-step copy.  The copy deliberately
+writes the bytes it already holds rather than handing the staging handle to
+`write({data: fileHandle})`: headless Chromium **accepts** that call without
+throwing and stores a ~29-byte structured-clone stub instead of the 15,086,722-byte
+file, which would publish garbage on every browser.  The Node fake OPFS models
+that behaviour, so a regression fails in the suite and not only in a browser.
+
+Delivered (gzip) bytes are cached rather than the 148.9 MB container on purpose:
+the manifest's sha256 then describes exactly the bytes on disk, the OPFS
+footprint stays the size of the asset, and a warm reload pays one inflate
+instead of a download.
+
+**Rollback** is a manifest edit (point `version`/`urls` back at the previous
+release).  Rows are keyed per slot *and* version, the cap keeps two, and files
+are content-addressed — so if the browser still holds those bytes the switch is
+local: the test "a rollback to a still-cached version costs zero bytes" counts
+exactly one request, the manifest.
+
 
 ### Which image a boot uses (priority)
 
 1. `?firmware=<url>` — fetched/inflated/validated by the page, then handed to
    the Worker as `imageFirmwareBytes` (a rejected URL falls through, it never
-   stops the page);
+   stops the page).  This path is unchanged and deliberately bypasses the rootfs
+   version cache: a URL parameter is not a durable choice;
 2. a firmware picked in this tab (`upload image`) or restored from the OPFS
    image cache;
-3. the bundled `image/image.c6img.gz`, downloaded by the **Worker** under its
-   own measured `firmware` phase (`startMessage.firmwareUrl`), so the loading
-   overlay's byte counter, its 重试 button and `?fail=firmware` all cover it.
+3. the published firmware, resolved by the **Worker** through
+   `rootfs-version.json` + OPFS (`startMessage.rootfsVersionUrl`, see above), so
+   the loading overlay's byte counter, its 重试 button and
+   `?fail=firmware`/`?fail=rootfs` all cover it.  On a dev origin only, a page
+   with no readable manifest and nothing cached falls back to
+   `startMessage.firmwareUrl` = the in-tree `image/image-uya.c6img.gz`.
 
-A second container is bundled next to it — `image/image-agent.c6img.gz`, the
-same alpine:3.22 rootfs with `uya-agent` installed as a program — and is only
-ever used through option 1 (`?firmware=./image/image-agent.c6img.gz`); see
-[the agent image](#the-agent-image-an-opt-in-second-container-with-uya-agent-installed).
-
-The guest follows the same table: `?guest=` / a picked guest wasm wins, else
-the container's own `/bin/busybox` module boots (no separate download).  A `/1`
+The guest follows the same table: `?guest=` / a picked guest wasm wins, else the
+container's own `/bin/busybox` module boots (no separate download).  A `/1`
 container has no module table, so such a boot still fetches
 `build/busybox-sh-uya.wasm` as before.
 
-## The agent image: an OPT-IN second container with `uya-agent` installed
+The superseded `image/image-agent.c6img.gz` (alpine:3.22 + nodejs) is still in
+the tree as a build fixture and can be booted from a self-hosted copy with
+`?firmware=./image/image-agent.c6img.gz`, but nothing stages it any more: its
+agent now ships inside the default container as the `kind:"program"` row.
+## The superseded opt-in agent container (kept as a build fixture)
 
-`image/image-agent.c6img.gz` is a second `/2` container, built from
-`image/Dockerfile.agent` (`FROM alpine:3.22`, `apk add --no-cache nodejs`, the
-host's `uya-agent` at `/usr/local/bin/uya-agent`).  It boots the *same* guest
-shell as the default image and additionally has the agent **installed as a
-program**: typing `uya-agent --version` at the guest prompt execs the lifted
-agent, exactly as it would in the container.
+`image/image-agent.c6img.gz` was the previous answer to "the agent in the
+guest": a second `/2` container built from `image/Dockerfile.agent`
+(`FROM alpine:3.22`, `apk add --no-cache nodejs`, the host's `uya-agent` at
+`/usr/local/bin/uya-agent`), shipped but never named by the page, so a default
+boot's download set was unchanged and only
+`?firmware=./image/image-agent.c6img.gz` fetched it.
 
-It is **not** the default and the page never fetches it unless asked:
+The single-file firmware above **replaces it**: the same two rows
+(`/bin/busybox` as `kind:"image"`, `/usr/local/bin/uya-agent` as
+`kind:"program"`) now live in the default container, without `apk add nodejs`,
+which is why a default boot has the agent and pays 15.1 MB instead of
+6.4 MB + a 14.9 MB opt-in.  `image-agent.c6img.gz`, `Dockerfile.agent` and
+`build-agent-image.mjs` stay in the tree as fixtures (their suite
+`check-agent-image-node.mjs` still boots them and still passes), but nothing
+stages either container into `web/dist` any more and `pages.yml` bans them.
 
-```
-http://localhost:8080/?firmware=./image/image-agent.c6img.gz
-```
-
-(The path is relative to the page; `index.html` still points
-`startMessage.firmwareUrl` at the 6.4 MB default container, and the test below
-asserts that.)  Serving `web/x64-alpine` directly is enough for this URL, and so
-is the deployed site: the Pages build ships this container too — it is in
-`tools/wasm-browser/build-x64-alpine.mjs`'s copy list **and** its `REQUIRED`
-list, its shipped gz (14,914,732 B) and inflated size + sha256 are pinned in
-`GZIP_ASSETS`, and `.github/workflows/pages.yml` requires it in both of its
-gates.  It is shipped but **opt-in**: `index.html`, `page.js` and `worker.js`
-never name it, so a default boot's download set is exactly what it was before
-this container existed.
-
+The three findings below are the ones worth keeping: the runtime fix is still
+load-bearing for the default container, and the node facts explain why the
+single-file container carries no node row.
 ### Rebuilding it
 
 The agent binary is **not** in this repository (8 MB, rebuilt per host), so the
@@ -261,19 +446,22 @@ agent runs.
 
 | container | raw | gzip |
 | --- | --- | --- |
-| default page image (`image.c6img.gz`, unchanged) | 41,730,525 B | **6,456,775 B** |
+| the then-default page image (`image.c6img.gz`, no longer fetched) | 41,730,525 B | **6,456,775 B** |
 | agent image, WITH the agent row (shipped) | 146,349,702 B | **14,914,732 B** |
 | the same rootfs WITHOUT the agent row | 49,777,557 B | 8,943,269 B |
 | → the agent row alone | 96,572,145 B | 5,971,463 B |
 
-So the default page download does not change at all (still ~6.4 MB), and opting
-in costs **~14.9 MB over the wire and ~146 MB inflated**.  The inflation matters
+So this container was **~14.9 MB over the wire and ~146 MB inflated** on top of
+the then-default ~6.4 MB, which is why it was opt-in rather than the default.
+The single-file firmware above replaces both: one 15.1 MB container carrying the
+same two rows, so nothing here is fetched any more.  The inflation still matters
 as much as the download: a `/2` module is one flat wasm, and exec is
-synchronous, so the whole 96 MB module is fetched and compiled even if the user
-never types `uya-agent`.  There is no per-module lazy fetch in the page today;
-that is why this is a separate asset behind `?firmware=` instead of a second
-row in the default container.  A smaller row needs a smaller agent build (or the
-lifter emitting lazily-compilable sections), not a page change.
+synchronous, so the whole 98.9 MB agent module is fetched and compiled even if
+the user never types `uya-agent`, and a cached second boot pays that inflate
+again.  There is no per-module lazy fetch in the page today; the corpus now pays
+it once, in the one container the page would have fetched anyway.  A smaller row
+needs a smaller agent build (or the lifter emitting lazily-compilable
+sections), not a page change.
 
 ### node is in the image, but cannot be a row yet
 
@@ -317,7 +505,7 @@ is written to the Origin Private File System (`web/image-cache.mjs`, directory
 - a guest restart (the HUD restart or the liveness recovery) sends the cached
   container and never inflates again;
 - reloading the page restores the last uploaded image before the first boot,
-  instead of re-fetching the default `image/image.c6img.gz` container;
+  instead of re-fetching the default `image/image-uya.c6img.gz` container;
 - the newest 3 uploads are kept (`img-<sha256>.c6img` plus `index.json`, which
   is written last), oldest first; the key is the SHA-256 of the picked file, so
   re-uploading the same file replaces its row;
@@ -341,9 +529,9 @@ OPFS, no browser, no guest wasm).
 ## Boot your own guest wasm / firmware
 
 The page boots one bundled artifact: the `/2` container
-`image/image.c6img.gz` (rootfs + the image's own lifted `/bin/busybox`).  You
-can point it at artifacts you supply instead — in particular at the **dynamic**
-guest of
+`image/image-uya.c6img.gz` (the rootfs + the image's own lifted `/bin/busybox`
+as the guest row + the agent as its program row).  You can point it at artifacts
+you supply instead — in particular at the **dynamic** guest of
 `docs/x64lang-dynamic-linking.md` §9, which resolves `/lib/c6os/*.c6wasm`
 modules out of the firmware image:
 
@@ -703,12 +891,15 @@ main x64 guest, its adapter and its sockets are unchanged.
 
 The deploy pipeline (`.github/workflows/pages.yml`) runs
 `node tools/wasm-browser/build-x64-alpine.mjs --root web/dist`, then requires
-the same file list the builder's `REQUIRED` list names, then force-pushes
-`web/dist` to `gh-pages`.  It ships **both** image containers —
-`image/image.c6img.gz` (the default boot) and `image/image-agent.c6img.gz` (the
-opt-in agent image, 14.9 MB, well under GitHub's 100 MB per-file limit).  The
-agent container is published but **opt-in**: no page file names it, so it only
-travels when a visitor opens `?firmware=./image/image-agent.c6img.gz`.
+the same file list the builder's `REQUIRED` list names, then
+`node tools/ci/check-rootfs-manifest.mjs --dist web/dist`, then force-pushes
+`web/dist` to `gh-pages`.  It ships **two** rootfs files and nothing else:
+`rootfs-version.json` and the one container it names,
+`image/image-uya.c6img.gz` (15.1 MB, well under GitHub's 100 MB per-file
+limit).  Both gates ban `image/image.c6img.gz`, `image/image-agent.c6img.gz`,
+`image/image.bin`, `image/manifest.json` and a stray `image/image.c6img.gz`, and
+both fail if the manifest disagrees with the container in this tree — the
+manifest's `./` URL must be a staged file whose length and sha256 match.
 
 ```sh
 # Stage web/dist (copies the committed files, writes .nojekyll, validates
@@ -727,15 +918,34 @@ GUEST=/tmp/busybox-dyn.wasm node web/x64-alpine/tests/check-full-applets-node.mj
 # GUEST= works like check-agent-argv.mjs (resolved path, staged default when
 # unset); the kernel and the image still come from --dist.
 
-# Node check: the DEFAULT image is the /2 container (alpine:3.22 rootfs + the
-# image's own /bin/busybox as its module row); it boots through ImageFs +
-# createRuntime({ modules }) with no upload, --list is byte-identical to the
-# docker image's busybox, bad containers are refused with typed codes, and the
-# ?firmware= > upload > bundled priority holds.  No docker, no browser.
+# Node check: the DEFAULT firmware is ONE /2 container (alpine:3.22-uya rootfs
+# + TWO rows: /bin/busybox kind:"image" and /usr/local/bin/uya-agent
+# kind:"program"); it boots through ImageFs + createRuntime({ modules }) with no
+# upload, --list is byte-identical to the docker image's busybox, bad containers
+# are refused with typed codes, and the ?firmware= > upload > bundled priority
+# holds.  No docker, no browser.
 node web/x64-alpine/tests/check-default-image-node.mjs
 
-# Node check: ?guest= / ?firmware= override (a byte-different guest really
-# boots, an invalid wasm falls back with a message, /2 firmware modules resolve
+# Node check: that container actually BOOTS the way the page boots it — the
+# busybox four (echo hello, --list, sh -c, df -h) stay docker-identical, and
+# `uya-agent --version` typed at the shell prints `uya-agent 1.1.0` with exit 0
+# because PATH finds the name and execve() swaps in the container's program row
+# (with the adapter's default PATH it is NOT found, so worker.js's envp is
+# load-bearing).  No docker, no browser.
+node web/x64-alpine/tests/check-single-file-boot-node.mjs
+
+# The deploy gate on a staged tree: exactly one slot, a same-origin ./ URL, and
+# a staged file whose length + sha256 match the manifest.
+node tools/ci/check-rootfs-manifest.mjs --dist web/dist
+
+# Node check: the rootfs DISTRIBUTION layer — manifest fields are required, the
+# cache decision is a pure version compare, the OPFS publish is atomic (temp
+# object -> verify on disk -> content-addressed name -> index.json last), a
+# sha/length mismatch caches nothing, and a SECOND boot with an unchanged version
+# makes ZERO asset requests.  Fake OPFS + counting fake fetch, no browser.
+node web/x64-alpine/tests/check-rootfs-cache-node.mjs
+
+# Node check: ?guest= / ?firmware= override (a byte-different guest really# boots, an invalid wasm falls back with a message, /2 firmware modules resolve
 # through the existing module store).
 node web/x64-alpine/tests/check-guest-override-node.mjs
 
