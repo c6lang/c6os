@@ -22,11 +22,13 @@ import {
 	firmwareStartBytes,
 	parseFirmwareContainerAny,
 } from './image-firmware.mjs';
-import { createNetBridge } from './net-bridge.mjs';
-import { ImageFs } from './vfs.mjs';
-import { MountedFs } from './hostdir-mount.mjs';
 import { HostFsBridge, HOSTFS, attachHostFs, takeHostCommand, replyHostCommand } from './hostdir-fs.mjs';
-import { SabTty } from './tty-host.mjs';
+/* The page-side host bindings are built through the browser arch module
+ * (docs/c6os-arch.md §4.1): SabTty, the nested net worker bridge and the
+ * MountedFs(ImageFs) image VFS all come from one factory, so "how this end
+ * starts c6os" is stated once instead of in three constructors here.  The
+ * factory returns exactly the objects the code below used to `new` itself. */
+import { createBrowserArch } from './c6os-arch-browser.mjs';
 import { TTY_INDEX as I } from './tty-layout.mjs';
 import {
 	inflateGzipBytes,
@@ -50,6 +52,10 @@ let rt = null;
 let ctrl = null;
 let pumpTimer = null;
 let bridge = null;
+/* The browser arch factory (createBrowserArch): built once per boot from the
+ * start message's SAB and this Worker's log hook, then used for the tty, the
+ * net bridge and the image VFS. */
+let arch = null;
 
 /* Host-directory mount (page-granted FileSystemDirectoryHandle).
  *
@@ -606,7 +612,14 @@ async function loadRootfsFirmware(message) {
 				? null
 				: async (url) => new TextDecoder().decode(
 					(await fetchAsset('rootfs', url, 'firmware')).bytes),
-			fetchAsset: (url) => fetchAsset('firmware', url, 'firmware'),
+			/* The BYTES, not the record. `loadRootfsImage` hashes + parses what
+			 * this returns (`asBytes(bytes, 'asset bytes')`), while the shared
+			 * path resolves to the measured `{ bytes, total, ... }` object --
+			 * the same unwrap `fetchManifestRetry` above does.  Returning the
+			 * wrapper made every cold deploy boot die with "asset bytes must
+			 * be a Uint8Array/ArrayBuffer". */
+			fetchAsset: async (url) =>
+				(await fetchAsset('firmware', url, 'firmware')).bytes,
 			/* The manifest's same-origin dev paths are candidates only off a Pages
 			 * origin -- see rootfsDevAllowed(). */
 			allowDevUrls: rootfsDevAllowed(),
@@ -680,15 +693,14 @@ async function startNetBridge(message) {
 		: (Array.isArray(message.net?.dohEndpoints) ? message.net.dohEndpoints : undefined);
 	post({ type: 'stage', stage: 'net-bridge-start', relay: relayUrl });
 	try {
-		bridge = await createNetBridge({
+		bridge = await arch.createNet({
 			// The nested worker must carry the same asset version as this module;
-			// import.meta.url resolves under /web/ for the browser Worker.
-			workerUrl: new URL('./net-worker.bundle.js', import.meta.url).href,
+			// c6os-arch-browser.mjs sits next to this Worker, so its default
+			// workerUrl resolves to the same ./net-worker.bundle.js href.
 			config: {
 				relayUrl,
 				dohEndpoints,
 			},
-			readyTimeoutMs: 2500,
 		});
 		post({
 			type: 'stage',
@@ -721,7 +733,8 @@ async function startNetBridge(message) {
 async function boot(message) {
 	const started = performance.now();
 	ctrl = new Int32Array(message.sab, 0, message.ctrlInts);
-	tty = new SabTty(message.sab, { log });
+	arch = createBrowserArch({ sab: message.sab, log });
+	tty = arch.createTty();
 	/* The page's drain is driven by this message, not by a page timer: a timer
 	 * in a hidden Chromium tab is throttled to 1/s and then 1/min, and stops
 	 * entirely while the tab is frozen, which is what made an idle page look
@@ -920,16 +933,19 @@ async function boot(message) {
 
 	/* The adapter's `fs` is the MountedFs facade: the image VFS is the default
 	 * backend and a page-granted host directory can be mounted on top of it
-	 * (see hostdir-mount.mjs).  Wrapping instead of editing ImageFs keeps the
-	 * image table the single source of truth for the rootfs. */
-	const imageFs = new ImageFs(manifest, blob);
-	mountedFs = new MountedFs(imageFs, { log });
+	 * (see hostdir-mount.mjs).  The arch factory wraps instead of editing
+	 * ImageFs, which keeps the image table the single source of truth for the
+	 * rootfs. */
+	mountedFs = arch.createFs(manifest, blob, { log });
 	const fs = mountedFs;
 	/* A mount command may already be waiting (the page can grant a directory
 	 * while the guest is still booting): service it before the guest starts. */
 	pumpHostControl();
 	const image = { manifest, blob };
-	post({ type: 'stage', stage: 'instantiate' });
+	/* One additive field on the existing stage message: the page ignores it, a
+	 * reader (and the arch acceptance) gets the descriptor of exactly the
+	 * module that built this boot's host bindings. */
+	post({ type: 'stage', stage: 'instantiate', arch: arch.describe() });
 	phaseBegin('instantiate');
 	const instantiateStarted = now();
 	rt = await createRuntime({

@@ -59,9 +59,20 @@
 /* ---- Linux ELF 二进制兼容层（personality，见 docs/linux-abi.md）---------
  * 0 = 关闭（默认）。kernel/linux/ 不参与编译，镜像零字节影响。
  * 1 = 打开。要求 port 满足 C6OS_CAP_LINUX_ABI（MMU|USER|IRQ_USER），
- *     否则 tools/chk-caps.sh 在构建期拒绝。S3 上恒为 0。 */
+ *     否则 tools/chk-caps.sh 在构建期拒绝。S3 无 MMU，只能以 FLAT
+ *     方式打开（见下面的 C6OS_LINUX_ABI_FLAT）。 */
 #ifndef C6OS_LINUX_ABI
 #define C6OS_LINUX_ABI 0
+#endif
+
+/* FLAT 模式开关 / flat-mode switch:
+ *   0 = FULL：MMU 隔离的地址空间（默认）。
+ *   1 = FLAT：单地址空间、无隔离（S3/Xtensa 这类只有 USER|IRQ_USER 的
+ *       port，由 Makefile 传 -DC6OS_LINUX_ABI_FLAT=1）。
+ * 警告：FLAT 下用户态能直接读写内核内存，只适合单进程/受信客机，
+ * 不能当成安全边界。见 docs/c6os-s3-linux-abi.md §2。 */
+#ifndef C6OS_LINUX_ABI_FLAT
+#define C6OS_LINUX_ABI_FLAT 0
 #endif
 
 /* 让步构建梯度：1=静态单进程  2=动态链接  3=完整进程模型（目标） */

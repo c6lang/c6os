@@ -35,18 +35,66 @@ LINUX_ABI ?= 0
 C6OS_VFS ?= 0
 # M10：网络子系统（SAL + 协议栈 + e1000），默认 0 = S3 等最小构建零侵入。
 C6OS_NET ?= 0
-# 各 port 的能力位（include/c6os/caps.h）：MMU|USER|IRQ_USER = 7
+# 各 port 的能力位（include/c6os/caps.h）：
+#   x86  = 7 = MMU|USER|IRQ_USER（FULL，有地址空间切换）
+#   s3   = 6 = USER|IRQ_USER（FLAT，单地址空间；只有 LINUX_ABI=1 时才这样声明）
+#   rv32 = 0
 CAPS_X86  := 7
-CAPS_S3   := 0
+CAPS_S3   := $(if $(filter 1,$(LINUX_ABI)),6,0)
 CAPS_RV32 := 0
+
+# LINUX_ABI_FLAT：S3 没有 MMU，打开 personality 只能是 FLAT（见
+# include/c6os/caps.h 的 C6OS_CAP_LINUX_ABI_FLAT 与 docs/c6os-s3-linux-abi.md §2）。
+LINUX_ABI_FLAT := 0
 
 # 解析期门禁：make 的依赖判定有可能（在目标不是命令行显式目标时）跳过
 # 下面的 caps-check-%，所以在解析阶段就把"无 MMU/无特权级端口 + LINUX_ABI=1"
 # 这种自相矛盾的配置直接打断，一个字节的产物都不产出。
+# S3 允许 LINUX_ABI=1，但必须是 FLAT：CAPS_S3 至少含 USER|IRQ_USER（=6），
+# 且编译时带 -DC6OS_LINUX_ABI_FLAT=1。
 ifeq ($(LINUX_ABI),1)
 ifneq ($(filter s3 all,$(if $(MAKECMDGOALS),$(MAKECMDGOALS),all)),)
-$(error c6os: 配置错误：C6OS_LINUX_ABI=1，但 port "s3" 能力不足（需要 MMU|USER|IRQ_USER = 0x7，实际 0x0）。无 MMU / 无特权级的移植层（如 ESP32-S3）不能打开 Linux ABI；要么切回 C6OS_LINUX_ABI=0，要么换到 port/x86_64。依据：docs/linux-abi.md §2)
+ifeq ($(CAPS_S3),6)
+LINUX_ABI_FLAT := 1
+else
+CAPS_S3_MISSING := $(shell printf '%d' $$(( 6 & ~ $(CAPS_S3) )) 2>/dev/null)
+$(error c6os: 配置错误：C6OS_LINUX_ABI=1，但 port "s3" 能力不足。S3 只能以 FLAT 方式打开（需要 USER|IRQ_USER = 0x6，实际 CAPS_S3 = 0x$(shell printf '%x' $(CAPS_S3) 2>/dev/null)，缺 0x$(shell printf '%x' $(CAPS_S3_MISSING) 2>/dev/null)）。无 MMU 的移植层不能做隔离式 Linux ABI；要么切回 C6OS_LINUX_ABI=0，要么用 make LINUX_ABI=1 CAPS_S3=6 s3（单地址空间，无隔离）。依据：docs/c6os-s3-linux-abi.md §2)
 endif
+endif
+endif
+
+# FLAT 模式标记：S3 + LINUX_ABI=1 时由上面的解析期门禁置 1，必须进 S3_CDEFS，
+# 这样 XTFLAGS（C 单元）和直接展开 S3_CDEFS 的汇编单元（w2c.S、irq.S、
+# win_bridge.S ...）看到的是同一个值。
+ifeq ($(LINUX_ABI_FLAT),1)
+S3_CDEFS += -DC6OS_LINUX_ABI_FLAT=1
+# ---- IROM 映射：FLAT personality 的代码超过一页，必须自己建 MMU 映射 --------
+# 本轮 M1 真板现场与定位（详见 docs/c6os-s3-linux-abi.md §7.1）：
+#   M1 镜像里第一句被执行的 flash 代码是 `port_as_current`（pc=0x42031422，
+#   .flash.text 内偏移 0x21422），串口停在
+#   `*** TRAP cause=00000000 pc=42031422`。它反汇编是 `movi.n a3,0`（0x030c），
+#   **不是非法指令**；同一 32bit 字里的前一条 `movi.n a2,1` 已正常执行过
+#   ⇒ 不是指令本身，是**取指**。
+# 证据链：
+#   * 默认（能跑）的 `make s3` 镜像 .flash.text 只有 0x00ff8b 字节，
+#     _flash_text_end = 0x4201ff8b，**正好塞在第一个 64KB IROM 页里**；
+#     M1 的 .flash.text 是 0x283a3（164KB，跨 3 页），port_as_current 落在
+#     第 3 页（0x42030000 起）；
+#   * docs/wifi-plan.md §82 早已记录同一条规律：IROM 里**数据读**在任何偏移都
+#     正常，**取指**越过第一页就 trap/挂住；
+#   * 本镜像没有二级 bootloader（S3_APP_BASE=0，ROM 直接引导），ROM 只把 IROM
+#     段的第一页映射好，后续页的 MMU 表项无效 ⇒ 取指拿回 0 = `ill`（cause 0）。
+# 修法（只改构建开关，不动 port/s3/link.ld、不动 port/s3/flash.c）：
+#   * `-DS3_FLASH_AUTO_MAP` 让 `port_init()` 里的 `os_flash_init()` 真的干活——
+#     原来整段被 #ifdef 关掉，等于这份镜像从来没建过 IROM 映射；
+#   * `-DS3_FLASH_FORCE_MAP` 关掉"表项已有效就早退"的捷径：ROM 把第一页标成
+#     有效，走捷径就永远映射不到第 2/3 页（正是本轮 M1 的现场）。
+#   `os_flash_init()` 用链接脚本的 `_flash_text_lma/_start/_end` 算页数，把
+#   [0x42010000, end) 逐页映射到 flash [0x10000, …)，并调 `os_icache_enable()`
+#   把 I-cache 配成 16KB/8-way/32B 后打开。
+# 门禁：只在 FLAT（S3 + LINUX_ABI=1）时加。默认 `make s3` 的 S3_CDEFS 一字不变，
+# 产物与行为完全保持原样。
+S3_CDEFS += -DS3_FLASH_AUTO_MAP -DS3_FLASH_FORCE_MAP
 endif
 
 # 构建期门禁：配置与硬件能力矛盾时立刻失败，不产出半成品镜像。
@@ -68,6 +116,18 @@ S3_LIBC_RENAME := -Dmemset=c6_memset -Dmemcpy=c6_memcpy -Dmemmove=c6_memmove \
                   -Dmemcmp=c6_memcmp -Dstrlen=c6_strlen -Dstrcmp=c6_strcmp \
                   -Dstrncmp=c6_strncmp -Dstrcpy=c6_strcpy \
                   -Dstrncpy=c6_strncpy -Dstrnlen=c6_strnlen
+
+# $(S3_LIBC_RENAME) 只改**源码里写的**名字。编译器自己还会给"结构体整体赋值 /
+# 大数组 = {0} 清零"生成 memcpy/memset 的 libcall（-D 管不到，-fno-builtin 也
+# 不管），这些调用一样会落到闭源库那份 windowed memset 上 —— 实测 M1 里
+# kernel 的 put_dec 就是这样：`0x4037872d: call0 4037dafc <memset>`，一进
+# memset 的 `entry` 就抛非法指令。所以每个 call0 编译单元在链接前再用 objcopy
+# 把符号表里的这些名字改到 rt/c6rt.c 的 call0 c6_*（跟 libphy.a 那份
+# windowed↔call0 的改名正好互为镜像，见 LIBPHY_WIN）。只在 $(XTFLAGS) 的编译
+# 单元上做——本仓库里唯一定义 memset/memcpy/… 的是 windowed 的
+# port/s3/wifi_glue.c，它不走这条规则。
+LIBC_REDEF := $(foreach f,memcpy memset memmove memcmp strlen strcmp strncmp \
+                        strcpy strncpy strnlen,--redefine-sym $(f)=c6_$(f))
 
 XTFLAGS := -mabi=$(S3_ABI) $(S3_CDEFS) $(S3_LIBC_RENAME) -Os -ffreestanding -fno-builtin -fno-common \
            -mlongcalls -mtext-section-literals -Wall -Wextra
@@ -97,11 +157,15 @@ S3_OBJ_CORE := $(BUILD)/obj/start.o \
            $(BUILD)/obj/ctx.o $(BUILD)/obj/ctx_asm.o \
            $(BUILD)/obj/irq.o $(BUILD)/obj/irq_asm.o \
            $(BUILD)/obj/marks.o $(BUILD)/obj/flash.o $(BUILD)/obj/reg.o \
-           $(BUILD)/obj/app_desc.o
+           $(BUILD)/obj/app_desc.o \
+           $(BUILD)/obj/s3fast.o
 
 # 面板/音频/UI 相关对象：LEAN=1 时全部去掉（给闭源库腾 IRAM）
+# 注意 s3fast.o（port/s3/fast.c）不在这里：它是 os_queue_*/os_sem_* 的唯一
+# 实现（kernel/{queue,sem,heap}.c6 被 S3_SKIP_C6 排除），LEAN 构建也只靠它，
+# 放到 FULL 里会让 `make S3_LEAN=1 s3` 在链接期丢 os_queue_*。
 S3_OBJ_FULL := $(BUILD)/obj/shell.o $(BUILD)/obj/cobs.o \
-           $(BUILD)/obj/panel.o $(BUILD)/obj/s3fast.o \
+           $(BUILD)/obj/panel.o \
            $(BUILD)/obj/button.o $(BUILD)/obj/i2s.o $(BUILD)/obj/gfx.o \
            $(BUILD)/obj/dash.o $(BUILD)/obj/core1.o \
            $(BUILD)/obj/display565.o $(BUILD)/obj/s3display.o
@@ -125,6 +189,71 @@ else
 S3_OBJ := $(S3_OBJ_CORE) $(S3_OBJ_FULL) $(S3_OBJ_WIFI)
 endif
 
+# ---- M1：c6os-linux-abi personality 的 S3（FLAT）子集 -----------------------
+# 只在 LINUX_ABI=1 且目标 s3 时生效；LINUX_ABI=0 时一个对象都不加，
+# 默认 `make s3` 的产物与行为完全不变（S3_OBJ 不多一个词）。
+#
+# 代码段一律经 objcopy 改名为 .flash.text（link.ld 把 .flash.text 放在 flash
+# 的 IROM，见 port/s3/link.ld:90）：personality 子集是几十 KB 代码，放 IRAM
+# 会溢出（IRAM 只有 ~66KB 可用），放 flash 与现有闭源库同一条取指路径。
+#
+# 目录：$BUILD/lx/（与 $BUILD/obj/ 分开），产物名 <name>.o。
+LX_OBJ_DIR  := $(BUILD)/lx
+XTLD        := $(dir $(XTGCC))xtensa-esp32s3-elf-ld
+LX_CDEFS    := -DC6OS_LINUX_ABI=1 -DC6OS_LINUX_ABI_FLAT=$(LINUX_ABI_FLAT) \
+               -DC6OS_PORT_CAPS=$(CAPS_S3) \
+               -DC6OS_NET=$(C6OS_NET) -DC6OS_VFS=$(C6OS_VFS)
+# LX_CFLAGS 必须带上 $(S3_LIBC_RENAME)（= 把 memset/memcpy/str* 重定向到
+# rt/c6rt.c 的 c6_* call0 实现）：
+#   * LX 对象是 -mabi=call0，而本镜像里"同名标准库"来自闭源预编译库，全是
+#     windowed（objdump 里 memset/memcpy/strlen… 都以 `entry a1,N` 开头）。
+#     call0 代码 callx0 调进 windowed 函数，返回时窗口没旋回来，等于跳到垃圾
+#     地址（实测 `*** TRAP cause=0x14 pc=00000000`）。
+#   * 内核对象走 XTFLAGS，早就带这条重定向；LX 对象原来漏了，本轮补上。
+#     实测漏掉时 linux/ 的 26 处 memcpy + 18 处 memset 全部指向 windowed 版。
+# 剩下不能靠 -D 重定向的只有编译器内建调用（__udivdi3/__ashldi3…），那部分
+# 由 port/s3/linux_abi.c 给出 call0 同名实现（见该文件末尾的说明）。
+LX_CFLAGS   := -mabi=$(S3_ABI) $(LX_CDEFS) $(S3_LIBC_RENAME) -Os \
+               -ffunction-sections -fdata-sections \
+               -ffreestanding -fno-builtin -fno-common -mlongcalls \
+               -mtext-section-literals -Wall -Wextra -std=gnu17 -Iinclude
+# M1 需要的 linux/ 子集：从 link 报出的 undefined 集合逐项收敛而来（不是猜的）。
+# pty/evdev 不在列表里：它们的静态缓冲（66KB / 14KB）会把 .bss 推过 .extheap
+# 的硬编码基址 0x3fcda000。M1 的入口验收不需要它们，port/s3/linux_abi.c 里
+# 给它们留了停机桩；M2（有 link.ld 权限、能挪 extheap/用户窗）再接真实现。
+LX_SRC      := linux/sys.c linux/vma.c linux/fdt.c linux/tty.c linux/sig.c \
+               linux/ptrace.c linux/elf64.c linux/socket.c linux/afunix.c \
+               linux/dev.c linux/drm.c linux/fs.c linux/proc.c
+LX_NAMES    := $(notdir $(LX_SRC:.c=.o))
+LX_OBJ      := $(addprefix $(LX_OBJ_DIR)/,$(LX_NAMES)) $(LX_OBJ_DIR)/s3_linux_abi.o
+
+# 代码段改名用 ld -r + 包装脚本（不是 objcopy）：objcopy 的
+# --rename-section 对通配符只匹配**第一个**命中的段，而 -ffunction-sections
+# 每个函数一个 .text.<name>，一漏就是上百个段留在 IRAM 里（实测溢出 54KB）。
+LX_WRAP_LD  := $(LX_OBJ_DIR)/lxwrap.ld
+
+$(LX_WRAP_LD):
+	@mkdir -p $(LX_OBJ_DIR)
+	@printf 'SECTIONS\n{\n  .flash.text : { *(.literal) *(.literal.*) *(.text) *(.text.*) }\n  .data : { *(.data) *(.data.*) *(.rodata) *(.rodata.*) }\n  .bss  : { *(.bss) *(.bss.*) *(COMMON) }\n}\n' > $@
+
+$(LX_OBJ_DIR)/%.o: linux/%.c $(LX_WRAP_LD)
+	@mkdir -p $(LX_OBJ_DIR)
+	$(XTGCC) $(LX_CFLAGS) -c $< -o $@.tmp
+	$(XTLD) -r -o $@ -T $(LX_WRAP_LD) $@.tmp
+	$(OBJCOPY) $(LIBC_REDEF) $@
+	@rm -f $@.tmp
+
+$(LX_OBJ_DIR)/s3_linux_abi.o: port/s3/linux_abi.c $(S3_HDRS) $(LX_WRAP_LD)
+	@mkdir -p $(LX_OBJ_DIR)
+	$(XTGCC) $(LX_CFLAGS) -Iport/s3 -c $< -o $@.tmp
+	$(XTLD) -r -o $@ -T $(LX_WRAP_LD) $@.tmp
+	$(OBJCOPY) $(LIBC_REDEF) $@
+	@rm -f $@.tmp
+
+ifeq ($(LINUX_ABI),1)
+S3_OBJ += $(LX_OBJ)
+endif
+
 .PHONY: rt-host run-rt-host rv32bare-rt run-rv32bare-rt perf-host run-perf-host rv32bare-perf run-rv32bare-perf all s3 s3-src-check check-all check-sim rv32bare-tick run-rv32bare-tick rv32bare-smp run-rv32bare-smp rv32bare-smp-sem run-rv32bare-smp-sem s3-min check-host clean toolchain-info backup-flash flash image-info x86 run-x86 x86-sched run-x86-sched x86-tick run-x86-tick x86-preempt run-x86-preempt rv32 run-rv32 run-rv32-emu run-rv32-emu-sched rv32-sched run-rv32-sched rv32-tick run-rv32-tick wifi wififlash
 .PRECIOUS: $(S3_C)
 .SECONDARY:
@@ -146,22 +275,27 @@ $(foreach src,$(S3_C6),$(eval $(call S3_C_RULE,$(src))))
 $(BUILD)/obj/%.o: $(BUILD)/c99/%.c
 	@mkdir -p $(BUILD)/obj
 	$(XTGCC) $(XTFLAGS) -std=gnu17 -Iinclude -c $< -o $@
+	$(OBJCOPY) $(LIBC_REDEF) $@
 
 $(BUILD)/obj/s3fast.o: port/s3/fast.c $(S3_HDRS)
 	@mkdir -p $(BUILD)/obj
 	$(XTGCC) $(XTFLAGS) -Iinclude -c $< -o $@
+	$(OBJCOPY) $(LIBC_REDEF) $@
 
 $(BUILD)/obj/console.o: port/s3/console.c
 	@mkdir -p $(BUILD)/obj
 	$(XTGCC) $(XTFLAGS) -Iinclude -c $< -o $@
+	$(OBJCOPY) $(LIBC_REDEF) $@
 
 $(BUILD)/obj/shell.o: rt/shell.c
 	@mkdir -p $(BUILD)/obj
 	$(XTGCC) $(XTFLAGS) -Iinclude -c $< -o $@
+	$(OBJCOPY) $(LIBC_REDEF) $@
 
 $(BUILD)/obj/cobs.o: rt/cobs.c
 	@mkdir -p $(BUILD)/obj
 	$(XTGCC) $(XTFLAGS) -Iinclude -c $< -o $@
+	$(OBJCOPY) $(LIBC_REDEF) $@
 
 $(BUILD)/obj/kprintf.o: rt/kprintf.c
 	@mkdir -p $(BUILD)/obj
@@ -171,54 +305,67 @@ $(BUILD)/obj/kprintf.o: rt/kprintf.c
 $(BUILD)/obj/c6rt.o: rt/c6rt.c
 	@mkdir -p $(BUILD)/obj
 	$(XTGCC) $(XTFLAGS) -Iinclude -c $< -o $@
+	$(OBJCOPY) $(LIBC_REDEF) $@
 
 $(BUILD)/obj/ctx.o: port/s3/ctx.c
 	@mkdir -p $(BUILD)/obj
 	$(XTGCC) $(XTFLAGS) -Iinclude -c $< -o $@
+	$(OBJCOPY) $(LIBC_REDEF) $@
 
 $(BUILD)/obj/core1.o: port/s3/core1.c
 	@mkdir -p $(BUILD)/obj
 	$(XTGCC) $(XTFLAGS) -Iinclude -c $< -o $@
+	$(OBJCOPY) $(LIBC_REDEF) $@
 
 $(BUILD)/obj/button.o: port/s3/button.c
 	@mkdir -p $(BUILD)/obj
 	$(XTGCC) $(XTFLAGS) -Iinclude -c $< -o $@
+	$(OBJCOPY) $(LIBC_REDEF) $@
 
 $(BUILD)/obj/i2s.o: port/s3/i2s.c
 	@mkdir -p $(BUILD)/obj
 	$(XTGCC) $(XTFLAGS) -Iinclude -c $< -o $@
+	$(OBJCOPY) $(LIBC_REDEF) $@
 
 $(BUILD)/obj/display565.o: rt/display565.c
 	@mkdir -p $(BUILD)/obj
 	$(XTGCC) $(XTFLAGS) -Iinclude -c $< -o $@
+	$(OBJCOPY) $(LIBC_REDEF) $@
 
 $(BUILD)/obj/s3display.o: port/s3/display.c
 	@mkdir -p $(BUILD)/obj
 	$(XTGCC) $(XTFLAGS) -Iinclude -c $< -o $@
+	$(OBJCOPY) $(LIBC_REDEF) $@
 
 $(BUILD)/obj/panel.o: port/s3/panel.c
 	@mkdir -p $(BUILD)/obj
 	$(XTGCC) $(XTFLAGS) -Iinclude -c $< -o $@
+	$(OBJCOPY) $(LIBC_REDEF) $@
 
 $(BUILD)/obj/gfx.o: rt/gfx.c $(S3_HDRS)
 	@mkdir -p $(BUILD)/obj
 	$(XTGCC) $(XTFLAGS) -Iinclude -c $< -o $@
+	$(OBJCOPY) $(LIBC_REDEF) $@
 
 $(BUILD)/obj/dash.o: rt/dash.c $(S3_HDRS)
 	@mkdir -p $(BUILD)/obj
 	$(XTGCC) $(XTFLAGS) -Iinclude -c $< -o $@
+	$(OBJCOPY) $(LIBC_REDEF) $@
 
 $(BUILD)/obj/app_desc.o: port/s3/app_desc.c $(S3_HDRS)
 	@mkdir -p $(BUILD)/obj
 	$(XTGCC) $(XTFLAGS) -Iinclude -c $< -o $@
+	$(OBJCOPY) $(LIBC_REDEF) $@
 
 $(BUILD)/obj/reg.o: port/s3/reg.c $(S3_HDRS)
 	@mkdir -p $(BUILD)/obj
 	$(XTGCC) $(XTFLAGS) -Iinclude -c $< -o $@
+	$(OBJCOPY) $(LIBC_REDEF) $@
 
 $(BUILD)/obj/flash.o: port/s3/flash.c $(S3_HDRS)
 	@mkdir -p $(BUILD)/obj
 	$(XTGCC) $(XTFLAGS) -Iinclude -c $< -o $@
+	$(OBJCOPY) $(LIBC_REDEF) $@
 
 $(LIBPHY_WIN): $(LIBPHY_SRC)
 	@mkdir -p $(BUILD)
@@ -280,10 +427,12 @@ $(BUILD)/obj/phy_cal_idf.o: port/s3/phy_cal_idf.c $(S3_HDRS)
 $(BUILD)/obj/marks.o: port/s3/marks.c $(S3_HDRS)
 	@mkdir -p $(BUILD)/obj
 	$(XTGCC) $(XTFLAGS) -Iinclude -c $< -o $@
+	$(OBJCOPY) $(LIBC_REDEF) $@
 
 $(BUILD)/obj/irampad.o: port/s3/irampad.c $(S3_HDRS)
 	@mkdir -p $(BUILD)/obj
 	$(XTGCC) $(XTFLAGS) -Iinclude -c $< -o $@
+	$(OBJCOPY) $(LIBC_REDEF) $@
 
 # WiFi OS 适配层（纯 call0 即可，不碰闭源库 ABI）
 # wifi_glue.c 里那批 wifi_osi_funcs_t 桩函数会被 **windowed ABI 的闭源库回调**，
@@ -333,6 +482,7 @@ $(BUILD)/obj/wifi_stub.o: port/s3/wifi_stub.c $(S3_HDRS)
 $(BUILD)/obj/irq.o: port/s3/irq.c
 	@mkdir -p $(BUILD)/obj
 	$(XTGCC) $(XTFLAGS) -Iinclude -c $< -o $@
+	$(OBJCOPY) $(LIBC_REDEF) $@
 
 $(BUILD)/obj/irq_asm.o: port/s3/irq.S
 	@mkdir -p $(BUILD)/obj
@@ -1177,6 +1327,7 @@ X86S_OBJ   := $(addprefix $(X86S_DIR)/obj/,$(notdir $(X86S_C6:.c6=.o))) \
               $(X86S_DIR)/obj/user_entry.o $(X86S_DIR)/obj/userblob.o \
               $(X86S_DIR)/obj/sys.o $(X86S_DIR)/obj/fs.o \
               $(X86S_DIR)/obj/elf64.o $(X86S_DIR)/obj/sig.o \
+              $(X86S_DIR)/obj/ptrace.o \
               $(X86S_DIR)/obj/proc.o $(X86S_DIR)/obj/tty.o $(X86S_DIR)/obj/fdt.o \
               $(X86S_DIR)/obj/vma.o \
               $(X86S_DIR)/obj/socket.o $(X86S_DIR)/obj/afunix.o \
@@ -4953,6 +5104,30 @@ check-wasm-provenance-update:
 .PHONY: check-node-suites
 check-node-suites:
 	$(WASM_NODE) $(NODE_SUITES)
+
+# ---- c6os 多端 arch 适配层（browser / node / x64 / esp32s3，docs/c6os-arch.md）----
+# 四个 describe 目标只打印该端的描述符（纯函数、不落盘、不启动进程），所以是
+# hermetic 的：不需要 Chromium / qemu / 真板，也不 boot c6os。
+# 真正 boot 的验收命令是 `node tools/c6os-arch/cli.mjs run ...`
+# （`run <id>|--all [--quiet] [--require-linux-abi] [-- <端选项>]`，四端证据
+# 格式与烧板/起浏览器的显式动作见 docs/c6os-arch.md §3/§7），刻意不挂进这里：
+# 起浏览器、qemu、烧板都必须由人显式触发。
+.PHONY: c6os-arch-browser c6os-arch-node c6os-arch-x64 c6os-arch-esp32s3 check-c6os-arch
+c6os-arch-browser:
+	$(WASM_NODE) tools/c6os-arch/cli.mjs describe c6os-arch-browser
+
+c6os-arch-node:
+	$(WASM_NODE) tools/c6os-arch/cli.mjs describe c6os-arch-node
+
+c6os-arch-x64:
+	$(WASM_NODE) tools/c6os-arch/cli.mjs describe c6os-arch-x64
+
+c6os-arch-esp32s3:
+	$(WASM_NODE) tools/c6os-arch/cli.mjs describe c6os-arch-esp32s3
+
+# 契约 + 四端模块的单测（hermetic：假件、描述符、内核复用表；不 boot）。
+check-c6os-arch:
+	node --test tools/c6os-arch/contract.test.mjs tools/c6os-arch/browser.test.mjs tools/c6os-arch/node.test.mjs tools/c6os-arch/x64.test.mjs tools/c6os-arch/esp32s3.test.mjs
 
 # ---- CI 输入门禁：构建输入必须在干净 checkout 里存活 + 干净树重建 ----------
 # check-tracked-inputs 把构建规则真正读取的源文件列出来（Makefile 的 WASM_*

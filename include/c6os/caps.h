@@ -17,10 +17,27 @@
 #define C6OS_CAP_SMP      (1u << 3)
 #define C6OS_CAP_FPU      (1u << 4)
 
-/* Linux ABI personality 的完整前提：MMU 隔离 + 特权边界 + 用户态可被打断。
+/* Linux ABI personality 的两个能力档位 / two capability tiers:
+ *
+ *   FULL = MMU|USER|IRQ_USER：MMU 隔离 + 特权边界 + 用户态可被打断。
+ *          x86-64 等有 MMU 的 port 用这一档，语义与旧 C6OS_CAP_LINUX_ABI
+ *          完全一致（行为零变化）。
+ *   FLAT = USER|IRQ_USER：单地址空间、无隔离（S3/Xtensa）。Xtensa 有
+ *          PS.UM 用户态、syscall 陷入、用户态可被中断打断，但没有地址
+ *          空间切换，所以用户态能直接读写内核内存 —— 只适合单进程/受信
+ *          客机（uClinux 式），**不是**安全边界。
+ *
  * 注意：只有 MMU 没有 USER（典型 MPU）做不出 syscall 边界；
- *       只有 USER 没有 MMU 只能单进程。两者都有才是宿主。 */
-#define C6OS_CAP_LINUX_ABI (C6OS_CAP_MMU | C6OS_CAP_USER | C6OS_CAP_IRQ_USER)
+ *       只有 USER 没有 MMU 只能单进程。
+ *
+ * English: FULL is the isolated host (MMU + privilege boundary + user-mode
+ * interrupts). FLAT is one address space with no isolation (S3/Xtensa):
+ * user mode can touch kernel memory, so it is only safe for a single process
+ * or a trusted guest. C6OS_CAP_LINUX_ABI stays the FULL alias so every
+ * existing user keeps its old meaning. */
+#define C6OS_CAP_LINUX_ABI_FULL (C6OS_CAP_MMU | C6OS_CAP_USER | C6OS_CAP_IRQ_USER)
+#define C6OS_CAP_LINUX_ABI_FLAT (C6OS_CAP_USER | C6OS_CAP_IRQ_USER)
+#define C6OS_CAP_LINUX_ABI      C6OS_CAP_LINUX_ABI_FULL
 
 #ifndef C6OS_PORT_CAPS
 #define C6OS_PORT_CAPS 0u

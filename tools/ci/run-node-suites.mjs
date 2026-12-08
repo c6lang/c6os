@@ -47,6 +47,14 @@ const SUITES = [
 			'never inflate a cached .c6img.gz again (fake OPFS, no browser)',
 	},
 	{
+		id: 'c6os-arch',
+		file: 'tools/c6os-arch/contract.test.mjs',
+		args: [],
+		why: 'one shared arch contract + four end modules (browser/node/x64/esp32s3): ' +
+			'hermetic conformance, descriptor and kernel-reuse checks only — no ' +
+			'Chromium, no qemu, no hardware boot in this suite',
+	},
+	{
 		id: 'default-image',
 		file: 'web/x64-alpine/tests/check-default-image-node.mjs',
 		args: [],

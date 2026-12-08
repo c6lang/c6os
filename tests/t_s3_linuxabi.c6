@@ -1,0 +1,107 @@
+/* t_s3_linuxabi.c6 —— S3 上的 c6os-linux-abi 入口验收（M1，FLAT 模式）。
+ *
+ * 只证明 ABI 入口本身：在内核上下文里调 s3_linux_syscall(nr, a1..a6)
+ * （它填 LxRegs → lx_syscall → 返回 rax），检查两条语义：
+ *   1) write(1, "hello from s3 kernel ABI\n", 27) 返回 > 0；
+ *   2) 未知系统调用号返回 -ENOSYS（-38）。
+ * 不进用户态、不装载 ELF、没有 syscall 指令与陷阱帧（那是 M2）。
+ *
+ * 为什么不 include "c6os/linux_abi.h"：它转发的
+ * include/c6os-linux-abi/c6os_linux_abi.h 用 _Static_assert 钉死 x86_64 的
+ * 8 字节 ABI 字布局（c6os_u64/struct stat/msghdr...）。c6 的 <stdint.h> 是
+ * x86-64 LP64 口径（int64_t = long），Xtensa 的 long 是 32 位，这些断言在
+ * S3 上必然失败。personality 的语义层是 C 单元（linux/*.c，由 xtensa-gcc
+ * 编译，int64_t = long long），布局在那里成立；c6 侧只保留与 64 位布局
+ * 无关的入口调用。
+ *
+ * 构建：make LINUX_ABI=1 S3_MAIN=tests/t_s3_linuxabi.c6 s3
+ */
+#include "c6os/types.h"
+#include "c6os/port.h"
+#include "c6os/heap.h"
+
+/* ABI 入口由 port/s3/linux_abi.c 提供；include/c6os/port.h 不归本里程碑改，
+ * 所以在这里 extern 声明。 */
+extern u64 s3_linux_syscall(u64 nr, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5,
+                            u64 a6);
+
+/* 进程登记：linux_proc.h 自己会带上 linux_abi.h（在 S3 上过不了布局断言，
+ * 见文件头），所以只声明这两个入口。write 的实现按当前进程的 fd 表找 fd，
+ * 没有进程时 fd 1 就是 -EBADF。 */
+extern void lx_proc_init(u64 as, u64 brk_start);
+
+static const char g_hello[] = "hello from s3 kernel ABI\n";
+
+/* 内核堆：S3 没有页框分配器，port_kmalloc/kcalloc 就是这块系统堆。
+ * 10KB 只够一个进程槽（LxProc ~4.4KB + 8KB 内核栈 + fd 表），不是生产大小。 */
+static u8 g_heap[10240];
+
+/* ENOSYS = 38（Linux 通用 errno；返回的是 i64 的 -38）。 */
+#define LX_ENOSYS_V 38u
+
+static void put_dec(u64 v)
+{
+    char b[24] = {0};
+    int i = 0;
+
+    if ((i64)v < 0) {
+        port_putc('-');
+        v = (u64)0 - v;
+    }
+    if (v == 0u) {
+        port_putc('0');
+        return;
+    }
+    while (v > 0u && i < 24) {
+        b[i] = (char)('0' + (int)(v % 10u));
+        v = v / 10u;
+        i++;
+    }
+    while (i > 0) {
+        i--;
+        port_putc((int)b[i]);
+    }
+}
+
+static u64 str_len(const char *s)
+{
+    u64 n = 0;
+
+    while (s[n] != '\0') {
+        n++;
+    }
+    return n;
+}
+
+void os_main(void)
+{
+    u64 r;
+    u64 bad = 0;
+
+    port_puts("c6os s3 linux-abi bringup\n");
+
+    os_sys_heap_init((void *)&g_heap[0], (u32)sizeof(g_heap));
+    lx_proc_init(port_as_current(), 0u);   /* VMA 表 + 0 号进程 + fd 0/1/2 */
+
+    r = s3_linux_syscall(1u, 1u, (u64)g_hello, str_len(g_hello), 0u, 0u, 0u);
+    port_puts("write ret=");
+    put_dec(r);
+    port_puts("\n");
+    if ((i64)r <= 0) {
+        bad++;
+    }
+
+    r = s3_linux_syscall(9999u, 0u, 0u, 0u, 0u, 0u, 0u);
+    port_puts("unknown ret=");
+    put_dec(r);
+    port_puts("\n");
+    if (r != (u64)0 - (u64)LX_ENOSYS_V) {
+        bad++;
+    }
+
+    if (bad == 0u) {
+        port_puts("c6os s3 linux-abi: PASS\n");
+    } else {
+        port_puts("c6os s3 linux-abi: FAIL\n");
+    }
+}
