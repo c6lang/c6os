@@ -1277,7 +1277,8 @@ function normName(nr) {
 		56: 'clone', 57: 'fork', 58: 'vfork', 59: 'execve', 61: 'wait4',
 		60: 'exit', 63: 'uname', 72: 'fcntl', 79: 'getcwd', 83: 'mkdir',
 		0x434F5301: 'c6os_module_run',
-		96: 'gettimeofday', 99: 'sysinfo', 102: 'getuid', 104: 'getgid',
+		96: 'gettimeofday', 99: 'sysinfo', 102: 'getuid',
+		103: 'syslog', 104: 'getgid',
 		107: 'geteuid', 108: 'getegid', 110: 'getppid', 111: 'getpgrp', 157: 'prctl',
 		115: 'getgroups', 118: 'getresuid', 120: 'getresgid',
 		158: 'arch_prctl', 160: 'setrlimit', 186: 'gettid', 204: 'sched_getaffinity',
@@ -5923,6 +5924,38 @@ export class Runtime {
 			return 0n;
 		}
 
+		/* syslog(2) (x86-64 nr 103, also called klogctl): BusyBox `dmesg`
+		 * asks action 10 (SIZE_BUFFER) and then action 3 (READ_ALL).  This
+		 * kernel keeps no ring buffer, and the guest runs without
+		 * CAP_SYSLOG, so the honest answer is the same -EPERM a default
+		 * Docker container gives -- never invented log text.  Linux v6.12
+		 * kernel/printk/printk.c check_syslog_permissions() only exempts
+		 * READ_ALL/SIZE_BUFFER when dmesg_restrict=0; CLOSE, OPEN and every
+		 * other action need CAP_SYSLOG.  This host also models
+		 * dmesg_restrict=1 (there is no ring buffer to expose), so all of
+		 * 0..10 answer -EPERM; anything outside that range is -EINVAL, the
+		 * kernel's own switch default. */
+		function sysSyslog(typeRaw) {
+			const type = Number(BigInt.asIntN(32, BigInt(typeRaw)));
+			bump(103);
+			switch (type) {
+			case 0:  /* CLOSE */
+			case 1:  /* OPEN */
+			case 2:  /* READ */
+			case 3:  /* READ_ALL */
+			case 4:  /* READ_CLEAR */
+			case 5:  /* CLEAR */
+			case 6:  /* CONSOLE_OFF */
+			case 7:  /* CONSOLE_ON */
+			case 8:  /* CONSOLE_LEVEL */
+			case 9:  /* SIZE_UNREAD */
+			case 10: /* SIZE_BUFFER */
+				return BigInt(E.EPERM);
+			default:
+				return BigInt(E.EINVAL);
+			}
+		}
+
 		/* ---- poll(2) and adapter-only control sockets ---------------------
 		 * A control socket (see _openControlSocket) is a descriptor the adapter
 		 * answers itself because no socket exists behind it in the kernel: it
@@ -7039,6 +7072,8 @@ export class Runtime {
 				case 217: return sysGetdents64(a[0], a[1], a[2]);
 				case 16: return sysIoctl(a[0], a[1], a[2]);
 				case 99: return sysSysinfo(a[0]);
+				/* dmesg's klogctl: no ring buffer, no CAP_SYSLOG -> EPERM. */
+				case 103: return sysSyslog(a[0]);
 				case 280: return sysUtimensat(a[0], a[1], a[2], a[3]);
 				case 41: return sysSocket(a[0], a[1], a[2]);
 				case 42: return sysConnect(a[0], a[1], a[2]);

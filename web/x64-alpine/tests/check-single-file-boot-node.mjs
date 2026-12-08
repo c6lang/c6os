@@ -232,6 +232,15 @@ eq('busybox: `df -h` header sha256 (docker-identical header)',
 	sha256(df.out), DF_HEADER_SHA256);
 eq('busybox: `df -h` header text', df.text, dfHeader);
 
+/* `dmesg` is the syslog(2) canary.  The kernel behind this container has
+ * no log ring buffer, so the only honest answer is the one a default
+ * Docker container gives: klogctl without CAP_SYSLOG is -EPERM, never
+ * -ENOSYS.  Byte-for-byte the alpine:3.22 output. */
+const dmesg = await boot([IMAGE_ROW, 'dmesg']);
+eq('busybox: `dmesg` exits 1', dmesg.exitCode, 1);
+eq('busybox: `dmesg` prints the docker-identical EPERM line',
+	dmesg.text, 'dmesg: klogctl: Operation not permitted\n');
+
 /* ---- 3. the wiring that makes those bytes the page's default ----------- */
 const [html, buildJs, pagesYml] = [
 	fs.readFileSync(path.join(PAGE, 'index.html'), 'utf8'),
@@ -628,6 +637,15 @@ check('typed prompt: `' + IMAGE_ROW + '` is -rwxr-xr-x ' + busyboxHuman,
 const aliveOut = await shellCommand('echo LS-ALIVE-41');
 check('typed prompt: the shell ran the NEXT command after `ls -lah`',
 	/^LS-ALIVE-41$/m.test(aliveOut), JSON.stringify(aliveOut));
+/* `dmesg` at the prompt must print Docker's own line and return 1.
+ * BusyBox reaches syslog(2) action 10 then action 3; both are -EPERM
+ * without CAP_SYSLOG, while the unfixed adapter answers -ENOSYS. */
+const dmesgOut = await shellCommand('dmesg; echo DMESG_RC=$?');
+check('typed prompt: `dmesg` prints the docker-identical EPERM line',
+	/^dmesg: klogctl: Operation not permitted\r?$/m.test(dmesgOut),
+	JSON.stringify(dmesgOut));
+check('typed prompt: `dmesg` exits 1', /^DMESG_RC=1\r?$/m.test(dmesgOut),
+	JSON.stringify(dmesgOut));
 check('typed prompt: the guest did not exit on its own',
 	!shellPosts.some((message) => message.type === 'exit'),
 	JSON.stringify(shellPosts.filter((m) => m.type === 'exit')));
@@ -645,6 +663,37 @@ eq('typed prompt: with rc 0', shellExit && shellExit.rc, 0);
 eq('typed prompt: and no trap in the trace',
 	((shellExit && shellExit.stats && shellExit.stats.traps) || []).length, 0);
 await shellWorker.terminate();
+
+/* ---- 5b. syslog(2) at the ABI boundary -------------------------------
+ * `dmesg` only reaches actions 10 and 3.  The ABI is pinned directly too:
+ * every known action 0..10 is -EPERM here.  The guest has no CAP_SYSLOG,
+ * and this host models dmesg_restrict=1 because it has no ring buffer at
+ * all (Linux v6.12 kernel/printk/printk.c check_syslog_permissions() has
+ * no CLOSE/OPEN exemption; both are in syslog_action_restricted()).  An
+ * action outside 0..10 is -EINVAL.  No buffer is read or written: the
+ * adapter has no ring buffer to hand out. */
+const sysFsObj = new vfs.ImageFs(manifest, parsed.blob);
+const sysRt = await adapter.createRuntime({
+	c6osWasm: fs.readFileSync(path.join(PAGE, 'c6os', 'build',
+		'wasm-load', 'c6os.wasm')),
+	guestWasm: Buffer.from(guest.bytes),
+	image: { manifest, blob: parsed.blob, fs: sysFsObj },
+	modules: { manifest, modules: parsed.modules },
+	fs: sysFsObj,
+	tty: new ScriptedTty(),
+	argv: ['/bin/sh'],
+	envp: PAGE_ENVP.slice(),
+	log: () => {},
+});
+const sysCall = (action) => Number(sysRt._guestDispatch(
+	BigInt(103), BigInt(action), 0n, 0n, 0n, 0n, 0n));
+eq('syscall: syslog(0) CLOSE is -EPERM without CAP_SYSLOG',
+	sysCall(0), -1);
+eq('syscall: syslog(3) READ_ALL is -EPERM', sysCall(3), -1);
+eq('syscall: syslog(10) SIZE_BUFFER is -EPERM', sysCall(10), -1);
+eq('syscall: an unknown syslog action is -EINVAL', sysCall(99), -22);
+eq('syscall: the profile records every syslog call',
+	sysRt.stats().syscalls.syslog, 4);
 
 /* ---- summary ---------------------------------------------------------- */
 console.log('\ncontainer: ' + CONTAINER_REL + ' ' + gz.length + ' B gz -> '
