@@ -5,21 +5,26 @@
  *
  * WHAT IT IS
  *   web/x64-alpine/image/image-uya.c6img.gz — ONE file, the whole page
- *   firmware: the `alpine:3.22-uya` rootfs (526 entries) plus exactly TWO
- *   module rows:
+ *   firmware: the `alpine:3.22-uya` rootfs (526 entries) plus one module row
+ *   per promoted executable:
  *
  *     /bin/busybox             kind "image"    the guest entry row, reused
  *                                              BYTE-IDENTICAL from the base
  *                                              container (image/image.c6img.gz)
  *     /usr/local/bin/uya-agent kind "program"  the lifted agent; the shell's
  *                                              execve() swaps it in
+ *     every PROGRAMS[] entry   kind "program"  one lifted module each
  *
  *   Because the `kind:"image"` row IS the guest, a boot downloads no separate
  *   guest wasm (web/worker.js firmwareGuestModule()), and because the program
- *   row is in the same container, `uya-agent` typed at the prompt resolves to
- *   the image's own /usr/local/bin/uya-agent.  The base container
- *   (image/image.c6img.gz) stays in the tree as the busybox source and the
- *   rootfs-only build input; it is no longer booted by the page.
+ *   rows are in the same container, a name typed at the prompt resolves to the
+ *   image's own file: `uya-agent`, `getent`, `iconv`, `getconf`, `scanelf`.
+ *   A rootfs file with no row is a file the guest cannot RUN — execve() has no
+ *   module to swap in — so promoting every executable is what makes the image
+ *   behave like the docker image it was exported from.  PROGRAMS is the whole
+ *   list; adding an entry is the entire change for the next program.  The base
+ *   container (image/image.c6img.gz) stays in the tree as the busybox source
+ *   and the rootfs-only build input; it is no longer booted by the page.
  *
  * WHAT IT DOES (each step visible in the log)
  *   1. `docker image inspect` the tag (default alpine:3.22-uya) for its Id and
@@ -52,6 +57,17 @@
  *
  *   which is manifest.generatedAt 2026-12-08T04:06:58.329Z in the committed
  *   container (milliseconds kept, offset normalised to UTC).
+ *
+ *   ONE measured exception, so nobody chases it: every rootfs entry carries
+ *   `mtimeMs`, and `docker export` re-stamps the eleven paths docker creates
+ *   at container start (/, /dev, /dev/console, /dev/pts, /dev/shm,
+ *   /.dockerenv, /etc, /etc/hostname, /etc/hosts, /etc/mtab,
+ *   /etc/resolv.conf) with the wall clock of that create.  A repack from a
+ *   FRESH export therefore differs from an earlier one only in those eleven
+ *   mtimes (the blob, every real file's mtime and the busybox row are
+ *   byte-identical) — and `--verify` calls that a hard failure rather than
+ *   silently re-cutting the shipped file.  Keep the extracted tree, not the
+ *   tar, to reproduce bytes.
  *
  * USAGE
  *   node web/x64-alpine/image/build-uya-image.mjs \
@@ -119,6 +135,33 @@ const WORK_ROOT = '/tmp/c6os-uya-image';
 const BUSYBOX = '/bin/busybox';
 const PROGRAM = '/usr/local/bin/uya-agent';
 const LIBC = '/lib/libc.musl-x86_64.so.1';
+/* THE list of rootfs executables promoted to `kind:"program"` rows besides
+ * the agent.  One entry per program and nothing per-program anywhere else in
+ * this file: that is the whole cost of promoting the next executable.
+ *
+ *   libs:'auto'  resolve the closure from the ELF itself — PT_INTERP, then
+ *                DT_NEEDED in declaration order — and collapse every name
+ *                that is the same file on disk.  `ld-musl-x86_64.so.1` and
+ *                `libc.musl-x86_64.so.1` are ONE inode in this rootfs (the
+ *                second is a symlink to the first), so they must be lifted
+ *                once, not twice.
+ *   argv         the fallback argv baked into the module; a shell's execve()
+ *                replaces it, exactly as it does for PROGRAM above.
+ *
+ * `/sbin/apk` (libcrypto.so.3, libz.so.1, libapk.so.2.14.10) and
+ * `/usr/bin/ssl_client` (libssl.so.3, libcrypto.so.3) are the two executables
+ * this rootfs still cannot promote: the direct lifter refuses libcrypto.so.3
+ * (`unsupported opcode [e2]` — AVX-512 vpternlogd/q — plus `9c/9d`
+ * pushf/popf and `0f c4` pinsrw).  Both are table entries once the lifter
+ * covers those opcodes; no code change is needed here. */
+const PROGRAMS = [
+	{ path: '/usr/bin/getent', argv: ['getent'], libs: 'auto' },
+	{ path: '/usr/bin/iconv', argv: ['iconv'], libs: 'auto' },
+	{ path: '/usr/bin/getconf', argv: ['getconf'], libs: 'auto' },
+	{ path: '/usr/bin/scanelf', argv: ['scanelf'], libs: 'auto' },
+];
+/* Where a DT_NEEDED soname is looked for inside the rootfs, musl's order. */
+const LIB_DIRS = ['/lib', '/usr/lib', '/lib64', '/usr/lib64'];
 /* The ELFs this build's row reuse is only valid against.  Measured on
  * alpine:3.22-uya (see web/x64-alpine/README.md, "the single-file container"):
  * the base container's /bin/busybox row is this file's lift. */
@@ -288,7 +331,18 @@ function checkRootfs(rootfs) {
 		+ libc.sha256.slice(0, 16));
 	log('rootfs  ' + PROGRAM + ' ' + agent.bytes + ' B sha '
 		+ agent.sha256.slice(0, 16));
-	return agent;
+	/* Every PROGRAMS entry has to be a file this rootfs actually ships: a row
+	 * for a path that is not there would be a module nothing can execve, and
+	 * an unlisted executable is exactly the "file present, not runnable"
+	 * defect the table exists to remove. */
+	const programs = new Map();
+	for (const spec of PROGRAMS) {
+		const prog = file(spec.path);
+		programs.set(spec.path, prog);
+		log('rootfs  ' + spec.path + ' ' + prog.bytes + ' B sha '
+			+ prog.sha256.slice(0, 16));
+	}
+	return { agent, programs };
 }
 
 /* ------------------------------------------------------------------ lift -- */
@@ -311,18 +365,11 @@ function resolveX64lang(explicit) {
 	]);
 }
 
-/** Lift the agent with the product-path flags.  A refusal is rethrown with the
- * lifter's own last lines attached (never swallowed). */
-function liftAgent(opts, rootfs) {
-	const out = path.join(WORK_ROOT, 'uya-agent.wasm');
-	fs.mkdirSync(WORK_ROOT, { recursive: true });
-	const elf = path.join(rootfs, PROGRAM);
-	const x64lang = resolveX64lang(opts.x64lang);
-	const args = x64langDirectArgs({
-		elf, out, argv: opts.agentArgv, stats: true,
-	});
+/** Run one `x64lang` lift and read its module back.  A refusal is rethrown
+ * with the lifter's own last lines attached (never swallowed), so a table
+ * entry that stops lifting names the instruction, not just "ELIFT". */
+function runLifter(x64lang, args, elf, out) {
 	const command = x64lang + ' ' + args.join(' ');
-	log('lift    ' + command.replace(rootfs, '<rootfs>'));
 	let stderr = '';
 	try {
 		stderr = execFileSync(x64lang, args, {
@@ -343,6 +390,127 @@ function liftAgent(opts, rootfs) {
 	log('lifted  ' + wasm.length + ' B wasm sha ' + sha256(wasm).slice(0, 16));
 	if (stats) log('lift    ' + stats.trim());
 	return { wasm, command, stats: stats.trim() };
+}
+
+/** Lift the agent with the product-path flags. */
+function liftAgent(opts, rootfs) {
+	const out = path.join(WORK_ROOT, 'uya-agent.wasm');
+	fs.mkdirSync(WORK_ROOT, { recursive: true });
+	const elf = path.join(rootfs, PROGRAM);
+	const x64lang = resolveX64lang(opts.x64lang);
+	const args = x64langDirectArgs({
+		elf, out, argv: opts.agentArgv, stats: true,
+	});
+	log('lift    ' + (x64lang + ' ' + args.join(' ')).replace(rootfs, '<rootfs>'));
+	return runLifter(x64lang, args, elf, out);
+}
+
+/* --------------------------------------------------- the DSO closure ---- */
+
+/** `readelf`, forced into the C locale: the `(NEEDED)` tag and the bracket are
+ * what is parsed, and only the prose around them is translated. */
+function readelf(argv) {
+	try {
+		return execFileSync('readelf', argv, {
+			encoding: 'utf8',
+			stdio: ['ignore', 'pipe', 'pipe'],
+			maxBuffer: 64 * 1024 * 1024,
+			env: { ...process.env, LC_ALL: 'C', LANG: 'C' },
+		});
+	} catch (err) {
+		const stderr = String(err.stderr || '').trim();
+		throw fail('EREADELF', 'readelf ' + argv.join(' ') + ' failed'
+			+ (stderr ? ':\n' + stderr : ' (exit ' + err.status + ')'), [
+			'readelf (binutils) resolves a program\'s interpreter and DSOs',
+		]);
+	}
+}
+
+/** PT_INTERP: the guest path of the loader the ELF asks for. */
+function elfInterp(elfAbs) {
+	const found = /\[Requesting program interpreter: *([^\]]+)\]/
+		.exec(readelf(['-lW', elfAbs]));
+	return found ? found[1].trim() : null;
+}
+
+/** DT_NEEDED, in the order `.dynamic` declares them. */
+function elfNeeded(elfAbs) {
+	const needs = [];
+	for (const line of readelf(['-dW', elfAbs]).split('\n')) {
+		if (!line.includes('(NEEDED)')) continue;
+		const found = /\[([^\]]+)\]/.exec(line);
+		if (found) needs.push(found[1].trim());
+	}
+	return needs;
+}
+
+/**
+ * The `--lib` list for one program, as GUEST paths in the order the direct
+ * backend wants: `[0]` the program, then the interpreter, then DT_NEEDED in
+ * declaration order.  Every name that resolves to the same file on disk is
+ * collapsed to the first one seen — these are all folded into ONE artifact,
+ * so a repeated name would be lifted twice.
+ */
+function resolveProgramLibs(rootfs, guestPath) {
+	const base = path.resolve(rootfs) + path.sep;
+	const inside = (guest) => {
+		const abs = path.join(rootfs, guest);
+		if (!path.resolve(abs).startsWith(base)) {
+			throw fail('ELIB', guestPath + ' names ' + guest
+				+ ', which is outside the rootfs');
+		}
+		return abs;
+	};
+	const names = [];
+	const interp = elfInterp(path.join(rootfs, guestPath));
+	if (interp) names.push(interp);
+	for (const soname of elfNeeded(path.join(rootfs, guestPath))) {
+		if (soname.includes('/')) { names.push(soname); continue; }
+		const hit = LIB_DIRS
+			.map((dir) => path.posix.join(dir, soname))
+			.find((guest) => fs.existsSync(inside(guest)));
+		if (!hit) {
+			throw fail('ELIB', guestPath + ' needs ' + soname
+				+ ', and the rootfs ships it in none of '
+				+ LIB_DIRS.join(', '));
+		}
+		names.push(hit);
+	}
+	const libs = [];
+	const seen = new Set();
+	for (const guest of names) {
+		/* statSync follows symlinks, so `/lib/libc.musl-x86_64.so.1` and
+		 * `/lib/ld-musl-x86_64.so.1` land on the same dev:ino. */
+		const st = fs.statSync(inside(guest));
+		const key = st.dev + ':' + st.ino;
+		if (seen.has(key)) continue;
+		seen.add(key);
+		libs.push(guest);
+	}
+	return libs;
+}
+
+/** Lift one PROGRAMS entry: the program and its whole closure in a single
+ * direct image, which is the shape a `kind:"program"` row describes. */
+function liftProgram(opts, rootfs, spec) {
+	const out = path.join(WORK_ROOT, 'program',
+		path.posix.basename(spec.path) + '.wasm');
+	fs.mkdirSync(path.dirname(out), { recursive: true });
+	const elf = path.join(rootfs, spec.path);
+	const x64lang = resolveX64lang(opts.x64lang);
+	const libs = spec.libs === 'auto'
+		? resolveProgramLibs(rootfs, spec.path)
+		: spec.libs.map(String);
+	const args = x64langDirectArgs({
+		elf,
+		out,
+		argv: spec.argv.slice(),
+		libs: libs.map((guest) => path.join(rootfs, guest)),
+		stats: true,
+	});
+	log('lift    ' + spec.path + '  libs [' + (libs.join(' ') || 'none') + ']');
+	log('lift    ' + (x64lang + ' ' + args.join(' ')).replace(rootfs, '<rootfs>'));
+	return { ...runLifter(x64lang, args, elf, out), libs };
 }
 
 /* ------------------------------------------------------------------ pack -- */
@@ -377,6 +545,57 @@ function containerOf(packed, rows, modulesBlob) {
 		modulesBlob);
 	const gz = zlib.gzipSync(bytes, { level: GZIP_LEVEL });
 	return { manifest, bytes, gz };
+}
+
+/**
+ * The module rows and their concatenated blob.  Row order IS the table index:
+ * the base container's busybox row keeps index 0 (so its tableBase cannot
+ * drift), the agent is index 1, and every PROGRAMS entry follows in table
+ * order, each serial.  `tableBase` is computed from `rows.length` BEFORE the
+ * push, so a row always names the stride window of its own index.
+ */
+function assembleModules({ base, agentWasm, agentElf, agentArgv, opts, rootfs,
+	programs }) {
+	const rows = [{ ...base.row, offset: 0 }];
+	const chunks = [base.bytes];
+	let offset = base.bytes.length;
+	rows.push({
+		path: PROGRAM,
+		kind: 'program',
+		soname: null,
+		needed: [],
+		module: PROGRAM,
+		sha256: sha256(agentWasm),
+		elfSha256: agentElf.sha256,
+		tableBase: moduleTableBase(rows.length),
+		offset,
+		bytes: agentWasm.length,
+		argv: agentArgv.slice(),
+	});
+	chunks.push(agentWasm);
+	offset += agentWasm.length;
+	const lifts = [];
+	for (const spec of PROGRAMS) {
+		const lift = liftProgram(opts, rootfs, spec);
+		const elf = programs.get(spec.path);
+		rows.push({
+			path: spec.path,
+			kind: 'program',
+			soname: null,
+			needed: [],
+			module: spec.path,
+			sha256: sha256(lift.wasm),
+			elfSha256: elf.sha256,
+			tableBase: moduleTableBase(rows.length),
+			offset,
+			bytes: lift.wasm.length,
+			argv: spec.argv.slice(),
+		});
+		chunks.push(lift.wasm);
+		offset += lift.wasm.length;
+		lifts.push({ spec, lift, elfBytes: elf.bytes });
+	}
+	return { rows, blob: Buffer.concat(chunks), lifts };
 }
 
 async function build(opts) {
@@ -414,7 +633,7 @@ async function build(opts) {
 		opts.generatedAt = at.toISOString();
 	}
 	const rootfs = opts.rootfs;
-	const agentElf = checkRootfs(rootfs);
+	const { agent: agentElf, programs } = checkRootfs(rootfs);
 	/* --agent is a CROSS-CHECK, not a source: the row must describe the file the
 	 * container ships at /usr/local/bin/uya-agent, so a host binary that is not
 	 * that exact file (a newer install) is refused instead of being lifted in
@@ -457,28 +676,17 @@ async function build(opts) {
 		sourceSha256,
 		generatedAt: opts.generatedAt,
 	});
-	const rows = [{ ...base.row, offset: 0 }];
-	const chunks = [base.bytes];
-	let offset = base.bytes.length;
-	rows.push({
-		path: PROGRAM,
-		kind: 'program',
-		soname: null,
-		needed: [],
-		module: PROGRAM,
-		sha256: sha256(agentWasm),
-		elfSha256: agentElf.sha256,
-		tableBase: moduleTableBase(rows.length),
-		offset,
-		bytes: agentWasm.length,
-		argv: opts.agentArgv.slice(),
+	const modules = assembleModules({
+		base, agentWasm, agentElf, agentArgv: opts.agentArgv, opts, rootfs,
+		programs,
 	});
-	chunks.push(agentWasm);
-	const built = containerOf(packed, rows, Buffer.concat(chunks));
+	const built = containerOf(packed, modules.rows, modules.blob);
 	fs.mkdirSync(path.dirname(opts.out), { recursive: true });
 	fs.writeFileSync(opts.out, built.gz);
 	return {
-		opts, facts, packed, rows, built, lift,
+		opts, facts, packed, built, lift,
+		rows: modules.rows,
+		programs: modules.lifts,
 		counts: packed.counts,
 		agentElf,
 		agentBytes: agentWasm.length,
@@ -525,6 +733,11 @@ function summary(out) {
 		+ built.manifest.generatedAt);
 	log('agent   ELF sha ' + out.agentElf.sha256 + ', module '
 		+ out.agentBytes + ' B, argv ' + opts.agentArgv.join(' '));
+	for (const row of out.programs) {
+		log('program ' + row.spec.path + ' ELF ' + row.elfBytes + ' B, module '
+			+ row.lift.wasm.length + ' B, libs ['
+			+ (row.lift.libs.join(' ') || 'none') + ']');
+	}
 	if (built.gz.length > 100 * 1024 * 1024) {
 		log('WARN    the container is over GitHub\'s 100 MiB per-file limit');
 	}

@@ -4,13 +4,14 @@
  *
  * ONE file (`web/x64-alpine/image/image-uya.c6img.gz`) is the whole page
  * firmware: a `c6os-x64-alpine-image/2` container whose rootfs table comes from
- * the `alpine:3.22-uya` docker image and whose module table has exactly two
- * rows:
+ * the `alpine:3.22-uya` docker image and whose module table has one row per
+ * promoted executable:
  *
  *   /bin/busybox            kind:"image"    -> THE guest (no separate wasm)
  *   /usr/local/bin/uya-agent kind:"program" -> swapped in on execve()
+ *   /usr/bin/{getent,iconv,getconf,scanelf}  kind:"program"
  *
- * Three claims are checked here, all through the same `createRuntime()` the
+ * Four claims are checked here, all through the same `createRuntime()` the
  * page's Worker calls, with no browser and no network:
  *
  *   1. the busybox four do not regress — `echo hello`, `--list`,
@@ -20,6 +21,11 @@
  *   2. `uya-agent --version` runs from the shell: the name is found through
  *      PATH, execve() resolves it to the container's `kind:"program"` row, and
  *      the module prints `uya-agent 1.1.0` and exits 0;
+ *   2b. every OTHER promoted program runs too (§2b): a rootfs file with no
+ *      module row is a file the guest cannot execve, and the shell's fallback
+ *      answers `<name>: applet not found`.  `getent`, `iconv`, `getconf` and
+ *      `scanelf` are docker-identical here, and no command in this file may
+ *      ever print that fallback;
  *   3. the PAGE's own boot path (§4) — version manifest -> rootfs-cache ->
  *      container -> guest — is driven through the real `web/worker.js`, so a
  *      wiring mistake between the Worker and `loadRootfsImage()` cannot ship
@@ -60,11 +66,24 @@ const ttyHost = await load(path.join(PAGE, 'web', 'tty-host.mjs'));
 /* ---- 0. the container, as committed ------------------------------------ */
 const CONTAINER_REL = 'image/image-uya.c6img.gz';
 const CONTAINER_GZ = path.join(PAGE, CONTAINER_REL);
-const GZ_BYTES = 15086722;
+const GZ_BYTES = 18843293;
 const GZ_SHA256 =
-	'4aa8dfa02b0082d3a1b0b0771761aa98aa59eaad7f9682c45dd4278c0a7c0f80';
+	'a047ff362fa28397215eabd910997bef70fafd71e500a82cb028f68ccd49cca2';
 const IMAGE_ROW = '/bin/busybox';
 const PROGRAM_ROW = '/usr/local/bin/uya-agent';
+/* Every other `kind:"program"` row: the rootfs executables the container
+ * promotes (web/x64-alpine/image/build-uya-image.mjs PROGRAMS).  A promoted
+ * program is one execve() can swap in; everything else in the rootfs is a
+ * file, so the shell finds the name on PATH and the guest answers
+ * `<name>: applet not found` — the exact defect §2b pins. */
+const PROMOTED = [
+	'/usr/bin/getent',
+	'/usr/bin/iconv',
+	'/usr/bin/getconf',
+	'/usr/bin/scanelf',
+];
+const ROW_COUNT = 2 + PROMOTED.length;
+const TABLE_STRIDE = 4096;
 
 let failures = 0;
 function check(label, ok, detail) {
@@ -91,7 +110,8 @@ const manifest = parsed.manifest;
 const guest = firmware.firmwareGuestModule(parsed);
 
 eq('container format', manifest.format, 'c6os-x64-alpine-image/2');
-eq('two module rows, no more', manifest.modules.length, 2);
+eq('one image row + one row per promoted executable',
+	manifest.modules.length, ROW_COUNT);
 eq('the guest row is the image row', guest && guest.path, IMAGE_ROW);
 eq('the guest row is kind:"image" (so nothing is downloaded for it)',
 	manifest.modules[0].kind, 'image');
@@ -241,6 +261,123 @@ const dmesg = await boot([IMAGE_ROW, 'dmesg']);
 eq('busybox: `dmesg` exits 1', dmesg.exitCode, 1);
 eq('busybox: `dmesg` prints the docker-identical EPERM line',
 	dmesg.text, 'dmesg: klogctl: Operation not permitted\n');
+
+/* ---- 2b. every promoted executable RUNS --------------------------------
+ *
+ * `ls /usr/bin/getent` succeeded in this container long before it could run:
+ * a rootfs file with no `kind:"program"` row has no module for execve() to
+ * swap in, so the shell's fallback answered
+ *
+ *     getent: applet not found            (rc 127)
+ *     iconv: applet not found
+ *     getconf: applet not found
+ *     scanelf: applet not found
+ *
+ * while the same four commands in docker answer normally.  That is the defect
+ * the PROGRAMS table in image/build-uya-image.mjs removes, and these checks
+ * are its tombstone: one row per promoted program, addressed by the shell's
+ * own PATH lookup, with the docker image's own answer.
+ *
+ * The expectations below were re-measured on this image:
+ *
+ *   docker run --rm alpine:3.22-uya sh -c '<the command>'
+ *
+ * Two exclusions are MEASURED, not assumed:
+ *
+ *   - `getent hosts localhost` answers 2 (key not found) instead of docker's
+ *     `::1 localhost localhost`, because the rootfs's /etc/hosts is docker's
+ *     own EMPTY placeholder (docker mounts a generated file over it at run
+ *     time; `docker export` hands back the zero-byte file).  `getent passwd`
+ *     and `getent group` read a real file and are docker-identical, so the
+ *     module itself is proven there.
+ *   - a program that reads its stdin through the buffered path still fails:
+ *     `iconv -f UTF-8 -t UTF-16BE` answers `Function not implemented`, and
+ *     so does busybox's own `od -c` on the PREVIOUS container — a guest ABI
+ *     gap, not a lift defect (see README, known exclusions).  `iconv -l`
+ *     needs no stdin and is the promoted-program check. */
+const PROGRAM_RUNS = [
+	['getent passwd root', 'root:x:0:0:root:/root:/bin/sh\n'],
+	['getent group root', 'root:x:0:root\n'],
+	['getconf LONG_BIT', '64\n'],
+	['getconf PAGESIZE', '4096\n'],
+	['iconv -l | head -3',
+		'UTF-8, UTF-16BE, UTF-16LE, UTF-32BE, UTF32-LE, UCS-2BE, UCS-2LE,'
+		+ ' WCHAR_T,\nUS_ASCII, ISO8859-1, ISO8859-2, ISO8859-3, ISO8859-4,'
+		+ ' ISO8859-5,\nISO8859-6, ISO8859-7, ...\n'],
+	['scanelf --version',
+		'pax-utils-1.3.8: 1.3.8\n'
+		+ 'scanelf written for Gentoo by <solar and vapier @ gentoo.org>\n'],
+];
+/* Every module row: its table window, its offset into the blob, its bytes.
+ * `tableBase` is the stride window of the row's own index, and the offsets
+ * are the running sum, so a reordered or duplicated row cannot pass. */
+let rowOffset = 0;
+manifest.modules.forEach((row, index) => {
+	eq('2b: row[' + index + '] ' + row.path + ' is table window '
+		+ TABLE_STRIDE * (index + 1), row.tableBase, TABLE_STRIDE * (index + 1));
+	eq('2b: row[' + index + '] ' + row.path + ' starts at offset ' + rowOffset,
+		row.offset, rowOffset);
+	const bytes = parsed.modules.get(row.path);
+	check('2b: row[' + index + '] ' + row.path + ' carries its own bytes',
+		!!bytes && bytes.length === row.bytes && sha256(bytes) === row.sha256,
+		bytes ? bytes.length + ' B' : 'missing');
+	rowOffset += row.bytes;
+});
+eq('2b: the modules blob is exactly the sum of its rows',
+	manifest.modulesBytes, rowOffset);
+eq('2b: index 0 is still the base container\'s busybox image row',
+	manifest.modules[0].path, IMAGE_ROW);
+for (const guestPath of PROMOTED) {
+	const row = manifest.modules.find((entry) => entry.path === guestPath);
+	check('2b: ' + guestPath + ' is a kind:"program" row', !!row
+		&& row.kind === 'program', row ? row.kind : 'no row');
+	check('2b: ' + guestPath + ' declares no separate DSO rows (they are lifted '
+		+ 'into the module)',
+		!!row && row.soname === null
+		&& Array.isArray(row.needed) && row.needed.length === 0,
+		row ? JSON.stringify(row.needed) : 'no row');
+	eq('2b: ' + guestPath + ' bakes its own basename as argv[0]',
+		row && JSON.stringify(row.argv),
+		JSON.stringify([path.posix.basename(guestPath)]));
+}
+/* The commands. `boot()` is `/bin/sh -c <line>`, so each one is resolved by
+ * ash's PATH lookup and execve()d -- the page's own path to a program row. */
+let appletFallback = '';
+for (const [line, want] of PROGRAM_RUNS) {
+	const run = await boot(['/bin/sh', '-c', line + '; echo R=$?']);
+	const rc = (/R=(\d+)/.exec(run.text) || [])[1];
+	const body = run.text.replace(/R=\d+\n?$/, '');
+	if (/applet not found/.test(run.text)) appletFallback += line + ': '
+		+ run.text.trim() + '\n';
+	eq('2b: `' + line + '` exits 0', rc, '0');
+	eq('2b: `' + line + '` is docker-identical', body, want);
+}
+/* The two exclusions, asserted as the measured answers rather than skipped:
+ * `getent hosts localhost` DID run getent (rc 2 is getent's "key not found",
+ * not the shell's 127) and printed no error, and the reason is the empty
+ * /etc/hosts the docker image exports. */
+const getentHosts = await boot(['/bin/sh', '-c',
+	'getent hosts localhost; echo A=$?']);
+check('2b: `getent hosts localhost` ran getent, not a busybox fallback',
+	/^A=2$/m.test(getentHosts.text) && !/applet not found/.test(getentHosts.text)
+	&& !/:\s/.test(getentHosts.text.replace(/^A=.*$/m, '')),
+	JSON.stringify(getentHosts.text));
+const hostsEntry = manifest.entries
+	.find((entry) => entry.path === '/etc/hosts');
+eq('2b: /etc/hosts is docker\'s zero-byte placeholder (why the lookup above '
+	+ 'answers 2)', hostsEntry && hostsEntry.size, 0);
+check('2b: no promoted program fell back to busybox ("applet not found")',
+	appletFallback === '', JSON.stringify(appletFallback));
+/* /sbin/apk is a FILE, not a row: this change adds rows, it does not touch the
+ * rootfs table, and `ls` still has to report the exported 69,648 B. */
+const apkEntry = manifest.entries.find((entry) => entry.path === '/sbin/apk');
+check('2b: /sbin/apk is still a 69,648 B file row, not a program row',
+	!!apkEntry && apkEntry.kind === 'file' && apkEntry.size === 69648,
+	apkEntry ? apkEntry.kind + ' ' + apkEntry.size : 'no entry');
+const apkLs = await boot(['/bin/sh', '-c', 'ls -l /sbin/apk']);
+check('2b: `ls -l /sbin/apk` still reports 69648 bytes',
+	/^\S*x\S*\s+\d+\s+\S+\s+\S+\s+69648\s/m.test(apkLs.text),
+	JSON.stringify(apkLs.text));
 
 /* ---- 3. the wiring that makes those bytes the page's default ----------- */
 const [html, buildJs, pagesYml] = [
@@ -408,7 +545,7 @@ eq('page boot: via a download, not a cache hit',
 eq('page boot: with the container size the manifest pins',
 	pageFirmware && pageFirmware.containerBytes, rootfsRow.containerBytes);
 eq('page boot: and the module table parsed out of it',
-	pageFirmware && pageFirmware.modules, 2);
+	pageFirmware && pageFirmware.modules, ROW_COUNT);
 
 const transfer = pagePosts.find((message) => message.type === 'asset'
 	&& message.id === 'firmware' && message.done && message.status === 200);
@@ -860,6 +997,13 @@ check('typed prompt: `' + IMAGE_ROW + '` is -rwxr-xr-x ' + busyboxHuman,
 const aliveOut = await shellCommand('echo LS-ALIVE-41');
 check('typed prompt: the shell ran the NEXT command after `ls -lah`',
 	/^LS-ALIVE-41$/m.test(aliveOut), JSON.stringify(aliveOut));
+/* A PROMOTED program at a real prompt: PATH lookup, execve(), the module
+ * swapped in, the answer printed, the shell still alive afterwards.  §2b
+ * proves the same row through `/bin/sh -c`; this proves it through the page's
+ * own foreground-child path, which is the one that used to die. */
+const getconfOut = await shellCommand('getconf LONG_BIT');
+check('typed prompt: `getconf LONG_BIT` printed 64 from its program row',
+	/^64\r?$/m.test(getconfOut), JSON.stringify(getconfOut));
 /* `dmesg` at the prompt must print Docker's own line and return 1.
  * BusyBox reaches syslog(2) action 10 then action 3; both are -EPERM
  * without CAP_SYSLOG, while the unfixed adapter answers -ENOSYS. */
@@ -1069,15 +1213,19 @@ eq('syscall: the profile records every syslog call',
 
 /* ---- summary ---------------------------------------------------------- */
 console.log('\ncontainer: ' + CONTAINER_REL + ' ' + gz.length + ' B gz -> '
-	+ raw.length + ' B, rows: ' + IMAGE_ROW + ' (kind:"image", guest, '
-	+ guest.bytes.length + ' B) + ' + PROGRAM_ROW + ' (kind:"program", '
-	+ programRow.bytes + ' B)');
+	+ raw.length + ' B, rows: ' + manifest.modules.length + ' (' + IMAGE_ROW
+	+ ' kind:"image", guest ' + guest.bytes.length + ' B, then '
+	+ PROGRAM_ROW + ' and ' + PROMOTED.length + ' promoted programs, '
+	+ PROGRAM_RUNS.length + ' docker-identical commands)');
 console.log('agent:     `uya-agent --version` -> '
 	+ JSON.stringify(version.text.trim()) + ' exit ' + version.exitCode
 	+ ' (execve resolved through PATH=/usr/local/bin:...)');
+console.log('programs:  ' + PROMOTED.join(' ') + ' -> '
+	+ PROGRAM_RUNS.map(([line]) => '`' + line + '`').join(', ')
+	+ ', no "applet not found"');
 console.log('typed:     `ls -lah` at a real prompt (own thread, web/worker.js) '
 	+ '-> ' + rootRows.length + ' row(s), /bin/busybox ' + busyboxHuman
-	+ ', then `echo LS-ALIVE-41` and rc 0');
+	+ ', then `echo LS-ALIVE-41`, `getconf LONG_BIT` and rc 0');
 console.log('busybox:   echo hello / --list ' + list.out.length + ' B sha '
 	+ sha256(list.out).slice(0, 8) + ' / sh -c "echo hi" / df -h '
 	+ df.out.length + ' B header, all docker-identical');
@@ -1087,4 +1235,4 @@ if (failures) {
 	process.exit(1);
 }
 console.log('\nPASS: single-file firmware boot (/2 container, uya-agent + '
-	+ 'busybox four)');
+	+ 'busybox four + ' + PROMOTED.length + ' promoted programs)');

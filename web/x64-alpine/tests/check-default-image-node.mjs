@@ -124,8 +124,8 @@ eq('container rootfs entry count (526 files/symlinks)',
 	manifest.entries.length, 526);
 check('the blob is exactly manifest.blobBytes', parsed.blob.length === manifest.blobBytes,
 	parsed.blob.length + ' B');
-eq('container is /2 with TWO rows (image + program)',
-	Array.isArray(manifest.modules) && manifest.modules.length, 2);
+eq('container is /2 with one image row + one row per promoted executable',
+	Array.isArray(manifest.modules) && manifest.modules.length, 6);
 const row = (manifest.modules || [])[0] || {};
 const agentRow = (manifest.modules || [])[1] || {};
 const AGENT_WASM_SHA256 =
@@ -553,9 +553,9 @@ check('the build REQUIRED list requires the single container and the manifest',
 	/'image\/image-uya\.c6img\.gz',\n\s*\/\*/.test(buildJs)
 	&& /'rootfs-version\.json',\n\]/.test(buildJs));
 const GZ_SHA_RE =
-	/4aa8dfa02b0082d3a1b0b0771761aa98aa59eaad7f9682c45dd4278c0a7c0f80/;
+	/a047ff362fa28397215eabd910997bef70fafd71e500a82cb028f68ccd49cca2/;
 check('the build pins the container by gz size + sha256',
-	/gzBytes:\s*15086722/.test(buildJs) && GZ_SHA_RE.test(buildJs));
+	/gzBytes:\s*18843293/.test(buildJs) && GZ_SHA_RE.test(buildJs));
 check('pages.yml requires the single container in both gates',
 	pagesYml.split('\n')
 		.filter((line) => /^\s+image\/image-uya\.c6img\.gz\s*\\?$/.test(line))

@@ -308,15 +308,15 @@ const PROGRAM_ROW_ARGV = ['uya-agent', '--version'];
  * expanded bytes match the expected size + sha256.  The uya-agent module is
  * gz-only: its 172.9 MB raw form exceeds GitHub's 100 MB per-file limit, so no
  * raw sibling exists (or is allowed) to compare against.  The container is
- * gz-only for the same reason: it inflates to 148,859,253 B (142 MiB). */
+ * gz-only for the same reason: it inflates to 186,113,988 B (178 MiB). */
 const GZIP_ASSETS = {
   'build/uya-agent-tui.wasm.gz': {
     minBytes: 1000000,
     expandedBytes: 172940902,
     expandedSha256: '5857692cb7732d476d92128a896abdd66f66bacbe10a04bd0619442ce5bf0067',
   },
-  /* THE SINGLE-FILE CONTAINER, pinned byte-for-byte: 15,086,722 B gz inflating
-   * to 148,859,253 B.  This is what the page downloads on a cold boot, so a
+  /* THE SINGLE-FILE CONTAINER, pinned byte-for-byte: 18,843,293 B gz inflating
+   * to 186,113,988 B.  This is what the page downloads on a cold boot, so a
    * re-packed rootfs, a re-lifted module row or a truncated upload must fail
    * HERE instead of shipping bytes the manifest vouches for.  Re-baselining
    * means re-running web/x64-alpine/image/build-uya-image.mjs and
@@ -324,10 +324,10 @@ const GZIP_ASSETS = {
   'image/image-uya.c6img.gz': {
     minBytes: 1000000,
     /* 行宽豁免：sha256/字节数常量是单个不可断的字面量。 */
-    gzBytes: 15086722,
-    gzSha256: '4aa8dfa02b0082d3a1b0b0771761aa98aa59eaad7f9682c45dd4278c0a7c0f80',
-    expandedBytes: 148859253,
-    expandedSha256: 'f513f97fe0b0dbfd4c6005390abef12e551ec8372f94492c5a4483eeed03ed34',
+    gzBytes: 18843293,
+    gzSha256: 'a047ff362fa28397215eabd910997bef70fafd71e500a82cb028f68ccd49cca2',
+    expandedBytes: 186113988,
+    expandedSha256: '0ef0367c23fca07cc8b0d66388db7557424c409e611ab68902c5b7a91a67d67d',
   },
 };
 
