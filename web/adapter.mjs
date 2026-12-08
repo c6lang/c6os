@@ -152,10 +152,19 @@ const O_NONBLOCK = 0x800;
 const SIGSEGV = 11;
 const HOST_FAULT_SIGNAL = SIGSEGV;
 
+/* The errno numbers are negative, so a syscall arm returns the *value*
+ * (`BigInt(E.EFAULT)`), not its negation: the import's contract is
+ * `linux.syscall -> i64` with -errno on failure
+ * (docs/x64lang-wasm-backend-spec.md: "x86-64 编号、-errno 返回").  ENOMEM is
+ * here because the direct module's window allocator (directWindowAlloc) and
+ * every host-side malloc answer it -- without the entry `-E.ENOMEM` was
+ * `-undefined` = NaN, and `BigInt(NaN)` threw a RangeError out of the syscall
+ * bridge instead of returning an errno: the guest never saw the failure and
+ * the page saw a SIGSEGV. */
 const E = {
 	EPERM: -1, ENOENT: -2, ESRCH: -3, EINTR: -4, EIO: -5, ENXIO: -6,
-	EBADF: -9, EAGAIN: -11, EACCES: -13, EFAULT: -14, EBUSY: -16,
-	EMFILE: -24, EPIPE: -32,
+	EBADF: -9, EAGAIN: -11, ENOMEM: -12, EACCES: -13, EFAULT: -14,
+	EBUSY: -16, EMFILE: -24, EPIPE: -32,
 	EEXIST: -17, ENODEV: -19, ENOTDIR: -20, EISDIR: -21, EINVAL: -22,
 	ENOSYS: -38, ENOTTY: -25, EMSGSIZE: -90, ENOPROTOOPT: -92,
 	EOPNOTSUPP: -95, EAFNOSUPPORT: -97, EADDRNOTAVAIL: -99, ENOTCONN: -107,
@@ -271,6 +280,15 @@ const AT_EXECFN = 31n;
  *   22/293/53   pipe/pipe2/socketpair -- the numbers are in the record
  *   32/33/292   dup/dup2/dup3 -- the cloned row already has both numbers
  *   41/43/288   socket/accept/accept4 -- same, and a second one would leak
+ *   49/50/51/52/54/55  bind/listen/getsockname/getpeername/set|getsockopt --
+ *               the socket the clone carries is *already* bound to the port the
+ *               parent picked.  Executing bind(2) again asked the host's port
+ *               allocator for a second binding of that port and answered
+ *               -EINVAL, which is what a replaying child used to branch on: it
+ *               closed the descriptor, called close(2) where the record had
+ *               getsockname(2), and the replay diverged at that index.  51/52
+ *               write a sockaddr, so their bytes travel in the record like
+ *               read(2)'s (see filledBuffer).
  *   78/217      getdents/getdents64 -- the record carries the entries and the
  *               directory position is shared with the parent
  *   85/213/254  creat/epoll_create/epoll_create1 -- descriptor allocation
@@ -293,10 +311,10 @@ const AT_EXECFN = 31n;
  * without recording every shape. */
 export const DIRECT_REPLAY_ANSWERED = new Set([
 	0, 1, 2, 3, 7, 9, 10, 11, 12, 17, 18, 19, 20, 22, 28, 32, 33, 35, 37, 39, 41,
-	43, 53, 56, 57, 58, 61, 62, 74, 75, 76, 77, 78, 82, 83, 84, 85, 86, 87,
-	88, 90, 92, 93, 94, 102, 104, 107, 108, 110, 115, 121, 124, 133, 160,
-	186, 199, 213, 217, 230, 235, 254, 257, 258, 259, 260, 261, 263, 264,
-	265, 266, 268, 280, 288, 292, 293, 302, 316,
+	43, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 61, 62, 74, 75, 76, 77, 78,
+	82, 83, 84, 85, 86, 87, 88, 90, 92, 93, 94, 102, 104, 107, 108, 110,
+	115, 121, 124, 133, 160, 186, 199, 213, 217, 230, 235, 254, 257, 258,
+	259, 260, 261, 263, 264, 265, 266, 268, 280, 288, 292, 293, 302, 316,
 ]);
 /**
  * Descriptor numbers a recorded history closes at some point.
@@ -334,6 +352,50 @@ export const DIRECT_SYSLOG_MAX = 20000;
  * the divergence check instead of continuing on wrong bytes). */
 export const DIRECT_REPLAY_DATA_MAX = 64 * 1024;
 export const DIRECT_REPLAY_DATA_TOTAL = 8 * 1024 * 1024;
+
+/* How many fork steps may nest inside one another.
+ *
+ * `_directFork` runs the child's replay *inside* the parent's fork syscall, so
+ * a chain of nested forks costs one host stack frame per generation, where
+ * real fork(2) costs none (a child continues on its own copy of the parent's
+ * stack).  The stack is therefore the one resource this model spends, and
+ * spending all of it does not fail a fork: V8 throws the RangeError out of an
+ * unrelated kernel call, and the single shared c6os instance traps `memory
+ * access out of bounds` for every export from then on.  Measured cost is
+ * ~10 KB of host stack per generation against Node's ~1 MB, so 32 leaves a
+ * wide margin while staying far above anything a shell does; a fork past it
+ * gets -EAGAIN, the errno real fork(2) returns when it cannot get the
+ * resources. */
+export const DIRECT_FORK_STEP_MAX = 32;
+
+/**
+ * Why a direct-module process may not fork, or null when it may.
+ *
+ * Two conditions, both of them "the fork is refused, it is never faked":
+ *
+ * - `replay-lost`: the process was a replay child and its replay diverged from
+ *   the recorded history.  From that point on `proc.sysLog` is the parent's
+ *   prefix followed by *live* calls, so it is not a faithful record any more
+ *   and no child can be rebuilt from it.  The refusal is what keeps the
+ *   divergence from compounding: a child built from an unfaithful history
+ *   diverges again at the same index, forks again, and one more generation
+ *   appears per fork.  Measured on the shipped `uya-agent --selftest` under
+ *   `UYA_SELFTEST_ASYNC_ONLY=1`: the regress ran 1,406 forks in 90 s and was
+ *   only ever stopped by the host stack dying (see DIRECT_FORK_STEP_MAX).
+ * - `nesting`: the host stack is the limit; -EAGAIN, not a crash.
+ *
+ * `errno` is negative, like every errno the syscall arms return. */
+export function directForkRefusal(proc, depth) {
+	/* `!== undefined`, not truthiness: a replay can diverge at index 0, and
+	 * that is as unreproducible as one that diverged at index 281. */
+	if (proc && proc.replayLost !== undefined) {
+		return { errno: E.ENOSYS, why: 'replay-lost' };
+	}
+	if ((depth | 0) >= DIRECT_FORK_STEP_MAX) {
+		return { errno: E.EAGAIN, why: 'nesting' };
+	}
+	return null;
+}
 
 /**
  * Build one direct module's initial process image.
@@ -475,6 +537,74 @@ export function directStackRowGrowth({ rows = [], imageBytes = 0, saved = null }
 	const grow = extra > 0n ? ((extra + 7n) / 8n) * 8n : 0n;
 	const base = saved && saved.stackSize !== undefined ? BigInt(saved.stackSize) : row.size;
 	return { row, extra: grow, size: base + grow };
+}
+
+/**
+ * A raw 64-bit syscall argument as an unsigned BigInt, or null when it is not
+ * one.
+ *
+ * `BigInt(x)` throws a RangeError for a non-integer Number (and a TypeError
+ * for undefined/null) -- `BigInt(NaN)` is the one the window allocator kept
+ * hitting.  That throw used to leave the syscall bridge and kill the host
+ * instead of answering the guest, so every 64-bit argument read on the brk/
+ * mmap path goes through here and a value it cannot convert is refused with an
+ * errno, the way a kernel refuses a register it cannot use.
+ */
+export function windowU64(value) {
+	if (typeof value === 'bigint') return BigInt.asUintN(64, value);
+	if (typeof value !== 'number' || !Number.isInteger(value)) return null;
+	return BigInt.asUintN(64, BigInt(value));
+}
+
+/**
+ * One bump allocation out of a direct module's mmap/brk window.
+ *
+ * The module has no runtime to answer mmap(2)/brk(2) in-guest and no page
+ * tables, so the answer comes out of the module's own window rows (see
+ * `directMmap`): a bump pointer inside the row, which the module's own
+ * translation maps.  Pure -- it reads `table` and returns `{ rc, at, len }`,
+ * the caller writes the zero fill and commits `table.mmapAt` -- so the
+ * boundary conditions can be pinned without a wasm instance (the same reason
+ * `directStackRowGrowth` is pure).
+ *
+ * `rc` is the syscall result: `0n` on success (`at`/`len` are then the host
+ * offsets to fill), otherwise the -errno to hand the guest -- `E.ENOMEM` when
+ * the window cannot satisfy the request, `E.EINVAL` for a length or hint the
+ * guest cannot legally have passed.  It never throws.
+ */
+export function directWindowAlloc(table, options = {}) {
+	const { hintRaw = 0n, lenRaw = 0n, memBytes = 0 } = options;
+	const row = table && table.mmap ? table.mmap : null;
+	if (!row) return { rc: BigInt(E.ENOSYS) };
+	const span = Number(row.size);
+	const hostBase = Number(row.host);
+	const len = windowU64(lenRaw);
+	/* mmap(2) with a length that is not an integer of the guest's is -EINVAL,
+	 * not -ENOMEM: nothing about the window was asked. */
+	if (len === null) return { rc: BigInt(E.EINVAL) };
+	if (len > BigInt(span)) return { rc: BigInt(E.ENOMEM) };
+	if (len === 0n) return { rc: BigInt(E.EINVAL) };
+	const want = Number(len);
+	const hint = windowU64(hintRaw);
+	if (hint === null) return { rc: BigInt(E.EINVAL) };
+	let at = Number.isInteger(table.mmapAt) ? table.mmapAt : hostBase;
+	if (hint !== 0n) {
+		/* A non-zero hint is only usable inside the window; the module's
+		 * translation can reach nothing else. */
+		if (hint < row.base || hint >= row.base + row.size) {
+			return { rc: BigInt(E.EINVAL) };
+		}
+		at = hostBase + Number(hint - row.base);
+	}
+	/* Bump allocation: the window is exhausted once the request runs past its
+	 * end (or past the memory the module really has), and the answer is
+	 * -ENOMEM.  This is the case that used to raise instead: `-E.ENOMEM` was
+	 * `-undefined` = NaN and `BigInt(NaN)` threw. */
+	if (!(at >= hostBase) || at + want > hostBase + span) {
+		return { rc: BigInt(E.ENOMEM) };
+	}
+	if (at + want > memBytes) return { rc: BigInt(E.ENOMEM) };
+	return { rc: 0n, at, len: want, row };
 }
 
 /* x86-64 `struct ifreq` is name[16] + a 24-byte union (40 bytes) and
@@ -1447,6 +1577,9 @@ export class Runtime {
 		this.execCount = 0;
 		this.processMemoryBytes = 0;
 		this.snapshotBytes = 0;
+		/* How many fork steps are nested inside one another right now (see
+		 * `_stepForkChild` / `DIRECT_FORK_STEP_MAX`). */
+		this._forkStepDepth = 0;
 		this.guestImports = null;
 		this.currentProc = null;
 		this._initialProcess = null;
@@ -2665,6 +2798,20 @@ export class Runtime {
 		}
 	}
 
+	/* `_stepChild` for a fork child, which nests one host frame deeper than
+	 * its parent's syscall (see `_directFork`).  Counted so a chain of nested
+	 * forks is refused with -EAGAIN instead of exhausting the host stack and
+	 * taking the shared kernel instance down with it -- see
+	 * `DIRECT_FORK_STEP_MAX` for the measurement and the bound. */
+	_stepForkChild(child) {
+		this._forkStepDepth += 1;
+		try {
+			this._stepChild(child);
+		} finally {
+			this._forkStepDepth -= 1;
+		}
+	}
+
 	/* Say "the Worker thread is alive" while host code is blocked in a wait.
 	 *
 	 * The page's stall/escalation rule is "input is queued and WORKER_BEAT has
@@ -3584,11 +3731,18 @@ export class Runtime {
 		 * the module's own rows -- kind 4 is the brk window, kind 3 the mmap
 		 * one -- so every address handed back is one the module's translation
 		 * maps.  Bump allocation, same contract as x64lang's tests/direct_host.
-		 */
+		 *
+		 * Both answers are the row's own numbers, so the arg has to become a
+		 * BigInt before the arithmetic; `windowU64` is what makes a value that
+		 * is not an integer (a host marshal that produced NaN) an -EINVAL
+		 * instead of a RangeError thrown out of the guest's syscall.  The
+		 * window arithmetic itself is `directWindowAlloc`, kept pure so the
+		 * exhaustion boundary can be pinned without a wasm instance. */
 		function directBrk(table, requestedRaw) {
 			const row = table.brk;
-			if (!row) return BigInt(-E.ENOSYS);
-			const want = BigInt.asUintN(64, BigInt(requestedRaw));
+			if (!row) return BigInt(E.ENOSYS);
+			const want = windowU64(requestedRaw);
+			if (want === null) return BigInt(E.EINVAL);
 			if (want !== 0n) {
 				if (want < row.base || want > row.base + row.size) return row.base + table.brkUsed;
 				table.brkUsed = want - row.base;
@@ -3596,22 +3750,15 @@ export class Runtime {
 			return row.base + table.brkUsed;
 		}
 		function directMmap(table, hintRaw, lenRaw) {
-			const row = table.mmap;
-			if (!row) return BigInt(-E.ENOSYS);
-			const want = Number(BigInt.asUintN(64, BigInt(lenRaw)));
-			if (!(want > 0) || want > Number(row.size)) return BigInt(-E.ENOMEM);
-			const hint = BigInt.asUintN(64, BigInt(hintRaw));
-			let at = table.mmapAt;
-			if (hint !== 0n) {
-				if (hint < row.base || hint >= row.base + row.size) return BigInt(-E.EINVAL);
-				at = Number(row.host) + Number(hint - row.base);
-			}
-			if (at + want > Number(row.host) + Number(row.size)) return BigInt(-E.ENOMEM);
 			const mem = guestBytes();
-			if (at + want > mem.length) return BigInt(-E.ENOMEM);
-			mem.fill(0, at, at + want);
-			table.mmapAt = at + want;
-			return row.base + BigInt(at - Number(row.host));
+			const alloc = directWindowAlloc(table, {
+				hintRaw, lenRaw, memBytes: mem.length,
+			});
+			if (alloc.rc !== 0n) return alloc.rc;
+			mem.fill(0, alloc.at, alloc.at + alloc.len);
+			table.mmapAt = alloc.at + alloc.len;
+			const row = alloc.row;
+			return row.base + BigInt(alloc.at - Number(row.host));
 		}
 
 		const kernelCall = (nr, ...args) => {
@@ -6544,6 +6691,12 @@ export class Runtime {
 		const filledBuffer = (nr, a, ret) => {
 			if (nr === 22 || nr === 293) return ret === 0 ? { ptrRaw: a[0], len: 8 } : null;
 			if (nr === 53) return ret === 0 ? { ptrRaw: a[3], len: 8 } : null;
+			/* getsockname(2)/getpeername(2) fill a `struct sockaddr_in`: the
+			 * local port is in it, and an answered call writes no bytes at all.
+			 * AF_INET's is 16 bytes and the adapter reports no longer one. */
+			if ((nr === 51 || nr === 52) && ret === 0) {
+				return { ptrRaw: a[1], len: 16 };
+			}
 			if (ret > 0 && (nr === 0 || nr === 17 || nr === 78 || nr === 217)) {
 				return { ptrRaw: a[1], len: ret };
 			}
@@ -6568,10 +6721,19 @@ export class Runtime {
 			if (rec.nr !== nr) {
 				/* The child took a different path than its parent did.  The
 				 * honest answer is to stop replaying and let it run live: its
-				 * image is still its own, only the reconstruction is lost. */
+				 * image is still its own, only the reconstruction is lost.
+				 *
+				 * `replayLost` is what that costs: the history from here on is
+				 * the parent's prefix plus this process's *live* calls, so no
+				 * child can be rebuilt from it and `_directFork` refuses with
+				 * -ENOSYS (see `directForkRefusal`).  Without that the child a
+				 * later fork created would replay the same unfaithful history,
+				 * diverge at the same index, fork again -- one generation per
+				 * fork, unbounded. */
 				self.log(`[x4d] fork replay pid=${proc.pid} diverged at ${rp.index}: ` +
 					`recorded nr ${rec.nr}, replayed nr ${nr}`);
 				proc.replay = null;
+				proc.replayLost = rp.index;
 				return null;
 			}
 			rp.index += 1;
@@ -7698,6 +7860,18 @@ export class Runtime {
 				'syscall history overflowed, so a replay child cannot be rebuilt');
 			return BigInt(-E.ENOSYS);
 		}
+		/* A history that is not a faithful record cannot build a child, and the
+		 * host stack cannot take an unbounded chain of nested fork steps: both
+		 * refuse the fork here, with an errno and a log line, instead of
+		 * creating a process (see `directForkRefusal`). */
+		const refusal = directForkRefusal(proc, this._forkStepDepth);
+		if (refusal) {
+			const lostAt = proc.replayLost !== undefined
+				? `, replay lost at ${proc.replayLost}` : '';
+			this.log(`[x4d] fork pid=${proc.pid} refused: ${refusal.why} ` +
+				`(step depth ${this._forkStepDepth}${lostAt})`);
+			return BigInt(refusal.errno);
+		}
 		const snap = this._snapshotProcess(proc);
 		const childPid = this.nextPid++;
 		const childSlot = this._allocKernelSlot();
@@ -7761,7 +7935,7 @@ export class Runtime {
 		/* Run the child through the parent's history now, while the parent is
 		 * stopped inside this syscall: the replay has to see the host state the
 		 * parent saw, and a later step would see a different VFS. */
-		this._stepChild(child);
+		this._stepForkChild(child);
 		if (shellChild && pane && pane.ctty) {
 			this.fs.ptySetForeground(pane, childPgrp, pane.ctty.sid);
 			proc.forePgrp = childPgrp;
