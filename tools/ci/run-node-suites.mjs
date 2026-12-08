@@ -154,6 +154,23 @@ const SUITES = [
 		why: 'adapter net imports: sockaddr encode/decode and the fd allocator contract',
 	},
 	{
+		id: 'heavy-run',
+		file: 'tools/ci/check-heavy-run-node.mjs',
+		args: [],
+		/* Host-only, ~4 s: drives tools/ci/heavy-run.mjs as short-lived child
+		 * processes, never builds a module and never forks a guest.  Every leg
+		 * uses its own mkdtemp TMPDIR, so the heavy-run lock cannot collide
+		 * with a real heavy run — and this list runs its entries one at a time
+		 * (see the `for ... await runOne` loop), so no serial marker is due. */
+		why: 'the heavy-run mutex cannot silently stop locking: two concurrent ' +
+			'instances (the second must refuse with rc 75, name the holder pid ' +
+			'and never start its command), release after the holder exits, a ' +
+			'non-zero status passed through with the lock cleaned up, --max / ' +
+			'--max-rss usage errors, peak-RSS/wall/rc reporting and a dead ' +
+			'holder\'s stale lock reclaimed — the private TMPDIR keeps the lock ' +
+			'out of every real heavy run (no wasm, no guest, no docker)',
+	},
+	{
 		id: 'wasm-size-report',
 		file: 'tools/x64lang/check-wasm-size-report.mjs',
 		args: [],
