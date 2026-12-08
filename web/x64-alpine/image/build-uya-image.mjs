@@ -19,6 +19,12 @@
  *   guest wasm (web/worker.js firmwareGuestModule()), and because the program
  *   rows are in the same container, a name typed at the prompt resolves to the
  *   image's own file: `uya-agent`, `getent`, `iconv`, `getconf`, `scanelf`.
+ *   A module-row path therefore ships its ELF ONCE, inside that row: the
+ *   rootfs table keeps the path as a `kind:"file"` row with `size:0` and an
+ *   empty window (step 6), because execve() resolves the name to the module
+ *   and never reads the bytes (`_installedProgramFor()` in web/adapter.mjs,
+ *   `/proc/self/exe` mapped back to the exec'd path).  `ls`, `stat` and the
+ *   exec-permission bit still resolve; only the duplicated ELF is gone.
  *   A rootfs file with no row is a file the guest cannot RUN — execve() has no
  *   module to swap in — so promoting every executable is what makes the image
  *   behave like the docker image it was exported from.  PROGRAMS is the whole
@@ -44,8 +50,16 @@
  *      --agent-wasm reuses an already-lifted module (skips the lifter).
  *   5. packs the rootfs (`packRootfs`) plus the two rows and writes the
  *      container, gzip level 6 — the level the committed file uses.
- *   6. with --verify, re-reads the committed container and fails unless this
+ *   6. zeroes the rootfs bytes of every module-row path (`stripPromotedBytes`)
+ *      before packing: the file row keeps path/mode/mtime and loses `size`,
+ *      offsets are re-cut and `manifest.blobBytes` follows.  Measured saving
+ *      on the alpine:3.22-uya tree: 9,138,784 of 16,504,781 blob bytes.
+ *   7. with --verify, re-reads the committed container and fails unless this
  *      build is byte-identical to it (size + sha256).
+ *
+ *   Step 6 is why `--verify` needs the SAME extracted tree: the strip is a
+ *   pure function of the entries packRootfs produced, so it adds no input of
+ *   its own.
  *
  * REPRODUCIBLE BY CONSTRUCTION
  *   `manifest.generatedAt` comes from the docker image's own Created (or
@@ -513,6 +527,84 @@ function liftProgram(opts, rootfs, spec) {
 	return { ...runLifter(x64lang, args, elf, out), libs };
 }
 
+/* ----------------------------------------------------------------- strip -- */
+
+/** Every guest path that has a module row, in table order: the busybox image
+ * row, the agent and one per PROGRAMS entry.  These are the paths whose rootfs
+ * bytes are dead weight — execve() resolves them by path to the row's module
+ * and never reads the ELF (`_installedProgramFor()` in web/adapter.mjs), and
+ * `/proc/self/exe` is mapped back to the exec'd path, so the busybox applet
+ * re-exec lands on the same row instead of on the file. */
+function moduleRowPaths() {
+	return [BUSYBOX, PROGRAM, ...PROGRAMS.map((spec) => spec.path)];
+}
+
+/**
+ * Drop the bytes of every module-row path from the rootfs blob, in place on
+ * the entries `packRootfs` produced.  The row keeps `kind:'file'`, its `mode`
+ * (so the exec-permission bit an access(2)/`ls -l` check reads is unchanged)
+ * and its `mtimeMs`, and loses only `size` + its window: `ls` prints 0,
+ * `stat` reports an empty file, and `_scriptExec()`'s 3-byte `#!` probe
+ * answers "not a script" for an empty buffer — so the path is still a file the
+ * shell can find, and the ONLY thing that can run it is the module.  Offsets
+ * are re-cut in entry order, so the blob stays contiguous and
+ * `manifest.blobBytes` describes the bytes that are actually there.
+ *
+ * A path that is not a regular file row would make the claim above false, so
+ * it is a hard failure rather than a silent skip.
+ */
+function stripPromotedBytes(packed) {
+	const paths = new Set(moduleRowPaths());
+	const blob = packed.blob;
+	const chunks = [];
+	const stripped = [];
+	let offset = 0;
+	let saved = 0;
+	for (const e of packed.manifest.entries) {
+		if (e.kind !== 'file') continue;
+		/* A hardlink row names its owner and carries no window of its own. */
+		if (e.hardlink) {
+			e.offset = 0;
+			e.bytes = 0;
+			continue;
+		}
+		const start = Number(e.offset || 0);
+		const len = Number(e.bytes || 0);
+		if (paths.has(e.path)) {
+			stripped.push({ path: e.path, size: e.size, bytes: len });
+			e.size = 0;
+			e.bytes = 0;
+			e.offset = offset;
+			saved += len;
+			paths.delete(e.path);
+			continue;
+		}
+		e.offset = offset;
+		if (len > 0) {
+			chunks.push(blob.subarray(start, start + len));
+			offset += len;
+		}
+	}
+	if (paths.size > 0) {
+		throw fail('ESTRIP', 'these module-row paths are not regular files in '
+			+ 'the rootfs, so their bytes cannot be dropped: '
+			+ [...paths].join(' '), [
+			'a promoted program must be the ELF itself; a symlink to busybox '
+			+ 'is an applet, not a program row',
+		]);
+	}
+	const out = Buffer.concat(chunks);
+	return {
+		packed: {
+			...packed,
+			manifest: { ...packed.manifest, blobBytes: out.length },
+			blob: out,
+		},
+		stripped,
+		saved,
+	};
+}
+
 /* ------------------------------------------------------------------ pack -- */
 
 /** The base container's /bin/busybox row and bytes: the row is reused verbatim
@@ -670,12 +762,15 @@ async function build(opts) {
 			+ 'of the container, so a repack without it cannot be identical',
 		]);
 	}
-	const packed = packRootfs(rootfs, {
+	const packedRootfs = packRootfs(rootfs, {
 		source: opts.tag + ' (COPY-only: ' + 'alpine:3.22 + the prebuilt '
 			+ 'static uya-agent)',
 		sourceSha256,
 		generatedAt: opts.generatedAt,
 	});
+	/* A promoted executable ships once: as its module row.  The rootfs file
+	 * row stays (path, mode, mtime) and stops carrying the ELF. */
+	const { packed, stripped, saved } = stripPromotedBytes(packedRootfs);
 	const modules = assembleModules({
 		base, agentWasm, agentElf, agentArgv: opts.agentArgv, opts, rootfs,
 		programs,
@@ -690,6 +785,8 @@ async function build(opts) {
 		counts: packed.counts,
 		agentElf,
 		agentBytes: agentWasm.length,
+		stripped,
+		saved,
 	};
 }
 
@@ -729,6 +826,12 @@ function summary(out) {
 	log('container ' + opts.out + ' ' + built.bytes.length + ' B raw, '
 		+ built.gz.length + ' B gzip (' + mb(built.gz.length) + '), sha '
 		+ sha256(built.gz));
+	log('strip   ' + out.stripped.length + ' module-row file(s) zeroed, '
+		+ out.saved + ' B dropped from the blob (ELFs ship as modules)');
+	for (const row of out.stripped) {
+		log('  ' + String(row.path).padEnd(26) + 'was '
+			+ String(row.bytes).padStart(9) + ' B, now 0');
+	}
 	log('gzip    level ' + GZIP_LEVEL + ', generatedAt '
 		+ built.manifest.generatedAt);
 	log('agent   ELF sha ' + out.agentElf.sha256 + ', module '
@@ -770,6 +873,7 @@ async function main() {
 					sha256: r.sha256, elfSha256: r.elfSha256, argv: r.argv,
 				})),
 				generatedAt: out.built.manifest.generatedAt,
+				strippedBytes: out.saved,
 				lift: out.lift ? out.lift.command : null,
 				verified,
 			}) + '\n');

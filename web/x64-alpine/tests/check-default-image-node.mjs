@@ -553,9 +553,9 @@ check('the build REQUIRED list requires the single container and the manifest',
 	/'image\/image-uya\.c6img\.gz',\n\s*\/\*/.test(buildJs)
 	&& /'rootfs-version\.json',\n\]/.test(buildJs));
 const GZ_SHA_RE =
-	/a047ff362fa28397215eabd910997bef70fafd71e500a82cb028f68ccd49cca2/;
+	/9e832ace57c2616d8040eb9726de25dcd17bd8470effa66267505e3122a248e9/;
 check('the build pins the container by gz size + sha256',
-	/gzBytes:\s*18843293/.test(buildJs) && GZ_SHA_RE.test(buildJs));
+	/gzBytes:\s*15764215/.test(buildJs) && GZ_SHA_RE.test(buildJs));
 check('pages.yml requires the single container in both gates',
 	pagesYml.split('\n')
 		.filter((line) => /^\s+image\/image-uya\.c6img\.gz\s*\\?$/.test(line))

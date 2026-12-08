@@ -308,26 +308,28 @@ const PROGRAM_ROW_ARGV = ['uya-agent', '--version'];
  * expanded bytes match the expected size + sha256.  The uya-agent module is
  * gz-only: its 172.9 MB raw form exceeds GitHub's 100 MB per-file limit, so no
  * raw sibling exists (or is allowed) to compare against.  The container is
- * gz-only for the same reason: it inflates to 186,113,988 B (178 MiB). */
+ * gz-only for the same reason: it inflates to 176,975,041 B (169 MiB). */
 const GZIP_ASSETS = {
   'build/uya-agent-tui.wasm.gz': {
     minBytes: 1000000,
     expandedBytes: 172940902,
     expandedSha256: '5857692cb7732d476d92128a896abdd66f66bacbe10a04bd0619442ce5bf0067',
   },
-  /* THE SINGLE-FILE CONTAINER, pinned byte-for-byte: 18,843,293 B gz inflating
-   * to 186,113,988 B.  This is what the page downloads on a cold boot, so a
+  /* THE SINGLE-FILE CONTAINER, pinned byte-for-byte: 15,764,215 B gz inflating
+   * to 176,975,041 B.  This is what the page downloads on a cold boot, so a
    * re-packed rootfs, a re-lifted module row or a truncated upload must fail
    * HERE instead of shipping bytes the manifest vouches for.  Re-baselining
    * means re-running web/x64-alpine/image/build-uya-image.mjs and
-   * tools/x64-rootfs-publish.mjs, in that order, and updating this pin. */
+   * tools/x64-rootfs-publish.mjs, in that order, and updating this pin.
+   * (The drop from 18,843,293 B is the rootfs no longer carrying a second copy
+   * of every module's ELF: those rows are 0-byte file rows now.) */
   'image/image-uya.c6img.gz': {
     minBytes: 1000000,
     /* 行宽豁免：sha256/字节数常量是单个不可断的字面量。 */
-    gzBytes: 18843293,
-    gzSha256: 'a047ff362fa28397215eabd910997bef70fafd71e500a82cb028f68ccd49cca2',
-    expandedBytes: 186113988,
-    expandedSha256: '0ef0367c23fca07cc8b0d66388db7557424c409e611ab68902c5b7a91a67d67d',
+    gzBytes: 15764215,
+    gzSha256: '9e832ace57c2616d8040eb9726de25dcd17bd8470effa66267505e3122a248e9',
+    expandedBytes: 176975041,
+    expandedSha256: 'a4d9e83787466ccb9cde4342f396a6130a5f288c022c2eeef7da4f5c650c66a6',
   },
 };
 

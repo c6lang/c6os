@@ -69,9 +69,9 @@ const fakeOpfs = await load(path.join(HERE, 'fake-opfs.mjs'));
 /* ---- 0. the container, as committed ------------------------------------ */
 const CONTAINER_REL = 'image/image-uya.c6img.gz';
 const CONTAINER_GZ = path.join(PAGE, CONTAINER_REL);
-const GZ_BYTES = 18843293;
+const GZ_BYTES = 15764215;
 const GZ_SHA256 =
-	'a047ff362fa28397215eabd910997bef70fafd71e500a82cb028f68ccd49cca2';
+	'9e832ace57c2616d8040eb9726de25dcd17bd8470effa66267505e3122a248e9';
 const IMAGE_ROW = '/bin/busybox';
 const PROGRAM_ROW = '/usr/local/bin/uya-agent';
 /* Every other `kind:"program"` row: the rootfs executables the container
@@ -342,6 +342,52 @@ for (const guestPath of PROMOTED) {
 	eq('2b: ' + guestPath + ' bakes its own basename as argv[0]',
 		row && JSON.stringify(row.argv),
 		JSON.stringify([path.posix.basename(guestPath)]));
+}
+/* ---- 2b (continued). the ELF ships ONCE: as the module, not as a file ----
+ *
+ * A module-row path is resolved by NAME (web/adapter.mjs
+ * `_installedProgramFor`), and `/proc/self/exe` is mapped back to the exec'd
+ * path, so the rootfs copy of the same ELF was shipped a second time:
+ * 9,138,784 B of the raw container (busybox 808,712 B + the agent 8,207,592 B
+ * + the four applets 14,152..67,504 B).  The file row STAYS -- `ls`, `stat`
+ * and the exec bit must still resolve the path -- with `size:0` and an empty
+ * window, so the only thing that can run it is the module row.
+ *
+ * This is the assertion that is RED on a container that still carries the
+ * bytes: every module-row file row must be 0 bytes. */
+const MODULE_ROW_PATHS = manifest.modules.map((row) => row.path);
+const escapeRe = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+for (const guestPath of MODULE_ROW_PATHS) {
+	const entry = manifest.entries.find((row) => row.path === guestPath);
+	check('2b: ' + guestPath + ' has a rootfs file row (the path must resolve)',
+		!!entry && entry.kind === 'file', entry ? entry.kind : 'no entry');
+	eq('2b: ' + guestPath + ' file row is 0 bytes (the module has the ELF)',
+		entry && entry.size, 0);
+	eq('2b: ' + guestPath + ' file row has an empty blob window',
+		entry && entry.bytes, 0);
+	check('2b: ' + guestPath + ' file row is still executable (mode 0755)',
+		!!entry && (entry.mode & 0o111) === 0o111,
+		entry ? '0' + (entry.mode & 0o7777).toString(8) : 'no entry');
+}
+const moduleRowSet = new Set(MODULE_ROW_PATHS);
+const nonModuleBlob = manifest.entries
+	.filter((row) => row.kind === 'file' && !moduleRowSet.has(row.path))
+	.reduce((sum, row) => sum + Number(row.bytes || 0), 0);
+eq('2b: the rootfs blob is exactly the bytes of the non-module files',
+	manifest.blobBytes, nonModuleBlob);
+/* The guest's own view: `ls -l` on the six paths prints an executable,
+ * 0-byte file.  `ls` is an applet of the guest, which re-execs /proc/self/exe,
+ * so this is also the re-entry check -- dispatching an applet after the
+ * busybox ELF stopped being in the rootfs. */
+const lsZero = await boot(['/bin/sh', '-c',
+	'ls -l ' + MODULE_ROW_PATHS.join(' ') + '; echo I=$?']);
+eq('2b: `ls -l` over every module row exits 0',
+	(/I=(\d+)/.exec(lsZero.text) || [])[1], '0');
+for (const guestPath of MODULE_ROW_PATHS) {
+	const re = new RegExp('^\\S*x\\S*\\s+\\d+\\s+\\S+\\s+\\S+\\s+0\\s.*\\s'
+		+ escapeRe(guestPath) + '$', 'm');
+	check('2b: `ls -l ' + guestPath + '` reports 0 bytes and the exec bit',
+		re.test(lsZero.text), JSON.stringify(lsZero.text));
 }
 /* The commands. `boot()` is `/bin/sh -c <line>`, so each one is resolved by
  * ash's PATH lookup and execve()d -- the page's own path to a program row. */
@@ -1146,12 +1192,15 @@ drainShell();
 check('typed prompt: the shell survived 2.5 s of idle at the prompt',
 	!shellPosts.some((message) => message.type === 'exit'),
 	JSON.stringify(shellPosts.filter((m) => m.type === 'exit')));
-/* The row the container is built around, by mode and by size: /bin/busybox
- * is the `kind:"image"` module (808,712 B -> `789.8K` with -h), the same
- * bytes the guest itself runs from. */
+/* The row the container is built around, by mode and by size: /bin/busybox is
+ * the `kind:"image"` module, so its bytes are the module's and its file row is
+ * the 0-byte placeholder §2b asserts -- busybox's own `-h` prints a bare `0`
+ * for a zero length rather than `0.0K`.  The mode is unchanged, and that is
+ * the half of this check that still proves the row was packed. */
 const busyboxBytes = manifest.entries
 	.find((entry) => entry.path === IMAGE_ROW).size;
-const busyboxHuman = (busyboxBytes / 1024).toFixed(1) + 'K';
+const busyboxHuman = busyboxBytes === 0 ? '0'
+	: (busyboxBytes / 1024).toFixed(1) + 'K';
 const bbOut = await shellCommand('ls -lah ' + IMAGE_ROW);
 const bbRow = lsRows(bbOut)[0] || '';
 check('typed prompt: `' + IMAGE_ROW + '` is -rwxr-xr-x ' + busyboxHuman,
