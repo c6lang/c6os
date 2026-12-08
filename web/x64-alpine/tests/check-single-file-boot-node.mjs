@@ -24,7 +24,13 @@
  *      container -> guest — is driven through the real `web/worker.js`, so a
  *      wiring mistake between the Worker and `loadRootfsImage()` cannot ship
  *      again (the cold start used to fail with "asset bytes must be a
- *      Uint8Array/ArrayBuffer").
+ *      Uint8Array/ArrayBuffer");
+ *   4. the page's shell gets a *controlling terminal* (§4b): no
+ *      `sh: can't access tty`, `$-` carries `m`, `jobs` names the background
+ *      job, and `fg %1` waits for it and hands the terminal back.  The pair
+ *      is installed by `_installConsolePty`, and the page hands the adapter
+ *      a MountedFs facade — so only a boot through the real Worker proves the
+ *      terminal plumbing reaches the VFS that owns it.
  *
  * Everything runs on the committed bytes: no build step, no docker, no
  * recompile.
@@ -299,7 +305,13 @@ globalThis.fetch = async (url) => {
 	});
 };
 /* worker.js touches `self` at import time; the SAB is the page's own TTY
- * transport (tty-layout.mjs), pre-loaded with the two lines a user types. */
+ * transport (tty-layout.mjs), pre-loaded with the lines a user types.
+ *
+ * The last four lines are the job-control leg (§4b): the page's own boot
+ * hands the shell a *controlling terminal*, and the only proof that is not
+ * a log line is what the shell itself answers -- `$-` carries `m` (monitor
+ * mode, set only by a successful setjobctl(1)), `jobs` names the background
+ * job it forked, and `fg %1` waits for it and hands the terminal back. */
 globalThis.self = {
 	location: new URL(PAGE_BASE + 'index.html'),
 	postMessage: (message) => { pagePosts.push(message); },
@@ -309,7 +321,17 @@ const ttyLayout = await load(path.join(PAGE, 'web', 'tty-layout.mjs'));
 const pageSab = new SharedArrayBuffer(ttyLayout.TTY_LAYOUT.sabBytes);
 const pageViews = ttyLayout.attachTtyViews(pageSab);
 const { IN_HEAD, OUT_TAIL, OUT_HEAD } = ttyLayout.TTY_INDEX;
-const typed = Buffer.from('echo hello\nexit\n');
+const TYPED = [
+	'echo hello',
+	'echo JC=$-',
+	'sleep 100 &',
+	'jobs',
+	'fg %1',
+	'echo FG=$?',
+	'jobs',
+	'exit',
+];
+const typed = Buffer.from(TYPED.join('\n') + '\n');
 pageViews.input.set(typed, 0);
 Atomics.store(pageViews.ctrl, IN_HEAD, typed.length);
 await load(path.join(PAGE, 'web', 'worker.js'));
@@ -390,8 +412,46 @@ check('page boot: from the container, with no boot error', !!pageExit
 const pageOut = Buffer.from(pageViews.output.slice(
 	Atomics.load(pageViews.ctrl, OUT_TAIL),
 	Atomics.load(pageViews.ctrl, OUT_HEAD))).toString('utf8');
+const pagePlain = pageOut.replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, '');
 check('page boot: `echo hello` reached the terminal',
 	/hello\r?\n/.test(pageOut), JSON.stringify(pageOut));
+
+/* ---- 4b. the page's shell really has a controlling terminal -----------
+ * The published page shipped without one: `_installConsolePty` installed
+ * its hooks on the MountedFs facade, whose delegation list has no pty
+ * plumbing, so the pair never acquired a ctty and ash printed
+ *
+ *     sh: can't access tty; job control turned off
+ *
+ * before the first prompt, then re-ran its probe before every command.
+ * The direct-createRuntime path (plain ImageFs) was green throughout, so
+ * only a boot through the real Worker can catch a facade regression. */
+check('page boot: the shell printed no "can\'t access tty"',
+	!/can'?t access tty/.test(pagePlain),
+	(pagePlain.match(/.*can'?t access tty.*/) || [''])[0]);
+check('page boot: and never "job control turned off"',
+	!/job control turned off/.test(pagePlain), '');
+/* `$-` is the shell's own verdict: `m` is monitor mode, set only when
+ * setjobctl(1) found a controlling terminal AND a foreground group.  The
+ * broken boot answered `JC=si`. */
+const pageJc = /^JC=([a-z]*)$/m.exec(pagePlain);
+check('page boot: monitor mode is on in the shell ($- carries `m`)',
+	!!pageJc && pageJc[1].includes('m'),
+	pageJc ? 'JC=' + pageJc[1] : 'no JC= line');
+/* `jobs`: the background job ash forked, by the command line the user
+ * typed.  Without a ctty the same row printed with an empty command. */
+check('page boot: `jobs` lists the background job by name',
+	/\[1\][+-]?\s+Running\s+sleep 100/.test(pagePlain),
+	(pagePlain.match(/\[1\][^\r\n]*/) || [''])[0]);
+/* `fg %1` puts that job in the foreground, waits for it, and hands the
+ * terminal back: `$?` is the job's own status. */
+check('page boot: `fg %1` waited for the job and the shell went on',
+	/^FG=0$/m.test(pagePlain), (pagePlain.match(/^FG=.*$/m) || [''])[0]);
+/* And the job is gone: the second `jobs` (after `FG=0`) has no Running
+ * row, i.e. the fg wait really reaped it instead of stranding it. */
+const afterFg = pagePlain.slice(pagePlain.indexOf('FG=0'));
+check('page boot: after `fg %1` there is no Running job left',
+	!/Running/.test(afterFg), JSON.stringify(afterFg.slice(0, 200)));
 console.log('     page boot: ' + pageBootMs + ' ms through web/worker.js, '
 	+ pageRequests.length + ' requests, container ' + rootfsRow.version);
 /* The Worker keeps a 120 ms keep-alive interval after the guest exits (the

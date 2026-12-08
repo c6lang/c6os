@@ -1714,13 +1714,14 @@ export class Runtime {
 		 * vfs.mjs calls this hook; `_ptyRaiseSignal` resolves the pair's group
 		 * and counts what it did (a host with no pair group is a no-op). */
 		this.ptyStats = { sent: 0, group: 0, hup: 0, winch: 0, none: 0, autoCtty: 0 };
-		if (this.fs && typeof this.fs === 'object') {
-			this.fs.onPtySignal = (pair, sig) => this._ptyRaiseSignal(pair, sig);
+		const ttyFs = this._ttyFs();
+		if (ttyFs && typeof ttyFs === 'object') {
+			ttyFs.onPtySignal = (pair, sig) => this._ptyRaiseSignal(pair, sig);
 			/* Linux's tty_open() rule: a session leader that opens a tty
 			 * without O_NOCTTY acquires it as its controlling terminal.  This
 			 * is what makes `/dev/pts/N` usable by a shell that does not call
 			 * TIOCSCTTY itself (the agent's child does both). */
-			this.fs.onPtyOpen = (entry, flags) => this._ptyAutoCtty(entry, flags);
+			ttyFs.onPtyOpen = (entry, flags) => this._ptyAutoCtty(entry, flags);
 		}
 		/* ---- Phase D2: cooperative scheduling ---------------------------
 		 * `idleHook` is the page's frame slot: it is called when every runnable
@@ -2426,8 +2427,10 @@ export class Runtime {
 		this.ptyStats.sent += 1;
 		if (s === 1) this.ptyStats.hup += 1;
 		if (s === 28) this.ptyStats.winch += 1;
-		const fore = pair && typeof pair === 'object'
-			? this.fs.ptyForeground(pair) : 0;
+		const ttyFs = this._ttyFs();
+		const fore = pair && typeof pair === 'object' && ttyFs &&
+			typeof ttyFs.ptyForeground === 'function'
+			? ttyFs.ptyForeground(pair) : 0;
 		if (fore > 0) {
 			const n = this._signalGroupSend(fore, s);
 			if (n > 0) {
@@ -2473,7 +2476,8 @@ export class Runtime {
 		proc.sid = proc.pid | 0;
 		proc.pgrp = proc.pid | 0;
 		/* A new session has no controlling terminal. */
-		for (const pair of this.fs && this.fs.ptys ? this.fs.ptys : []) {
+		const ttyFs = this._ttyFs();
+		for (const pair of ttyFs && ttyFs.ptys ? ttyFs.ptys : []) {
 			if (pair && pair.ctty && pair.ctty.sid !== proc.sid &&
 				pair.ctty.holder === proc.pid) pair.ctty = null;
 		}
@@ -2531,6 +2535,33 @@ export class Runtime {
 		return (target.sid || target.pid) | 0;
 	}
 
+	/* ---- which object owns the terminal state ---------------------------
+	 * The page hands the adapter a MountedFs facade (web/hostdir-mount.mjs):
+	 * the image VFS is `fs.inner`, and the facade delegates path/fd
+	 * operations to it but *not* the terminal plumbing.  The hooks the pty
+	 * line discipline and the `/dev/tty` node actually read (`onPtyOpen`,
+	 * `onPtySignal`, `onPtySlaveWrite`, `consoleTty`), the pair table
+	 * (`ptys`) and the ctty calls (`ptyAcquireCtty`, `ptyForeground`,
+	 * `ptySetForeground`, `ptyHeldBy`, `ptyRaise`) all live on the inner
+	 * VFS.  Installing them on the facade left them unread, so the page's
+	 * console pair never acquired a controlling terminal and ash reported
+	 *     sh: can't access tty; job control turned off
+	 * even though the direct-createRuntime path (plain ImageFs) was green.
+	 * Every terminal call goes through this accessor; file I/O keeps using
+	 * `this.fs`, so the host-directory mounts are untouched.  (The facade
+	 * could forward these instead -- it already does so for procfs/procPid --
+	 * but that file is the host-mount layer, so the terminal plumbing is
+	 * resolved here, where it is installed.) */
+	_ttyFs() {
+		const fs = this.fs;
+		if (!fs) return null;
+		const inner = fs.inner;
+		if (inner && inner !== fs && typeof inner.ptyFor === 'function') {
+			return inner;
+		}
+		return fs;
+	}
+
 	/* Linux tty_open(): the first tty a session leader opens without
 	 * O_NOCTTY becomes the controlling terminal of its session, and its
 	 * process group becomes the foreground group. */
@@ -2539,13 +2570,14 @@ export class Runtime {
 		if ((flags & O_NOCTTY) !== 0) return false;
 		const caller = this.currentProc;
 		if (!caller) return false;
-		if (!this.fs || entry.role !== 'slave') return false;
+		const fs = this._ttyFs();
+		if (!fs || entry.role !== 'slave') return false;
 		const pair = entry.pair;
 		if (pair.ctty) return false;                    /* already attached */
 		const sid = this._ensureSession(caller) || caller.pid;
 		if ((caller.pid | 0) !== sid) return false;     /* not a session leader */
-		if (typeof this.fs.ptyHeldBy === 'function' && this.fs.ptyHeldBy(caller.pid)) return false;
-		const rc = this.fs.ptyAcquireCtty(pair, {
+		if (typeof fs.ptyHeldBy === 'function' && fs.ptyHeldBy(caller.pid)) return false;
+		const rc = fs.ptyAcquireCtty(pair, {
 			sid, pid: caller.pid, pgrp: caller.pgrp || caller.pid, steal: false,
 		});
 		if (rc < 0) return false;
@@ -2587,12 +2619,21 @@ export class Runtime {
 		if (this.consolePty) return false;
 		/* A caller-supplied stdin is not a terminal; it wins. */
 		if (this.stdinBytes !== null) return false;
-		const fs = this.fs;
+		const fs = this._ttyFs();
 		const tty = this.tty;
-		if (!fs || !tty || typeof fs.openPtyMaster !== 'function' ||
-			typeof tty.takeRawInput !== 'function' ||
+		/* Name the piece that is missing.  This guard used to answer "host tty
+		 * has no raw input ring" for a VFS facade without the pty plumbing,
+		 * which pointed the first diagnosis of the page's bug the wrong way. */
+		let missing = '';
+		if (!fs) missing = 'no VFS';
+		else if (typeof fs.openPtyMaster !== 'function') missing = 'this VFS has no pty pairs';
+		else if (!tty) missing = 'no host tty';
+		else if (typeof tty.takeRawInput !== 'function' ||
 			typeof tty.waitRawInput !== 'function') {
-			this.log('[console-pty] host tty has no raw input ring; keeping the console');
+			missing = 'the host tty has no raw input ring';
+		}
+		if (missing) {
+			this.log(`[console-pty] ${missing}; keeping the console`);
 			return false;
 		}
 		const slot = this._procSlot(proc);
@@ -2761,8 +2802,9 @@ export class Runtime {
 	 * dup'd number that still carries the console pair, and the console pair's
 	 * slave itself. */
 	_ptyAt(fd) {
-		if (!this.fs || typeof this.fs.ptyFor !== 'function') return null;
-		const direct = this.fs.ptyFor(fd);
+		const ttyFs = this._ttyFs();
+		if (!ttyFs || typeof ttyFs.ptyFor !== 'function') return null;
+		const direct = ttyFs.ptyFor(fd);
 		if (direct) return direct;
 		if (this.ptyAliases && this.ptyAliases.size) {
 			const alias = this.ptyAliases.get(fd | 0);
@@ -2773,8 +2815,8 @@ export class Runtime {
 		 * tcgetpgrp() answer -ENOTTY, which is exactly how BusyBox ash decides
 		 * the shell has no tty. */
 		if (this.consolePty && this.consolePty.slave &&
-			this.fs.fds && typeof this.fs.fds.get === 'function') {
-			const e = this.fs.fds.get(fd | 0);
+			ttyFs.fds && typeof ttyFs.fds.get === 'function') {
+			const e = ttyFs.fds.get(fd | 0);
 			if (e && e.kind === 'chr' && e.dev === 'tty') return this.consolePty.slave;
 		}
 		return null;
@@ -3166,8 +3208,9 @@ export class Runtime {
 
 	/* The pair a process holds as its controlling terminal (or null). */
 	_ptyOf(proc) {
-		if (!proc || !this.fs || typeof this.fs.ptyHeldBy !== 'function') return null;
-		return this.fs.ptyHeldBy(proc.pid);
+		const ttyFs = this._ttyFs();
+		if (!proc || !ttyFs || typeof ttyFs.ptyHeldBy !== 'function') return null;
+		return ttyFs.ptyHeldBy(proc.pid);
 	}
 
 	/* A ^C the page queued in the SAB input ring while the worker was inside
@@ -3326,11 +3369,12 @@ export class Runtime {
 		if (this.consolePty && this.consolePty.pair) {
 			const cp = this.consolePty;
 			const size = this._winSize();
-			if (size.rows > 0 && size.cols > 0 &&
-				typeof this.fs.ptySetWinsize === 'function' &&
-				this.fs.ptySetWinsize(cp.pair, size.rows, size.cols)) {
-				if (typeof this.fs.ptyRaise === 'function') {
-					this.fs.ptyRaise(cp.pair, 28 /* SIGWINCH */);
+			const ttyFs = this._ttyFs();
+			if (size.rows > 0 && size.cols > 0 && ttyFs &&
+				typeof ttyFs.ptySetWinsize === 'function' &&
+				ttyFs.ptySetWinsize(cp.pair, size.rows, size.cols)) {
+				if (typeof ttyFs.ptyRaise === 'function') {
+					ttyFs.ptyRaise(cp.pair, 28 /* SIGWINCH */);
 				}
 				if (this.options.trace) {
 					this.log(`[signal] SIGWINCH at ${where || 'host point'} -> pty${cp.pair.n} ` +
@@ -3734,8 +3778,10 @@ export class Runtime {
 			this.fs.procPid = 1;
 			/* /dev/tty is the console behind fd 0/1/2: the VFS reads and writes
 			 * through the same SabTty, so `cat /dev/tty` waits on the page's
-			 * keyboard ring instead of inventing a second terminal. */
-			this.fs.consoleTty = this.tty || null;
+			 * keyboard ring instead of inventing a second terminal.  It has to
+			 * land on the VFS that serves the node (_ttyFs), not on a facade. */
+			const ttyFs = this._ttyFs();
+			if (ttyFs) ttyFs.consoleTty = this.tty || null;
 		}
 		this.envImports = imports.length;
 		return this;
@@ -5531,6 +5577,12 @@ export class Runtime {
 			 * assertions in tests/check-pty-node.mjs pin. */
 			const pty = self._ptyAt(fd);
 			if (pty) {
+				/* Every pty ioctl acts on the VFS that owns the pair: the
+				 * page's `fs` is the MountedFs facade, which does not carry
+				 * ptyCtty/ptyForeground/ptySetForeground/ptyAcquireCtty —
+				 * ash's setjobctl(1) calls exactly those, and a facade call
+				 * took the whole guest down with a TypeError. */
+				const tfs = self._ttyFs() || self.fs;
 				const TIOCSPTLCK = 0x40045431;   /* _IOW('T', 0, int) */
 				const TIOCGPTN = 0x80045430;     /* _IOR('T', 0, unsigned int) */
 				const TIOCSCTTY = 0x540e;
@@ -5556,7 +5608,7 @@ export class Runtime {
 					if (p === null) return BigInt(E.EFAULT);
 					/* unlockpt(3): 0 unlocks, nonzero re-locks (Linux semantics,
 					 * and a locked pair refuses /dev/pts/N with -EIO). */
-					self.fs.ptySetLocked(pty.pair, gdv().getInt32(p, true) === 0);
+					tfs.ptySetLocked(pty.pair, gdv().getInt32(p, true) === 0);
 					return 0n;
 				}
 				if (req === TIOCGPTN) {
@@ -5578,7 +5630,7 @@ export class Runtime {
 					if (!caller) return BigInt(E.EINVAL);
 					const sid = self._ensureSession(caller) || caller.pid;
 					if ((caller.pid | 0) !== sid) return BigInt(E.EPERM);
-					const rc = self.fs.ptyAcquireCtty(pty.pair, {
+					const rc = tfs.ptyAcquireCtty(pty.pair, {
 						sid,
 						pid: caller.pid,
 						pgrp: caller.pgrp || caller.pid,
@@ -5596,7 +5648,7 @@ export class Runtime {
 					const caller = self.currentProc;
 					const leader = !!caller && (caller.pid | 0) ===
 						(self._ensureSession(caller) || caller.pid);
-					const rc = self.fs.ptyReleaseCtty(pty.pair, {
+					const rc = tfs.ptyReleaseCtty(pty.pair, {
 						sessionLeader: leader,
 						pid: caller ? caller.pid : 0,
 					});
@@ -5608,17 +5660,17 @@ export class Runtime {
 					const p = ptyArg(4);
 					if (p === null) return BigInt(E.EFAULT);
 					const gv = gdv();
-					const ctty = self.fs.ptyCtty(pty.pair);
+					const ctty = tfs.ptyCtty(pty.pair);
 					if (!ctty) return BigInt(E.ENOTTY);   /* no controlling terminal */
 					if (req === TIOCGPGRP) {
-						gv.setInt32(p, self.fs.ptyForeground(pty.pair), true);
+						gv.setInt32(p, tfs.ptyForeground(pty.pair), true);
 						return 0n;
 					}
 					const caller = self.currentProc;
 					const pgrp = gv.getInt32(p, true);
 					if (!(pgrp > 0)) return BigInt(E.EINVAL);
 					const sid = caller ? (self._ensureSession(caller) || caller.sid || 0) : ctty.sid;
-					const rc = self.fs.ptySetForeground(pty.pair, pgrp, sid);
+					const rc = tfs.ptySetForeground(pty.pair, pgrp, sid);
 					if (rc < 0) return BigInt(E.EPERM);
 					if (caller) {
 						caller.forePgrp = pgrp;
@@ -5637,12 +5689,12 @@ export class Runtime {
 						/* Master change propagates to the slave (one per-pair
 						 * winsize) and a real change sends SIGWINCH to the
 						 * foreground group, like Linux's tiocswinsz. */
-						if (self.fs.ptySetWinsize(pty.pair, rows, cols)) {
-							self.fs.ptyRaise(pty.pair, 28 /* SIGWINCH */);
+						if (tfs.ptySetWinsize(pty.pair, rows, cols)) {
+							tfs.ptyRaise(pty.pair, 28 /* SIGWINCH */);
 						}
 						return 0n;
 					}
-					const ws = self.fs.ptyWinsize(pty.pair);
+					const ws = tfs.ptyWinsize(pty.pair);
 					gv.setUint16(p, ws.rows, true);
 					gv.setUint16(p + 2, ws.cols, true);
 					gv.setUint16(p + 4, 0, true);
@@ -5655,15 +5707,15 @@ export class Runtime {
 					const p = ptyArg(36);
 					if (p === null) return BigInt(E.EFAULT);
 					if (req === TCGETS) {
-						guestBytes().set(self.fs.ptyGetTermios(pty.pair).subarray(0, 36), p);
+						guestBytes().set(tfs.ptyGetTermios(pty.pair).subarray(0, 36), p);
 						return 0n;
 					}
 					/* TCSETSF drops queued input first (Linux: the change is
 					 * applied after the input queue is flushed). */
-					if (req === TCSETSF) self.fs.ptyFlush(pty.pair, pty.role, 'if');
+					if (req === TCSETSF) tfs.ptyFlush(pty.pair, pty.role, 'if');
 					const kb = new Uint8Array(60);
 					kb.set(guestBytes().subarray(p, p + 36));
-					if (!self.fs.ptySetTermios(pty.pair, kb)) {
+					if (!tfs.ptySetTermios(pty.pair, kb)) {
 						return BigInt(E.EINVAL);
 					}
 					return 0n;
@@ -5672,14 +5724,14 @@ export class Runtime {
 					/* arg is the queue by value: 0 in, 1 out, 2 both. */
 					const q = Number(BigInt.asIntN(32, BigInt(argRaw)));
 					if (q < 0 || q > 2) return BigInt(E.EINVAL);
-					self.fs.ptyFlush(pty.pair, pty.role, q === 0 ? 'if' : (q === 1 ? 'of' : 'io'));
+					tfs.ptyFlush(pty.pair, pty.role, q === 0 ? 'if' : (q === 1 ? 'of' : 'io'));
 					return 0n;
 				}
 				if (req === TIOCINQ) {
 					/* FIONREAD / TIOCINQ: bytes a read would return now. */
 					const p = ptyArg(4);
 					if (p === null) return BigInt(E.EFAULT);
-					gdv().setInt32(p, self.fs.ptyInq(pty.pair, pty.role), true);
+					gdv().setInt32(p, tfs.ptyInq(pty.pair, pty.role), true);
 					return 0n;
 				}
 				/* Anything else on a pty end: the kernel answers -ENOTTY for a
@@ -7874,8 +7926,11 @@ export class Runtime {
 		 * just reaped. */
 		{
 			const pane = this._ptyOf(parent);
-			if (pane && pane.ctty && this.fs.ptyForeground(pane) === (child.pgrp | 0)) {
-				this.fs.ptySetForeground(pane, parent.pgrp || parent.pid, pane.ctty.sid);
+			const ttyFs = this._ttyFs();
+			if (pane && pane.ctty && ttyFs &&
+				ttyFs.ptyForeground(pane) === (child.pgrp | 0)) {
+				ttyFs.ptySetForeground(pane, parent.pgrp || parent.pid,
+					pane.ctty.sid);
 				parent.forePgrp = parent.pgrp || parent.pid;
 				this._registerProcessIds(parent);
 			}
@@ -8063,8 +8118,9 @@ export class Runtime {
 		 * stopped inside this syscall: the replay has to see the host state the
 		 * parent saw, and a later step would see a different VFS. */
 		this._stepForkChild(child);
-		if (shellChild && pane && pane.ctty) {
-			this.fs.ptySetForeground(pane, childPgrp, pane.ctty.sid);
+		const forkTtyFs = this._ttyFs();
+		if (shellChild && pane && pane.ctty && forkTtyFs) {
+			forkTtyFs.ptySetForeground(pane, childPgrp, pane.ctty.sid);
 			proc.forePgrp = childPgrp;
 			this._registerProcessIds(proc);
 		} else if (shellChild) {
@@ -8453,11 +8509,12 @@ export class Runtime {
 		/* Phase E: a pane whose controlling-terminal holder dies is hung up
 		 * (Linux: the session leader's exit disassociates the tty and the
 		 * foreground group gets SIGHUP). */
-		if (this.fs && typeof this.fs.ptyHeldBy === 'function') {
-			const pair = this.fs.ptyHeldBy(proc.pid);
+		const exitTtyFs = this._ttyFs();
+		if (exitTtyFs && typeof exitTtyFs.ptyHeldBy === 'function') {
+			const pair = exitTtyFs.ptyHeldBy(proc.pid);
 			if (pair && pair.ctty) {
-				if (this.fs.ptyForeground(pair) > 0) {
-					this.fs.ptyRaise(pair, 1 /* SIGHUP */);
+				if (exitTtyFs.ptyForeground(pair) > 0) {
+					exitTtyFs.ptyRaise(pair, 1 /* SIGHUP */);
 				}
 				pair.ctty = null;
 			}
@@ -8791,11 +8848,12 @@ export class Runtime {
 				}
 				proc.forkReturn = childPid;
 				proc.children.push(child);
-				if (shellChild && pane && pane.ctty) {
+				const cloneTtyFs = this._ttyFs();
+				if (shellChild && pane && pane.ctty && cloneTtyFs) {
 					/* The pane shell hands its terminal to the job it just
 					 * started (what an interactive shell does with
 					 * tcsetpgrp), so the job's group owns the foreground. */
-					this.fs.ptySetForeground(pane, childPgrp, pane.ctty.sid);
+					cloneTtyFs.ptySetForeground(pane, childPgrp, pane.ctty.sid);
 					proc.forePgrp = childPgrp;
 					this._registerProcessIds(proc);
 				} else if (shellChild) {
