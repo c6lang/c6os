@@ -157,11 +157,14 @@ const SUITES = [
 		id: 'heavy-run',
 		file: 'tools/ci/check-heavy-run-node.mjs',
 		args: [],
-		/* Host-only, ~4 s: drives tools/ci/heavy-run.mjs as short-lived child
+		/* Host-only, ~7 s: drives tools/ci/heavy-run.mjs as short-lived child
 		 * processes, never builds a module and never forks a guest.  Every leg
 		 * uses its own mkdtemp TMPDIR, so the heavy-run lock cannot collide
 		 * with a real heavy run — and this list runs its entries one at a time
-		 * (see the `for ... await runOne` loop), so no serial marker is due. */
+		 * (see the `for ... await runOne` loop), so no serial marker is due.
+		 * It is ~7 s and not ~4 s because the RSS legs hold their peak across
+		 * 12 sample windows (heavy-run.mjs SAMPLE_MS): the cost follows that
+		 * interval, not this file. */
 		why: 'the heavy-run mutex cannot silently stop locking: two concurrent ' +
 			'instances (the second must refuse with rc 75, name the holder pid ' +
 			'and never start its command), release after the holder exits, a ' +

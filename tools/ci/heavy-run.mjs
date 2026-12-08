@@ -11,7 +11,11 @@
  *            holder exits 75 at once, a dead one is reclaimed.
  *   cap    — systemd-run --user --scope -p MemoryMax=<--max> when that
  *            works here, a plain spawn otherwise.
- *   report — peak RSS / wall / rc, so a log says what the job cost.
+ *   report — peak RSS / wall / rc, so a log says what the job cost.  A job
+ *            that dies inside one sampling window (wall < SAMPLE_MS) was
+ *            never seen at its peak, so the run also prints a `note:` line
+ *            saying that figure is a lower bound; the note never touches the
+ *            exit status.
  *   assert — optional `--max-rss <MB>`: the job's peak RSS must stay under
  *            that many MiB, or the run exits 99 after the child is gone.  Off
  *            by default (a cap that silently fired on every suite would turn
@@ -223,6 +227,15 @@ child.on('close', (code, signal) => {
 	process.stdout.write('[heavy] peak RSS ' + peakMiB.toFixed(1) +
 		' MiB\n[heavy] wall ' + wall.toFixed(1) + ' s\n[heavy] rc ' + rc +
 		(signal ? ' (' + signal + ')' : '') + '\n');
+	/* A job that died inside one sampling window was never observed at its
+	 * peak: all the sampler could read is where it stood when it was last
+	 * seen, so the number is a lower bound, not a measurement.  Say so — a
+	 * silent under-read is exactly how a budget assertion stops asserting.
+	 * Informational only: the status below is unchanged. */
+	if (wall * 1000 < SAMPLE_MS) {
+		process.stdout.write('[heavy] note: job shorter than one sample ' +
+			'window (' + SAMPLE_MS + ' ms), peak RSS is a lower bound\n');
+	}
 	/* The budget check is reported before the exit either way: a passing run
 	 * has to show how close it was, or the next suite's number means
 	 * nothing. */
