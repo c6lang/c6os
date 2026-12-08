@@ -603,6 +603,15 @@ export function windowU64(value) {
 	return BigInt.asUintN(64, BigInt(value));
 }
 
+/* The guest's own page size: x86-64 Linux hands out 4 KiB pages, and every
+ * address mmap(2) returns is a multiple of this.  The window rows are linear
+ * memory offsets rather than real pages, but the *address* rule is load
+ * bearing for a guest allocator: musl's mallocng derives every slot pointer
+ * from the base of the mapping it just asked for and `a_crash()`es (an `hlt`,
+ * which the lifted module reports as `guest trap ... reason 5`) when the
+ * result is not 16-byte aligned.  See `directWindowAlloc`. */
+const DIRECT_MMAP_PAGE = 4096;
+
 /**
  * One bump allocation out of a direct module's mmap/brk window.
  *
@@ -613,6 +622,13 @@ export function windowU64(value) {
  * the caller writes the zero fill and commits `table.mmapAt` -- so the
  * boundary conditions can be pinned without a wasm instance (the same reason
  * `directStackRowGrowth` is pure).
+ *
+ * The bump honours the kernel's page rule: a mapping starts on a multiple of
+ * `DIRECT_MMAP_PAGE`.  Without it an odd-sized mapping left the pointer
+ * unaligned, the *next* mapping started at e.g. `0x6f9a94`, and every slot
+ * musl's mallocng carved out of it failed its 16-byte alignment check -- which
+ * is what killed `ps -h` (and every other BusyBox usage path) at the first
+ * write, before the banner and `Usage:` lines were ever produced.
  *
  * `rc` is the syscall result: `0n` on success (`at`/`len` are then the host
  * offsets to fill), otherwise the -errno to hand the guest -- `E.ENOMEM` when
@@ -637,11 +653,21 @@ export function directWindowAlloc(table, options = {}) {
 	let at = Number.isInteger(table.mmapAt) ? table.mmapAt : hostBase;
 	if (hint !== 0n) {
 		/* A non-zero hint is only usable inside the window; the module's
-		 * translation can reach nothing else. */
+		 * translation can reach nothing else.  It is honoured as asked: this
+		 * window is byte-addressed linear memory, not a real page table, and
+		 * the only caller that passes one here is a guest that named the
+		 * address itself. */
 		if (hint < row.base || hint >= row.base + row.size) {
 			return { rc: BigInt(E.EINVAL) };
 		}
 		at = hostBase + Number(hint - row.base);
+	} else {
+		/* mmap(2) with no hint starts a fresh mapping, and a fresh mapping
+		 * starts on a page boundary (see DIRECT_MMAP_PAGE).  Rounding the
+		 * *start* up (rather than every mapping's length up to a page) keeps
+		 * the window's byte budget honest: the slack of one alignment step is
+		 * the only waste, not a page per small mapping. */
+		at = Math.ceil(at / DIRECT_MMAP_PAGE) * DIRECT_MMAP_PAGE;
 	}
 	/* Bump allocation: the window is exhausted once the request runs past its
 	 * end (or past the memory the module really has), and the answer is
