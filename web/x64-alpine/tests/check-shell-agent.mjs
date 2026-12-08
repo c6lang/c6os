@@ -317,6 +317,22 @@ async function main() {
 			(t) => /\bbin\b/.test(t || '') && /\betc\b/.test(t || '') && /\busr\b/.test(t || ''),
 			30000, 'interactive ls / output');
 		/* ---- run the real uya-agent TUI through the guest shell ---------- */
+		/* The page's worker.js hands the guest a PATH-only envp, so a bare
+		 * `uya-agent` runs on the agent's own https://api.deepseek.com/v1
+		 * with no API key and the committed binary prints `error: no API
+		 * key…` and exits instead of drawing the TUI this case drives (the
+		 * same reason smoke-pipe2-node.mjs used to time out).  This suite
+		 * proves the page -> SAB -> TTY path, not the network, so it opts
+		 * into the documented offline default exactly as a user can:
+		 * UYA_AGENT_OFFLINE=1 makes the launch line inject
+		 * http://127.0.0.1:9/v1 + sk-c6os-x4b-offline, so the submitted turn
+		 * below is a deterministic offline failure. */
+		const optInText = await evalInPage(cdp, 'window.__C6OS.termText()');
+		const optInLen = String(optInText).length;
+		await typeText(cdp, 'export UYA_AGENT_OFFLINE=1\r');
+		await waitFor(cdp, `window.__C6OS.termText().slice(${optInLen})`,
+			(t) => /(^|\n)# /.test(t || ''), 30000,
+			'interactive prompt after the offline opt-in');
 		const beforeTui = await evalInPage(cdp, 'window.__C6OS.status()');
 		const tuiStartLen = String(await evalInPage(cdp, 'window.__C6OS.termText()')).length;
 		await typeText(cdp, 'uya-agent\r');

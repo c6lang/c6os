@@ -32,7 +32,13 @@ const agentAsset = await loadWasmAsset({
 		? fs.readFileSync(workerData.agentPath) : null,
 }, 'uya-agent-tui');
 
+/* `envp` is the guest's *whole* environment vector (same slot worker.js
+ * fills in the browser): createRuntime appends its PATH/ENV defaults to
+ * whatever the test passes and never reads this process's own environment,
+ * so a caller can rename/point the guest at a fake endpoint without a host
+ * variable leaking in.  Undefined keeps the old default-only vector. */
 const rt = await createRuntime({
+	envp: workerData.envp,
 	c6osWasm: fs.readFileSync(workerData.c6osPath),
 	guestWasm: fs.readFileSync(workerData.guestPath),
 	agentWasm: agentAsset.bytes,

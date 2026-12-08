@@ -27,6 +27,34 @@ for (let i = 0; i < args.length; i += 1) {
 }
 const LOG_DIR = process.env.C6OS_LOG_DIR || path.join(REPO, 'build', 'x64-alpine-tests');
 
+/* ---- the guest's fake endpoint group (why this suite needs one) --------
+ * The committed agent only reaches its TUI when an endpoint is configured:
+ * a bare `uya-agent` keeps the agent's own https://api.deepseek.com/v1
+ * with no API key, so it prints `error: no API key. set UYA_AGENT_API_KEY /
+ * DEEPSEEK_API_KEY / OPENAI_API_KEY` plus a hint and exits -- no TUI, and
+ * the prompt wait below times out on a machine without real credentials
+ * (that is exactly how this suite failed in CI).
+ *
+ * This suite proves the real shell/pipe/TUI plumbing, not the network, so
+ * the guest gets an explicit *fake* endpoint group: a key that is not real,
+ * a model name that is not real, and the historical dead loopback
+ * (127.0.0.1:9 -- nothing ever listens) so the submitted turn fails at
+ * connect().  These three strings are the *only* source of that config and
+ * they travel on the guest's own envp vector (see the Worker below), which
+ * createRuntime fills from this array plus its PATH/ENV defaults.  Nothing
+ * is read from process.env: a developer's or the CI runner's real
+ * UYA_AGENT_* / DEEPSEEK_API_KEY / OPENAI_API_KEY cannot leak into the
+ * guest, so the turn below stays a deterministic offline failure and the
+ * suite can never quietly become a live-network test. */
+const FAKE_ENDPOINT = 'http://127.0.0.1:9/v1';
+const FAKE_KEY = 'sk-test-not-a-real-key';
+const FAKE_MODEL = 'test-model';
+const GUEST_ENVP = [
+	'UYA_AGENT_BASE_URL=' + FAKE_ENDPOINT,
+	'UYA_AGENT_API_KEY=' + FAKE_KEY,
+	'UYA_AGENT_MODEL=' + FAKE_MODEL,
+];
+
 const staged = {
 	c6os: path.join(DIST, 'c6os', 'build', 'wasm-load', 'c6os.wasm'),
 	guest: path.join(DIST, 'build', 'busybox-sh-uya.wasm'),
@@ -109,6 +137,8 @@ async function waitForText(marker, timeoutMs, label, from = 0) {
 const worker = new Worker(new URL('./smoke-worker.mjs', import.meta.url), {
 	workerData: {
 		sab,
+		/* Fake config only, never process.env: see GUEST_ENVP above. */
+		envp: GUEST_ENVP.slice(),
 		c6osPath: staged.c6os,
 		guestPath: staged.guest,
 		agentPath: null,
@@ -167,7 +197,11 @@ try {
 	await waitForText('Monitor', 20000, 'TUI Monitor', tuiStart);
 	await waitForText('Full access', 20000, 'TUI Full access', tuiStart);
 	await waitForText('ctrl+p commands', 20000, 'TUI ctrl+p', tuiStart);
-	console.log('real TUI first screen visible');
+	/* The status bar names the model the agent resolved, so this proves the
+	 * fake group above actually reached the guest binary (rather than the
+	 * TUI coming up on some other configuration). */
+	await waitForText(FAKE_MODEL, 20000, 'TUI model', tuiStart);
+	console.log('real TUI first screen visible (model=' + FAKE_MODEL + ')');
 	push('hello');
 	await sleep(400);
 	push('\x1b[D');
@@ -175,9 +209,34 @@ try {
 	await waitForText('hellXo', 10000, 'left-arrow edit', tuiStart);
 	if (transcript.slice(tuiStart).includes('helloX')) failures.push('left arrow was not handled');
 	console.log('TUI line editor: hellXo');
+	const turnStart = transcript.length;
 	push('\r');
+	/* '失败' on its own is not proof the turn ran: the agent prints
+	 * `warning: 信号处理器安装失败…` while it starts, so this wait (scoped to
+	 * tuiStart) can be satisfied by that warning.  The request-failure line
+	 * the dead endpoint produces is what pins the turn outcome, so wait for
+	 * it before judging the transcript. */
 	await waitForText('失败', 30000, 'offline turn failure', tuiStart);
+	await waitForText('请求失败', 30000, 'agent request failure after Enter');
 	console.log('TUI Enter submitted real agent turn (offline failure)');
+	/* ---- keep this green honest -------------------------------------
+	 * Without a key the agent never starts the TUI at all (it exits with
+	 * `error: no API key…` before the first frame), so the prompt waits above
+	 * already rule that path out.  These checks pin the rest: the failure the
+	 * turn reports is the agent's *request*-failure line (the dead
+	 * 127.0.0.1:9 connect), never the no-credentials hint, and the line that
+	 * was submitted is the edited one -- so `FAKE_*` really travelled through
+	 * the guest envp to the binary instead of the suite going green on a
+	 * local refusal. */
+	const turnRegion = transcript.slice(turnStart);
+	if (/no API key|没有可用的 API 凭据/.test(transcript.slice(tuiStart))) {
+		failures.push('turn failed on credentials, not on a real request ' +
+			'(the guest envp never reached the agent)');
+	}
+	if (!/hellXo/.test(turnRegion)) {
+		failures.push('the submitted turn did not carry the edited line: ' +
+			JSON.stringify(turnRegion.slice(-400)));
+	}
 
 	const backStart = transcript.length;
 	push('\x03');
@@ -280,6 +339,8 @@ try {
 	fs.writeFileSync(path.join(LOG_DIR, 'smoke-shell-agent-node.log'), [
 		'dist=' + DIST,
 		'guest=' + staged.guest,
+		'guestEnvp=' + JSON.stringify(GUEST_ENVP) +
+			' (fake endpoint group; no host environment is read)',
 		'agent=gz-only (no raw module published)',
 		'agentGz=' + staged.agentGz,
 		'agentEncoding=' + (readyInfo && readyInfo.agentEncoding),
