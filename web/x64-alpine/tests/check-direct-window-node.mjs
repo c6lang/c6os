@@ -26,7 +26,13 @@
  *      string) is -EINVAL, never an exception;
  *   3. the bump contract: `{ rc, at, len }` on success, `table.mmapAt`
  *      committed by the *caller* (the function is pure), a hint inside the
- *      window honoured, a hint outside it -EINVAL;
+ *      window honoured, a hint outside it -EINVAL.  A fresh mapping (no hint)
+ *      starts on a page boundary, which is what mmap(2) guarantees and what
+ *      musl's mallocng needs: the bump pointer used to be `at + len` verbatim,
+ *      so BusyBox's 0x61a94-byte usage buffer left the next mapping at
+ *      0x6f9a94 -- 4 mod 16 -- and every slot carved out of it failed the
+ *      allocator's alignment check, which `a_crash()`es with `hlt` and killed
+ *      every usage path (`ps -h` lost its banner and `Usage:` lines that way);
  *   4. a length longer than the window and a window longer than the memory the
  *      module really has are both -ENOMEM, and zero length is -EINVAL;
  *   5. a table with no mmap row is -ENOSYS.
@@ -104,8 +110,33 @@ const table = freshTable();
 const half = alloc(2048n, { table });
 table.mmapAt = half.at + half.len;
 const rest = alloc(2048n, { table });
-check('two halves fill the window exactly',
-	half.at === ROW.host && rest.at === ROW.host + 2048, 'rest.at=' + rest.at);
+check('a 4 KiB window has no room for a second page',
+	half.at === ROW.host && Number(rest.rc) === ENOMEM,
+	'at=' + half.at + ' rc=' + String(rest.rc));
+
+/* ---- 1b. the page rule: a fresh mapping starts on a page boundary ------ */
+/* The window is byte-addressed, so nothing in the row forces the page
+ * boundary -- and without it an odd-sized mapping leaves the next one
+ * unaligned.  This is the shape that broke the guest: 0x61a94 B is BusyBox's
+ * unpacked usage buffer, and the mapping after it landed on `...94`. */
+const PAGE_BYTES = 4096;
+const BIG = Object.freeze({
+	base: 0x400000n, size: 0x100000n, host: 0x2000, kind: 3,
+});
+const pageTable = () =>
+	({ rows: [BIG], mmap: BIG, brk: null, brkUsed: 0n, mmapAt: BIG.host });
+const oddTable = pageTable();
+const odd = alloc(0x61a94n, { table: oddTable, memBytes: MEM });
+oddTable.mmapAt = odd.at + odd.len;
+const next = alloc(16n, { table: oddTable, memBytes: MEM });
+check('the first mapping starts at the row\'s own page-aligned offset',
+	odd.at === BIG.host && odd.at % PAGE_BYTES === 0, 'at=' + odd.at);
+check('a mapping after an odd-sized one is page-aligned',
+	next.at % PAGE_BYTES === 0
+	&& next.at === Math.ceil(oddTable.mmapAt / PAGE_BYTES) * PAGE_BYTES,
+	'at=' + next.at + ' after ' + oddTable.mmapAt);
+check('and so 16-byte aligned, which is mallocng\'s own check',
+	next.at % 16 === 0, 'at=' + next.at);
 
 /* ---- 2. the regression: exhaustion is -ENOMEM, not a RangeError -------- */
 const full = freshTable();

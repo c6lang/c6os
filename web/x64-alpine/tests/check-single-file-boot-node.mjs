@@ -872,6 +872,75 @@ check('typed prompt: `dmesg` exits 1', /^DMESG_RC=1\r?$/m.test(dmesgOut),
 check('typed prompt: the guest did not exit on its own',
 	!shellPosts.some((message) => message.type === 'exit'),
 	JSON.stringify(shellPosts.filter((m) => m.type === 'exit')));
+/* fd 2 is the same slave as fd 0/1 (the dup2(2) loop in
+ * _installConsolePty), so the guest's own isatty(2) has to answer true and
+ * a stderr write has to arrive in the page's one output ring.  This is a
+ * regression gate for the pty wiring, not a fix: it was already green
+ * when the fd 2 investigation started (the pre-pty boot's console object
+ * was the one that had no session, not fd 2's destination). */
+const ttyFds = await shellCommand(
+	'[ -t 1 ] && [ -t 2 ] && echo TTY-BOTH || echo TTY-MISSING');
+check('typed prompt: fd 1 and fd 2 are both a tty',
+	/^TTY-BOTH$/m.test(ttyFds), JSON.stringify(ttyFds));
+/* An applet writes its own error to fd 2, which is what a broken fd 2
+ * would drop; the echo after it also leaves `$?` at 0 for `exit` below
+ * (ash implements `>&2` as dup2(2, 1), so that one alone would not prove
+ * fd 2 is still the pty). */
+const stderrApplet = await shellCommand('ls /nonexistent');
+check('typed prompt: an applet error written to fd 2 reaches the transcript',
+	/^ls: \/nonexistent: No such file or directory$/m.test(stderrApplet),
+	JSON.stringify(stderrApplet));
+const stderrProbe = await shellCommand('echo STDERR-PROBE >&2');
+check('typed prompt: `echo STDERR-PROBE >&2` reaches the transcript',
+	/^STDERR-PROBE$/m.test(stderrProbe), JSON.stringify(stderrProbe));
+/* THE command from the report.  `ps -h` is a getopt failure, so BusyBox
+ * writes the whole usage block -- banner, `Usage:`, the option rows: six
+ * non-empty lines -- to fd 2 and exits 1.  The page showed only the first
+ * line, and a dropped *write* was not the reason: all four write(2) calls of
+ * the first line returned their own length and all 27 bytes reached the
+ * transcript.  What died was the applet, inside the usage path itself.
+ *
+ * `bb_show_usage()` allocates the unpacked usage buffer (0x61a94 B here) with
+ * malloc, musl's mallocng gets it from mmap(2), and the direct module's mmap
+ * bump pointer was `at + len` verbatim -- so the mapping after that odd-sized
+ * one started at 0x6f9a94, 4 mod 16.  Every slot mallocng carved out of it
+ * failed its own 16-byte alignment check, `a_crash()` executed `hlt`, and the
+ * lifted module reported `guest trap at 0x11045c5d reason 5` (privileged
+ * instruction) and exited 132.  Linux never returns an unaligned mmap
+ * address; `DIRECT_MMAP_PAGE` in web/adapter.mjs now keeps the page rule, and
+ * this gate is that defect's tombstone: the bytes below are docker's own,
+ *
+ *   docker run --rm alpine:3.22 sh -c 'ps -h 1>/dev/null' | od -c
+ *
+ * re-measured on the image this container was built from.  The pty applies
+ * ONLCR, so CRLF is folded back to LF before the compare; nothing else is
+ * allowed to differ. */
+const PS_USAGE_LINES = [
+	'ps: unrecognized option: h',
+	'BusyBox v1.37.0 (2025-11-21 22:40:56 UTC) multi-call binary.',
+	'',
+	'Usage: ps [-o COL1,COL2=HEADER] [-T]',
+	'',
+	'Show list of processes',
+	'',
+	'\t-o COL1,COL2=HEADER\tSelect columns for display',
+	'\t-T\t\t\tShow threads',
+];
+const PS_USAGE_STDERR = PS_USAGE_LINES.join('\n') + '\n';
+const psOut = await shellCommand('ps -h; echo PS_RC=$?');
+const psBlock = psOut.replace(/\r\n/g, '\n');
+check('typed prompt: `ps -h` exits 1, as it does in docker',
+	/^PS_RC=1$/m.test(psBlock), JSON.stringify(psBlock.slice(-120)));
+check('typed prompt: `ps -h` stderr is docker\'s block, byte for byte',
+	psBlock.includes(PS_USAGE_STDERR), JSON.stringify(psBlock.slice(0, 400)));
+/* One line at a time too: a single substring check reports "the block is
+ * wrong", and the line that went missing is the thing a reader needs. */
+for (const line of PS_USAGE_LINES) {
+	if (!line) continue;
+	check('typed prompt: `ps -h` stderr line ' + JSON.stringify(line),
+		psBlock.split('\n').includes(line),
+		JSON.stringify(psBlock.slice(0, 400)));
+}
 const shellErrors = shellPosts.filter((message) => message.type === 'error');
 check('typed prompt: the Worker posted no {type:"error"}',
 	shellErrors.length === 0, JSON.stringify(shellErrors));
