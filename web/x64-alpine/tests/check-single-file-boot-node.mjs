@@ -490,27 +490,69 @@ const PAGE_BASE = PAGE_ORIGIN + '/c6os/';
 const pageRequests = [];
 const pagePosts = [];
 /* A Pages path -> the same file in the working tree, with the headers
- * `streamFetchBytes()` reads.  A missing file answers exactly like Pages: an
- * HTML body under a 404. */
-globalThis.fetch = async (url) => {
+ * `streamFetchBytes()` reads and the validators a conditional request needs.
+ *
+ * It is a mini CDN, not a file server, because a warm boot of the kernel is
+ * decided by RESPONSE HEADERS: every file carries a strong `etag` (Pages
+ * sends one; the page must still work when it does not, which `?kc_raw` in
+ * the kernel cache in web/rootfs-cache.mjs covers) and a matching
+ * `If-None-Match` /
+ * `If-Modified-Since` answers 304 with NO body.  That 304 is the whole point:
+ * it is how "the kernel came from OPFS, 0 bytes transferred" is asserted as a
+ * request fact instead of trusted from a log line.  A missing file answers
+ * exactly like Pages: an HTML body under a 404.
+ *
+ * Each request is recorded with its headers and the number of body bytes that
+ * actually crossed, so the gates can say `bodyBytes: 0`. */
+const PAGE_ETAGS = new Map();
+function pageEtag(file, bytes) {
+	if (!PAGE_ETAGS.has(file)) {
+		PAGE_ETAGS.set(file, '"' + sha256(bytes).slice(0, 32) + '"');
+	}
+	return PAGE_ETAGS.get(file);
+}
+globalThis.fetch = async (url, init = {}) => {
 	const href = String(url);
+	const sent = {};
+	const rawHeaders = (init && init.headers) || null;
+	if (rawHeaders && typeof rawHeaders === 'object') {
+		for (const [name, value] of Object.entries(rawHeaders)) {
+			sent[String(name).toLowerCase()] = String(value);
+		}
+	}
 	const rel = href.startsWith(PAGE_BASE)
 		? decodeURIComponent(href.slice(PAGE_BASE.length).split('?')[0]) : '';
 	const file = rel ? path.join(PAGE, rel) : null;
 	const found = !!file && fs.existsSync(file);
-	pageRequests.push({ url: href, status: found ? 200 : 404 });
+	const record = {
+		url: href, status: found ? 200 : 404, headers: sent,
+		bodyBytes: 0, notModified: false,
+		conditional: !!(sent['if-none-match'] || sent['if-modified-since']),
+	};
+	pageRequests.push(record);
 	if (!found) {
-		return new Response('<html>404</html>',
+		const body = '<html>404</html>';
+		record.bodyBytes = body.length;
+		return new Response(body,
 			{ status: 404, headers: { 'content-type': 'text/html' } });
 	}
 	const bytes = fs.readFileSync(file);
-	return new Response(bytes, {
-		status: 200,
-		headers: {
-			'content-length': String(bytes.length),
-			'last-modified': fs.statSync(file).mtime.toUTCString(),
-		},
-	});
+	const etag = pageEtag(file, bytes);
+	const lastModified = fs.statSync(file).mtime.toUTCString();
+	const headers = {
+		'content-length': String(bytes.length), etag,
+		'last-modified': lastModified,
+	};
+	/* Unchanged = 304, with the headers and no entity body. */
+	if ((sent['if-none-match'] && sent['if-none-match'] === etag)
+		|| (!sent['if-none-match'] && sent['if-modified-since']
+			&& sent['if-modified-since'] === lastModified)) {
+		record.status = 304;
+		record.notModified = true;
+		return new Response(null, { status: 304, headers });
+	}
+	record.bodyBytes = bytes.length;
+	return new Response(bytes, { status: 200, headers });
 };
 /* worker.js touches `self` at import time; the SAB is the page's own TTY
  * transport (tty-layout.mjs), pre-loaded with the lines a user types.
@@ -733,20 +775,66 @@ check('page boot: and no agent asset row (nothing was fetched for it)',
 		&& (message.id === 'agent' || message.id === 'agent-inflate')), '');
 check('page boot: the container really was published to the (fake) OPFS',
 	opfs.bytes() >= GZ_BYTES, String(opfs.bytes()));
-/* The boot plan as the user sees it, printed once: the rows above are the
- * overlay's, and a row that this boot does not need must say so (carried /
- * not requested) instead of sitting on "已接收" or "等待". */
-{
-	const { LOAD_ASSETS, formatAssetRow } = await load(
-		path.join(PAGE, 'web', 'load-progress.mjs'));
-	const rows = new Map(pagePosts.filter((message) => message.type === 'asset')
-		.map((message) => [message.id, message]));
-	console.log('     page boot plan (cold, ' + pageBootMs + ' ms):');
-	for (const asset of LOAD_ASSETS) {
-		const row = rows.get(asset.id);
-		console.log('       ' + asset.label.padEnd(32) + ' | '
-			+ (row ? formatAssetRow(row) : '等待 (not requested by this page)'));
-	}
+
+/* THE GATE for "只要 c6os.wasm 和 rootfs 就可以了，而且都不需要每次下载，
+ * 缓存到 OPFS 里就可以": a COLD boot still streams the kernel (it has nothing
+ * cached), and those bytes must land in OPFS under the key the NEXT boot
+ * reads.  Asserted against the storage, not against a log line: the file is
+ * opened, its bytes are compared with the kernel the page ships, and the
+ * index names it. */
+const KERNEL_REL = 'c6os/build/wasm-load/c6os.wasm';
+const KERNEL_BYTES = fs.readFileSync(path.join(PAGE, KERNEL_REL));
+const coldKernelRow = pagePosts.find((message) => message.type === 'asset'
+	&& message.id === 'kernel' && message.done === true);
+eq('page boot: the kernel row is the measured download',
+	coldKernelRow && coldKernelRow.measured, true);
+check('page boot: ... and it is NOT marked as an OPFS hit',
+	coldKernelRow && !coldKernelRow.cached,
+	String(coldKernelRow && coldKernelRow.cached));
+eq('page boot: ... of the kernel the page ships',
+	coldKernelRow && coldKernelRow.loaded, KERNEL_BYTES.length);
+eq('page boot: ... having transferred its whole size',
+	coldKernelRow && coldKernelRow.transferBytes, KERNEL_BYTES.length);
+const kernelDir = path.join(OPFS_DIR, 'c6os-kernel');
+check('page boot: the kernel cache directory exists in OPFS',
+	fs.existsSync(kernelDir), kernelDir);
+const kernelFiles = fs.existsSync(kernelDir)
+	? fs.readdirSync(kernelDir).filter((name) => name.endsWith('.wasm'))
+	: [];
+eq('page boot: exactly one kernel file was published', kernelFiles.length, 1);
+check('page boot: and it is byte-identical to the shipped kernel',
+	kernelFiles.length === 1 && Buffer.compare(
+		fs.readFileSync(path.join(kernelDir, kernelFiles[0])), KERNEL_BYTES) === 0,
+	kernelFiles.join(','));
+/* The boot plan as the user sees it: the asset rows the page constructs at
+ * import time (`LOAD_ASSETS`, load-progress.mjs).  It must be this page's real
+ * request set -- kernel, guest (carried by the container), the rootfs
+ * container and the version manifest -- and NOT the four rows the /2 container
+ * route never fills (`agent`, `agent-inflate`, `manifest`, `image`), which
+ * used to sit on "等待" for every published boot and read as a stalled
+ * download.  A row that is planned but never reported is a dead line; a row
+ * that is reported but not planned is a dynamic row (a `?guest=` boot) and is
+ * fine. */
+const { LOAD_ASSETS, formatAssetRow } = await load(
+	path.join(PAGE, 'web', 'load-progress.mjs'));
+const planIds = LOAD_ASSETS.map((asset) => asset.id);
+eq('boot plan: exactly the assets this page requests',
+	JSON.stringify(planIds),
+	JSON.stringify(['kernel', 'guest', 'firmware', 'rootfs']));
+for (const dead of ['agent', 'agent-inflate', 'manifest', 'image']) {
+	check('boot plan: no dead `' + dead + '` row',
+		!planIds.includes(dead), JSON.stringify(planIds));
+}
+const coldRows = new Map(pagePosts.filter((message) => message.type === 'asset')
+	.map((message) => [message.id, message]));
+eq('boot plan: every planned row was reported (nothing stuck on 等待)',
+	JSON.stringify(LOAD_ASSETS.filter((asset) => !coldRows.has(asset.id))
+		.map((asset) => asset.id)), '[]');
+console.log('     page boot plan (cold, ' + pageBootMs + ' ms):');
+for (const asset of LOAD_ASSETS) {
+	const row = coldRows.get(asset.id);
+	console.log('       ' + asset.label.padEnd(32) + ' | '
+		+ (row ? formatAssetRow(row) : '等待 (not requested by this page)'));
 }
 
 const pageMeta = pagePosts.find((message) => message.type === 'meta');
@@ -1432,10 +1520,15 @@ eq('syscall: the profile records every syslog call',
  * A reload keeps nothing in memory and everything on disk: a fresh Worker
  * module, the same origin, the OPFS the cold boot (§4) wrote.  What a user
  * sees on the second visit must be `rootfs-version.json` (a few hundred
- * bytes) and the kernel -- and no container, because the version string did
- * not move.  The reported bug made that second visit ALSO pull 15.0 MB of
- * uya-agent gz (plus a 172.9 MB inflate), which is the transfer the user
- * asked about: "为什么还要 uya_agent.gz，而且还要每次都下载？"
+ * bytes) and NOTHING ELSE of substance: the container is restored by version
+ * compare (no request at all) and the kernel by a conditional request whose
+ * 304 costs zero body bytes.  The reported bugs made that second visit pull
+ * 15.0 MB of uya-agent gz (plus a 172.9 MB inflate) and, after that was
+ * fixed, still re-download the whole 543.7 KB `c6os.wasm`:
+ *
+ *   "为什么还要 uya_agent.gz，而且还要每次都下载？"
+ *   "只要 c6os.wasm 和 rootfs 就可以了，而且都不需要每次下载，
+ *    缓存到 OPFS 里就可以"
  *
  * A second instance of the same module file is exactly what a reload is
  * here: `import()` with its own query string, against the same globals. */
@@ -1458,13 +1551,28 @@ await globalThis.self.onmessage({ data: { ...START_MESSAGE, sab: warmSab } });
 const warmMs = Date.now() - warmStarted;
 const warmRequests = pageRequests.slice(warmRequestMark);
 const warmUrls = warmRequests.map((row) => pagePath(row.url)).sort();
-/* The kernel is not cached anywhere (it is one 544 KB file, compiled per
- * boot), so it is the one non-rootfs request a warm boot still makes. */
+/* Both boots hit the same two URLs; what differs is HOW they are asked for:
+ * the kernel goes out CONDITIONAL and comes back 304 with no body, which is
+ * the whole saving.  Asserted on the request record (headers + status +
+ * bodyBytes), so "0 bytes for the kernel" is a fact about the wire and not a
+ * sentence in a log. */
 eq('second boot: the request set is exactly kernel + version manifest',
 	JSON.stringify(warmUrls), JSON.stringify([
 		PAGE_BASE + 'rootfs-version.json',
-		PAGE_BASE + 'c6os/build/wasm-load/c6os.wasm',
+		PAGE_BASE + KERNEL_REL,
 	].sort()));
+const warmKernelRequests = warmRequests.filter(
+	(row) => pagePath(row.url) === PAGE_BASE + KERNEL_REL);
+eq('second boot: exactly one kernel request (the revalidation probe)',
+	warmKernelRequests.length, 1);
+const warmKernel = warmKernelRequests[0] || null;
+check('second boot: ... it is conditional (If-None-Match from the OPFS row)',
+	!!(warmKernel && warmKernel.headers['if-none-match']),
+	JSON.stringify(warmKernel ? warmKernel.headers : null));
+eq('second boot: ... the host answers 304 (unchanged)',
+	warmKernel && warmKernel.status, 304);
+eq('second boot: ... so ZERO kernel body bytes cross the network',
+	warmKernel && warmKernel.bodyBytes, 0);
 eq('second boot: zero rootfs requests beyond the manifest',
 	warmRequests.filter((row) => /image-uya\.c6img|rootfs-version/.test(row.url)
 		&& !/rootfs-version/.test(row.url)).length, 0);
@@ -1472,6 +1580,10 @@ eq('second boot: zero requests for the legacy agent gz',
 	warmRequests.filter((row) => /uya-agent-tui\.wasm/.test(row.url)).length, 0);
 eq('second boot: zero requests for the legacy guest wasm',
 	warmRequests.filter((row) => /busybox-sh-uya\.wasm/.test(row.url)).length, 0);
+/* The whole second visit, in bytes: the version manifest and nothing else. */
+const warmBodyBytes = warmRequests.reduce((sum, row) => sum + row.bodyBytes, 0);
+eq('second boot: total body bytes = the version manifest alone',
+	warmBodyBytes, fs.readFileSync(path.join(PAGE, 'rootfs-version.json')).length);
 const warmMeta = warmPosts.find((message) => message.type === 'meta');
 const warmFirmware = warmMeta ? warmMeta.image.firmware : null;
 eq('second boot: the container came from the OPFS cache',
@@ -1483,6 +1595,44 @@ eq('second boot: with zero bytes transferred',
 check('second boot: the guest row is still the container\'s own module',
 	warmPosts.some((message) => message.type === 'asset' && message.id === 'guest'
 		&& message.carried === true), '');
+/* The kernel ROW the user reads: not a 543.7 KB download, but an OPFS
+ * restore -- `cached`, `measured:false`, `transferBytes: 0`, and the wording
+ * `formatAssetRow` gives it.  This is the row whose absence the report was
+ * about ("每次暖启动仍然重新下载 543.7 KB"). */
+const warmKernelRow = warmPosts.filter((message) => message.type === 'asset'
+	&& message.id === 'kernel').pop() || null;
+eq('second boot: the kernel row is an OPFS hit',
+	warmKernelRow && warmKernelRow.cached, true);
+eq('second boot: ... measured:false (no byte ratio was measured)',
+	warmKernelRow && warmKernelRow.measured, false);
+eq('second boot: ... with transferBytes 0',
+	warmKernelRow && warmKernelRow.transferBytes, 0);
+eq('second boot: ... of the kernel the page ships',
+	warmKernelRow && warmKernelRow.loaded, KERNEL_BYTES.length);
+check('second boot: ... and the row says 来自 OPFS 缓存',
+	/来自 OPFS 缓存/.test(formatAssetRow(warmKernelRow || {})),
+	formatAssetRow(warmKernelRow || {}));
+const warmWasm = warmMeta ? warmMeta.wasm : null;
+eq('second boot: meta says the kernel came out of OPFS',
+	warmWasm && warmWasm.c6osCached, true);
+eq('second boot: ... and that it cost 0 transferred bytes',
+	warmWasm && warmWasm.c6osTransferBytes, 0);
+eq('second boot: ... at the shipped kernel size',
+	warmWasm && warmWasm.c6osBytes, KERNEL_BYTES.length);
+/* And the plan the user reads on a reload: the same four rows, every one of
+ * them reported (`rootfs-version.json` and the kernel restore are the only
+ * moving parts), never a "等待" line. */
+const warmRows = new Map(warmPosts.filter((message) => message.type === 'asset')
+	.map((message) => [message.id, message]));
+console.log('     page boot plan (warm, ' + warmMs + ' ms):');
+for (const asset of LOAD_ASSETS) {
+	const row = warmRows.get(asset.id);
+	console.log('       ' + asset.label.padEnd(32) + ' | '
+		+ (row ? formatAssetRow(row) : '等待 (not requested by this page)'));
+}
+eq('second boot: every planned row was reported (nothing stuck on 等待)',
+	JSON.stringify(LOAD_ASSETS.filter((asset) => !warmRows.has(asset.id))
+		.map((asset) => asset.id)), '[]');
 eq('second boot: the guest ran to exit 0',
 	(warmPosts.find((message) => message.type === 'exit') || {}).rc, 0);
 const warmErrors = warmPosts.filter((message) => message.type === 'error');

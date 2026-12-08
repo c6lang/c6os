@@ -1571,6 +1571,14 @@ import { HostFsExecutor } from './hostdir-executor.mjs';
 					};
 				}
 				hostLine(`guest wasm ${message.wasm.guestBytes} B; kernel ${message.wasm.c6osBytes} B` +
+					/* Where the kernel came from: an OPFS restore costs no
+					 * network at all, and a download is now also a write to
+					 * the cache the next boot will read.  Without this the
+					 * line read the same on both, which is exactly the
+					 * "why is it downloading again?" report. */
+					(message.wasm.c6osCached
+						? ` (OPFS 缓存, 0 B 下载 · 还原 ${message.wasm.c6osRestoreMs || 0} ms)`
+						: ` (${message.wasm.c6osTransferBytes || 0} B 下载, 已写入 OPFS)`) +
 					(message.wasm.agentBytes
 						? `; agent module ${message.wasm.agentBytes} B via ${message.wasm.agentEncoding || 'raw'}` +
 							(message.wasm.agentEncoding === 'gzip'

@@ -49,12 +49,20 @@ export const LOAD_PHASES = [
 export const PHASE_IDS = LOAD_PHASES.map((phase) => phase.id);
 
 /* The assets the page can show a byte counter for.  The page pre-creates a
- * row per id so a message about any of them always has somewhere to land. */
+ * row per id so a message about any of them always has somewhere to land.
+ *
+ * This list is the boot plan the user reads, so it holds ONLY the assets a
+ * boot of this page actually requests.  It used to also pre-create `agent`,
+ * `agent-inflate`, `manifest` and `image`, which the /2 container route never
+ * touches (the container carries the guest and the agent module, and its
+ * manifest arrives inside it), so every published boot showed four rows that
+ * sat on "等待" forever and read as a stalled download.  A boot that really
+ * does use one of those (`?guest=`/uploaded firmware, a /1 pair page) still
+ * gets its row: `LoadProgressUi.asset()` creates an entry for an unknown id on
+ * the first sample. */
 export const LOAD_ASSETS = [
 	{ id: 'kernel', label: '内核 (c6os.wasm)', phase: 'kernel' },
 	{ id: 'guest', label: '客户机 (busybox wasm)', phase: 'guest' },
-	{ id: 'agent', label: '附加资源 (uya-agent gz)', phase: 'guest' },
-	{ id: 'agent-inflate', label: '解压 uya-agent (inflate)', phase: 'guest' },
 	/* The default image: the rootfs container named by `rootfs-version.json`.
 	 * It is the only image row a published boot fills, and the one that carries
 	 * the guest module.  On a version match this row is an OPFS hit (0 bytes
@@ -63,8 +71,6 @@ export const LOAD_ASSETS = [
 	/* The version manifest itself: a few hundred bytes, fetched once per boot,
 	 * and the ONLY rootfs request a warm boot makes. */
 	{ id: 'rootfs', label: '版本清单 (rootfs-version.json)', phase: 'firmware' },
-	{ id: 'manifest', label: '镜像清单 (manifest.json)', phase: 'image' },
-	{ id: 'image', label: '镜像 (image.bin)', phase: 'image' },
 ];
 
 const MIB = 1024 * 1024;
@@ -238,19 +244,48 @@ export class AssetError extends Error {
  * records them with the stored bytes and re-validates with a HEAD, so a caller
  * that stores an asset without its validators can never be proved fresh again
  * (see worker.js `loadAgentAsset`, which is exactly where that bug lived --
- * every reload compared the host's ETag against a row that recorded ''). */
+ * every reload compared the host's ETag against a row that recorded '').
+ *
+ * `headers` makes the request CONDITIONAL (`If-None-Match` /
+ * `If-Modified-Since`, the kernel cache in web/rootfs-cache.mjs).  A 304 is
+ * not an error and
+ * has no body, so it resolves to `{ notModified: true, bytes: null, ... }`
+ * instead of throwing: "the copy you already hold is still current" is the
+ * cheapest possible hit, and the caller boots its cached bytes. */
 export async function streamFetchBytes(url, options = {}) {
 	const {
 		onProgress = null,
 		signal = null,
 		minIntervalMs = 80,
+		headers = null,
 	} = options;
 	const startedAt = now();
+	const init = { cache: 'no-store', signal: signal || undefined };
+	if (headers && typeof headers === 'object') init.headers = headers;
 	let response;
 	try {
-		response = await fetch(url, { cache: 'no-store', signal: signal || undefined });
+		response = await fetch(url, init);
 	} catch (err) {
 		throw new AssetError(url, 0, 'network error: ' + describe(err));
+	}
+	/* Captured before the body is read: these are the response's identity,
+	 * and the caller needs them to re-validate a cached copy later. */
+	const etag = response.headers.get('etag') || '';
+	const lastModified = response.headers.get('last-modified') || '';
+	if (response.status === 304) {
+		return {
+			bytes: null,
+			total: 0,
+			measured: false,
+			declared: 0,
+			ms: Math.max(0.001, now() - startedAt),
+			rate: 0,
+			status: 304,
+			etag,
+			lastModified,
+			samples: 0,
+			notModified: true,
+		};
 	}
 	if (!response.ok) {
 		/* Drain/cancel so a rejected response cannot keep a connection open. */
@@ -267,10 +302,6 @@ export async function streamFetchBytes(url, options = {}) {
 	const declared = header && /^\d+$/.test(String(header).trim())
 		? Number(String(header).trim())
 		: 0;
-	/* Captured before the body is read: these are the response's identity,
-	 * and the caller needs them to re-validate a cached copy later. */
-	const etag = response.headers.get('etag') || '';
-	const lastModified = response.headers.get('last-modified') || '';
 	let loaded = 0;
 	let samples = 0;
 	const chunks = [];
