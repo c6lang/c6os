@@ -230,6 +230,12 @@ async function main(argv) {
 		fail('--dev-url must be a relative ./ path inside the page tree');
 	}
 
+	/* The container digest goes out as TWO 32-hex keys: a single
+	 * `containerSha256` key is an 89-codepoint line in rootfs-version.json,
+	 * over the 80-codepoint ceiling, and JSON has no comment syntax to declare
+	 * an exemption.  web/rootfs-cache.mjs joins the halves, and refuses a
+	 * manifest that carries only one of them. */
+	const containerSha2 = sha256(container);
 	const asset = {
 		slot: opts.slot,
 		version,
@@ -239,7 +245,8 @@ async function main(argv) {
 		urls,
 		format: parsed.manifest.format,
 		source,
-		containerSha256: sha256(container),
+		containerSha256Head: containerSha2.slice(0, 32),
+		containerSha256Tail: containerSha2.slice(32),
 		containerBytes: container.length,
 	};
 	if (devUrls.length) asset.devUrls = devUrls;
@@ -278,7 +285,8 @@ async function main(argv) {
 			if (!row) drift.push('no asset for slot ' + opts.slot);
 			else {
 				for (const field of ['sha256', 'bytes', 'encoding', 'format', 'source',
-					'containerSha256', 'containerBytes']) {
+					'containerSha256Head', 'containerSha256Tail',
+					'containerBytes']) {
 					if (row[field] !== asset[field]) {
 						drift.push(field + ': ' + JSON.stringify(row[field])
 							+ ' != ' + JSON.stringify(asset[field]));
@@ -319,7 +327,8 @@ async function readManifest(file) {
 function report(asset) {
 	log('slot ' + asset.slot + ': version ' + asset.version);
 	log('  delivered ' + asset.bytes + ' B gz, sha256 ' + asset.sha256);
-	log('  container ' + asset.containerBytes + ' B, sha256 ' + asset.containerSha256
+	log('  container ' + asset.containerBytes + ' B, sha256 '
+		+ asset.containerSha256Head + asset.containerSha256Tail
 		+ ', format ' + asset.format + ', source ' + asset.source);
 	for (const url of asset.urls) log('  url ' + url + (classifyUrl(url).cors ? '' : '  [no CORS]'));
 	if (asset.devUrls) for (const url of asset.devUrls) log('  dev ' + url);

@@ -10,6 +10,9 @@ Pages root page and is served under the repository project prefix:
 
 ## Layout
 
+<!-- 行宽豁免：4 空格缩进的两列清单，列对齐就是语义，断行反而读不懂；
+     本文件自 5467395f 起即如此排列（AGENTS.md 边界 3）。勿按 80 码点重排。 -->
+
     index.html                          xterm.js terminal page
     coi-serviceworker.js                COOP/COEP shim for GitHub Pages
     web/page.js                         page driver (xterm <-> SAB rings)
@@ -26,7 +29,7 @@ Pages root page and is served under the repository project prefix:
     build/busybox-sh-uya.wasm           /1 fallback guest wasm, 48 applets, soft MMU (pinned in docs/PROVENANCE.md)
                                         -- NOT fetched by a default boot any more
     build/uya-agent-tui.wasm.gz         gzip-only uya-agent TUI, soft MMU (pinned in docs/PROVENANCE.md)
-    rootfs-version.json                 THE ROOTFS VERSION MANIFEST: 592 B, ONE `default` slot whose
+    rootfs-version.json                 THE ROOTFS VERSION MANIFEST: 626 B, ONE `default` slot whose
                                         urls[0] is the same-origin path ./image/image-uya.c6img.gz
                                         (tools/x64-rootfs-publish.mjs writes it; Pages ships both)
     web/rootfs-cache.mjs                manifest parse + version compare + atomic OPFS rootfs cache
@@ -85,6 +88,8 @@ The published page boots **one** file, `image/image-uya.c6img.gz`.  It is a
 `c6os-x64-alpine-image/2` container built from the `alpine:3.22-uya` docker
 image's **own rootfs**, plus exactly two module rows:
 
+<!-- 行宽豁免：GFM 表格一行就是一整行，断行会破坏表格；列宽由内容决定。 -->
+
 | row | kind | path | bytes | what it is for |
 | --- | --- | --- | ---: | --- |
 | 0 | `image` | `/bin/busybox` | 33,377,152 | THE guest. `firmwareGuestModule()` returns this row, so a boot downloads **no** separate guest wasm |
@@ -100,6 +105,8 @@ what the shell's `execve()` resolves to.
 Recorded facts, pinned by `web/x64-alpine/tests/check-default-image-node.mjs`,
 `check-single-file-boot-node.mjs` and the deploy gate:
 
+<!-- 行宽豁免：GFM 表格行不可断行，列宽由内容决定。 -->
+
 | fact | value |
 | --- | --- |
 | container format | `c6os-x64-alpine-image/2` |
@@ -110,7 +117,16 @@ Recorded facts, pinned by `web/x64-alpine/tests/check-default-image-node.mjs`,
 | row 0 | `/bin/busybox`, `kind: image`, `needed: ["libc.musl-x86_64.so.1"]`, wasm sha256 `4ebd94b9…`, lifted from `6dcd5f01…` |
 | row 1 | `/usr/local/bin/uya-agent`, `kind: program`, wasm sha256 `d3ab99bd…`, lifted from `bbff24cf…`, `argv: ["uya-agent","--version"]` |
 | container | 148,859,253 B uncompressed (sha256 `f513f97f…`), 15,086,722 B gzip (sha256 `4aa8dfa0…`) |
-| version manifest | `rootfs-version.json`, 592 B, one slot, version `alpine3.22-uya-20261208-4aa8dfa02b00` |
+| version manifest | `rootfs-version.json`, 626 B, one slot, version `alpine3.22-uya-20261208-4aa8dfa02b00` |
+
+The container digest is carried as **two 32-hex keys**,
+`containerSha256Head` + `containerSha256Tail`: one 64-hex `containerSha256`
+key made an 89-codepoint line in the manifest, over the 80-codepoint ceiling,
+and JSON has no comment syntax for a width exemption.  `web/rootfs-cache.mjs`
+joins the halves before its second integrity gate and refuses a manifest that
+carries the old single key or only one half;
+`tools/ci/check-rootfs-manifest.mjs` refuses the same two shapes at deploy
+time, and `tools/x64-rootfs-publish.mjs` writes the halves.
 
 ### Building it
 
@@ -181,9 +197,11 @@ available there).
 
 ### What a default boot transfers
 
+<!-- 行宽豁免：GFM 表格行不可断行，列宽由内容决定。 -->
+
 | transfer | before (`/1` pair + guest wasm + opt-in agent container) | after (one file) |
 | --- | ---: | ---: |
-| `rootfs-version.json` | 824 B | 592 B |
+| `rootfs-version.json` | 824 B | 626 B |
 | `image/image-uya.c6img.gz` | — | 15,086,722 B |
 | `image/image.c6img.gz` (the old default) | 6,456,775 B | 0 B (no longer booted) |
 | `build/busybox-sh-uya.wasm` | 11,346,777 B | 0 B (the `kind:"image"` row is the guest) |
@@ -191,7 +209,7 @@ available there).
 | **image + guest + agent** | **33.6 MB, plus a 14.9 MB opt-in** | **15.1 MB, one container** |
 
 A cold boot pays ~15.1 MB once (manifest + container); every later boot pays the
-592 B manifest and reads OPFS.  The shell path no longer fetches the 172.9 MB
+626 B manifest and reads OPFS.  The shell path no longer fetches the 172.9 MB
 `uya-agent` TUI module: `uya-agent` at the prompt execve()s the container's
 98.9 MB program row, which the container already carried.
 
@@ -216,8 +234,8 @@ why `worker.js` hands the guest
 ## The container and its manifest ship together (same origin)
 
 Nothing about the firmware comes from GitHub storage any more.  The Pages
-artifact carries the container itself, and `rootfs-version.json` (592 B) names it
-with a **same-origin relative path**:
+artifact carries the container itself, and `rootfs-version.json` (626 B)
+names it with a **same-origin relative path**:
 
     ./image/image-uya.c6img.gz
 
@@ -272,6 +290,8 @@ fails for every visitor.  Measured 2026-12-08 with `curl -L -w
 '%{http_code} %{header_json}'` (`Origin: https://c6lang.github.io`), headers of
 the **final** hop:
 
+<!-- 行宽豁免：GFM 表格行不可断行，列宽由内容决定。 -->
+
 | URL form | ACAO on the final hop | usable from the page |
 | --- | --- | --- |
 | `github.com/<o>/<r>/releases/download/<tag>/<f>` | none | no (curl/CI only) — refused by the tool |
@@ -292,6 +312,8 @@ query).  The one exception is a **loopback** `http:` URL — `127.x.x.x`,
 `EMANIFESTURL`, because a mixed-content download from a `https://*.github.io`
 page would fail anyway and the loader must not pretend otherwise.
 ### Failure semantics
+
+<!-- 行宽豁免：GFM 表格行不可断行，列宽由内容决定。 -->
 
 | situation | what happens |
 | --- | --- |
@@ -950,7 +972,8 @@ node tools/ci/check-rootfs-manifest.mjs --dist web/dist
 # makes ZERO asset requests.  Fake OPFS + counting fake fetch, no browser.
 node web/x64-alpine/tests/check-rootfs-cache-node.mjs
 
-# Node check: ?guest= / ?firmware= override (a byte-different guest really# boots, an invalid wasm falls back with a message, /2 firmware modules resolve
+# Node check: ?guest= / ?firmware= override (a byte-different guest really
+# boots, an invalid wasm falls back with a message, /2 firmware modules resolve
 # through the existing module store).
 node web/x64-alpine/tests/check-guest-override-node.mjs
 

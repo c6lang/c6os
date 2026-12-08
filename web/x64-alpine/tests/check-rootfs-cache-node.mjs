@@ -319,7 +319,15 @@ test('every field the cache decision depends on is required', () => {
 		['sha256', (doc) => { doc.assets[0].sha256 = 'deadbeef'; }, 'EMANIFESTHASH'],
 		['bytes', (doc) => { doc.assets[0].bytes = 0; }, 'EMANIFESTBYTES'],
 		['encoding', (doc) => { doc.assets[0].encoding = 'zstd'; }, 'EMANIFESTENCODING'],
-		['containerSha256', (doc) => { doc.assets[0].containerSha256 = 'zz'; }, 'EMANIFESTCSHA'],
+		['containerSha256Head', (doc) => {
+			doc.assets[0].containerSha256Head = 'zz';
+		}, 'EMANIFESTCSHA'],
+		['half a container digest', (doc) => {
+			doc.assets[0].containerSha256Head = 'a'.repeat(32);
+		}, 'EMANIFESTCSHA'],
+		['one containerSha256 key', (doc) => {
+			doc.assets[0].containerSha256 = 'a'.repeat(64);
+		}, 'EMANIFESTCSHA'],
 		['containerBytes', (doc) => { doc.assets[0].containerBytes = -5; }, 'EMANIFESTCBYTES'],
 		['urls', (doc) => { doc.assets[0].urls = []; }, 'EMANIFESTURL'],
 	];
@@ -330,6 +338,28 @@ test('every field the cache decision depends on is required', () => {
 		assert.equal(parsed.ok, false, field + ' must be required');
 		assert.equal(parsed.code, code, 'wrong code for ' + field + ': ' + parsed.message);
 	}
+});
+
+test('the container digest is two 32-hex halves, joined at parse time', () => {
+	/* WHY the split: one `containerSha256` key made an 89-codepoint line in
+	 * rootfs-version.json, over the 80-codepoint ceiling, and JSON has no
+	 * comment syntax to declare an exemption.  The manifest carries
+	 * head+tail; the cache sees one 64-hex digest. */
+	const head = 'f513f97fe0b0dbfd4c6005390abef12e';
+	const tail = '551ec8372f94492c5a4483eeed03ed34';
+	const doc = JSON.parse(manifestDoc(makeAsset(), {
+		containerSha256Head: head, containerSha256Tail: tail,
+	}));
+	const parsed = parseRootfsManifest(JSON.stringify(doc));
+	assert.equal(parsed.ok, true, parsed.message);
+	assert.equal(parsed.slots.default.containerSha256, head + tail,
+		'the halves are joined into the 64-hex digest');
+	delete doc.assets[0].containerSha256Head;
+	delete doc.assets[0].containerSha256Tail;
+	const none = parseRootfsManifest(JSON.stringify(doc));
+	assert.equal(none.ok, true, 'the digest stays optional: ' + none.message);
+	assert.equal(none.slots.default.containerSha256, undefined,
+		'no halves, no digest');
 });
 
 test('a URL list keeps a same-origin ./ path and anonymous https only', () => {

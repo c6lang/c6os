@@ -17,7 +17,10 @@
  *   - a first URL that is not a same-origin `./` path (a Release download URL
  *     answers without Access-Control-Allow-Origin, so it can never be the
  *     browser's source — see tools/x64-rootfs-publish.mjs);
- *   - a missing staged file, or one whose byte count / sha256 differ.
+ *   - a missing staged file, or one whose byte count / sha256 differ;
+ *   - a container digest that is not the two 32-hex halves the page joins
+ *     (`containerSha256Head` + `containerSha256Tail`; one 64-hex key would be
+ *     an 89-codepoint manifest line and JSON has no comment syntax).
  *
  * Usage:
  *   node tools/ci/check-rootfs-manifest.mjs --dist web/dist \
@@ -31,10 +34,30 @@ import path from 'node:path';
 
 const FORMAT = 'c6os-rootfs-distribution/1';
 const HEX64 = /^[0-9a-f]{64}$/;
+const HEX32 = /^[0-9a-f]{32}$/;
 const fail = (message) => {
   console.error('::error::' + message);
   process.exit(1);
 };
+
+/* The container digest travels as two 32-hex keys and the page joins them
+ * (web/x64-alpine/web/rootfs-cache.mjs).  A manifest that carries the old
+ * single key, or only one half, would boot with the second integrity gate
+ * silently skipped, so the deploy stops here instead. */
+function joinContainerSha256(asset) {
+  if (asset.containerSha256 !== undefined) {
+    return { error: 'carries one containerSha256; split it into'
+      + ' containerSha256Head + containerSha256Tail (32 hex each)' };
+  }
+  const head = asset.containerSha256Head;
+  const tail = asset.containerSha256Tail;
+  if (head === undefined && tail === undefined) return { digest: '' };
+  if (!HEX32.test(String(head)) || !HEX32.test(String(tail))) {
+    return { error: 'has a malformed containerSha256Head/Tail (32 lowercase'
+      + ' hex each)' };
+  }
+  return { digest: head + tail };
+}
 
 async function main(argv) {
   let dist = null;
@@ -88,6 +111,8 @@ async function main(argv) {
   if (!Number.isSafeInteger(asset.bytes) || asset.bytes <= 0) {
     fail('slot default has no positive byte count');
   }
+  const csha = joinContainerSha256(asset);
+  if (csha.error) fail('slot default ' + csha.error);
   const urls = Array.isArray(asset.urls) ? asset.urls : [];
   if (!urls.length) fail('slot default lists no URL');
   const first = String(urls[0]);
@@ -120,7 +145,8 @@ async function main(argv) {
     .filter((rel) => rel && !rel.endsWith('/'));
   console.log('[rootfs-manifest] OK: slot default version ' + asset.version
     + ' -> ' + first + ' ' + bytes.length + ' B sha256 ' + got.slice(0, 16)
-    + '…; ' + total.length + ' staged files, exactly one container');
+    + '…' + (csha.digest ? ', container ' + csha.digest.slice(0, 16) + '…' : '')
+    + '; ' + total.length + ' staged files, exactly one container');
 }
 
 main(process.argv.slice(2)).catch((err) => {

@@ -14,7 +14,8 @@
 			],
 			"format": "c6os-x64-alpine-image/2",
 			"source": "alpine:3.22-uya",
-			"containerSha256": "f513f97fe0b0dbfd4c6005390abef12e551ec8372f94492c5a4483eeed03ed34",
+			"containerSha256Head": "f513f97fe0b0dbfd4c6005390abef12e",
+			"containerSha256Tail": "551ec8372f94492c5a4483eeed03ed34",
 			"containerBytes": 148859253
 		}
 	]

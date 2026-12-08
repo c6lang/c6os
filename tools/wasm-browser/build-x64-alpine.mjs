@@ -626,6 +626,26 @@ async function loadRootfsManifest(root) {
     if (!/^[0-9a-f]{64}$/.test(String(asset.sha256))) {
       throw new Error(ROOTFS_MANIFEST + ' slot ' + asset.slot + ' has no sha256 (64 lowercase hex)');
     }
+    /* The container digest ships as TWO 32-hex keys: one 64-hex key is an
+     * 89-codepoint line in rootfs-version.json and JSON cannot carry a
+     * width-exemption comment.  Join them here so checkRootfsManifest below
+     * still compares one field, and refuse a half or a single-key manifest
+     * the way the page does (web/x64-alpine/web/rootfs-cache.mjs). */
+    if (asset.containerSha256 !== undefined) {
+      throw new Error(ROOTFS_MANIFEST + ' slot ' + asset.slot + ' carries one'
+        + ' containerSha256; split it into containerSha256Head +'
+        + ' containerSha256Tail (32 hex each)');
+    }
+    if (asset.containerSha256Head !== undefined
+      || asset.containerSha256Tail !== undefined) {
+      const head = String(asset.containerSha256Head);
+      const tail = String(asset.containerSha256Tail);
+      if (!/^[0-9a-f]{32}$/.test(head) || !/^[0-9a-f]{32}$/.test(tail)) {
+        throw new Error(ROOTFS_MANIFEST + ' slot ' + asset.slot + ' has a'
+          + ' malformed containerSha256Head/Tail (32 lowercase hex each)');
+      }
+      asset.containerSha256 = head + tail;
+    }
     if (!Number.isSafeInteger(asset.bytes) || asset.bytes <= 0) {
       throw new Error(ROOTFS_MANIFEST + ' slot ' + asset.slot + ' has no positive byte count');
     }
