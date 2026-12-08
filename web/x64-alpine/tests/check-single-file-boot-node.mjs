@@ -287,12 +287,12 @@ eq('busybox: `dmesg` prints the docker-identical EPERM line',
  *
  * Two exclusions are MEASURED, not assumed:
  *
- *   - `getent hosts localhost` answers 2 (key not found) instead of docker's
- *     `::1 localhost localhost`, because the rootfs's /etc/hosts is docker's
- *     own EMPTY placeholder (docker mounts a generated file over it at run
- *     time; `docker export` hands back the zero-byte file).  `getent passwd`
- *     and `getent group` read a real file and are docker-identical, so the
- *     module itself is proven there.
+ *   - `getent hosts localhost` used to answer 2 ("key not found") because the
+ *     rootfs's /etc/hosts is docker's EMPTY export placeholder.  The page now
+ *     installs docker's loopback record over it (web/image-extra.mjs), so that
+ *     command is asserted GREEN below; it answers `127.0.0.1 localhost
+ *     localhost`, not docker's `::1 ...` (docker's file also names ::1 and
+ *     musl prefers it).  check-hosts-node.mjs is the record's own gate.
  *   - a program that reads its stdin through the buffered path still fails:
  *     `iconv -f UTF-8 -t UTF-16BE` answers `Function not implemented`, and
  *     so does busybox's own `od -c` on the PREVIOUS container — a guest ABI
@@ -401,20 +401,18 @@ for (const [line, want] of PROGRAM_RUNS) {
 	eq('2b: `' + line + '` exits 0', rc, '0');
 	eq('2b: `' + line + '` is docker-identical', body, want);
 }
-/* The two exclusions, asserted as the measured answers rather than skipped:
- * `getent hosts localhost` DID run getent (rc 2 is getent's "key not found",
- * not the shell's 127) and printed no error, and the reason is the empty
- * /etc/hosts the docker image exports. */
+/* /etc/hosts: docker exports this bind mount as a ZERO-BYTE placeholder, so
+ * the answer used to be rc 2.  The page installs docker's loopback record over
+ * it (installHosts, web/image-extra.mjs); check-hosts-node.mjs gates its bytes,
+ * ping and the never-overwrite rule, so here we pin getent's answer only. */
 const getentHosts = await boot(['/bin/sh', '-c',
 	'getent hosts localhost; echo A=$?']);
-check('2b: `getent hosts localhost` ran getent, not a busybox fallback',
-	/^A=2$/m.test(getentHosts.text) && !/applet not found/.test(getentHosts.text)
-	&& !/:\s/.test(getentHosts.text.replace(/^A=.*$/m, '')),
-	JSON.stringify(getentHosts.text));
+eq('2b: `getent hosts localhost` resolves through the page\'s /etc/hosts',
+	getentHosts.text, '127.0.0.1         localhost  localhost\nA=0\n');
 const hostsEntry = manifest.entries
 	.find((entry) => entry.path === '/etc/hosts');
-eq('2b: /etc/hosts is docker\'s zero-byte placeholder (why the lookup above '
-	+ 'answers 2)', hostsEntry && hostsEntry.size, 0);
+eq('2b: the container\'s /etc/hosts row is still docker\'s 0-byte placeholder',
+	hostsEntry && hostsEntry.size, 0);
 check('2b: no promoted program fell back to busybox ("applet not found")',
 	appletFallback === '', JSON.stringify(appletFallback));
 /* /sbin/apk is a FILE, not a row: this change adds rows, it does not touch the
@@ -1434,10 +1432,10 @@ for (const line of PS_USAGE_LINES) {
  * docker busybox reference, measured in `alpine:3.22-uya`:
  *   `ls / | head -3`             -> 3 lines, then the prompt
  *   `ls / | head -1; echo RC=$?` -> RC=0
- *   `cat /etc/hosts | wc -l`     -> 7 (docker bind-mounts /etc/hosts; the
- *                                   image's own file is empty, so this leg
- *                                   pins "the pipe agrees with the direct
- *                                   read" instead of a byte count)
+ *   `cat /etc/hosts | wc -l`     -> 7 (docker's run-time file; the guest has
+ *                                   the page's one-line loopback record, so
+ *                                   this leg pins "the pipe agrees with the
+ *                                   direct read" instead of docker's count)
  *   `yes | head -2; echo Z=$?`   -> y, y, Z=0
  */
 /* The shell's own prompt is the last thing it writes before it waits again;
@@ -1458,12 +1456,13 @@ check('typed prompt: `echo hi | cat` prints its one line',
 	/^hi$/m.test(pipeHi), JSON.stringify(pipeHi.slice(-200)));
 check('typed prompt: ``echo hi | cat`` gives the prompt back',
 	promptBack(pipeHi), JSON.stringify(pipeHi.slice(-80)));
-/* /etc/hosts is 0 bytes in this image (docker's copy is a bind mount), so the
- * invariant is that the pipe counts what the file actually holds. */
+/* The guest's /etc/hosts is the page-installed one-line loopback record (§2b),
+ * so the pipe must count that record and agree with the direct read. */
 const hostsPipe = await pipeChunk('cat /etc/hosts | wc -l');
 const hostsDirect = await pipeChunk('wc -l < /etc/hosts');
-check('typed prompt: `cat /etc/hosts | wc -l` agrees with the direct read',
-	countIn(hostsPipe) !== null && countIn(hostsPipe) === countIn(hostsDirect),
+check('typed prompt: `cat /etc/hosts | wc -l` counts the one record and '
+	+ 'agrees with the direct read',
+	countIn(hostsPipe) === '1' && countIn(hostsPipe) === countIn(hostsDirect),
 	JSON.stringify([hostsPipe.slice(-100), hostsDirect.slice(-100)]));
 const lsHead = await pipeChunk('ls / | head -3');
 check('typed prompt: `ls / | head -3` lists the root',

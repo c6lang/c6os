@@ -113,6 +113,21 @@ const SUITES = [
 			'docker)',
 	},
 	{
+		id: 'hosts',
+		file: 'web/x64-alpine/tests/check-hosts-node.mjs',
+		args: [],
+		why: 'the /etc/hosts record the page installs over docker\'s 0-byte ' +
+			'placeholder (`docker export` writes the run-time bind mount out ' +
+			'empty, so `getent hosts localhost` answered rc 2 and `ping ' +
+			'localhost` "bad address"): the installed bytes are ' +
+			'`127.0.0.1<TAB>localhost\\n` exactly, the guest reads 20 B and ' +
+			'`getent hosts localhost` / `getent hosts 127.0.0.1` answer ' +
+			'`127.0.0.1 localhost localhost` with rc 0, the record is read-only, ' +
+			'the container\'s own row is still the zero-byte export, and a REAL ' +
+			'image /etc/hosts (the minirootfs\'s 79 B file) is never replaced ' +
+			'(no browser, no docker)',
+	},
+	{
 		id: 'agent-cache',
 		file: 'web/x64-alpine/tests/check-agent-cache-node.mjs',
 		args: [],
