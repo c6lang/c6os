@@ -9,17 +9,28 @@
 # dependency surface at zero.
 #
 # web/x64-alpine/ is the complete static page: index.html, the page modules
-# under web/, the vendored xterm.js and three prebuilt wasm binaries plus the
-# Alpine image blob.  The binaries are build products committed alongside the
-# page (they need the Uya compiler / x64lang and cannot be rebuilt in CI).
-# The build script only stages them into web/dist and validates the result;
-# it never downloads anything.
+# under web/, the vendored xterm.js and the prebuilt wasm binaries.  The wasm
+# binaries are build products committed alongside the page (they need the Uya
+# compiler / x64lang and cannot be rebuilt in CI).  The build script only stages
+# them into web/dist and validates the result; it never downloads anything.
 #
-# Two image containers are published: `image/image.c6img.gz`, the DEFAULT
-# image every boot uses, and `image/image-agent.c6img.gz`, the OPT-IN agent
-# image (the same rootfs with uya-agent installed) that only
-# `?firmware=./image/image-agent.c6img.gz` ever fetches.  Both are required by
-# the deploy gates below; neither is optional cargo.
+# ONE CONTAINER, SAME ORIGIN.  The image is a single `/2` container,
+# `image/image-uya.c6img.gz`: the alpine:3.22 rootfs, its own /bin/busybox as a
+# `kind:"image"` row (the guest the page boots, so no separate guest wasm is
+# downloaded) and the prebuilt uya-agent as a `kind:"program"` row (what
+# `uya-agent` in the shell execve()s).  It ships IN the Pages artifact next to
+# the page, and `rootfs-version.json` -- a few hundred bytes naming version +
+# sha256 + size + URL -- points at it by a relative `./image/...` path: the
+# fetch is same-origin (no CORS negotiation) and the manifest keeps working
+# under the project-page prefix /<repo>/.
+#
+# The page reads that manifest on every boot and compares its `version` string
+# with the copy already in OPFS (web/rootfs-cache.mjs), so a cold visit
+# downloads the container once and every later one boots from disk with zero
+# container requests.  Publishing a new image is therefore: build the container
+# (web/x64-alpine/image/build-uya-image.mjs), re-run
+# tools/x64-rootfs-publish.mjs, commit both.  There is no second (opt-in)
+# container any more, and neither gate below is optional cargo.
 
 name: Pages
 
@@ -43,15 +54,14 @@ jobs:
       - name: Check out main
         uses: actions/checkout@v4
         with:
-          # The 11.3 MB gzip uya-agent TUI module and the two image containers
-          # (6.5 MB default, 14.9 MB opt-in agent) are part of the page source;
-          # a plain checkout is enough (no submodules/LFS).  The uya-agent
-          # module is gz-only: its raw 115.7 MB form exceeds GitHub's 100 MB
-          # per-file limit and is never committed.  The image containers are
-          # built from the alpine:3.22 docker image's own rootfs by
-          # tools/x64-docker-guest.mjs --firmware and
-          # web/x64-alpine/image/build-agent-image.mjs (see
-          # web/x64-alpine/README.md).
+          # The 11.3 MB gzip uya-agent TUI module, the 15.1 MB single container
+          # and the two containers kept as build inputs / test fixtures (6.5 MB
+          # rootfs-only, 14.9 MB legacy opt-in agent) are part of the page
+          # source; a plain checkout is enough (no submodules/LFS).  The
+          # uya-agent module is gz-only: its raw 172.9 MB form exceeds GitHub's
+          # 100 MB per-file limit and is never committed.  The containers are
+          # gz-only for the same reason (the single one inflates to
+          # 148,859,253 B); see web/x64-alpine/README.md.
           fetch-depth: 1
 
       - name: Set up Node.js
@@ -70,8 +80,10 @@ jobs:
       # they must match tools/wasm-browser/build-x64-alpine.mjs's REQUIRED list
       # exactly.  Do not require the old `wasm/c6os.wasm` / `wasm/uya-agent.wasm`
       # layout, and do not require the /1 `image/manifest.json` +
-      # `image/image.bin` pair: the default image is the /2 container, which
-      # replaces both.
+      # `image/image.bin` pair.  Do NOT require `image/image.c6img.gz` either:
+      # the default rootfs is no longer a Pages artifact -- it ships from the
+      # versioned GitHub address named by `rootfs-version.json`, which is the
+      # file the page fetches on every boot.
       - name: Verify deployable tree
         run: |
           set -euo pipefail
@@ -83,14 +95,35 @@ jobs:
             web/vendor/xterm/xterm.js \
             build/busybox-sh-uya.wasm \
             build/uya-agent-tui.wasm.gz \
-            image/image-agent.c6img.gz \
-            image/image.c6img.gz
+            image/image-uya.c6img.gz \
+            rootfs-version.json
           do
             if [ ! -s "web/dist/$required" ]; then
               echo "::error::web/dist is missing required file: $required"
               exit 1
             fi
           done
+          # EXACTLY ONE container may be deployed: the single-file image the
+          # manifest names.  The rootfs-only and legacy opt-in containers are
+          # build inputs / test fixtures, not deployable assets.
+          for banned in \
+            image/image.c6img.gz \
+            image/image-agent.c6img.gz \
+            image/image.bin \
+            image/manifest.json
+          do
+            if [ -e "web/dist/$banned" ]; then
+              echo "::error::web/dist stages $banned;" \
+                   "the deploy carries exactly one container"
+              exit 1
+            fi
+          done
+          # The manifest is the page's version key: it must carry the fields the
+          # page reads, name exactly one asset, and describe the staged
+          # container byte for byte (a stale manifest would make every visitor
+          # download a file whose hash never matches).
+          node tools/ci/check-rootfs-manifest.mjs \
+            --dist web/dist --manifest web/dist/rootfs-version.json
           # .nojekyll is the zero-byte Jekyll opt-out marker: require existence,
           # not a non-empty file.
           if [ ! -e web/dist/.nojekyll ]; then
@@ -138,14 +171,31 @@ jobs:
             web/vendor/xterm/xterm.js \
             build/busybox-sh-uya.wasm \
             build/uya-agent-tui.wasm.gz \
-            image/image-agent.c6img.gz \
-            image/image.c6img.gz
+            image/image-uya.c6img.gz \
+            rootfs-version.json
           do
             if [ ! -s "$required" ]; then
               echo "::error::deployed tree is missing required file: $required"
               exit 1
             fi
           done
+          # Same rule as the build gate, on the tree that is actually pushed:
+          # exactly one container, the one the manifest names, and the manifest
+          # must still describe it.
+          for banned in \
+            image/image.c6img.gz \
+            image/image-agent.c6img.gz \
+            image/image.bin \
+            image/manifest.json
+          do
+            if [ -e "$banned" ]; then
+              echo "::error::deployed tree contains $banned;" \
+                   "exactly one container ships"
+              exit 1
+            fi
+          done
+          node "${GITHUB_WORKSPACE}/tools/ci/check-rootfs-manifest.mjs" \
+            --dist . --manifest rootfs-version.json
           # .nojekyll is the zero-byte Jekyll opt-out marker: require existence,
           # not a non-empty file.
           if [ ! -e .nojekyll ]; then

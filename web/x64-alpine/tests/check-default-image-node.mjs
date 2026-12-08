@@ -5,11 +5,14 @@
  *
  * The page used to boot a /1 pair (`image/manifest.json` + `image/image.bin`)
  * and a separate prebuilt guest (`build/busybox-sh-uya.wasm`).  It now boots
- * ONE `c6os-x64-alpine-image/2` container, `image/image.c6img.gz`, built from
- * the `alpine:3.22` docker image's own rootfs by
- * `tools/x64-docker-guest.mjs --firmware`: the container carries the image's
- * own `/bin/busybox` (with `libc.musl-x86_64.so.1` linked into the same wasm
- * module) as its module row, so no guest wasm is downloaded separately.
+ * ONE `c6os-x64-alpine-image/2` container, `image/image-uya.c6img.gz`: the
+ * `alpine:3.22` docker image's own rootfs (plus one COPYed file), carrying the
+ * image's own `/bin/busybox` (with `libc.musl-x86_64.so.1` linked into the same
+ * wasm module) as its `kind:"image"` row, so no guest wasm is downloaded
+ * separately, and the prebuilt `uya-agent` as its `kind:"program"` row at
+ * /usr/local/bin/uya-agent, which is what the shell's `execve()` swaps in.
+ * The rootfs-only `image/image.c6img.gz` is the build input this container
+ * reuses its busybox row from; it is no longer what the page boots.
  *
  * What this suite pins, all from the committed tree (no docker, no network):
  *
@@ -42,7 +45,9 @@
  *   5. the deploy wiring: `index.html` names the container, `worker.js` takes
  *      the guest from it (`firmwareGuestModule` / `guestFromFirmware`), and
  *      `tools/wasm-browser/build-x64-alpine.mjs` + `.github/workflows/pages.yml`
- *      require `image/image.c6img.gz` and no longer require `image/image.bin`.
+ *      stage `image/image-uya.c6img.gz` (one container) and ban
+ *      `image/image.bin`, `image/image.c6img.gz` and
+ *      `image/image-agent.c6img.gz`.
  *
  * Last stdout line on success: "PASS: page default image (/2 container)".
  */
@@ -79,21 +84,26 @@ function eq(label, actual, expected) {
 /* ---- 0. the artifact the page config points at ------------------------- */
 const CONFIG_PROBE = /firmwareUrl\s*:\s*'([^']+)'/.exec(
 	fs.readFileSync(path.join(PAGE, 'index.html'), 'utf8'));
-eq('index.html PAGE.firmwareUrl', CONFIG_PROBE && CONFIG_PROBE[1], './image/image.c6img.gz');
-const containerRel = CONFIG_PROBE ? CONFIG_PROBE[1].replace(/^\.\//, '') : 'image/image.c6img.gz';
+eq('index.html PAGE.firmwareUrl', CONFIG_PROBE && CONFIG_PROBE[1],
+	'./image/image-uya.c6img.gz');
+const containerRel = CONFIG_PROBE
+	? CONFIG_PROBE[1].replace(/^\.\//, '') : 'image/image-uya.c6img.gz';
 const containerPath = path.join(PAGE, containerRel);
 check('the default container is in the page tree', fs.existsSync(containerPath), containerRel);
 const gz = fs.readFileSync(containerPath);
-check('image/image.c6img.gz is a gzip stream', gz.length > 2 && gz[0] === 0x1f && gz[1] === 0x8b);
+check('the single container is a gzip stream',
+	gz.length > 2 && gz[0] === 0x1f && gz[1] === 0x8b);
 
 const firmware = await load(path.join(PAGE, 'web', 'image-firmware.mjs'));
 let raw = null;
 try {
 	raw = zlib.gunzipSync(gz);
 } catch (err) {
-	check('image/image.c6img.gz inflates', false, String((err && err.message) || err));
+	check('the single container inflates', false,
+		String((err && err.message) || err));
 }
-check('image/image.c6img.gz inflates', !!raw, raw ? raw.length + ' B' : 'no bytes');
+check('the single container inflates', !!raw,
+	raw ? raw.length + ' B' : 'no bytes');
 if (!raw) {
 	console.log('\nFAIL: page default image (/2 container)');
 	process.exit(1);
@@ -107,13 +117,21 @@ check('container records the docker image reference as its source',
 	typeof manifest.source === 'string' && manifest.source.length > 0 &&
 	!manifest.source.startsWith('/') && !manifest.source.startsWith('file:'),
 	JSON.stringify(manifest.source));
-eq('container source is alpine:3.22', manifest.source, 'alpine:3.22');
-check('container has a real rootfs table', manifest.entries.length > 400,
-	manifest.entries.length + ' entries');
+check('container source names the alpine:3.22-uya image',
+	manifest.source.startsWith('alpine:3.22-uya'),
+	JSON.stringify(manifest.source));
+eq('container rootfs entry count (526 files/symlinks)',
+	manifest.entries.length, 526);
 check('the blob is exactly manifest.blobBytes', parsed.blob.length === manifest.blobBytes,
 	parsed.blob.length + ' B');
-eq('container is /2 (it carries a module table)', Array.isArray(manifest.modules) && manifest.modules.length, 1);
+eq('container is /2 with TWO rows (image + program)',
+	Array.isArray(manifest.modules) && manifest.modules.length, 2);
 const row = (manifest.modules || [])[0] || {};
+const agentRow = (manifest.modules || [])[1] || {};
+const AGENT_WASM_SHA256 =
+	'd3ab99bd833b2c96dbf471aa23177f7098f7ff2ffc81050b9af2e65161731fb3';
+const AGENT_ELF_SHA256 =
+	'bbff24cf1211ec702e4fbe3a4a326cdf85dc8d0c03483fbe08d0f16e85fe8f4e';
 eq('module row path', row.path, '/bin/busybox');
 eq('module row kind', row.kind, 'image');
 eq('module row needed', row.needed, ['libc.musl-x86_64.so.1']);
@@ -121,6 +139,26 @@ eq('module row bytes', row.bytes, 33377152);
 check('module row elfSha256 is the docker image\'s own busybox',
 	row.elfSha256 === '6dcd5f0190e8f4b055c2823b3d97660704b97d70c60cd3d3cf9805922fde1302',
 	row.elfSha256);
+
+/* The `kind:"program"` row: the agent the shell can execve.  Its bytes are the
+ * lifted wasm and its elfSha256 is the native file the docker image carries at
+ * /usr/local/bin/uya-agent (web/x64-alpine/README.md §"Build the single-file
+ * container"), so a re-lift that changed either shows up here. */
+eq('program row path', agentRow.path, '/usr/local/bin/uya-agent');
+eq('program row kind', agentRow.kind, 'program');
+eq('program row bytes', agentRow.bytes, 98920566);
+eq('program row argv (lifted with --argv uya-agent,--version)', agentRow.argv,
+	['uya-agent', '--version']);
+/* The two 64-hex digests below cannot be wrapped; they are content pins. */
+check('program row sha256 is the lifted wasm digest',
+	agentRow.sha256 === AGENT_WASM_SHA256, agentRow.sha256);
+check('program row elfSha256 is the image\'s own uya-agent',
+	agentRow.elfSha256 === AGENT_ELF_SHA256, agentRow.elfSha256);
+const agentBytes = parsed.modules.get(agentRow.path);
+check('the program row bytes are in the container',
+	!!agentBytes && agentBytes.length === agentRow.bytes &&
+	sha256(agentBytes) === agentRow.sha256,
+	agentBytes ? agentBytes.length + ' B' : 'missing');
 const guest = firmware.firmwareGuestModule(parsed);
 check('firmwareGuestModule() finds the container guest', !!guest, guest ? guest.path : 'none');
 if (!guest) {
@@ -404,8 +442,8 @@ eq('firmwareGuestModule() returns null for a /1 container (explicit guest fallba
 /* ---- 4. boot-source priority ------------------------------------------ */
 const lp = await load(path.join(PAGE, 'web', 'load-progress.mjs'));
 const DEFAULT_FIRMWARE = {
-	url: './image/image.c6img.gz',
-	label: 'bundled image/image.c6img.gz (/2 container)',
+	url: './image/image-uya.c6img.gz',
+	label: 'bundled image/image-uya.c6img.gz (/2 container)',
 };
 /* The exact call page.js makes for the image (prepareFirmwareOverride +
  * DEFAULT_FIRMWARE): an explicit ?firmware= wins, then the tab's own upload /
@@ -431,7 +469,7 @@ const planDefault = lp.chooseBootSource({
 });
 eq('with no override the bundled /2 container is the default',
 	[planDefault.kind, planDefault.url, planDefault.label],
-	['default', './image/image.c6img.gz', DEFAULT_FIRMWARE.label]);
+	['default', './image/image-uya.c6img.gz', DEFAULT_FIRMWARE.label]);
 /* The guest table is the same function: ?guest= > uploaded guest > the
  * container's own module (page.js passes guestFromFirmware for that last case). */
 eq('?guest= beats an uploaded guest',
@@ -449,14 +487,16 @@ eq('a rejected ?guest= falls through to the uploaded guest',
 		what: 'guest',
 	}).kind, 'upload');
 /* The URL parameter is sanitized before it can be fetched. */
-const q = lp.parseBootQuery('?firmware=./image/image.c6img.gz&guest=javascript:alert(1)');
+const q = lp.parseBootQuery('?firmware=./image/image-uya.c6img.gz'
+	+ '&guest=javascript:alert(1)');
 eq('?firmware= relative URL is accepted', [q.firmware.ok, q.firmware.url],
-	[true, './image/image.c6img.gz']);
+	[true, './image/image-uya.c6img.gz']);
 eq('a javascript: guest URL is refused', [q.guest.ok, q.guest.code], [false, 'EBADSCHEME']);
 /* The loading overlay must not bill the guest as its own download: the module
  * arrived inside the container, so its row says so and never "已接收". */
 const carried = lp.formatAssetRow({
-	id: 'guest', label: '客户机 (镜像内 /bin/busybox)', url: './image/image.c6img.gz',
+	id: 'guest', label: '客户机 (镜像内 /bin/busybox)',
+	url: './image/image-uya.c6img.gz',
 	loaded: guest.bytes.length, total: guest.bytes.length, measured: false,
 	carried: true, done: true, ms: 0, rate: 0, status: 0,
 });
@@ -487,18 +527,61 @@ check('worker.js wires the container modules into createRuntime',
 	/modules:\s*firmware\s*&&\s*firmware\.modules/.test(workerJs));
 check('worker.js asks for the console pty (the terminal the shell runs on)',
 	/consolePty:\s*true/.test(workerJs));
-check('index.html names the /2 container as the page default',
-	/firmwareUrl:\s*'\.\/image\/image\.c6img\.gz'/.test(pageHtml));
-check('the deploy staging list ships the container',
-	/\['image\/image\.c6img\.gz',\s*'image\/image\.c6img\.gz'\]/.test(buildJs));
+check('index.html names the rootfs version manifest as the page default',
+	/rootfsVersionUrl:\s*'\/rootfs-version\.json'\//.test(pageHtml)
+	|| /rootfsVersionUrl:\s*'\.\/rootfs-version\.json'/.test(pageHtml));
+check('index.html names the single container as its own fallback URL',
+	/firmwareUrl:\s*'\.\/image\/image-uya\.c6img\.gz'/.test(pageHtml));
+check('worker.js resolves the manifest URL absolutely and cache-busts it',
+	/function rootfsManifestUrl/.test(workerJs)
+	&& /searchParams\.set\('boot'/.test(workerJs)
+	&& /\bmanifestUrl,\n/.test(workerJs));
+check('worker.js puts /usr/local/bin on the guest PATH (bare `uya-agent`)',
+	/envp:\s*\['PATH=\/usr\/local\/bin:/.test(workerJs));
+check('the deploy staging list ships the version manifest',
+	/\['rootfs-version\.json',\s*'rootfs-version\.json'\]/.test(buildJs));
+const STAGED_CONTAINER_RE =
+	/\['image\/image-uya\.c6img\.gz',\s*'image\/image-uya\.c6img\.gz'\]/;
+check('the deploy staging list ships the single container',
+	STAGED_CONTAINER_RE.test(buildJs));
+check('the deploy staging list ships NO second container',
+	!/\['image\/image\.c6img\.gz',\s*'image\/image\.c6img\.gz'\]/.test(buildJs)
+	&& !/\['image\/image-agent\.c6img\.gz'/.test(buildJs));
 check('the deploy staging list no longer ships the /1 image pair',
 	!/\['image\/image\.bin'/.test(buildJs) && !/\['image\/manifest\.json'/.test(buildJs));
-check('the build REQUIRED list requires the container',
-	/'image\/image\.c6img\.gz',\n\]/.test(buildJs));
-check('pages.yml requires the container in both gates',
-	pagesYml.split('\n').filter((line) => /^\s+image\/image\.c6img\.gz\s*$/.test(line)).length === 2);
+check('the build REQUIRED list requires the single container and the manifest',
+	/'image\/image-uya\.c6img\.gz',\n\s*\/\*/.test(buildJs)
+	&& /'rootfs-version\.json',\n\]/.test(buildJs));
+const GZ_SHA_RE =
+	/4aa8dfa02b0082d3a1b0b0771761aa98aa59eaad7f9682c45dd4278c0a7c0f80/;
+check('the build pins the container by gz size + sha256',
+	/gzBytes:\s*15086722/.test(buildJs) && GZ_SHA_RE.test(buildJs));
+check('pages.yml requires the single container in both gates',
+	pagesYml.split('\n')
+		.filter((line) => /^\s+image\/image-uya\.c6img\.gz\s*\\?$/.test(line))
+		.length === 2);
+check('pages.yml requires the manifest in both gates',
+	pagesYml.split('\n').filter((line) => /^\s+rootfs-version\.json\s*$/.test(line)).length === 2);
+const requiredLines = (re) => pagesYml.split('\n')
+	.filter((line) => re.test(line)).length;
+check('pages.yml bans the two superseded containers in both gates',
+	requiredLines(/^\s+image\/image\.c6img\.gz\s*\\?$/) === 2
+	&& requiredLines(/^\s+image\/image-agent\.c6img\.gz\s*\\?$/) === 2);
 check('pages.yml no longer requires image/image.bin',
 	!/^\s+image\/image\.bin\s*$/m.test(pagesYml));
+/* The manifest and the staged container are one fact: a relative same-origin
+ * URL, exactly one asset, and numbers that describe THIS file. */
+const manifestDoc = JSON.parse(fs.readFileSync(
+	path.join(PAGE, 'rootfs-version.json'), 'utf8'));
+eq('rootfs-version.json lists exactly one asset', manifestDoc.assets.length, 1);
+const asset = manifestDoc.assets[0];
+eq('its slot is default', asset.slot, 'default');
+eq('its URL is the same-origin path of THIS container', asset.urls,
+	['./' + containerRel]);
+eq('its byte count is this container\'s', asset.bytes, gz.length);
+eq('its sha256 is this container\'s', asset.sha256, sha256(gz));
+eq('its container bytes are this container\'s', asset.containerBytes,
+	raw.length);
 
 /* ---- report ------------------------------------------------------------ */
 if (failures.length) {
@@ -506,9 +589,10 @@ if (failures.length) {
 	for (const line of failures) console.log('  - ' + line);
 	process.exit(1);
 }
-console.log('\ncontainer: image/image.c6img.gz ' + gz.length + ' B gz -> ' + raw.length +
-	' B, ' + manifest.format + ', ' + manifest.entries.length + ' entries, ' +
-	manifest.modules.length + ' module row ' + row.path + ' ' + row.bytes + ' B');
+console.log('\ncontainer: ' + containerRel + ' ' + gz.length + ' B gz -> ' +
+	raw.length + ' B, ' + manifest.format + ', ' + manifest.entries.length +
+	' entries, ' + manifest.modules.length + ' module rows (' + row.path + ' ' +
+	row.bytes + ' B + ' + agentRow.path + ' ' + agentRow.bytes + ' B)');
 console.log('guest:     /bin/busybox ' + guest.bytes.length + ' B, module sha256 ' +
 	row.sha256.slice(0, 16) + '…, ELF sha256 ' + row.elfSha256.slice(0, 16) +
 	'… (image ' + manifest.source + ')');

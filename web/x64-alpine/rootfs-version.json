@@ -1,0 +1,21 @@
+{
+	"format": "c6os-rootfs-distribution/1",
+	"generatedBy": "tools/x64-rootfs-publish.mjs",
+	"published": "2026-12-08",
+	"assets": [
+		{
+			"slot": "default",
+			"version": "alpine3.22-uya-20261208-4aa8dfa02b00",
+			"sha256": "4aa8dfa02b0082d3a1b0b0771761aa98aa59eaad7f9682c45dd4278c0a7c0f80",
+			"bytes": 15086722,
+			"encoding": "gzip",
+			"urls": [
+				"./image/image-uya.c6img.gz"
+			],
+			"format": "c6os-x64-alpine-image/2",
+			"source": "alpine:3.22-uya",
+			"containerSha256": "f513f97fe0b0dbfd4c6005390abef12e551ec8372f94492c5a4483eeed03ed34",
+			"containerBytes": 148859253
+		}
+	]
+}

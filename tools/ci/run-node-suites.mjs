@@ -50,13 +50,18 @@ const SUITES = [
 		id: 'default-image',
 		file: 'web/x64-alpine/tests/check-default-image-node.mjs',
 		args: [],
-		why: 'the published page\'s DEFAULT image is one /2 container built from the ' +
-			'alpine:3.22 docker image\'s own rootfs: it records that image reference, carries ' +
-			'the image\'s own /bin/busybox as its single module row, and ImageFs + ' +
-			'createRuntime({modules}) boots it with no upload (busybox --list is byte-identical ' +
-			'to the image\'s own output, echo hello exits 0); a bad container is refused with a ' +
-			'typed code, the priority is ?firmware= > upload > bundled container, and the ' +
-			'index.html/staging/pages.yml wiring matches (no browser, no docker)',
+		why: 'the published page\'s DEFAULT image is ONE /2 container ' +
+			'(image/image-uya.c6img.gz) built from the alpine:3.22-uya docker ' +
+			'image\'s own rootfs: 526 entries and exactly two module rows — the ' +
+			'image\'s own /bin/busybox as kind:"image" (that row is the guest, ' +
+			'so no separate wasm is downloaded) and the prebuilt agent as ' +
+			'kind:"program" at /usr/local/bin/uya-agent — and ImageFs + ' +
+			'createRuntime({modules}) boots it with no upload (busybox --list ' +
+			'is byte-identical to the image\'s own output, echo hello exits 0); ' +
+			'a bad container is refused with a typed code, the priority is ' +
+			'?firmware= > upload > bundled container, and the ' +
+			'index.html/staging/pages.yml/rootfs-version.json wiring matches ' +
+			'(no browser, no docker)',
 	},
 	{
 		id: 'agent-image',
@@ -72,6 +77,40 @@ const SUITES = [
 			'`uya-agent 1.1.0` with exit 0 twice; node has no row, and the container records both ' +
 			'why (manifest.notLifted: the lifter\'s MAX_INSNS line) and what it withheld ' +
 			'(manifest.withheld) (no browser, no docker)',
+	},
+	{
+		id: 'rootfs-cache',
+		file: 'web/x64-alpine/tests/check-rootfs-cache-node.mjs',
+		args: [],
+		why: 'the rootfs DISTRIBUTION layer (web/rootfs-cache.mjs): a ' +
+			'manifest is parsed and its fields required, the cache decision is a ' +
+			'pure version compare (no row -> download, same version -> cache hit ' +
+			'with zero requests, version moved -> download, manifest-unavailable ' +
+			'-> boot the cached version, nothing cached -> typed error), the ' +
+			'OPFS publish is atomic (temp object, verify on disk, commit ' +
+			'index.json last, no half cache, rollback to a still-cached version ' +
+			'costs 0 bytes), a sha/length mismatch caches NOTHING, mirrors fall ' +
+			'through, a same-origin ./ URL is resolved against the manifest URL ' +
+			'(a GitHub Release download URL is refused: no ACAO), and the ' +
+			'committed rootfs-version.json still describes ' +
+			'image/image-uya.c6img.gz byte-for-byte (fake OPFS + counting fake ' +
+			'fetch, no browser, no network)'
+	},
+	{
+		id: 'single-file-boot',
+		file: 'web/x64-alpine/tests/check-single-file-boot-node.mjs',
+		args: [],
+		why: 'the single-file firmware actually BOOTS: one /2 container whose ' +
+			'kind:"image" row is the guest and whose kind:"program" row is ' +
+			'/usr/local/bin/uya-agent — through the page\'s own ' +
+			'createRuntime() the busybox four (echo hello, --list 2,031 B and ' +
+			'its sha256, sh -c "echo hi", df -h 67 B header) are byte-identical ' +
+			'to the alpine:3.22-uya docker image\'s own output, and ' +
+			'`uya-agent --version` typed in the shell prints `uya-agent 1.1.0` ' +
+			'and exits 0 because PATH finds the name and execve() swaps in the ' +
+			'container row (with the adapter\'s default PATH the same name is ' +
+			'NOT found, so the Worker\'s envp is load-bearing) (no browser, no ' +
+			'docker)',
 	},
 	{
 		id: 'agent-cache',

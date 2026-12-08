@@ -351,8 +351,8 @@ check('no module load error was recorded',
 
 /* ---- 6. the default page is untouched ---------------------------------- */
 const pageHtml = fs.readFileSync(path.join(PAGE, 'index.html'), 'utf8');
-check('index.html still names the small default container',
-	/firmwareUrl:\s*'\.\/image\/image\.c6img\.gz'/.test(pageHtml), '');
+check('index.html boots the SINGLE-FILE firmware (which supersedes this one)',
+	/firmwareUrl:\s*'\.\/image\/image-uya\.c6img\.gz'/.test(pageHtml), '');
 eq('the default container still has exactly one module row',
 	defaultParsed.manifest.modules.length, 1);
 eq('the default container is still the published 6.4 MB file',
@@ -363,39 +363,32 @@ check('the agent container is a SEPARATE asset (not the default file)',
 	agentGz.length !== defaultGz.length && sha256(agentGz) !== sha256(defaultGz),
 	agentGz.length + ' B vs ' + defaultGz.length + ' B');
 
-/* ---- 7. the deploy pipeline ships it, and it stays opt-in --------------- */
-/* A staged-but-unpublished asset is the failure mode this section exists for:
- * serving web/x64-alpine/ directly makes the ?firmware= URL work, but the
- * deployed site only has what build-x64-alpine.mjs copies AND pages.yml
- * requires.  Both places must name this file, and the builder must pin its
- * bytes, or the documented URL 404s (or silently ships a different container).
- * The other half of the claim is that the DEFAULT boot does not change:
- * nothing in index.html/page.js/worker.js may name the agent container. */
+/* ---- 7. it is a FIXTURE now: nothing stages or publishes it ------------ */
+/* This container is superseded by the single-file firmware
+ * (image/image-uya.c6img.gz), whose kind:"program" row is the same agent.  It
+ * stays in the tree because this suite boots it, but it must NOT be staged into
+ * web/dist, required by the builder, or required by either deploy gate — and it
+ * must not be pinned in GZIP_ASSETS, because a pin the build never reads is a
+ * claim nobody checks.  The page may not name it either (see below). */
 const buildJs = fs.readFileSync(path.join(REPO, 'tools', 'wasm-browser', 'build-x64-alpine.mjs'), 'utf8');
 const pagesYml = fs.readFileSync(path.join(REPO, '.github', 'workflows', 'pages.yml'), 'utf8');
 const requiredBlock = (/\nconst REQUIRED = \[([\s\S]*?)\n\];/.exec(buildJs) || [null, ''])[1];
-check('the deploy staging list copies the agent container',
-	/\['image\/image-agent\.c6img\.gz',\s*'image\/image-agent\.c6img\.gz'\]/.test(buildJs));
-check('the build REQUIRED list requires the agent container',
-	/'image\/image-agent\.c6img\.gz'/.test(requiredBlock));
-check('pages.yml requires the agent container in both gates',
-	pagesYml.split('\n').filter((line) => /^\s+image\/image-agent\.c6img\.gz\s*\\?\s*$/.test(line)).length === 2);
-/* The pin is read out of the builder and compared with the artifact on disk:
- * a regenerated container must be re-baselined deliberately, so a silent swap
- * can never be deployed. */
-const pinBlock = (/'image\/image-agent\.c6img\.gz':\s*\{([\s\S]*?)\n  \}/.exec(buildJs) || [null, ''])[1];
-const pinNum = (name) => {
-	const m = new RegExp(name + ':\\s*(\\d+)').exec(pinBlock);
-	return m ? Number(m[1]) : null;
-};
-const pinSha = (name) => {
-	const m = new RegExp(name + ":\\s*'([0-9a-f]{64})'").exec(pinBlock);
-	return m ? m[1] : null;
-};
-eq('the build pins the shipped gz size', pinNum('gzBytes'), agentGz.length);
-eq('the build pins the shipped gz sha256', pinSha('gzSha256'), sha256(agentGz));
-eq('the build pins the inflated container size', pinNum('expandedBytes'), raw.length);
-eq('the build pins the inflated container sha256', pinSha('expandedSha256'), sha256(raw));
+check('the deploy staging list does NOT copy the superseded agent container',
+	!/\['image\/image-agent\.c6img\.gz'/.test(buildJs));
+check('the build REQUIRED list does NOT require it',
+	!/'image\/image-agent\.c6img\.gz'/.test(requiredBlock));
+check('pages.yml bans it in both gates instead of requiring it',
+	pagesYml.split('\n')
+		.filter((line) => /^\s+image\/image-agent\.c6img\.gz\s*\\?\s*$/
+			.test(line))
+		.length === 2);
+check('GZIP_ASSETS no longer pins it (the build never reads that entry)',
+	!/'image\/image-agent\.c6img\.gz':\s*\{/.test(buildJs));
+/* The container it was superseded BY is the one that must be there. */
+check('the build stages and pins the single-file firmware instead',
+	/\['image\/image-uya\.c6img\.gz',\s*'image\/image-uya\.c6img\.gz'\]/
+		.test(buildJs)
+	&& /'image\/image-uya\.c6img\.gz':\s*\{/.test(buildJs));
 const pageJs = fs.readFileSync(path.join(PAGE, 'web', 'page.js'), 'utf8');
 const workerJs = fs.readFileSync(path.join(PAGE, 'web', 'worker.js'), 'utf8');
 check('index.html never names the opt-in agent container', !/image-agent/.test(pageHtml), '');

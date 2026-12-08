@@ -3,22 +3,26 @@
  *
  * The source tree is already a complete static page: index.html + web/ page
  * modules + the xterm vendor copy + the prebuilt wasm binaries (plus the
- * gzip delivery copy of the uya-agent module) + the DEFAULT IMAGE, one
- * `image/image.c6img.gz` (/2 container built from the alpine:3.22 docker
- * image's own rootfs, carrying the image's own lifted /bin/busybox).  This
- * script only copies that tree, adds the .nojekyll marker, and validates the
- * result before the workflow force-pushes it to gh-pages.  It NEVER rebuilds
- * the wasm binaries or the container (they need the Uya compiler, x64lang and
- * docker) and never fetches them from the network.
+ * gzip delivery copy of the uya-agent module) + ONE `/2` container,
+ * `image/image-uya.c6img.gz`: the alpine:3.22 rootfs, its own lifted
+ * /bin/busybox as a `kind:"image"` row and the prebuilt `uya-agent` as a
+ * `kind:"program"` row.  This script only copies that tree, adds the .nojekyll
+ * marker, and validates the result before the workflow force-pushes it to
+ * gh-pages.  It NEVER rebuilds the wasm binaries or the container (they need
+ * the Uya compiler, x64lang and docker) and never fetches them from the
+ * network.
  *
- * The OPT-IN agent image `image/image-agent.c6img.gz` (a second /2 container:
- * the same rootfs with `uya-agent` installed as a `kind:"program"` row) is
- * staged too, so the documented `?firmware=./image/image-agent.c6img.gz` URL
- * resolves on the deployed site.  It is NOT part of a default boot: index.html
- * never names it, nothing fetches it, and the default page's download set is
- * exactly the same list as before it existed.  Like the default container it
- * is pinned by size + sha256 (GZIP_ASSETS), so a silent change fails the build
- * instead of shipping.
+ * ONE CONTAINER, SAME ORIGIN.  That single container is the whole image: the
+ * page boots its `kind:"image"` row as the guest (no separate guest wasm
+ * download) and `execve("/usr/local/bin/uya-agent")` swaps in the
+ * `kind:"program"` row, so `uya-agent` in the shell is the real lifted agent.
+ * It ships IN the Pages artifact, next to the page, and `rootfs-version.json`
+ * names it by a relative `./image/...` path: same-origin fetches need no CORS
+ * (a GitHub Release download URL answers without
+ * `Access-Control-Allow-Origin`, measured 2026-12-08) and a relative URL keeps
+ * working under the /<repo>/ project-page prefix.  The manifest is the page's
+ * version key: a first visit downloads the container into OPFS, every later
+ * one compares the `version` string and boots from disk.
  *
  * The same build also stages the full-feature wasm32 Alpine page from
  * web/alpine under full/.  That page is the 48-BusyBox-applet alternate route
@@ -81,6 +85,7 @@ const VERSION_SOURCES = [
   'web/procfs.mjs',
   'web/image-firmware.mjs',
   'web/image-cache.mjs',
+  'web/rootfs-cache.mjs',
   'web/hostdir-fs.mjs',
   'web/hostdir-executor.mjs',
   'web/hostdir-mount.mjs',
@@ -127,6 +132,9 @@ const FILES = [
    * HUD image upload; it must ship in the same module graph. */
   ['web/image-firmware.mjs', 'web/image-firmware.mjs'],
   ['web/image-cache.mjs', 'web/image-cache.mjs'],
+  /* worker.js imports the rootfs distribution layer (version manifest + OPFS
+   * container cache); a missing copy breaks the default boot's module graph. */
+  ['web/rootfs-cache.mjs', 'web/rootfs-cache.mjs'],
   /* adapter.mjs/worker.js import the OPFS wasm-asset cache, so it must ship in
    * the same module graph or the page fails to load the agent module. */
   ['web/agent-cache.mjs', 'web/agent-cache.mjs'],
@@ -142,20 +150,18 @@ const FILES = [
   ['web/vendor/xterm/VERSION', 'web/vendor/xterm/VERSION'],
   ['build/busybox-sh-uya.wasm', 'build/busybox-sh-uya.wasm'],
   ['build/uya-agent-tui.wasm.gz', 'build/uya-agent-tui.wasm.gz'],
-  /* THE DEFAULT IMAGE: a `c6os-x64-alpine-image/2` container (rootfs + the
-   * image's own lifted /bin/busybox module).  The /1 `image/manifest.json` +
-   * `image/image.bin` pair is deliberately NOT staged any more: the container
-   * replaces it, and the pair was ~8.4 MB of transfer the page never reads.
-   * They stay in the source tree because the node suites and the config's
-   * explicit /1 fallback (`PAGE.imageManifestUrl`/`imageBlobUrl`) use them. */
-  ['image/image.c6img.gz', 'image/image.c6img.gz'],
-  /* THE OPT-IN AGENT IMAGE: a second `/2` container (the same alpine:3.22
-   * rootfs with `uya-agent` installed as a `kind:"program"` row).  It is
-   * staged so the documented `?firmware=./image/image-agent.c6img.gz` URL
-   * resolves on the deployed site instead of 404-ing.  index.html never names
-   * it and the Worker never fetches it, so it is not part of a default boot:
-   * only a visitor who asks for it by URL pays its ~14.9 MB. */
-  ['image/image-agent.c6img.gz', 'image/image-agent.c6img.gz'],
+  /* THE ROOTFS, AND THE ONLY CONTAINER THE DEPLOY CARRIES.  It ships in the
+   * Pages artifact next to the page (the manifest names it by a relative
+   * `./image/...` path, so the fetch is same-origin and needs no CORS), and it
+   * is the whole image: the `kind:"image"` /bin/busybox row is the guest and
+   * the `kind:"program"` /usr/local/bin/uya-agent row is what that shell
+   * execve()s.  The older `image/image.c6img.gz` (rootfs-only, 6.5 MB) and
+   * `image/image-agent.c6img.gz` (opt-in agent image, 14.9 MB) stay in the tree
+   * as build inputs for this container and for the node suites, but neither is
+   * staged any more: one container, one download, no opt-in variant to keep in
+   * step. */
+  ['rootfs-version.json', 'rootfs-version.json'],
+  ['image/image-uya.c6img.gz', 'image/image-uya.c6img.gz'],
   ['c6os/build/wasm-load/c6os.wasm', 'c6os/build/wasm-load/c6os.wasm'],
 ];
 
@@ -229,15 +235,19 @@ const REQUIRED = [
   'web/vendor/xterm/xterm.js',
   'build/busybox-sh-uya.wasm',
   'build/uya-agent-tui.wasm.gz',
-  /* The OPT-IN agent container.  It is required even though it is not part of
-   * a default boot: the page README documents
-   * `?firmware=./image/image-agent.c6img.gz`, and a deploy that silently drops
-   * it would turn that URL into a 404. */
-  'image/image-agent.c6img.gz',
-  /* The default image container.  pages.yml requires the same list; a missing
-   * or empty container must fail the deploy loudly, not ship a page that can
-   * only boot from an upload. */
-  'image/image.c6img.gz',
+  /* THE SINGLE CONTAINER: the rootfs + the image's own busybox row + the
+   * lifted agent row.  Required and pinned (GZIP_ASSETS) because every default
+   * boot downloads exactly this file; the rootfs-only `image/image.c6img.gz`
+   * and the opt-in `image/image-agent.c6img.gz` are NOT in this list -- the
+   * former is a build input for this container, the latter is superseded by
+   * it, and staging either would put a second container in the deploy. */
+  'image/image-uya.c6img.gz',
+  /* The version manifest: the page reads it on EVERY boot (that is the whole
+   * cache protocol -- compare `version`, download only when it moved), so it
+   * must exist and be non-empty, and its content is gated below (format,
+   * single slot, version, sha256, byte count, a same-origin URL this deploy
+   * really carries). */
+  'rootfs-version.json',
 ];
 
 /* Text files that must never contain a root-relative asset URL. */
@@ -276,46 +286,48 @@ const JS_BUNDLE_MIN_BYTES = {
 };
 const JS_BUNDLE_PROLOGUE = /^\s*(?:"use strict"|'use strict')\s*;/;
 
-const AGENT_CONTAINER = 'image/image-agent.c6img.gz';
-/* The program the opt-in agent container installs: its `kind:"program"` row. */
-const AGENT_PROGRAM_PATH = '/usr/local/bin/uya-agent';
+/* The one container the deploy carries, and the two rows that make it a
+ * single-file firmware: `kind:"image"` /bin/busybox (the guest the page boots,
+ * byte-identical to the alpine:3.22 image's own busybox) and `kind:"program"`
+ * /usr/local/bin/uya-agent (what the shell's PATH resolves and what the
+ * adapter's module store swaps in on execve()). */
+const IMAGE_CONTAINER = 'image/image-uya.c6img.gz';
+const IMAGE_CONTAINER_FORMAT = 'c6os-x64-alpine-image/2';
+const IMAGE_ROW_PATH = '/bin/busybox';
+const PROGRAM_ROW_PATH = '/usr/local/bin/uya-agent';
+/* The argv the row was lifted with.  It is recorded in the container, and the
+ * published file was produced with `--argv uya-agent,--version`; the same ELF
+ * lifted without it is 4 B larger, so the flag is part of the artifact's
+ * identity (see web/x64-alpine/README.md, "Build the single-file
+ * container"). */
+const PROGRAM_ROW_ARGV = ['uya-agent', '--version'];
 
 /* Gzip delivery assets: the browser fetches these as ordinary files and
  * inflates them in JS (GitHub Pages has no content-encoding negotiation), so
  * the deploy gate must prove the magic, that each .gz inflates, and that the
  * expanded bytes match the expected size + sha256.  The uya-agent module is
  * gz-only: its 172.9 MB raw form exceeds GitHub's 100 MB per-file limit, so no
- * raw sibling exists (or is allowed) to compare against. */
+ * raw sibling exists (or is allowed) to compare against.  The container is
+ * gz-only for the same reason: it inflates to 148,859,253 B (142 MiB). */
 const GZIP_ASSETS = {
   'build/uya-agent-tui.wasm.gz': {
     minBytes: 1000000,
     expandedBytes: 172940902,
     expandedSha256: '5857692cb7732d476d92128a896abdd66f66bacbe10a04bd0619442ce5bf0067',
   },
-  /* The default image container.  Pinning the INFLATED size and sha256 (not
-   * just the gzip magic) means a regenerated container has to be re-baselined
-   * deliberately, and a truncated upload can never be deployed.  `gzBytes` /
-   * `gzSha256` additionally pin the exact bytes the browser receives, so a
-   * same-content re-compression is a build failure too, not a silent swap of
-   * the published file. */
-  'image/image.c6img.gz': {
+  /* THE SINGLE-FILE CONTAINER, pinned byte-for-byte: 15,086,722 B gz inflating
+   * to 148,859,253 B.  This is what the page downloads on a cold boot, so a
+   * re-packed rootfs, a re-lifted module row or a truncated upload must fail
+   * HERE instead of shipping bytes the manifest vouches for.  Re-baselining
+   * means re-running web/x64-alpine/image/build-uya-image.mjs and
+   * tools/x64-rootfs-publish.mjs, in that order, and updating this pin. */
+  'image/image-uya.c6img.gz': {
     minBytes: 1000000,
-    gzBytes: 6456775,
-    gzSha256: 'a38cea0db0998fa24a41f6a68b111335971f0f64733816b7161b19aab9ca5bd5',
-    expandedBytes: 41730525,
-    expandedSha256: 'be92121a12e737f8893ac22f8274c6995173e6476d0f49afca2f02c61dcd1dbd',
-  },
-  /* The OPT-IN agent container, pinned exactly like the default one: the
-   * shipped gz (14,914,732 B, sha256 37d38e5e…) and the 146,349,702 B /2
-   * container it inflates to.  A regenerated rootfs, a re-lifted agent row or
-   * a truncated upload all fail the deploy instead of publishing a container
-   * the documented `?firmware=` URL promises. */
-  'image/image-agent.c6img.gz': {
-    minBytes: 1000000,
-    gzBytes: 14914732,
-    gzSha256: '37d38e5ea41a4c76b3bcefd230c0a05e59c0ba5bf012b5e11b8ed127ede83aae',
-    expandedBytes: 146349702,
-    expandedSha256: 'b343f35eea0f60f2517ea8386144ef935860a22995d698c5891e538e704c9537',
+    /* 行宽豁免：sha256/字节数常量是单个不可断的字面量。 */
+    gzBytes: 15086722,
+    gzSha256: '4aa8dfa02b0082d3a1b0b0771761aa98aa59eaad7f9682c45dd4278c0a7c0f80',
+    expandedBytes: 148859253,
+    expandedSha256: 'f513f97fe0b0dbfd4c6005390abef12e551ec8372f94492c5a4483eeed03ed34',
   },
 };
 
@@ -503,6 +515,310 @@ function makeFullConfig(env = process.env) {
   return { text, relayUrl };
 }
 
+/* ---- the rootfs version manifest ----------------------------------------
+ * `rootfs-version.json` is the page's version key: the Worker reads it on every
+ * boot, compares its `version` string with the copy already in OPFS, and
+ * downloads the container only when it moved.  It must parse, name a version,
+ * pin the exact bytes it points at, list exactly ONE slot (the single-file
+ * container), and give at least one URL the page can really fetch.
+ *
+ * The preferred URL form is a RELATIVE, same-origin path (`./image/...`): the
+ * container ships in the same Pages artifact, so no CORS applies at all and the
+ * manifest keeps working under the /<repo>/ prefix.  An absolute https URL is
+ * accepted as a mirror only on a host that answers CORS -- measured 2026-12-08:
+ * `github.com/.../releases/download/...` and `api.github.com/.../releases/
+ * assets/<id>` carry no `Access-Control-Allow-Origin` on the final hop, while
+ * raw.githubusercontent.com, the LFS media host, jsDelivr and any *.github.io
+ * origin answer `*`.  A Release download URL is therefore refused outright by
+ * both this gate and tools/x64-rootfs-publish.mjs. */
+const ROOTFS_MANIFEST = 'rootfs-version.json';
+const ROOTFS_MANIFEST_FORMAT = 'c6os-rootfs-distribution/1';
+const ROOTFS_CORS_HOSTS = [
+  'raw.githubusercontent.com',
+  'media.githubusercontent.com',
+  'objects.githubusercontent.com',
+  'cdn.jsdelivr.net',
+];
+
+const RELEASE_DOWNLOAD_PATH = /^\/[^/]+\/[^/]+\/releases\/download\//;
+
+function rootfsUrlVerdict(value) {
+  /* A relative path is same-origin by construction: it needs no CORS
+   * negotiation, and `..` is refused so a manifest can never describe bytes
+   * outside the deployed tree. */
+  if (typeof value === 'string' && value.startsWith('./')) {
+    if (value.includes('..')) {
+      return { ok: false, reason: 'escapes the page tree (..)', cors: false };
+    }
+    if (/[\s\x00-\x1f?#]/.test(value)) {
+      return { ok: false, reason: 'is a same-origin path with a query, fragment'
+        + ' or whitespace', cors: false };
+    }
+    return { ok: true, reason: '', cors: true, sameOrigin: true };
+  }
+  let url;
+  try {
+    url = new URL(value);
+  } catch (_) {
+    return { ok: false, reason: 'is not an absolute URL or a ./ same-origin'
+      + ' path', cors: false };
+  }
+  if (url.protocol !== 'https:') return { ok: false, reason: 'is not https', cors: false };
+  if (url.username || url.password) {
+    return { ok: false, reason: 'carries credentials (a manifest is a public file)', cors: false };
+  }
+  if (url.search || url.hash) {
+    return { ok: false, reason: 'carries a query/fragment: a signed URL is not a'
+      + ' versioned address and expires', cors: false };
+  }
+  const host = url.hostname.toLowerCase();
+  if (/^github\.com$/i.test(host) && RELEASE_DOWNLOAD_PATH.test(url.pathname)) {
+    return {
+      ok: false,
+      reason: 'is a GitHub Release download URL, which answers without'
+        + ' Access-Control-Allow-Origin (a browser cannot fetch it)',
+      cors: false,
+    };
+  }
+  const cors = ROOTFS_CORS_HOSTS.includes(host) || host.endsWith('.github.io');
+  return { ok: true, reason: '', cors };
+}
+
+async function loadRootfsManifest(root) {
+  const text = await fsp.readFile(path.join(root, ROOTFS_MANIFEST), 'utf8')
+    .catch(() => null);
+  if (text === null) throw new Error('missing ' + ROOTFS_MANIFEST + ': the page has no'
+    + ' rootfs version manifest, so it cannot resolve the published container');
+  if (Buffer.byteLength(text) > 64 * 1024) {
+    throw new Error(ROOTFS_MANIFEST + ' is larger than 64 KiB; a version manifest is'
+      + ' a few hundred bytes and the page fetches it on every boot');
+  }
+  assertNoSecrets(ROOTFS_MANIFEST, text);
+  let doc;
+  try {
+    doc = JSON.parse(text);
+  } catch (err) {
+    throw new Error(ROOTFS_MANIFEST + ' is not valid JSON: ' + err.message);
+  }
+  if (!doc || doc.format !== ROOTFS_MANIFEST_FORMAT) {
+    throw new Error(ROOTFS_MANIFEST + ' format is ' + JSON.stringify(doc && doc.format)
+      + ' (expected ' + ROOTFS_MANIFEST_FORMAT + ')');
+  }
+  if (!Array.isArray(doc.assets) || !doc.assets.length) {
+    throw new Error(ROOTFS_MANIFEST + ' lists no assets[] entries');
+  }
+  /* ONE slot, on purpose.  The single container IS the rootfs and the agent, so
+   * a second slot would mean a second container in the deploy (the opt-in
+   * `image-agent` arrangement this round removed) and a page that can boot
+   * something the pin below never measured. */
+  if (doc.assets.length !== 1) {
+    throw new Error(ROOTFS_MANIFEST + ' lists ' + doc.assets.length
+      + ' assets; the single-file container is exactly one slot (default)');
+  }
+  const slots = new Map();
+  for (const asset of doc.assets) {
+    if (!asset || typeof asset.slot !== 'string' || slots.has(asset.slot)) {
+      throw new Error(ROOTFS_MANIFEST + ' has a missing or duplicate asset slot');
+    }
+    if (typeof asset.version !== 'string' || !asset.version.length || asset.version.length > 64) {
+      throw new Error(ROOTFS_MANIFEST + ' slot ' + asset.slot + ' has no usable version string');
+    }
+    if (!/^[0-9a-f]{64}$/.test(String(asset.sha256))) {
+      throw new Error(ROOTFS_MANIFEST + ' slot ' + asset.slot + ' has no sha256 (64 lowercase hex)');
+    }
+    if (!Number.isSafeInteger(asset.bytes) || asset.bytes <= 0) {
+      throw new Error(ROOTFS_MANIFEST + ' slot ' + asset.slot + ' has no positive byte count');
+    }
+    const urls = Array.isArray(asset.urls) ? asset.urls : [];
+    if (!urls.length) throw new Error(ROOTFS_MANIFEST + ' slot ' + asset.slot + ' lists no URL');
+    let cors = 0;
+    for (const url of urls) {
+      const verdict = rootfsUrlVerdict(url);
+      if (!verdict.ok) {
+        throw new Error(ROOTFS_MANIFEST + ' slot ' + asset.slot + ' url ' + url + ' '
+          + verdict.reason);
+      }
+      if (verdict.cors) cors += 1;
+    }
+    if (!cors) {
+      throw new Error(ROOTFS_MANIFEST + ' slot ' + asset.slot + ' lists no CORS-readable URL:'
+        + ' the page could not fetch any of ' + urls.join(', ') + ' from a browser');
+    }
+    slots.set(asset.slot, asset);
+  }
+  if (!slots.has('default')) {
+    throw new Error(ROOTFS_MANIFEST + ' has no "default" slot: index.html points the'
+      + ' boot at slot "default" (PAGE.rootfsSlot)');
+  }
+  return { doc, slots, text };
+}
+
+/* The manifest must describe the container in THIS tree.  That cross-check is
+ * what replaces the old GZIP_ASSETS pin: a regenerated rootfs moves the sha, and
+ * a manifest that was not re-published fails the deploy instead of shipping a
+ * version string that points at stale bytes.  With the container staged, the
+ * manifest's URL is also checked against the file it will actually resolve to:
+ * a relative path that names anything but the shipped container (or nothing at
+ * all) would 404 on the deployed site. */
+function checkRootfsManifest(manifest, measured) {
+  const asset = manifest.slots.get('default');
+  for (const [field, want, got] of [
+    ['sha256', asset.sha256, measured.gzSha256],
+    ['bytes', asset.bytes, measured.gzBytes],
+    ['containerSha256', asset.containerSha256, measured.containerSha256],
+    ['containerBytes', asset.containerBytes, measured.containerBytes],
+  ]) {
+    if (want === undefined) continue;
+    if (want !== got) {
+      throw new Error('rootfs-version.json slot default ' + field + ' is ' + got
+        + ' but web/x64-alpine/' + IMAGE_CONTAINER + ' is ' + want
+        + ': re-publish the manifest (tools/x64-rootfs-publish.mjs) or restore the file');
+    }
+  }
+  if (asset.format && asset.format !== measured.format) {
+    throw new Error('rootfs-version.json slot default format is ' + asset.format
+      + ' but the container is ' + measured.format);
+  }
+  /* The manifest names the image REFERENCE ("alpine:3.22-uya"); the container
+   * may record a longer provenance string that starts with it, because that
+   * string is baked into the bytes and cannot be shortened afterwards. */
+  const sourceOk = measured.source === asset.source
+    || measured.source.startsWith(asset.source + ' ');
+  if (asset.source && !sourceOk) {
+    throw new Error(ROOTFS_MANIFEST + ' slot default source is ' + asset.source
+      + ' but the container records ' + measured.source);
+  }
+  /* The URL the page will fetch must BE the file this deploy carries.  A
+   * relative path is resolved against the manifest's own directory, so
+   * './image/image-uya.c6img.gz' at the Pages root is exactly the staged copy;
+   * anything else (a stale name, another container, an external host) would
+   * download bytes the pin above did not measure. */
+  if (!(asset.urls || []).includes('./' + IMAGE_CONTAINER)) {
+    throw new Error(ROOTFS_MANIFEST + ' slot default urls '
+      + JSON.stringify(asset.urls) + ' do not include ./' + IMAGE_CONTAINER
+      + ': the manifest must name the container this deploy stages');
+  }
+  return asset;
+}
+
+/* THE SINGLE-FILE FIRMWARE.  A `/2` container is rootfs + installed wasm
+ * modules, and this deploy ships exactly one of them.  What must hold:
+ *
+ *   - format `c6os-x64-alpine-image/2`: a `/1` container carries no module
+ *     table, so the boot would need a separate guest wasm (the arrangement this
+ *     round removed);
+ *   - a `kind:"image"` row at /bin/busybox that really carries a wasm module:
+ *     `firmwareGuestModule()` in the page boots that row as the guest, so a
+ *     missing or truncated row means the page cannot boot at all;
+ *   - a `kind:"program"` row at /usr/local/bin/uya-agent carrying the argv it
+ *     was lifted with: the shell execve()s that path and the adapter's module
+ *     store swaps this row in, so without it `uya-agent` is a dead path;
+ *   - `source`: the docker image reference (never the build machine's
+ *     directory), which is what the manifest's `source` is compared against.
+ *
+ * Returns the measured facts the manifest gate and the log need. */
+function checkShippedContainer(parsed) {
+  const manifest = parsed.manifest;
+  const rows = Array.isArray(manifest.modules) ? manifest.modules : [];
+  if (manifest.format !== IMAGE_CONTAINER_FORMAT) {
+    throw new Error(IMAGE_CONTAINER + ' format is '
+      + JSON.stringify(manifest.format) + ' (expected ' + IMAGE_CONTAINER_FORMAT
+      + ': a /1 container has no module table, so the boot would need a'
+      + ' separate guest wasm)');
+  }
+  const source = manifest.source;
+  if (typeof source !== 'string' || source.length === 0) {
+    throw new Error(IMAGE_CONTAINER + ' manifest.source is empty: it must'
+      + ' record the docker image reference (e.g. "alpine:3.22-uya"), not be'
+      + ' blank');
+  }
+  if (source.startsWith('/') || source.startsWith('file:')) {
+    throw new Error(IMAGE_CONTAINER + ' manifest.source is a local path ('
+      + JSON.stringify(source) + '): it must be the image reference, not the'
+      + " build machine's directory");
+  }
+  const imageRow = rows.find((row) => row && row.kind === 'image');
+  if (!imageRow) {
+    throw new Error(IMAGE_CONTAINER + ' has no kind:"image" row: the boot would'
+      + ' fall back to the bundled busybox-sh-uya.wasm');
+  }
+  if (imageRow.path !== IMAGE_ROW_PATH) {
+    throw new Error(IMAGE_CONTAINER + ' image row is '
+      + JSON.stringify(imageRow.path) + ', expected ' + IMAGE_ROW_PATH);
+  }
+  const imageBytes = parsed.modules && parsed.modules.get(imageRow.path);
+  if (!imageBytes || !imageBytes.byteLength) {
+    throw new Error(IMAGE_CONTAINER + ' carries no bytes for its image row '
+      + imageRow.path);
+  }
+  if (imageBytes.subarray(0, 4).toString('hex') !== '0061736d') {
+    const magic = imageBytes.subarray(0, 4).toString('hex');
+    throw new Error(IMAGE_CONTAINER + ' image row ' + imageRow.path
+      + ' is not a wasm module (magic 0x' + magic + ')');
+  }
+  if (imageBytes.byteLength < 100000) {
+    throw new Error(IMAGE_CONTAINER + ' image row ' + imageRow.path
+      + ' is truncated (' + imageBytes.byteLength + ' B)');
+  }
+  if (Number(imageRow.bytes) !== imageBytes.byteLength) {
+    throw new Error(IMAGE_CONTAINER + ' image row says ' + imageRow.bytes
+      + ' B but the module table carries ' + imageBytes.byteLength + ' B');
+  }
+  checkRowDigests(imageRow, imageRow.path);
+  const programRow = rows.find((row) => row && row.kind === 'program'
+    && row.path === PROGRAM_ROW_PATH);
+  if (!programRow) {
+    throw new Error(IMAGE_CONTAINER + ' has no kind:"program" row at '
+      + PROGRAM_ROW_PATH + ' (rows: '
+      + rows.map((row) => row && row.kind + ' ' + row.path).join(', ')
+      + '): the single container IS the agent image, that is its whole point');
+  }
+  const programBytes = parsed.modules && parsed.modules.get(programRow.path);
+  if (!programBytes || programBytes.byteLength < 1000000) {
+    throw new Error(IMAGE_CONTAINER + ' program row ' + PROGRAM_ROW_PATH
+      + ' carries ' + (programBytes ? programBytes.byteLength : 0) + ' B: the'
+      + ' lifted agent is ~98 MB and a truncated row boots a dead `uya-agent`');
+  }
+  if (programBytes.subarray(0, 4).toString('hex') !== '0061736d') {
+    throw new Error(IMAGE_CONTAINER + ' program row ' + PROGRAM_ROW_PATH
+      + ' is not a wasm module');
+  }
+  if (Number(programRow.bytes) !== programBytes.byteLength) {
+    throw new Error(IMAGE_CONTAINER + ' program row says ' + programRow.bytes
+      + ' B but the module table carries ' + programBytes.byteLength + ' B');
+  }
+  checkRowDigests(programRow, PROGRAM_ROW_PATH);
+  /* The argv the row was lifted with is part of the artifact's identity: the
+   * same ELF lifted without `--argv` is a different wasm (98,920,570 vs
+   * 98,920,563 B), so a re-lift that dropped the flag must not ship. */
+  if (JSON.stringify(programRow.argv) !== JSON.stringify(PROGRAM_ROW_ARGV)) {
+    throw new Error(IMAGE_CONTAINER + ' program row argv is '
+      + JSON.stringify(programRow.argv) + ', expected '
+      + JSON.stringify(PROGRAM_ROW_ARGV) + ': rebuild the container with'
+      + ' --argv ' + PROGRAM_ROW_ARGV.join(','));
+  }
+  return {
+    format: manifest.format,
+    source,
+    imageBytes: imageBytes.byteLength,
+    programBytes: programBytes.byteLength,
+    argv: programRow.argv.slice(),
+  };
+}
+
+/* Both module rows declare the wasm sha256 and the sha256 of the native ELF
+ * they were lifted from; the page's own reader trusts them, so a malformed
+ * digest is a broken artifact, not a cosmetic defect. */
+function checkRowDigests(row, path) {
+  for (const label of ['sha256', 'elfSha256']) {
+    const value = String(row[label]);
+    if (!/^[0-9a-f]{64}$/.test(value)) {
+      throw new Error(IMAGE_CONTAINER + ' row ' + path + ' has no valid '
+        + label + ' (got ' + JSON.stringify(row[label]) + ')');
+    }
+  }
+}
+
 async function main(argv) {
   let dist = DEFAULT_DIST;
   let quiet = false;
@@ -567,106 +883,44 @@ async function main(argv) {
   const fullImage = await loadFullImage();
   const fullConfig = makeFullConfig(process.env);
 
-  /* The DEFAULT IMAGE, validated with the very parser the page ships, so a
-   * broken container fails THIS deploy instead of every browser that loads the
-   * page.  It must be a `/2` container (a `/1` one carries no module table, and
-   * the whole point of the default is that the image's own /bin/busybox boots
-   * without a separate guest wasm), it must name the docker image it was built
-   * from, and its one module row must be a real wasm module whose declared
-   * hashes are well formed. */
-  const { parseFirmwareContainerAny, firmwareGuestModule } = await import(
+  /* THE SINGLE-FILE FIRMWARE.  Validated with the very parser the page ships,
+   * so a broken container fails THIS deploy instead of every browser that
+   * loads the page; checkShippedContainer() lists what has to hold. */
+  const { parseFirmwareContainerAny } = await import(
     pathToFileURL(path.join(SRC, 'web', 'image-firmware.mjs')).href);
-  const imageContainerGz = await fsp.readFile(path.join(SRC, 'image', 'image.c6img.gz'));
+  const imageContainerGz = await fsp.readFile(path.join(SRC, IMAGE_CONTAINER));
   let imageContainer;
   try {
     imageContainer = parseFirmwareContainerAny(gunzipSync(imageContainerGz));
   } catch (err) {
-    throw new Error('image/image.c6img.gz does not parse as a firmware container: ' +
-      ((err && (err.code ? err.code + ': ' : '') + err.message) || err));
+    const detail = (err && (err.code ? err.code + ': ' : '') + err.message)
+      || err;
+    throw new Error(IMAGE_CONTAINER + ' does not parse as a firmware'
+      + ' container: ' + detail);
   }
-  const imageManifest = imageContainer.manifest;
-  if (imageManifest.format !== 'c6os-x64-alpine-image/2') {
-    throw new Error('image/image.c6img.gz format is ' + JSON.stringify(imageManifest.format) +
-      ' (expected c6os-x64-alpine-image/2: a /1 container has no module table, so the' +
-      ' default boot would need a separate guest wasm)');
-  }
-  if (typeof imageManifest.source !== 'string' || imageManifest.source.length === 0) {
-    throw new Error('image/image.c6img.gz manifest.source is empty: it must record the' +
-      ' docker image reference (e.g. "alpine:3.22"), not be blank');
-  }
-  if (imageManifest.source.startsWith('/') || imageManifest.source.startsWith('file:')) {
-    throw new Error('image/image.c6img.gz manifest.source is a local path (' +
-      JSON.stringify(imageManifest.source) + '): it must be the image reference, not the' +
-      ' build machine\'s directory');
-  }
-  const imageGuest = firmwareGuestModule(imageContainer);
-  if (!imageGuest) {
-    throw new Error('image/image.c6img.gz has no guest module row (modules[] / module bytes):' +
-      ' the default boot would fall back to the bundled busybox-sh-uya.wasm');
-  }
-  if (imageGuest.bytes.subarray(0, 4).toString('hex') !== '0061736d') {
-    throw new Error('image/image.c6img.gz module ' + imageGuest.path + ' is not a wasm binary' +
-      ' (magic 0x' + imageGuest.bytes.subarray(0, 4).toString('hex') + ')');
-  }
-  if (imageGuest.bytes.byteLength < 100000) {
-    throw new Error('image/image.c6img.gz module ' + imageGuest.path + ' is truncated (' +
-      imageGuest.bytes.byteLength + ' B)');
-  }
-  for (const [label, value] of [['sha256', imageGuest.sha256], ['elfSha256', imageGuest.elfSha256]]) {
-    if (!/^[0-9a-f]{64}$/.test(String(value))) {
-      throw new Error('image/image.c6img.gz module ' + imageGuest.path + ' has no valid ' +
-        label + ' (got ' + JSON.stringify(value) + ')');
-    }
-  }
+  const shipped = checkShippedContainer(imageContainer);
 
-  /* The OPT-IN agent container is validated with the same parser and one extra
-   * fact: it must really carry the agent as a `kind:"program"` row at
-   * /usr/local/bin/uya-agent.  A rootfs-only rebuild (or a container whose
-   * agent row was dropped) still parses, so only this check catches it -- and
-   * without it the documented `?firmware=` URL would boot a container that
-   * cannot run `uya-agent` at all.  Its entry row must be a wasm module too:
-   * the guest comes out of the container exactly as for the default image. */
-  const agentContainerGz = await fsp.readFile(path.join(SRC, AGENT_CONTAINER));
-  let agentContainer;
-  try {
-    agentContainer = parseFirmwareContainerAny(gunzipSync(agentContainerGz));
-  } catch (err) {
-    throw new Error(AGENT_CONTAINER + ' does not parse as a firmware container: ' +
-      ((err && (err.code ? err.code + ': ' : '') + err.message) || err));
-  }
-  const agentManifest = agentContainer.manifest;
-  if (agentManifest.format !== 'c6os-x64-alpine-image/2') {
-    throw new Error(AGENT_CONTAINER + ' format is ' + JSON.stringify(agentManifest.format) +
-      ' (expected c6os-x64-alpine-image/2: the opt-in boot takes its guest from the container)');
-  }
-  const agentGuest = firmwareGuestModule(agentContainer);
-  if (!agentGuest) {
-    throw new Error(AGENT_CONTAINER + ' has no kind:"image" guest module row: the opt-in boot' +
-      ' would need a separate guest wasm download');
-  }
-  if (agentGuest.bytes.subarray(0, 4).toString('hex') !== '0061736d') {
-    throw new Error(AGENT_CONTAINER + ' module ' + agentGuest.path + ' is not a wasm binary' +
-      ' (magic 0x' + agentGuest.bytes.subarray(0, 4).toString('hex') + ')');
-  }
-  if (!/^[0-9a-f]{64}$/.test(String(agentGuest.elfSha256))) {
-    throw new Error(AGENT_CONTAINER + ' module ' + agentGuest.path + ' has no valid elfSha256' +
-      ' (got ' + JSON.stringify(agentGuest.elfSha256) + ')');
-  }
-  const agentRows = Array.isArray(agentManifest.modules) ? agentManifest.modules : [];
-  const agentProgram = agentRows.find((row) => row && row.kind === 'program' &&
-    row.path === AGENT_PROGRAM_PATH);
-  if (!agentProgram) {
-    throw new Error(AGENT_CONTAINER + ' has no kind:"program" row at ' + AGENT_PROGRAM_PATH +
-      ' (rows: ' + agentRows.map((row) => row && row.kind + ' ' + row.path).join(', ') +
-      '): the opt-in image must install the agent, that is its whole point');
-  }
-  if (!Number.isSafeInteger(agentProgram.bytes) || agentProgram.bytes < 1000000) {
-    throw new Error(AGENT_CONTAINER + ' program row ' + AGENT_PROGRAM_PATH + ' is truncated (' +
-      JSON.stringify(agentProgram.bytes) + ' B)');
-  }
-  if (!/^[0-9a-f]{64}$/.test(String(agentProgram.sha256))) {
-    throw new Error(AGENT_CONTAINER + ' program row ' + AGENT_PROGRAM_PATH + ' has no valid' +
-      ' sha256 (got ' + JSON.stringify(agentProgram.sha256) + ')');
+  /* THE VERSION MANIFEST GATE.  The page reads this on every boot and downloads
+   * the container only when `version` moved, so the manifest and the staged
+   * bytes must agree: (a) it parses with its own format, (b) it lists exactly
+   * one slot with a version plus sha256/byte count, (c) its URL resolves to the
+   * container THIS deploy carries, and (d) it describes THIS container -- so
+   * a regenerated rootfs, a stale manifest, an expired signed URL or a
+   * hand-edited version string all fail the deploy instead of shipping a page
+   * that downloads the wrong (or no) image. */
+  const rootfsManifest = await loadRootfsManifest(SRC);
+  const rootfsAsset = checkRootfsManifest(rootfsManifest, {
+    gzBytes: imageContainerGz.length,
+    gzSha256: sha256(imageContainerGz),
+    containerBytes: imageContainer.meta.totalBytes,
+    containerSha256: sha256(gunzipSync(imageContainerGz)),
+    format: shipped.format,
+    source: shipped.source,
+  });
+  if (!quiet) {
+    log('rootfs container: ' + IMAGE_CONTAINER + ' ' + imageContainerGz.length +
+      ' B gz, ' + shipped.imageBytes + ' B busybox row + ' +
+      shipped.programBytes + ' B agent row, version ' + rootfsAsset.version);
   }
 
   for (const [rel, minBytes] of Object.entries(WASM_MIN_BYTES)) {
@@ -801,6 +1055,54 @@ async function main(argv) {
       throw new Error('built dist is missing required file: ' + rel);
     }
   }
+  /* EXACTLY ONE CONTAINER may be staged.  The rootfs-only `image.c6img.gz` is a
+   * build input for the shipped one and the opt-in `image-agent.c6img.gz` is
+   * superseded by it (the single container installs the agent itself), so
+   * staging either would put a second container in the Pages artifact -- two
+   * files claiming to be "the image", one of them unverified.  The /1
+   * manifest+blob pair is banned for the older reason: the /2 container
+   * replaces it. */
+  for (const banned of [
+    'image/image.c6img.gz',
+    'image/image-agent.c6img.gz',
+    'image/image.bin',
+    'image/manifest.json',
+  ]) {
+    const st = await fsp.stat(path.join(dist, banned)).catch(() => null);
+    if (st) {
+      throw new Error('built dist stages ' + banned + ': the deploy carries'
+        + ' exactly one container, ' + IMAGE_CONTAINER + ' (named by '
+        + ROOTFS_MANIFEST + ')');
+    }
+  }
+  /* The staged manifest must be byte-identical to the source one: the deploy
+   * gate's numbers are the page's numbers, and a build-time rewrite would make
+   * the two disagree. */
+  const stagedManifest = await fsp.readFile(path.join(dist, ROOTFS_MANIFEST));
+  const sourceManifest = await fsp.readFile(path.join(SRC, ROOTFS_MANIFEST));
+  if (sha256(stagedManifest) !== sha256(sourceManifest)) {
+    throw new Error('staged ' + ROOTFS_MANIFEST + ' differs from the source manifest;'
+      + ' the build must not rewrite it');
+  }
+  /* The manifest's same-origin URL must resolve to the staged copy, byte for
+   * byte: that path is exactly what a cold visitor downloads, so a manifest
+   * that names a moved or renamed container would 404 on the deployed site
+   * while every other gate stayed green. */
+  for (const url of rootfsAsset.urls) {
+    if (!String(url).startsWith('./')) continue;
+    const staged = path.join(dist, String(url).slice(2));
+    const st = await fsp.stat(staged).catch(() => null);
+    if (!st || !st.isFile()) {
+      throw new Error(ROOTFS_MANIFEST + ' names ' + url + ' but the deploy'
+        + ' does not stage that file');
+    }
+    const bytes = await fsp.readFile(staged);
+    const wrongBytes = bytes.length !== rootfsAsset.bytes;
+    if (wrongBytes || sha256(bytes) !== rootfsAsset.sha256) {
+      throw new Error('staged ' + url + ' does not match ' + ROOTFS_MANIFEST
+        + ' (byte count or sha256 differs): re-publish the manifest');
+    }
+  }
 
   /* The deployed document must carry the id, the placeholder URLs must be gone,
    * and every URL that has to stay in step must carry the same id. */
@@ -883,19 +1185,25 @@ async function main(argv) {
   log('agent delivery: ' + agentGzRel + ' ' + gzAgent.size + ' B -> ' +
     GZIP_ASSETS[agentGzRel].expandedBytes + ' B expanded, gz-only (the raw module ' +
     'exceeds the GitHub 100 MB per-file limit and is not in the repo)');
-  log('default image: image/image.c6img.gz ' + imageContainerGz.length + ' B gz -> ' +
-    imageContainer.meta.totalBytes + ' B container, ' + imageManifest.format + ', ' +
-    imageContainer.meta.entries + ' entries, ' + imageContainer.meta.modules +
-    ' module row(s) ' + imageContainer.meta.moduleBytes + ' B of .c6wasm ' +
-    '(guest ' + imageGuest.path + ', ELF sha256 ' + imageGuest.elfSha256.slice(0, 16) + '…, ' +
-    'image ' + imageManifest.source + ')');
+  log('single-file firmware: ' + IMAGE_CONTAINER + ' '
+    + imageContainerGz.length + ' B gz -> ' + imageContainer.meta.totalBytes
+    + ' B container, ' + shipped.format + ', ' + imageContainer.meta.entries
+    + ' entries, ' + imageContainer.meta.modules + ' module rows '
+    + imageContainer.meta.moduleBytes + ' B of .c6wasm');
+  log('  rows: image ' + IMAGE_ROW_PATH + ' ' + shipped.imageBytes + ' B,'
+    + ' program ' + PROGRAM_ROW_PATH + ' ' + shipped.programBytes + ' B, argv '
+    + JSON.stringify(shipped.argv) + '; image '
+    + JSON.stringify(shipped.source));
+  log('rootfs version: ' + ROOTFS_MANIFEST + ' slot default '
+    + rootfsAsset.version + ' -> ' + rootfsAsset.bytes + ' B gz (sha256 '
+    + String(rootfsAsset.sha256).slice(0, 16) + '…); the container IS staged:'
+    + ' a cold boot downloads it once, OPFS serves every later one');
+  log('  download urls: ' + rootfsAsset.urls.map((url) => {
+    const verdict = rootfsUrlVerdict(url);
+    return url + (verdict.sameOrigin ? ' [same origin: no CORS needed]'
+      : verdict.cors ? ' [CORS ok]' : ' [no CORS header: CLI/CI mirror only]');
+  }).join(', '));
   log('x64 net bridge: web/net-worker.bundle.js ' + netWorker.size + ' B (JS bundle)');
-  log('opt-in agent image: ' + AGENT_CONTAINER + ' ' + agentContainerGz.length + ' B gz -> ' +
-    agentContainer.meta.totalBytes + ' B container, ' + agentManifest.format + ', ' +
-    agentContainer.meta.entries + ' entries, ' + agentContainer.meta.modules +
-    ' module row(s) ' + agentContainer.meta.moduleBytes + ' B of .c6wasm (guest ' +
-    agentGuest.path + ', program ' + agentProgram.path + ' ' + agentProgram.bytes + ' B) ' +
-    '-- shipped, but NOT part of a default boot (only ?firmware= asks for it)');
   log('full page: ' + FULL_FILES.length + ' page files + ' + FULL_SHARED_FILES.length +
     ' shared + image/' + fullImage.files.length + ' files + ' + FULL_LICENSE_FILES.length +
     ' licenses; relay=' + JSON.stringify(fullConfig.relayUrl) + ' (public defaults only)');
