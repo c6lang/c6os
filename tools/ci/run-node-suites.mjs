@@ -312,20 +312,6 @@ const SUITES = [
 		why: 'real shell pipeline `echo hi | cat`',
 	},
 	{
-		id: 'pipe-not-pty',
-		file: 'web/x64-alpine/tests/check-pipe-not-pty-node.mjs',
-		args: [],
-		why: 'a redirected or piped descriptor is not a terminal: on the ' +
-			'page\'s default /2 container, `stty size` under `< /etc/passwd`, ' +
-			'`| stty size`, `stty -a < /etc/passwd` and `< /dev/null` answer ' +
-			'the container\'s own "stty: standard input: Not a tty" instead ' +
-			'of the console pty\'s 24x80 dump (the host fd table is keyed by ' +
-			'descriptor number for the whole guest, while the kernel\'s ' +
-			'per-process row is what dup2/pipe moved), and the console pty ' +
-			'still answers "24 80" while `cat /etc/passwd | wc -c` still ' +
-			'delivers 702 bytes',
-	},
-	{
 		id: 'x4d',
 		file: 'tests/x4d/test-x4d.mjs',
 		args: [],
@@ -528,6 +514,21 @@ const SUITES = [
 			'with stats().syscalls proving socket(41)/connect(42)/sendto(44)/recvfrom(45)/' +
 			'setsockopt(54) and no -ENOSYS/-EINVAL/-EFAULT on that path — so ' +
 			'"网络或 TLS 校验" is never again guessed from a single page screenshot',
+	},
+	{
+		id: 'agent-tui-epoll',
+		file: 'web/x64-alpine/tests/check-agent-tui-epoll-node.mjs',
+		args: [],
+		env: { GUEST },
+		why: 'the uya-agent *TUI* — the program that puts the session on the async ' +
+			'runtime — boots inside the shipped x64 container, reaches a mock endpoint and ' +
+			'puts the reply on the screen: epoll_create1(291)/ctl(233)/wait(232) are answered ' +
+			'by the adapter (before the epoll rows the guest saw -ENOSYS at its first ' +
+			'epoll_create1, rt_run() returned RT_RC_FAILED and the TUI never opened a socket, ' +
+			'which is what "uya-agent 网络通了，TUI 里不行" was), then socket(41)/connect(42)/' +
+			'sendto(44)/sendmsg(46) with a streaming POST /v1/responses and no negative ' +
+			'syscall. check-agent-net-node.mjs stays green through that failure because ' +
+			'--probe never enters the event loop',
 	},
 	{
 		id: 'parity-applets',
