@@ -73,6 +73,8 @@
  *   --max-bytes <n|K|M|G>  abort if the packed blob would exceed n bytes
  *                          (also guards the tar size); default: no limit
  *   --source <label>       override manifest.source
+ *   --generated-at <iso>   pin manifest.generatedAt (default: the wall clock,
+ *                          which makes the sha256 change on every run)
  *   --json                 print one machine-readable JSON summary object
  *   --help                 this text
  *
@@ -517,13 +519,12 @@ export function packRootfs(rootDir, opts = {}) {
 		format: FIRMWARE_FORMAT,
 		source: opts.source ?? rootDir,
 		sourceSha256,
-		generatedAt: new Date().toISOString(),
+		generatedAt: opts.generatedAt ?? new Date().toISOString(),
 		blob: 'image.bin',
 		blobBytes: blob.length,
 		writable: [...(opts.writable ?? FIRMWARE_WRITABLE)],
 		entries,
 	};
-	if (opts.generatedAt) manifest.generatedAt = opts.generatedAt;
 	const counts = {
 		entries: entries.length,
 		dirs: entries.filter((e) => e.kind === 'dir').length,
@@ -819,6 +820,21 @@ export function parseBytes(value, what = 'bytes') {
 	return Math.floor(Number(m[1]) * mult);
 }
 
+/**
+ * An ISO-8601 instant for `manifest.generatedAt`, normalised to UTC with
+ * milliseconds (`Date.prototype.toISOString`).  Pinning it is what makes two
+ * builds of the same input byte-identical; the wall clock otherwise moves the
+ * field and the gzip length by a few bytes on every run.
+ */
+export function parseGeneratedAt(value, what = '--generated-at') {
+	const text = String(value ?? '').trim();
+	const ms = Date.parse(text);
+	if (!text || Number.isNaN(ms)) {
+		throw new Error(`${what}: cannot parse date ${JSON.stringify(value)} (use an ISO-8601 instant, e.g. 2026-12-08T04:06:58.329Z)`);
+	}
+	return new Date(ms).toISOString();
+}
+
 function sanitizeName(name) {
 	const clean = String(name || 'image').replace(/[^A-Za-z0-9._-]+/g, '_').replace(/^[._-]+|[._-]+$/g, '');
 	return clean || 'image';
@@ -852,6 +868,8 @@ const USAGE = `usage: node tools/x64-docker-image.mjs <ref|url> [options]
   --gzip-level <1-9>    gzip level (default 6)
   --max-bytes <n|K|M|G> abort if the packed blob would exceed this size
   --source <label>      override manifest.source
+  --generated-at <iso>  pin manifest.generatedAt (default: the wall clock, so
+                        two runs differ by a few bytes and the sha moves)
   --json                print a machine-readable JSON summary
   --help                this text
 `;
@@ -869,6 +887,7 @@ function parseArgs(argv) {
 		gzipLevel: DEFAULT_GZIP_LEVEL,
 		maxBytes: 0,
 		source: null,
+		generatedAt: null,
 		json: false,
 		help: false,
 	};
@@ -919,6 +938,9 @@ function parseArgs(argv) {
 				break;
 			case '--source':
 				opts.source = need('--source');
+				break;
+			case '--generated-at':
+				opts.generatedAt = parseGeneratedAt(need('--generated-at'));
 				break;
 			case '--json':
 				opts.json = true;
@@ -1008,6 +1030,7 @@ export async function packImage(opts) {
 			maxBytes: opts.maxBytes ?? 0,
 			writable: opts.writable,
 			sourceTar: tarPath,
+			generatedAt: opts.generatedAt,
 		});
 	} catch (err) {
 		dropTemp();
@@ -1060,6 +1083,8 @@ export async function packImage(opts) {
 		compressedBytes: written.bytes,
 		sha256: written.sha256,
 		gzipLevel: opts.gzipLevel ?? DEFAULT_GZIP_LEVEL,
+		generatedAt: packed.manifest.generatedAt,
+		generatedAtPinned: Boolean(opts.generatedAt),
 		out: outPath,
 		uploadHint: `upload ${path.basename(outPath)} in the page's firmware upload box (.c6img.gz)`,
 	};
@@ -1083,6 +1108,16 @@ function printSummary(summary) {
 		`  gzip:    level ${summary.gzipLevel} -> ${summary.compressedBytes} B compressed (${summary.containerBytes} B container)`
 	);
 	lines.push(`  sha256:  ${summary.sha256}`);
+	lines.push(
+		`  at:      ${summary.generatedAt} (manifest.generatedAt` +
+			`${summary.generatedAtPinned ? ', pinned by --generated-at' : ', wall clock'})`
+	);
+	if (!summary.generatedAtPinned) {
+		lines.push(
+			'  note:    manifest.generatedAt is the wall clock, so this sha256 is not' +
+				' reproducible; pass --generated-at <iso> to pin it'
+		);
+	}
 	lines.push(`  upload:  ${summary.uploadHint}`);
 	if (summary.rootfs) lines.push(`  kept:    ${summary.rootfs}`);
 	return lines.join('\n');

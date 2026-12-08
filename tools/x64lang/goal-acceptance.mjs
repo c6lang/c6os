@@ -179,6 +179,36 @@ const S5_TOOL = path.join(HERE, 's5-four-commands.mjs');
  * by name (CHAIN_DOC §6.1 row 3; docs/x64lang-s5-tcb-argv-plan.md §5.3.2). */
 const DF_COLUMNS_TOOL = path.join(HERE, 's5-df-columns.mjs');
 const CHAIN_DOC = 'docs/x64lang-patch-chain.md';
+/* The banner says how long the chain is, so it must agree with the chain.
+ * §1 lists it, in order, as one whitespace-separated fenced block; count that
+ * list instead of keeping a second copy of the number (the banner said "22
+ * patches" for a chain that had grown to 44).  The fallback is only for a
+ * tree where the doc is absent (a lone copy of this tool). */
+const CHAIN_PATCHES_FALLBACK = 44;
+let chainPatchCountCache = null;
+
+/** Number of patches in CHAIN_DOC §1, read from §1 itself. */
+function chainPatchCount() {
+	if (chainPatchCountCache !== null) return chainPatchCountCache;
+	let text = '';
+	try {
+		text = fs.readFileSync(path.join(REPO, CHAIN_DOC), 'utf8');
+	} catch {
+		text = '';
+	}
+	/* §1 runs from its heading to the next `## <n>` heading; the chain list is
+	 * the one fenced block in it (the prose around it opens no fence). */
+	const at = text.search(/^## 1[. ]/m);
+	const rest = at < 0 ? '' : text.slice(at + 1);
+	const next = rest.search(/^## \d/m);
+	const section = next < 0 ? rest : rest.slice(0, next);
+	const fence = section.match(/^```[^\n]*\n([\s\S]*?)^```/m);
+	const names = fence
+		? fence[1].split(/\s+/).filter((s) => /^[a-z0-9][a-z0-9._-]*$/.test(s))
+		: [];
+	chainPatchCountCache = names.length || CHAIN_PATCHES_FALLBACK;
+	return chainPatchCountCache;
+}
 
 const DEFAULT_IMAGE = 'alpine:3.22';
 /* Repo-relative on purpose: the chain of CHAIN_DOC §2 builds the lifter into
@@ -2092,7 +2122,7 @@ export function printDryRun(opts, plan) {
 	say(`  image      ${opts.image}  (local only: --no-pull, no network)`);
 	say(`  x64lang    ${plan.x64lang}  ${plan.x64langPresent ? '[present]' : '[MISSING: stage 2 will be BLOCKED]'}`);
 	say(`  work       ${plan.work}${opts.firmware ? '  (container reused)' : ''}`);
-	say(`  chain      ${CHAIN_DOC} §1 (22 patches), §5 (dynamic image), §6 (this gate)`);
+	say(`  chain      ${CHAIN_DOC} §1 (${chainPatchCount()} patches), §5 (dynamic image), §6 (this gate)`);
 	say(`  rows       ${ROWS.map((r) => `${r.id} ${r.name}`).join(' | ')}`);
 	say(`  lift       product path: ${LIFT_ALL_FLAG} (${PRODUCT_LIFT_TOOL}'s flags — the artifact the page boots);`);
 	say(`             the default walk (${plan.defaultWalk}) is measured and printed as an informational ` +
@@ -2812,7 +2842,7 @@ async function main() {
 	console.log(`  image      ${opts.image}`);
 	console.log(`  x64lang    ${x64lang}${lifterProblem(x64lang) ? '  (UNUSABLE: row 2 will be BLOCKED and says why)' : ''}`);
 	console.log(`  work       ${work}`);
-	console.log(`  chain      ${CHAIN_DOC} §1 (22 patches) / §5 (the dynamic image) / §6 (this gate)`);
+	console.log(`  chain      ${CHAIN_DOC} §1 (${chainPatchCount()} patches) / §5 (the dynamic image) / §6 (this gate)`);
 	console.log(`  rows       ${ROWS.map((r) => `${r.id} ${r.name}`).join(' | ')}`);
 	console.log('');
 

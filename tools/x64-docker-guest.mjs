@@ -2743,7 +2743,6 @@ export async function buildGuest(inputOpts) {
 		timings.linkMs = now() - t;
 		} else if (!moduleBuild) {
 			timings.linkMs = 0;
-			if (opts.gzip) warnings.push('--gzip is only produced by the ir link; ignored for --backend=direct');
 			if (opts.asyncify) warnings.push('--asyncify is only produced by the ir link; ignored for --backend=direct');
 			if (opts.split || opts.jobs) warnings.push('--split/--jobs only apply to the ir link; ignored for --backend=direct');
 		}
@@ -2754,12 +2753,15 @@ export async function buildGuest(inputOpts) {
 		let gzipInfo = null;
 		if (opts.gzip) {
 			const gzPath = `${wasmTmp}.gz`;
-			if (moduleBuild) {
-				/* deterministic `gzip -n` equivalent (mtime 0, no name) */
-				gzipInfo = gzipToFile(wasmTmp, gzPath);
-			} else {
+			if (usedBackend === 'ir') {
+				/* the IR link wrote it: `build-guest-fast.sh --gzip` */
 				if (!fs.existsSync(gzPath)) throw fail('ELINK', `--gzip requested but build-guest-fast.sh wrote no ${gzPath}`);
 				gzipInfo = { bytes: fs.statSync(gzPath).size, sha256: sha256File(gzPath) };
+			} else {
+				/* direct / direct-modules: there is no link script to pass --gzip
+				 * to, the artifact is one file, so gzip it here — deterministic
+				 * `gzip -n` equivalent (mtime 0, no name) */
+				gzipInfo = gzipToFile(wasmTmp, gzPath);
 			}
 		}
 
