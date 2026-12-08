@@ -310,10 +310,15 @@ const AT_EXECFN = 31n;
  * chown/mknod/utimes/truncate): the VFS already carries the result.
  *
  * Everything else runs for real -- stat/fstat/newfstatat, uname, getcwd,
- * ioctl, fcntl, sigaction, lseek -- because those are pure queries: they
- * change nothing the parent would miss, and running them is what puts the
- * parent's own bytes (a struct stat, a winsize, a cwd) in the child's image
- * without recording every shape. */
+ * fcntl, sigaction, lseek -- because those are pure queries: they change
+ * nothing the parent would miss, and running them is what puts the parent's
+ * own bytes (a struct stat, a cwd) in the child's image without recording
+ * every shape.
+ *
+ * ioctl(2) is the exception among the queries: its answer is *host state*, and
+ * some of that state is what the fork itself changed.  The four requests in
+ * DIRECT_REPLAY_IOCTL_OUT carry their bytes in the record and are answered
+ * from it; every other request still runs live. */
 export const DIRECT_REPLAY_ANSWERED = new Set([
 	0, 1, 2, 3, 7, 9, 10, 11, 12, 17, 18, 19, 20, 22, 28, 32, 33, 35, 37, 39, 41,
 	43, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 61, 62, 74, 75, 76, 77, 78,
@@ -357,6 +362,35 @@ export const DIRECT_SYSLOG_MAX = 20000;
  * the divergence check instead of continuing on wrong bytes). */
 export const DIRECT_REPLAY_DATA_MAX = 64 * 1024;
 export const DIRECT_REPLAY_DATA_TOTAL = 8 * 1024 * 1024;
+
+/* ioctl(2) requests whose answer is *state*, and the size of the buffer the
+ * guest's libc handed over for it.
+ *
+ * Most ioctls are pure queries and a replay may run them for real (see
+ * DIRECT_REPLAY_ANSWERED).  These four are not: they read state that the fork
+ * itself moved, so a replayed child that executed them would see today's host
+ * and branch where its parent did not.
+ *
+ * TIOCGPGRP is the one that breaks a pipeline.  BusyBox ash's setjobctl()
+ * reads the terminal's foreground group and compares it with getpgid(0); a
+ * mismatch means "I am a background job" and it calls killpg(0, SIGTTIN).  A
+ * fork child replays the parent's history, and the fork that created it
+ * already handed the pty to the *first* pipeline child -- so the live ioctl
+ * answered the other group, while getpgid(0) (answered from the record) still
+ * said the parent's.  The replay diverged on the very next call (recorded
+ * rt_sigaction, replayed kill) and the history filled up to
+ * DIRECT_SYSLOG_MAX: `ls / | head -3` printed nothing and never returned.
+ *
+ * So the answer travels in the record like read(2)'s bytes do.  The request
+ * numbers and shapes are the x86-64 ones the guest's own libc uses; a request
+ * that is not here has no output buffer this model can size and keeps running
+ * live. */
+export const DIRECT_REPLAY_IOCTL_OUT = new Map([
+	[0x5401, 36],   /* TCGETS: struct termios, kernel-uapi 36-byte shape */
+	[0x540f, 4],    /* TIOCGPGRP: the terminal's foreground pid_t */
+	[0x5413, 8],    /* TIOCGWINSZ: struct winsize {row, col, xpixel, ypixel} */
+	[0x541b, 4],    /* FIONREAD/TIOCINQ: int bytes readable */
+]);
 
 /* How many fork steps may nest inside one another.
  *
@@ -4302,7 +4336,17 @@ export class Runtime {
 					if (w !== 'ready') break;
 					ret = Number(kernelCall(1, fd, S_DATA, chunk));
 					if (ret === E.EPIPE) {
+						/* Same answer as the first write above, and the same
+						 * Linux rule: the signal is what the writer sees, not
+						 * EPIPE.  This is the branch a *blocked* writer takes
+						 * (the pipe was full when it wrote, the reader left
+						 * while it waited), so without this `yes | head -2`
+						 * printed its two lines and then
+						 * `yes: : Broken pipe` -- BusyBox's xwrite saw the
+						 * EPIPE and reported it because no SIGPIPE killed the
+						 * process first.  Linux exits 141 and says nothing. */
 						raiseSigpipe();
+						if (self.currentProc) throw new GuestSignal(13);
 						return BigInt(done > 0 ? done : ret);
 					}
 				}
@@ -7048,6 +7092,15 @@ export class Runtime {
 		 * child's image is its own, and re-reading a stream the parent already
 		 * consumed is exactly what the answer rule forbids. */
 		const filledBuffer = (nr, a, ret) => {
+			/* ioctl(2): only the requests whose answer is a filled buffer, and
+			 * only the ones whose bytes can change between the parent's call
+			 * and the child's replay (see DIRECT_REPLAY_IOCTL_OUT). */
+			if (nr === 16) {
+				if (ret !== 0) return null;
+				const len = DIRECT_REPLAY_IOCTL_OUT.get(
+					Number(BigInt.asUintN(32, a[1])));
+				return len ? { ptrRaw: a[2], len } : null;
+			}
 			if (nr === 22 || nr === 293) return ret === 0 ? { ptrRaw: a[0], len: 8 } : null;
 			if (nr === 53) return ret === 0 ? { ptrRaw: a[3], len: 8 } : null;
 			/* getsockname(2)/getpeername(2) fill a `struct sockaddr_in`: the

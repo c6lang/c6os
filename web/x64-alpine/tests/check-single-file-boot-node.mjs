@@ -941,6 +941,86 @@ for (const line of PS_USAGE_LINES) {
 		psBlock.split('\n').includes(line),
 		JSON.stringify(psBlock.slice(0, 400)));
 }
+/* ---- 5a. a PIPELINE at the prompt ------------------------------------
+ *
+ * The guest's fork child has no runtime of its own: it rebuilds the parent by
+ * replaying the parent's syscall log from `_start` and then continues from its
+ * own fork (web/adapter.mjs `_finishReplayFork`).  A replay answers from the
+ * record the calls whose value is the parent's history, but ioctl(2) used to
+ * run live -- and the fork that created a pipeline member had already handed
+ * the pty to the FIRST member, so the live ioctl(TIOCGPGRP) named the other
+ * process group while getpgid(0) (answered from the record) named the
+ * parent's.  BusyBox ash's setjobctl() reads that mismatch as "I am a
+ * background job" and calls killpg(0, SIGTTIN); the record held rt_sigaction
+ * there, so the replay lost sync on the very next call --
+ *   [x4d] fork replay pid=2 diverged at 30: recorded nr 13, replayed nr 62
+ * -- and the child could no longer fork.  The shell filled its own log to
+ * DIRECT_SYSLOG_MAX and never came back: `ls / | head -3` printed the echoed
+ * line and then nothing, forever.
+ *
+ * ioctl answers that are host state now travel in the record
+ * (DIRECT_REPLAY_IOCTL_OUT), which is what the checks below measure.  SIGPIPE
+ * is the other half: a writer whose reader has left must die of SIGPIPE as it
+ * does in Linux, so `yes | head -2` prints two lines and `Z=0`; on the
+ * unfixed adapter the blocked-writer branch returned EPIPE and ash printed
+ * `yes: : Broken pipe` afterwards.
+ *
+ * docker busybox reference, measured in `alpine:3.22-uya`:
+ *   `ls / | head -3`             -> 3 lines, then the prompt
+ *   `ls / | head -1; echo RC=$?` -> RC=0
+ *   `cat /etc/hosts | wc -l`     -> 7 (docker bind-mounts /etc/hosts; the
+ *                                   image's own file is empty, so this leg
+ *                                   pins "the pipe agrees with the direct
+ *                                   read" instead of a byte count)
+ *   `yes | head -2; echo Z=$?`   -> y, y, Z=0
+ */
+/* The shell's own prompt is the last thing it writes before it waits again;
+ * a wedged shell leaves the echoed command line as its last line instead. */
+const promptBack = (text) => {
+	const lines = text.replace(/\r\n/g, '\n').split('\n')
+		.filter((line) => line.trim() !== '');
+	return /[#$]\s*$/.test(lines.length ? lines[lines.length - 1] : '');
+};
+const pipeChunk = async (text) =>
+	(await shellCommand(text)).replace(/\r\n/g, '\n');
+const countIn = (text) => {
+	const found = text.match(/^(\d+)$/m);
+	return found ? found[1] : null;
+};
+const pipeHi = await pipeChunk('echo hi | cat');
+check('typed prompt: `echo hi | cat` prints its one line',
+	/^hi$/m.test(pipeHi), JSON.stringify(pipeHi.slice(-200)));
+check('typed prompt: ``echo hi | cat`` gives the prompt back',
+	promptBack(pipeHi), JSON.stringify(pipeHi.slice(-80)));
+/* /etc/hosts is 0 bytes in this image (docker's copy is a bind mount), so the
+ * invariant is that the pipe counts what the file actually holds. */
+const hostsPipe = await pipeChunk('cat /etc/hosts | wc -l');
+const hostsDirect = await pipeChunk('wc -l < /etc/hosts');
+check('typed prompt: `cat /etc/hosts | wc -l` agrees with the direct read',
+	countIn(hostsPipe) !== null && countIn(hostsPipe) === countIn(hostsDirect),
+	JSON.stringify([hostsPipe.slice(-100), hostsDirect.slice(-100)]));
+const lsHead = await pipeChunk('ls / | head -3');
+check('typed prompt: `ls / | head -3` lists the root',
+	/\bbin\b/.test(lsHead), JSON.stringify(lsHead.slice(-200)));
+check('typed prompt: `ls / | head -3` gives the prompt back',
+	promptBack(lsHead), JSON.stringify(lsHead.slice(-80)));
+check('typed prompt: `ls / | head -3` reports no read error',
+	!/read error|temporarily unavailable/i.test(lsHead),
+	JSON.stringify(lsHead.slice(-200)));
+const lsHeadRc = await pipeChunk('ls / | head -1; echo RC=$?');
+check('typed prompt: `ls / | head -1; echo RC=$?` is RC=0, as in docker',
+	/^RC=0$/m.test(lsHeadRc), JSON.stringify(lsHeadRc.slice(-200)));
+const yesHead = await pipeChunk('yes | head -2; echo Z=$?');
+check('typed prompt: `yes | head -2` prints two lines and Z=0',
+	/^y$/m.test(yesHead) && /^Z=0$/m.test(yesHead),
+	JSON.stringify(yesHead.slice(-200)));
+check('typed prompt: the writer died of SIGPIPE, not of EPIPE',
+	!/Broken pipe/.test(yesHead), JSON.stringify(yesHead.slice(-200)));
+const afterPipe = await pipeChunk('echo PIPE-ALIVE-77');
+check('typed prompt: the shell runs the NEXT command after the pipelines',
+	/^PIPE-ALIVE-77$/m.test(afterPipe),
+	JSON.stringify(afterPipe.slice(-200)));
+
 const shellErrors = shellPosts.filter((message) => message.type === 'error');
 check('typed prompt: the Worker posted no {type:"error"}',
 	shellErrors.length === 0, JSON.stringify(shellErrors));
