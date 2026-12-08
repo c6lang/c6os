@@ -2,13 +2,22 @@
  * image-extra.mjs — synthetic read-only nodes layered over the Alpine image.
  *
  * The x64 page runs an unmodified Alpine minirootfs (image/manifest.json +
- * image/image.bin).  Three paths the page must expose are host policy, not
+ * image/image.bin).  A few paths the page must expose are host policy, not
  * upstream image content, so they are installed here as extra read-only nodes
  * in the ImageFs table *inside the VFS*, after the manifest entries: normal
  * path lookup, open/read, stat/statx, access, getdents64 and the execve path
  * checks all resolve them exactly like a manifest file, and none of them can
  * be written (their parent directories are not in manifest.writable, so every
  * mutating call stays -EROFS).  image.bin and manifest.json are untouched.
+ *
+ *   /etc/hosts         0644  the loopback group docker writes at run time
+ *       `docker run` bind-mounts a generated /etc/hosts over the image file,
+ *       so `docker export` hands back a ZERO-BYTE placeholder (measured: 0 B
+ *       in the alpine:3.22-uya export, 172 B under `docker run`).  Without a
+ *       record the guest answered `getent hosts localhost` with rc 2 (getent's
+ *       "key not found") and `ping localhost` with "bad address".  The node is
+ *       synthesized here, and ONLY when the image's copy is empty/missing: a
+ *       rootfs that carries real hosts content keeps it byte for byte.
  *
  *   /etc/resolv.conf   0644  nameserver 127.0.0.1
  *       The net worker answers the guest's own UDP/53 queries (and turns them
@@ -30,9 +39,91 @@
  */
 
 const encoder = new TextEncoder();
+const decoder = new TextDecoder();
 
 /** /etc/resolv.conf: the guest's only resolver is the page's own UDP/53 path. */
 export const RESOLV_CONF = 'nameserver 127.0.0.1\n';
+
+/*
+ * /etc/hosts: docker's own loopback record, verbatim from
+ * `docker run --rm alpine:3.22-uya cat /etc/hosts`.  Three of docker's lines
+ * are NOT copied, each for a measured reason:
+ *
+ *   - `172.17.0.4 <container-id>`  names an address and an id this page has
+ *     no such thing as;
+ *   - `fe00::`/`ff00::`/`ff02::1`/`ff02::2` are inet6 multicast/mcast-prefix
+ *     records, and nothing on this page joins an inet6 group;
+ *   - `::1 localhost ip6-localhost ip6-loopback`.  If `::1` also names
+ *     `localhost`, musl prefers the IPv6 record: measured, `getent hosts
+ *     localhost` then answers `::1 localhost localhost` (which is exactly
+ *     docker's answer), and every loopback service this page installs is the
+ *     v4 one (the UDP/53 DNS proxy at 127.0.0.1 in RESOLV_CONF).  The page's
+ *     `/etc/hosts` therefore names `localhost` at 127.0.0.1 only, so `getent
+ *     hosts localhost`, `ping localhost` and a reverse lookup all point at the
+ *     address the guest's services actually listen on.  Add that line back and
+ *     the v6 record wins again.
+ */
+export const HOSTS_V4_LOOPBACK = '127.0.0.1\tlocalhost\n';
+
+/**
+ * The text /etc/hosts gets when the image's copy is docker's placeholder.
+ *
+ * `hostname` is the name the image itself carries in /etc/hostname; the
+ * `127.0.1.1` line is docker's (Debian-style) record for it and is omitted
+ * when there is no name to put there, so the file never names a host that
+ * nothing else agrees with (`hostname`/`uname -n` come from the kernel).
+ * The shipped images export /etc/hostname as a zero-byte placeholder too, so
+ * in practice this is the single loopback line.
+ */
+export function hostsFileContent(hostname = '') {
+	const name = String(hostname || '');
+	if (!name) return HOSTS_V4_LOOPBACK;
+	return HOSTS_V4_LOOPBACK + '127.0.1.1\t' + name + '\n';
+}
+
+/**
+ * A path whose image row is unusable as content: docker's export writes its
+ * run-time bind mounts (/etc/hosts, /etc/hostname, /etc/resolv.conf) out as
+ * zero-byte files, and a rootfs may not carry the path at all.
+ */
+function isPlaceholder(node) {
+	return !node || node.kind !== 'file' || !node.data || node.data.length === 0;
+}
+
+/**
+ * The hostname the IMAGE carries, or '' when it has none.  Only the first
+ * line counts (the file is one name plus a newline); an all-NUL or blank file
+ * is "none", so the caller falls back to the loopback records alone.
+ */
+function imageHostname(fs) {
+	const node = fs.nodes.get('/etc/hostname');
+	if (isPlaceholder(node)) return '';
+	const text = decoder.decode(node.data);
+	const line = text.split('\n')[0].replace(/\0/g, '').trim();
+	return line;
+}
+
+/**
+ * Install /etc/hosts when — and only when — the image's copy is a placeholder.
+ * A non-empty image file is left exactly as it is (no row is written for it at
+ * all, so its bytes, mode and mtime stay the image's).
+ */
+function installHosts(fs) {
+	const existing = fs.nodes.get('/etc/hosts');
+	if (!isPlaceholder(existing)) return;
+	const data = encoder.encode(hostsFileContent(imageHostname(fs)));
+	fs.nodes.set('/etc/hosts', {
+		path: '/etc/hosts',
+		kind: 'file',
+		/* Same inode/mode/mtime as the row it replaces: repairing the content
+		 * of docker's placeholder is not a new file for the guest. */
+		mode: existing ? existing.mode : 0o644,
+		ino: existing && existing.ino ? existing.ino : fs.nextIno++,
+		mtimeMs: (existing && existing.mtimeMs) || EXTRA_MTIME_MS,
+		data,
+		extra: true,
+	});
+}
 
 /**
  * /usr/bin/curl, byte for byte the file web/alpine/image/usr/bin/curl (207
@@ -372,6 +463,8 @@ export function installImageExtras(fs) {
 			extra: true,
 		});
 	}
+	/* /etc/hosts: docker's run-time bind mount, not image content. */
+	installHosts(fs);
 	/* The devfs rows.  A directory replaces the image's empty /dev; a char
 	 * device carries `dev` (which behaviour) and `rdev` (the Linux device
 	 * number, in the glibc encoding: major<<8 | minor for these small ones). */
