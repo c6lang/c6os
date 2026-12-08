@@ -932,7 +932,12 @@ node web/x64-alpine/tests/check-default-image-node.mjs
 # because PATH finds the name and execve() swaps in the container's program row
 # (with the adapter's default PATH it is NOT found, so worker.js's envp is
 # load-bearing).  No docker, no browser.
-node web/x64-alpine/tests/check-single-file-boot-node.mjs
+# Memory-heavy: this one and every guest/agent suite go through the gate, so
+# two never run at once (a second exits 75) and RSS is capped with systemd-run.
+# Budgets and why `ulimit -v` is not usable: docs/c6os-x4d-real-process.md
+# 内存预算.
+node tools/ci/heavy-run.mjs --max 12G -- \
+    node web/x64-alpine/tests/check-single-file-boot-node.mjs
 
 # The deploy gate on a staged tree: exactly one slot, a same-origin ./ URL, and
 # a staged file whose length + sha256 match the manifest.
