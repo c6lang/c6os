@@ -1,0 +1,274 @@
+--- a/src/x64/lift/tests.c6
++++ b/src/x64/lift/tests.c6
+@@ -682,6 +682,34 @@
+     return p;
+ }
+ 
++/* One @x64_dispatch_fn row: "    ptr @x64_<hex>_<name>" with an optional
++ * trailing comma. The name is not a decimal number, so lf_test_row cannot read
++ * it; the row only has to name a lifted function and end its line. Returns the
++ * text after the row's newline, or NULL. */
++static const char *lf_test_fn_row(const char *p)
++{
++    const char *tag = "    ptr @x64_";
++    u32 tl = (u32)strlen(tag);
++    u32 k = 0;
++    while (k < tl) {
++        if (p[k] != tag[k])
++            return 0;
++        k++;
++    }
++    p += tl;
++    u32 n = 0;
++    while (p[n] != 0 && p[n] != '\n' && p[n] != ',')
++        n++;
++    if (n == 0)
++        return 0;
++    p += n;
++    if (*p == ',')
++        p++;
++    if (*p != '\n')
++        return 0;
++    return p + 1;
++}
++
+ /* Whether `addr` is one of the dispatcher's addresses. */
+ static bool lf_test_dispatch_has(const char *ir, u64 addr)
+ {
+@@ -756,8 +784,7 @@
+     }
+     u32 i = 0;
+     while (i < na) {
+-        u64 v = 0;
+-        f = lf_test_row(f, &v, "    ptr @x64_");
++        f = lf_test_fn_row(f);
+         if (f == 0) {
+             snprintf(lf_shape_msg, sizeof(lf_shape_msg),
+                      "@x64_dispatch_fn row %u does not name a lifted function",
+@@ -796,7 +823,9 @@
+         return 1;
+     }
+     bool has_switch = lf_test_has(body, blen, "switch i64");
+-    bool has_cases = lf_test_has(body, blen, "label %c");
++    /* Per-case labels of the old switch were `L<addr>` (ir.ref_label). Do not
++     * match a bare `label %c`: the search's own `label %cont` would hit it. */
++    bool has_cases = lf_test_has(body, blen, "label %L");
+     bool has_search = lf_test_has(body, blen, "@x64_dispatch_addr")
+         && lf_test_has(body, blen, "@x64_dispatch_fn")
+         && lf_test_has(body, blen, "phi i64");
+@@ -1174,17 +1203,41 @@
+     x64.machine.func_ir_name(dname, MAX_NAME, 0, 1, 0x10001020, "dtor");
+     char cdef[2 * MAX_NAME] = {0};
+     char ddef[2 * MAX_NAME] = {0};
+-    char cpair[3 * MAX_NAME] = {0};
+-    char dpair[3 * MAX_NAME] = {0};
++    char ccall[2 * MAX_NAME] = {0};
++    char dcall[2 * MAX_NAME] = {0};
+     snprintf(cdef, sizeof(cdef), "define internal void @%s(ptr %%st) {", cname);
+     snprintf(ddef, sizeof(ddef), "define internal void @%s(ptr %%st) {", dname);
+-    snprintf(cpair, sizeof(cpair), "  call void @%s(ptr %%st)\n  call void @%s(ptr %%st)",
+-             cname, cname);
+-    snprintf(dpair, sizeof(dpair), "  call void @%s(ptr %%st)\n  call void @%s(ptr %%st)",
+-             dname, dname);
++    snprintf(ccall, sizeof(ccall), "call void @%s(ptr %%st)", cname);
++    snprintf(dcall, sizeof(dcall), "call void @%s(ptr %%st)", dname);
+     bool has_defs = strstr(b.p, cdef) != 0 && strstr(b.p, ddef) != 0;
+-    bool has_cpair = strstr(b.p, cpair) != 0;
+-    bool has_dpair = strstr(b.p, dpair) != 0;
++    /* The runtime pushes a return address and sets %rip before each hook call,
++     * so the two calls are never textually adjacent. DT_INIT and the init_array
++     * entry (and the fini_array entry and DT_FINI) are the same function here:
++     * each hook body must call it exactly twice. */
++    u32 ilen = 0;
++    u32 flen = 0;
++    const char *ibody = lf_test_body(b.p, "define void @x64_init_module(i64 %mod) {",
++                                     &ilen);
++    const char *fbody = lf_test_body(b.p, "define void @x64_fini_module(i64 %mod) {",
++                                     &flen);
++    u32 ncc = 0;
++    u32 ndc = 0;
++    if (ibody != 0) {
++        const char *w = ibody;
++        while ((w = strstr(w, ccall)) != 0 && w < ibody + ilen) {
++            ncc++;
++            w++;
++        }
++    }
++    if (fbody != 0) {
++        const char *w = fbody;
++        while ((w = strstr(w, dcall)) != 0 && w < fbody + flen) {
++            ndc++;
++            w++;
++        }
++    }
++    bool has_cpair = ncc == 2;
++    bool has_dpair = ndc == 2;
+     x64.ir.release(&b);
+     if (!has_defs)
+         return err(3, "the DT_INIT/DT_FINI targets must be lifted");
+--- a/tests/run.sh
++++ b/tests/run.sh
+@@ -214,9 +214,9 @@
+ # built like every other fixture (no special flags): the prefix bytes are in
+ # inline asm, so what gcc does around them does not matter.
+ build_fixture segpfx.c segpfx
+-# sseref: one reachable instruction (fld1) the direct backend has no lowering
+-# for. The default path must refuse it with address, opcode bytes and mnemonic,
+-# so this fixture is the default-mode error path's own input
++# sseref: one reachable instruction (fptan, d9 f2) the direct backend has no
++# lowering for. The default path must refuse it with address, opcode bytes and
++# the class name, so this fixture is the default-mode error path's own input
+ # (README.md, "Default backend: direct wasm32").
+ build_fixture sseref.c sseref
+ # callstack: the guest call/ret stack ABI in hand-written call sites. Built
+@@ -1916,6 +1916,8 @@
+ skip_avx=$(nm "$FIXTURES/ifunc_skip" | awk '$3=="impl_avx"{print $1}')
+ skip_one=$(nm "$FIXTURES/ifunc_skip" | awk '$3=="impl_one"{print $1}')
+ skip_avx_hex=$(printf '%016x' "$((16#${skip_avx:-0}))")
++# vmovd is claimed, so the skip point is the vpaddd 4 bytes into impl_avx.
++skip_avx_op_hex=$(printf '%016x' "$((16#${skip_avx:-0} + 4))")
+ if [ -n "${skip_avx:-}" ]; then
+     ok "ifunc_skip names impl_avx at 0x$skip_avx_hex"
+ else
+@@ -1931,7 +1933,7 @@
+ $(head -1 "$BUILD/ifunc_skip.lift.err")"
+ fi
+ if grep -q "skipped=1" "$BUILD/ifunc_skip.lift.err" \
+-        && grep -qE "^x64lang: skipped impl_avx at 0x$skip_avx_hex .*VEX2/AVX at 0x$skip_avx_hex \[c5 f9 6e c7" \
++        && grep -qE "^x64lang: skipped impl_avx at 0x$skip_avx_hex .*VEX2/AVX at 0x$skip_avx_op_hex \[c5 f9 fe c0" \
+             "$BUILD/ifunc_skip.lift.err" \
+         && [ "$(grep -c '^x64lang: skipped ' "$BUILD/ifunc_skip.lift.err")" -eq 1 ]; then
+     ok "the VEX candidate is reported once, skipped, with its address and bytes: \
+@@ -2285,6 +2287,8 @@
+ say "addrfunc_avx: an address-taken AVX callback is skipped, not executed"
+ aa_cb=$(nm "$FIXTURES/addrfunc_avx" | awk '$3=="addrfunc_cb"{print $1}')
+ aa_cb_hex=$(printf '%016x' "$((16#${aa_cb:-0}))")
++# the callback opens with a claimed vmovd; the vpaddd 4 bytes in is the skip point.
++aa_op_hex=$(printf '%016x' "$((16#${aa_cb:-0} + 4))")
+ if [ -n "${aa_cb:-}" ]; then
+     ok "addrfunc_avx names the address-taken callback at 0x$aa_cb_hex"
+ else
+@@ -2300,7 +2304,7 @@
+ $(head -1 "$BUILD/addrfunc_avx.err")"
+ fi
+ if grep -q "skipped=1" "$BUILD/addrfunc_avx.err" \
+-        && grep -qE "^x64lang: skipped addrfunc_cb at 0x$aa_cb_hex .*VEX2/AVX at 0x$aa_cb_hex \[c5 f9 6e c0" \
++        && grep -qE "^x64lang: skipped addrfunc_cb at 0x$aa_cb_hex .*VEX2/AVX at 0x$aa_op_hex \[c5 f9 fe c0" \
+         "$BUILD/addrfunc_avx.err"; then
+     ok "the address-taken AVX callback is reported skipped with its bytes: \
+ $(grep '^x64lang: skipped ' "$BUILD/addrfunc_avx.err" | head -1)"
+@@ -2340,13 +2344,14 @@
+ say "addrfunc_avx_direct: a direct call keeps the AVX callback a hard error"
+ ad_cb=$(nm "$FIXTURES/addrfunc_avx_direct" | awk '$3=="addrfunc_cb"{print $1}')
+ ad_cb_hex=$(printf '%016x' "$((16#${ad_cb:-0}))")
++ad_op_hex=$(printf '%016x' "$((16#${ad_cb:-0} + 4))")
+ rm -f "$BUILD/addrfunc_avx_direct.ll"
+ ad_rc=0
+ lock ./"$BUILD/x64lang" --backend=ir "$FIXTURES/addrfunc_avx_direct" \
+     -o "$BUILD/addrfunc_avx_direct.ll" --stats \
+     >"$BUILD/addrfunc_avx_direct.out" 2>"$BUILD/addrfunc_avx_direct.err" || ad_rc=$?
+ if [ "$ad_rc" -ne 0 ] && [ "$ad_rc" -ne 132 ] \
+-        && grep -qE "unsupported opcode at 0x$ad_cb_hex \[c5\] in addrfunc_cb" \
++        && grep -qE "unsupported opcode: VEX map 1 pp 1 opcode 0xfe is not a modelled form at 0x$ad_op_hex \[c5 f9\] in addrfunc_cb" \
+                 "$BUILD/addrfunc_avx_direct.err" \
+         && [ ! -e "$BUILD/addrfunc_avx_direct.ll" ]; then
+     ok "direct call target addrfunc_cb stays a hard VEX2/AVX error and writes no .ll"
+@@ -2461,6 +2466,8 @@
+ fp_avx=$(nm "$FIXTURES/funcptr" | awk '$3=="op_avx"{print $1}')
+ fp_sse2_hex=$(printf '%016x' "$((16#${fp_sse2:-0}))")
+ fp_avx_hex=$(printf '%016x' "$((16#${fp_avx:-0}))")
++# two claimed vmovd (8 bytes) precede the first unclaimed instruction, the vpaddd.
++fp_avx_op_hex=$(printf '%016x' "$((16#${fp_avx:-0} + 8))")
+ if [ -n "${fp_sse2:-}" ] && [ -n "${fp_avx:-}" ]; then
+     ok "funcptr names op_sse2 at 0x$fp_sse2_hex and op_avx at 0x$fp_avx_hex"
+ else
+@@ -2482,7 +2489,7 @@
+     bad "--stats does not report skipped=1: \
+ $(grep -o 'skipped=[0-9]*' "$BUILD/funcptr.err" | head -1)"
+ fi
+-if grep -qE "^x64lang: skipped op_avx at 0x$fp_avx_hex .*VEX2/AVX at 0x$fp_avx_hex \[c5 f9 6e c7" \
++if grep -qE "^x64lang: skipped op_avx at 0x$fp_avx_hex .*VEX2/AVX at 0x$fp_avx_op_hex \[c5 f9 fe c1" \
+         "$BUILD/funcptr.err" \
+         && [ "$(grep -c '^x64lang: skipped ' "$BUILD/funcptr.err")" -eq 1 ]; then
+     ok "the AVX implementation is reported once, with its address and bytes: \
+@@ -5329,7 +5336,7 @@
+         return 1
+     fi
+     if grep -qE "$d2_stats_re" "$D2OUT/$name.emit.err"; then
+-        ok "$name: $(grep -E '^x64lang: stats backend=' "$D2OUT/$name.emit.err" | tail -1)"
++        ok "$name: $(grep -E '^x64lang: stats backend=direct funcs=' "$D2OUT/$name.emit.err" | tail -1)"
+     else
+         cat "$D2OUT/$name.emit.err"
+         bad "$name: --stats did not print the direct stats line"
+@@ -5426,7 +5433,7 @@
+ fi
+ 
+ say "D2: the block model's buckets add up"
+-d2_stats=$(grep -E '^x64lang: stats backend=' "$D2OUT/args.emit.err" | tail -1)
++d2_stats=$(grep -E '^x64lang: stats backend=direct funcs=' "$D2OUT/args.emit.err" | tail -1)
+ d2_struct=$(printf '%s\n' "$d2_stats" | sed -n 's/.*structured=\([0-9]*\).*/\1/p')
+ d2_disp=$(printf '%s\n' "$d2_stats" | sed -n 's/.*dispatcher=\([0-9]*\).*/\1/p')
+ d2_reach=$(printf '%s\n' "$d2_stats" | sed -n 's/.*reachable=\([0-9]*\).*/\1/p')
+@@ -5441,7 +5448,7 @@
+ else
+     bad "args: reachable is larger than the lifter's plan ($d2_stats)"
+ fi
+-d2_noskip=$(grep -E '^x64lang: stats backend=' "$D2OUT/sumloop.emit.err" | tail -1)
++d2_noskip=$(grep -E '^x64lang: stats backend=direct funcs=' "$D2OUT/sumloop.emit.err" | tail -1)
+ d2_sd=$(printf '%s\n' "$d2_noskip" | sed -n 's/.*structured=\([0-9]*\).*/\1/p')
+ if [ -n "$d2_sd" ] && [ "$d2_sd" -gt 1 ]; then
+     ok "sumloop: $d2_sd structured functions, so the loop did not fall back to the dispatcher"
+@@ -5535,7 +5542,7 @@
+ fi
+ 
+ say "D2: an instruction the direct backend cannot lower is a hard error"
+-# tests/fixtures/sseref.c is one reachable `fld1` (d9 e8): the decoder models it
++# tests/fixtures/sseref.c is one reachable `fptan` (d9 f2): the decoder models it
+ # and the direct lowering has no row for it, so the default path must fail with
+ # the documented one-line diagnostic and write no artifact.
+ rm -f "$D2OUT/sseref.wasm"
+--- a/tests/fixtures/sseref.c
++++ b/tests/fixtures/sseref.c
+@@ -5,18 +5,18 @@
+  * its subset is a hard error: exit != 0, "<input>: <addr> [<opcode bytes>]
+  * <insn> unsupported by the direct backend" on stderr, and no output file
+  * (README.md, "Default backend: direct wasm32"). This fixture makes that path
+- * reachable in one instruction: d9 f0 is `f2xm1`, which the decoder models
+- * (the IR chain lowers it through the x87 differential legs in tests/insns.sh)
+- * and the direct lowering refuses by name: 2^x-1 needs an exact 80-bit
+- * transcendental this wasm32 model does not carry. The x87 arithmetic, memory,
+- * control-word and constant forms *are* lowered now, so the fixture uses the
+- * transcendental group, which stays a refusal as the subset grows. The body is
+- * naked, so the bytes are exactly the ones written here.
++ * reachable in one instruction: d9 f2 is `fptan`, which the decoder models
++ * and the direct lowering has no row for, so it refuses it by address, opcode
++ * bytes and the class name (`x87`). f2xm1 (d9 f0) used to be this fixture's
++ * instruction, but d3-s4a-f2xm1 lowers it, and the x87 arithmetic, memory,
++ * control-word and constant forms are lowered too; fptan is still in the
++ * transcendental group the direct backend does not carry. The body is naked,
++ * so the bytes are exactly the ones written here.
+  */
+ __attribute__((naked)) void _start(void)
+ {
+     __asm__ volatile(
+-        ".byte 0xd9, 0xf0\n"            /* f2xm1 */
++        ".byte 0xd9, 0xf2\n"            /* fptan */
+         "mov $60, %eax\n"               /* exit(0) */
+         "xor %edi, %edi\n"
+         "syscall\n");
+--- a/tests/fixtures/addrfunc.c
++++ b/tests/fixtures/addrfunc.c
+@@ -61,9 +61,12 @@
+ {
+ #ifdef ADDRFUNC_AVX
+     /* Explicit .byte so the fixture's bytes do not depend on assembler flags.
+-     * vmovd %eax,%xmm0 ; vmovd %xmm0,%eax. */
++     * vmovd %eax,%xmm0 ; vpaddd %xmm0,%xmm0,%xmm0 ; vmovd %xmm0,%eax.
++     * The decoder claims vmovd but not vpaddd, so the first unclaimed VEX
++     * instruction sits 4 bytes into the callback. */
+     __asm__ volatile (
+         ".byte 0xc5, 0xf9, 0x6e, 0xc0\n"
++        ".byte 0xc5, 0xf9, 0xfe, 0xc0\n"
+         ".byte 0xc5, 0xf9, 0x7e, 0xc0\n"
+         ::: "xmm0");
+ #endif

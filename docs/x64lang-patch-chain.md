@@ -27,9 +27,10 @@ d3-s6j-dt-symbolic    d3-s6k-data-only-dso
 d3-s6l-insn-cap       d3-s6m-zero-length    d3-s6n-stripped-bounds
 d3-s6o-trap-reason-9
 d3-s6p-fpu-control-bit6
+d3-s6q-test-assertions
 ```
 
-**这 43 片是一条链**（第 40 片 `d3-s6m-zero-length`、第 41 片 `d3-s6n-stripped-bounds`、第 42 片 `d3-s6o-trap-reason-9`、第 43 片 `d3-s6p-fpu-control-bit6`）；`patches/` 目录里另有 27 个更早的补丁（`tls.patch`、
+**这 44 片是一条链**（第 41 片 `d3-s6n-stripped-bounds`、第 42 片 `d3-s6o-trap-reason-9`、第 43 片 `d3-s6p-fpu-control-bit6`、第 44 片 `d3-s6q-test-assertions`）；`patches/` 目录里另有 27 个更早的补丁（`tls.patch`、
 `signal-engine.patch`、`smp-threads.patch` 等），它们属于别的基线、**不在本链**，
 不要按文件名排序一股脑地贴。
 
@@ -665,7 +666,74 @@ uya-agent 的 guest 输出 `uya-agent 1.1.0` 16 B 与修复前逐字节相同。
 证明靠 `s6p_fpucw` 差分夹具；`df -h` 在 goal-acceptance 的原始字节行是 FAIL，由 §5.3.2 通道判
 PASS，"修复前就有"是**推断**，没有拿 v6m 对照实测；上面的钉值是**验收记录，不是本次落地重出的**
 （落地时只对 `/tmp/v6p` 里已有的产物按大小找到、用 `sha256sum` 核对了大小与前缀）。另外，sub-165 的测试修复补丁也会改
-`tests/run.sh`，但 hunk 位置不同，落地顺序在本片之后另行处理。
+`tests/run.sh`，但 hunk 位置不同，落地顺序在本片之后另行处理。（已由第 44 片 `d3-s6q-test-assertions` 承接，见下一条。）
+
+**44. `d3-s6q-test-assertions.patch`——测试断言与夹具对齐到本链自己的发射（S6q）**
+
+链头往后，`tests/run.sh` 里有 **7 处断言**写的还是**更早的发射**（4 条 VEX skip/硬错误腿的期望
+地址与字节、3 条 D2 的 `stats backend=` 宽模式），**2 个 fixture**写的还是**更早的字节**
+（`addrfunc.c` 缺那条 `vpaddd`、`sseref.c` 还用已能 lift 的 `f2xm1`），`src/x64/lift/tests.c6`
+里另有 **3 条 IR 形状断言**在链头的产物上不可能成立。本片不改任何发射路径，
+只把测试侧对齐：**4 个文件、18 个 hunk、+94 / −31 行、13,103 B**（`src/x64/lift/tests.c6` 4、
+`tests/run.sh` 12、`tests/fixtures/sseref.c` 1、`tests/fixtures/addrfunc.c` 1）。逐处：
+
+- `tests/fixtures/addrfunc.c`：回调补一条 `vpaddd`（`c5 f9 fe c0`）——`vmovd` 被解码器认领、
+  `vpaddd` 不认领，于是"第一个未认领指令"落在回调 **+4**，skip 报告与硬错误的地址才有对象可指。
+- `tests/run.sh` 的 `ifunc_skip` / `addrfunc_avx` / `addrfunc_avx_direct` / `funcptr` 四条腿：
+  新增 `skip_avx_op_hex` / `aa_op_hex` / `ad_op_hex` / `fp_avx_op_hex`（= 函数地址 +4 或 +8），
+  期望字节从 `[c5 f9 6e c7]` 改成 `[c5 f9 fe c0]` / `[c5 f9 fe c1]`，direct 的硬错误文案改成
+  带类名的长句（`unsupported opcode: VEX map 1 pp 1 opcode 0xfe is not a modelled form at 0x…
+  [c5 f9] in addrfunc_cb`）。
+- `tests/run.sh` 的 D2 三条腿：`grep -E '^x64lang: stats backend='` 收到
+  `'^x64lang: stats backend=direct funcs='`——原模式会把 IR 后端那行也匹配上，于是
+  `structured/dispatcher/reachable` 三个数是从错的行 sed 出来的。
+- `tests/fixtures/sseref.c` + 它的那条腿：错误路径的输入从 `f2xm1`（`d9 f0`，第 5 片
+  `d3-s4a-f2xm1` 之后已经能 lift）换成 `fptan`（`d9 f2`，直连后端仍无 lowering 行）。
+- `src/x64/lift/tests.c6`：`@x64_dispatch_fn` 的行读取换成 `lf_test_fn_row`（名字不是十进制数，
+  `lf_test_row` 读不了）；old-switch 的 case 标签从 `label %c` 收到 `label %L`（裸 `%c` 会被搜索
+  代码自己的 `label %cont` 命中）；`DT_INIT`/`DT_FINI` 的"两次调用"从**相邻文本**改成**在
+  `x64_init_module`/`x64_fini_module` 体内数两次**——运行时每次 hook 调用前都要压返回地址并写
+  `%rip`，两条调用从来就不相邻。
+
+**基线是本链的链头**（`51efc9f` + 上面 43 片），不是裸 `main`。本次落地在 `/tmp/v_chain`
+（`51efc9f` 的全新副本按 §1 顺序贴满 43 片：43/43 rc=0，其中 9 片带 offset（共 36 个 hunk 有
+偏移：`d3-s4a-f2xm1` 6、`d5-s0-data-carve` 8、`d5-s1-memory` 5、`d3-s4c-fpatan` 6、
+`d3-s5b-lea-reach` 4、`d3-s4b-fyl2x` 4、`d3-s4b2-fyl2xp1-singular` 1、`d3-s6n-stripped-bounds` 1、
+`d3-s6p-fpu-control-bit6` 1），**fuzz 0、reject 0**）上核对过：这棵树的 `tests/run.sh` 是 8,839 行、
+sha256 `58f7a0b03fe37d5e38ed6a8a27bfbed0d61d0326f9f7ae38bfd3443a372da0e1`，与上一轮的链头
+副本 `/tmp/s6q_work/base_s6p` 逐字节相同（`diff -rq` 只报出那两个非源码文件）。在这棵链头上
+`patch -p1 --dry-run -F0` 与真实应用都是 **rc=0、18 个 hunk 零 offset 零 fuzz**，无
+`.rej`/`.orig`；用"链头 vs 套好后"的四个文件重出的 diff 与落库的补丁 `cmp` **逐字节相同**
+（`73071f803297c939a8c211169393c64bb1c979b88b73ddacf6cb2b36d801aacd`，13,103 B），所以本片
+**不需要重导**。作为对照：把这同一份补丁贴到**裸 `main`**（不贴链）上，`run.sh` 的 12 个 hunk
+里 11 个带 `-103` 行 offset（`main` 的 `run.sh` 只有 6,637 行、317,491 B，链头是 8,839 行、
+425,187 B），而且四条 VEX 腿会因为产物里没有链上的解码器而变红——这正是"补丁属于链头"的证据。
+上一轮留在 `/tmp/v6m_tests_fix.patch` 的那份（9,242 B、3 个文件、14 个 hunk，没有
+`tests.c6` 部分）基线更早，与本片**不可先后套用**，以本片为准。
+
+**全量回归（本次实测，两棵树并行跑，各自 `LOCK`）**：链头不带本片 = `1157 ok, 1 skip`、
+22 条 `FAIL`，exit 1；链头 + 本片 = **`1170 ok, 1 skip`**、9 条 `FAIL`，exit 1。转绿的正好
+**13 条**，全在上面那几处里（`ifunc_skip` 1、`addrfunc_avx` 3、`addrfunc_avx_direct` 1、
+`funcptr` 1、D2 3、`sseref` 4）；`c6` 单测两棵树都是 `1465 test(s) across 15 modules,
+0 failure(s)`。剩下的 9 条 `FAIL` 在两棵树里**逐条同名**，全部是同一件事：
+`hello.wasm 8193 bytes > budget 8192 bytes`（`tests/budget.mjs:22` 的 `['hello.wasm', 8 * 1024]`）
+带出的 `m3 budget` / `L29` / `L30` / `x64lang M4`。这是**基线既有项，不是本片引入**：两套产物
+的 `build/hello.wasm` 都是 `8,193` B 且 sha256 同为
+`1052e7c0503f29f8bd6a27b33fc61799adf4a4374aedf0e1c0993a7e9a2cfe78`，`budget.mjs` 一行没被本片
+碰过；上一轮的 `/tmp/s6q_work/full_old.log:1406` 记的是同一条（本次套片后 `full_new.log:1407`、
+套片前 `full_chainbase.log:1414`）。
+
+**钉值：提升产物一位不动，但主机二进制动了**。两棵树 `build/` 下 **206 个 `*.wasm` 产物逐字节
+相同（diff 0）**——本片不改发射路径，这一点实测成立。但 `src/x64/lift.c6:1045` 是
+`#include "lift/tests.c6"`，本片给 `tests.c6` 新增的 `lf_test_fn_row` 与被改的三条断言**跟着进
+`build/x64lang`**，于是主机二进制 `26,179,664` → **`26,182,672` B（+3,008）**；两次单独重跑
+`build.sh` 的 sha 各自可复现（`6be2351f…` 与 `f5d07823…`）。所以 §3 那张钉值表（提升产物）
+**不需要动**，而任何钉住 `build/x64lang` 本身 sha 的地方要按 `+3,008 B` 记账。
+
+**如实写下的限制**：四条硬闸里本次只跑了第 3 道（单测，两棵树各 15 个套件）与 `tests/run.sh`
+全量；静态产物、405 applet 逐字节、x87 语料三道闸本次**没跑**（本片不碰发射路径，故未重出）。
+本轮另有 `c6c` 的 `c99-suite.sh -j 44` 在同时跑，抢 CPU——两份日志里唯一与判定无关的噪声是
+冷启动 ms 一行的读数漂移，`ok`/`FAIL` 的条数与结论不受影响。
 
 ## 2. 构建
 
@@ -781,7 +849,12 @@ node tools/x64lang/x87-exact-golden.mjs check --vectors tools/x64lang/x87-exact-
 ```
 
 另外两个**不是**本链owner的既有红灯，不要追：`make check-wasm-provenance` 在 `main` 上就红；
-`check-pipe2` 需要 API key。
+`check-pipe2` 需要 API key。第三个同类的既有红灯是 **`tests/budget.mjs` 的 `hello.wasm
+8193 bytes > budget 8192 bytes`**（第 22 行 `['hello.wasm', 8 * 1024]`）：在 `main` `51efc9f`、
+43 片链头、链头+S6q 三棵树上都实测存在（2026-12-08，两棵树的 `build/hello.wasm` 都是 8,193 B、
+sha 同为 `1052e7c0…`；三份全量日志 `full_old.log:1406`、`full_new.log:1407`、
+`full_chainbase.log:1414` 同一条），它还连带红 `m3 budget` / `L29` / `L30` / `x64lang M4`。
+修预算是另一片的事，本链任何一片都不要顺手去压 `hello.wasm` 的字节。
 
 ## 5. 动态镜像这条线（目标本身）
 
