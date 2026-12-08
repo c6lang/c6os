@@ -1355,6 +1355,7 @@ function normName(nr) {
 		230: 'clock_nanosleep', 231: 'exit_group', 257: 'openat',
 		262: 'newfstatat', 267: 'readlinkat', 273: 'set_robust_list',
 		292: 'dup3', 293: 'pipe2', 302: 'prlimit64', 318: 'getrandom', 332: 'statx',
+		232: 'epoll_wait', 233: 'epoll_ctl', 291: 'epoll_create1',
 		334: 'rseq', 439: 'faccessat2',
 		17: 'pread64', 80: 'chdir', 81: 'fchdir', 82: 'rename', 87: 'unlink',
 		88: 'symlink', 90: 'chmod', 91: 'fchmod', 95: 'umask',
@@ -1635,6 +1636,13 @@ export class Runtime {
 		 * are honest -ENOSYS for connect/send/recv.  With a relay, real
 		 * sockets stay on the kernel/net-bridge path. */
 		this.controlSockets = new Set();
+		/* Adapter-owned epoll descriptors (epoll_create1).  The kernel has no
+		 * object for an epoll fd, so the number comes out of the same recycled
+		 * pool as the control sockets, close(2) is intercepted for it, and the
+		 * watch set lives here (see sysEpollCreate1/sysEpollCtl/sysEpollWait
+		 * in the syscall block below).  A Map rather than a Set: the value is
+		 * the caller's own fd -> { events, data } table. */
+		this.epollFds = new Map();
 		/* Adapter-owned socket *names* (bind/getsockname/getpeername).
 		 * The wasm-linux ABI entry (abi/wasm-linux/wasm_syscall.c6) is a
 		 * closed list that stops at -ENOSYS and implements none of 49/51/52,
@@ -1731,11 +1739,6 @@ export class Runtime {
 		 * point at the *console* pair are recorded here (see _ptyAlias): a
 		 * guest that dup2()s a pane of its own keeps the plain VFS answer. */
 		this.ptyAliases = new Map();
-		/* Armed by _guestHostFd() while it fstats the running process's row;
-		 * `undefined` means disarmed.  The kernel dispatches a file object's
-		 * fstat through c6_wasm_fs_fstat with its host descriptor, so the
-		 * import can hand that number back (see _ptyAt). */
-		this._fstatHostFd = undefined;
 		this.bootMs = Date.now();
 		/* Guest software-MMU capability (see detectSoftMmu above).  `present`
 		 * is a capability claim from the guest exports; `stats` is a
@@ -2029,6 +2032,27 @@ export class Runtime {
 
 	_isControlSocket(fd) {
 		return this.controlSockets.has(fd | 0);
+	}
+
+	/* An epoll descriptor is an adapter-owned number with no kernel object
+	 * behind it: the same recycled pool as the control sockets keeps it from
+	 * shadowing an open file, and close(2) gives the number back (see the
+	 * close arm of dispatchInner). */
+	_openEpoll() {
+		const fd = this._allocHostFd();
+		if (!(fd >= 0)) return fd;   /* -EMFILE: the pool is full */
+		this.epollFds.set(fd, { watches: new Map() });
+		this.log(`[epoll] epfd=${fd}`);
+		return fd;
+	}
+
+	_epollAt(fd) {
+		return this.epollFds.get(fd | 0) || null;
+	}
+
+	_releaseEpoll(fd) {
+		this.epollFds.delete(fd | 0);
+		return this._releaseHostFd(fd);
 	}
 
 	/* Reserve a *specific* descriptor number for an adapter-owned object.
@@ -2965,125 +2989,29 @@ export class Runtime {
 		}
 	}
 
-	/* The pty entry behind one of THIS process's descriptor numbers.
-	 *
-	 * The answer used to come straight out of the host VFS fd table, which is
-	 * keyed by descriptor *number* for the whole guest: open(2) creates the
-	 * row there, but the guest kernel's own bookkeeping -- pipe2(2), dup2(2),
-	 * close(2) -- moves the *kernel's* per-process row (FD_OBJ(slot, fd) ->
-	 * an object of kind OBJ_FILE/OBJ_SOCKET/OBJ_PIPE_R|W/OBJ_TTY) and never
-	 * touches the host one.  _installConsolePty puts the console pty slave on
-	 * host numbers 0/1/2, so a child that dup2()s its pipe (or redirects a
-	 * file) onto 0/1/2 still found a pty at that host number: `stty size` on
-	 * a redirected or piped stdin got the console's 24x80 answer instead of
-	 * -ENOTTY, and a read of the pipe was handed to the terminal's blocking
-	 * policy and came back -EAGAIN ("Resource temporarily unavailable")
-	 * instead of blocking.  See tests/check-pipe-not-pty-node.mjs.
-	 *
-	 * The kernel is the only authority on its own row, and it will name the
-	 * host descriptor the number stands for: fstat(2) answers a pipe with
-	 * S_IFIFO itself and forwards a real file object to this VFS *with its
-	 * host fd* (g_obj_hostfd in abi/wasm-linux/wasm_syscall.c6), which is
-	 * what _ptyHostFdOf() reads.  Two descriptors still resolve here that a
-	 * plain fd number cannot: /dev/tty (a char device, not a pair) and the
-	 * console pair's slave itself. */
+	/* The VFS entry behind a descriptor number.  Three descriptors resolve here
+	 * that the VFS alone cannot answer (see _installConsolePty): /dev/tty, a
+	 * dup'd number that still carries the console pair, and the console pair's
+	 * slave itself. */
 	_ptyAt(fd) {
 		const ttyFs = this._ttyFs();
 		if (!ttyFs || typeof ttyFs.ptyFor !== 'function') return null;
-		const n = fd | 0;
-		/* Only a console pty boot has two tables to reconcile: _installConsolePty
-		 * is what puts the pair on host numbers 0/1/2.  Every other runtime
-		 * opens through the VFS, where the host row *is* the guest number, so
-		 * the number-keyed answer is exact and the kernel is not asked at all
-		 * (the pty harnesses pin that path, e.g. tests/check-pty-shell-node.mjs
-		 * drives a shell on /dev/pts/0 with no console pair installed). */
-		if (!this.consolePty) return this._ptyByNumber(n, ttyFs);
-		const hostFd = this._ptyHostFdOf(n);
-		/* No per-process row to ask (a harness that boots the dispatcher
-		 * without the real kernel): keep the historical number-keyed answer,
-		 * which is what those harnesses pin. */
-		if (hostFd === null) return this._ptyByNumber(n, ttyFs);
-		if (hostFd === false) return null;
-		const direct = ttyFs.ptyFor(hostFd);
+		const direct = ttyFs.ptyFor(fd);
 		if (direct) return direct;
+		if (this.ptyAliases && this.ptyAliases.size) {
+			const alias = this.ptyAliases.get(fd | 0);
+			if (alias) return alias;
+		}
 		/* /dev/tty *is* the controlling terminal, i.e. the same slave fd 0/1/2
 		 * point at.  Without this the node is just a char device: TCGETS and
 		 * tcgetpgrp() answer -ENOTTY, which is exactly how BusyBox ash decides
 		 * the shell has no tty. */
 		if (this.consolePty && this.consolePty.slave &&
 			ttyFs.fds && typeof ttyFs.fds.get === 'function') {
-			const e = ttyFs.fds.get(hostFd);
-			if (e && e.kind === 'chr' && e.dev === 'tty') {
-				return this.consolePty.slave;
-			}
-		}
-		return null;
-	}
-
-	/* The pty entry behind a *host* descriptor number.  The kernel hands these
-	 * out for OBJ_FILE rows (c6_wasm_fs_read/_poll_get), so no guest row is
-	 * involved here and the VFS table is already the right one. */
-	_ptyForHostFd(hostFd) {
-		const ttyFs = this._ttyFs();
-		if (!ttyFs || typeof ttyFs.ptyFor !== 'function') return null;
-		return ttyFs.ptyFor(hostFd | 0);
-	}
-
-	/* The pre-row-aware answer: the host fd table keyed by descriptor number,
-	 * plus the aliases _ptyAlias() records.  Reached when the runtime has no
-	 * two tables to reconcile (no console pty installed) and when there is no
-	 * per-process row to ask at all -- both are exactly the pre-fix answer,
-	 * which is what every harness without a console pair pins. */
-	_ptyByNumber(fd, ttyFs) {
-		const direct = ttyFs.ptyFor(fd | 0);
-		if (direct) return direct;
-		if (this.ptyAliases && this.ptyAliases.size) {
-			const alias = this.ptyAliases.get(fd | 0);
-			if (alias) return alias;
-		}
-		if (this.consolePty && this.consolePty.slave &&
-			ttyFs.fds && typeof ttyFs.fds.get === 'function') {
 			const e = ttyFs.fds.get(fd | 0);
-			if (e && e.kind === 'chr' && e.dev === 'tty') {
-				return this.consolePty.slave;
-			}
+			if (e && e.kind === 'chr' && e.dev === 'tty') return this.consolePty.slave;
 		}
 		return null;
-	}
-
-	/* Which host descriptor this process's row holds for `fd`:
-	 *   >= 0   the host fd the number now stands for (a file or socket
-	 *          object -- for a socket the VFS simply has no pty entry);
-	 *   false  the row is not a file object at all -- a pipe end, a closed
-	 *          number, or the kernel's own console object, which is no
-	 *          terminal once _installConsolePty has installed the pair;
-	 *   null   this runtime cannot answer (no kernel rows to ask).
-	 * The kernel's row is only the *key*: the pair itself stays the VFS's. */
-	_ptyHostFdOf(fd) {
-		const hostFd = this._guestHostFd(fd);
-		if (hostFd === null) return null;
-		return hostFd >= 0 ? hostFd : false;
-	}
-
-	/* fstat(2) against this process's own row.  A file object is dispatched to
-	 * c6_wasm_fs_fstat *with its host descriptor*, and that number is captured
-	 * on the way through (see the import).  Returns the host descriptor, -1
-	 * for "the row holds no file object", null for "no row to ask". */
-	_guestHostFd(fd) {
-		const ex = this.kernel && this.kernel.exports;
-		if (!ex || typeof ex.linux_syscall !== 'function') return null;
-		const saved = this._fstatHostFd;
-		this._fstatHostFd = undefined;
-		try {
-			const ret = this._kernSyscall(5 /* fstat */, fd | 0, S_STAT);
-			if (ret < 0) return -1;
-			const seen = this._fstatHostFd;
-			return typeof seen === 'number' ? seen : -1;
-		} catch {
-			return null;
-		} finally {
-			this._fstatHostFd = saved;
-		}
 	}
 
 	/* Remember that `dstFd` now carries the same terminal as `srcFd`.
@@ -3114,9 +3042,7 @@ export class Runtime {
 	 * report -EAGAIN (top-level process, non-asyncify module, or after having
 	 * requested the unwind). */
 	_ptySlaveWait(fd) {
-		/* `fd` here is a *host* descriptor: the kernel calls c6_wasm_fs_read
-		 * with the OBJ_FILE row's host fd, not the guest's number. */
-		const entry = this._ptyForHostFd(fd);
+		const entry = this._ptyAt(fd);
 		if (!entry || entry.role !== 'slave') return 'skip';
 		/* The default boot's terminal: the page's SAB *is* the keyboard, so a
 		 * read blocks on its IN ring instead of on an idle hook (a Worker page
@@ -4057,17 +3983,7 @@ export class Runtime {
 			},
 			c6_wasm_fs_write: (fd, buf, len) => fs.write(self._kernelBytes(), fd, buf, len),
 			c6_wasm_fs_close: (fd) => fs.close(fd),
-			c6_wasm_fs_fstat: (fd, st) => {
-				/* The kernel dispatches an OBJ_FILE/OBJ_SOCKET row through the
-				 * host descriptor it holds (g_obj_hostfd), so this number is
-				 * the per-process answer to "which host fd is guest fd N?".
-				 * _guestHostFd() arms `_fstatHostFd` (undefined = disarmed)
-				 * and reads it back after the call returns. */
-				if (self.consolePty && self._fstatHostFd === undefined) {
-					self._fstatHostFd = Number(fd);
-				}
-				return fs.fstat(self._kernelBytes(), fd, st);
-			},
+			c6_wasm_fs_fstat: (fd, st) => fs.fstat(self._kernelBytes(), fd, st),
 			c6_wasm_fs_lseek: (fd, off, whence) => BigInt(fs.lseek(fd, off, whence)),
 			c6_wasm_fs_getcwd: (buf, len) => fs.getcwd(self._kernelBytes(), buf, len),
 			c6_wasm_fs_stat: (dirfd, pathPtr, pathLen, flags, st) =>
@@ -4570,15 +4486,10 @@ export class Runtime {
 		 * then reports -EAGAIN, which is the honest answer there. */
 		/* Is this descriptor one end of a pty pair?  See the read loop's pty
 		 * exclusion (a terminal's blocking policy is not this loop's).  Same
-		 * shape and scope as isSocketFd, which sits further down.
-		 *
-		 * The answer is the *running process's* descriptor row, not the host
-		 * fd table: a pipeline child that dup2()s its pipe onto 0/1/2 still
-		 * has the console pty recorded on those host numbers, and asking that
-		 * table answered "pty" for the pipe -- the read then skipped the wait
-		 * and returned -EAGAIN to a blocking reader (`cat big | wc -c`). */
+		 * shape and scope as isSocketFd, which sits further down. */
 		function isPtyFd(fd) {
-			return !!self._ptyAt(fd);
+			return !!(self.fs && typeof self.fs.ptyFor === 'function' &&
+				self.fs.ptyFor(fd));
 		}
 
 		function waitForFd(fdRaw, events, kind) {
@@ -6910,6 +6821,193 @@ export class Runtime {
 			return BigInt(total);
 		}
 
+		/* ---- epoll(7): 291 create1 / 233 ctl / 232 wait --------------------
+		 * The event loop of a lifted async runtime is built on exactly this
+		 * triple.  uya-agent's rtloop is the case that matters here, and the
+		 * native x86-64 reference confirms the surface: strace of
+		 * `uya-agent --version` shows epoll_create1/epoll_ctl/epoll_wait and
+		 * no eventfd, no timerfd, no memfd, no sched_getaffinity, no prctl.
+		 *
+		 * The c6os kernel answers none of the three (abi/wasm-linux's
+		 * linux_syscall() is a closed list and stops at -ENOSYS), so a lifted
+		 * guest that reaches epoll dies at its first epoll_create1, before it
+		 * ever calls connect() -- which is what "the agent's network works on
+		 * the host but not in the TUI" looked like from the outside.
+		 *
+		 * Readiness itself is *not* re-implemented here.  The watched numbers
+		 * are packed into one kernel pollfd array in the scratch buffer -- the
+		 * same array sysPoll copies out of guest memory -- and the kernel
+		 * answers them, so a pipe, a pty and a relay socket are ready exactly
+		 * when poll(2) says so, net-bridge rows included.  The two descriptor
+		 * kinds the kernel has no object for (a socketpair end, a control
+		 * socket) are polled adapter-side with the same helpers sysPoll uses.
+		 * epoll's event mask shares poll's bit values (EPOLLIN == POLLIN,
+		 * EPOLLOUT == POLLOUT, EPOLLERR/HUP == POLLERR/HUP), which is what
+		 * makes the translation a mask rather than a table.
+		 *
+		 * Only level-triggered delivery is implemented: EPOLLET and
+		 * EPOLLONESHOT are accepted and recorded but not acted on.  Level
+		 * triggering is a superset (a caller that drains until EAGAIN sees the
+		 * same events), so an edge-triggered caller still makes progress; it
+		 * simply is not spared wakeups.
+		 *
+		 * Timeouts follow the house rule every other wait in this adapter
+		 * follows (see sysPoll and _schedWaitReady): the kernel is handed the
+		 * caller's timeout first, the cooperative re-probe loop gets what is
+		 * left of it, an infinite wait spends one bounded slice, and the
+		 * virtual clock is charged once so a caller looping on
+		 * epoll_wait + clock_gettime reaches its own deadline. */
+		const EPOLLIN = 0x1;
+		const EPOLLPRI = 0x2;
+		const EPOLLOUT = 0x4;
+		const EPOLLERR = 0x8;
+		const EPOLLHUP = 0x10;
+		const EPOLLRDHUP = 0x2000;
+		/* poll(2)'s "no such descriptor" bit; epoll reports it as EPOLLERR. */
+		const POLLNVAL_BIT = 0x20;
+		const EPOLL_CTL_ADD = 1;
+		const EPOLL_CTL_DEL = 2;
+		const EPOLL_CTL_MOD = 3;
+		/* struct epoll_event is __attribute__((packed)): u32 events + u64
+		 * data, 12 bytes.  The kernel copies exactly that. */
+		const EPOLL_EVENT_SIZE = 12;
+		/* An infinite epoll_wait spends one bounded slice, like every other
+		 * infinite wait here, so the worker thread keeps reading the tty. */
+		const EPOLL_INF_SLICE_MS = 250;
+
+		function sysEpollCreate1(flagsRaw) {
+			const flags = Number(BigInt.asIntN(32, BigInt(flagsRaw)));
+			bump(291);
+			/* EPOLL_CLOEXEC is the only flag there is; the kernel answers
+			 * -EINVAL for any other bit, and so does this. */
+			if ((flags & ~1) !== 0) return BigInt(E.EINVAL);
+			const fd = self._openEpoll();
+			if (!(fd >= 0)) return BigInt(E.EMFILE);
+			return BigInt(fd);
+		}
+
+		function sysEpollCtl(epfdRaw, opRaw, fdRaw, eventRaw) {
+			const epfd = Number(BigInt.asIntN(32, BigInt(epfdRaw)));
+			const op = Number(BigInt.asIntN(32, BigInt(opRaw)));
+			const fd = Number(BigInt.asIntN(32, BigInt(fdRaw)));
+			bump(233);
+			const ep = self._epollAt(epfd);
+			if (!ep) return BigInt(E.EBADF);
+			if (fd < 0) return BigInt(E.EBADF);
+			if (op === EPOLL_CTL_DEL) {
+				if (!ep.watches.has(fd)) return BigInt(E.ENOENT);
+				ep.watches.delete(fd);
+				return 0n;
+			}
+			if (op !== EPOLL_CTL_ADD && op !== EPOLL_CTL_MOD)
+				return BigInt(E.EINVAL);
+			/* The event is an *input* for ADD/MOD (DEL never reads it, which
+			 * is why it is handled above). */
+			const ev = ptrOf(eventRaw);
+			if (ev === null) return BigInt(E.EFAULT);
+			if (!guestRangeOk(ev, EPOLL_EVENT_SIZE)) return BigInt(E.EFAULT);
+			if (op === EPOLL_CTL_ADD && ep.watches.has(fd)) return BigInt(E.EEXIST);
+			const dv = new DataView(guestBytes().buffer);
+			ep.watches.set(fd, {
+				events: dv.getUint32(ev, true),
+				data: dv.getBigUint64(ev + 4, true),
+			});
+			return 0n;
+		}
+
+		/* One readiness pass over a watch set: the kernel's answer for its own
+		 * descriptors, the adapter's for the ones it owns.  `timeoutBig` is
+		 * what the kernel poll(2) is given (0n is a probe). */
+		function epollReady(ep, timeoutBig) {
+			const ready = [];
+			for (const [fd, w] of ep.watches) {
+				const pe = pairEndAt(fd);
+				if (!pe) continue;
+				const rev = pairRevents(pe, w.events);
+				if (rev) ready.push({ fd, revents: rev });
+			}
+			const kv = new DataView(kernelMem().buffer);
+			const rows = [];
+			for (const [fd, w] of ep.watches) {
+				if (pairEndAt(fd) || self._isControlSocket(fd)) continue;
+				if ((rows.length + 1) * 8 > S_DATA_CAP) break;
+				const at = S_DATA + rows.length * 8;
+				kv.setInt32(at, fd, true);
+				kv.setInt16(at + 4, w.events & (EPOLLIN | EPOLLOUT | EPOLLPRI), true);
+				kv.setInt16(at + 6, 0, true);
+				rows.push(fd);
+			}
+			if (rows.length > 0) {
+				const n = Number(kernelCall(7, S_DATA, rows.length, timeoutBig));
+				if (n > 0) {
+					for (let i = 0; i < rows.length; i += 1) {
+						const rev = kv.getInt16(S_DATA + i * 8 + 6, true);
+						if (rev) ready.push({ fd: rows[i], revents: rev });
+					}
+				}
+			}
+			return ready;
+		}
+
+		function sysEpollWait(epfdRaw, eventsRaw, maxRaw, timeoutRaw) {
+			const epfd = Number(BigInt.asIntN(32, BigInt(epfdRaw)));
+			const maxEvents = Number(BigInt.asIntN(32, BigInt(maxRaw)));
+			const timeoutMs = Number(BigInt.asIntN(32, BigInt(timeoutRaw)));
+			bump(232);
+			const ep = self._epollAt(epfd);
+			if (!ep) return BigInt(E.EBADF);
+			if (maxEvents <= 0 || maxEvents > S_DATA_CAP / EPOLL_EVENT_SIZE)
+				return BigInt(E.EINVAL);
+			const out = ptrOf(eventsRaw);
+			if (out === null) return BigInt(E.EFAULT);
+			if (!guestRangeOk(out, maxEvents * EPOLL_EVENT_SIZE))
+				return BigInt(E.EFAULT);
+			if (ep.watches.size === 0) {
+				/* Nothing is registered, so nothing can become ready: spend the
+				 * time the caller asked for (a 0 ms probe spends nothing) so a
+				 * clock-based deadline stays reachable, and report a timeout. */
+				if (timeoutMs > 0) pollSpendVirtualTime(timeoutMs);
+				else if (timeoutMs < 0) pollSpendVirtualTime(EPOLL_INF_SLICE_MS);
+				return 0n;
+			}
+			const started = Date.now();
+			let list = epollReady(ep, BigInt(timeoutMs));
+			if (list.length === 0 && timeoutMs !== 0) {
+				const budget = timeoutMs > 0 ? timeoutMs : EPOLL_INF_SLICE_MS;
+				/* The kernel's poll above already spent real time on a relay
+				 * socket, so the cooperative loop gets only the remainder --
+				 * the same arithmetic sysPoll does. */
+				const left = Math.max(1, budget - (Date.now() - started));
+				const why = self._schedWaitReady(self.currentProc, () => {
+					list = epollReady(ep, 0n);
+					return list.length > 0;
+				}, 'epoll', left);
+				if (list.length === 0) {
+					pollSpendVirtualTime(budget);
+					return why === 'intr' ? BigInt(E.EINTR) : 0n;
+				}
+			}
+			const dv = new DataView(guestBytes().buffer);
+			let n = 0;
+			for (const row of list) {
+				if (n >= maxEvents) break;
+				const w = ep.watches.get(row.fd);
+				if (!w) continue;
+				/* Linux reports the requested bits plus ERR/HUP whatever was
+				 * asked for; a descriptor the kernel no longer knows (closed
+				 * behind the epoll's back) is an error, not silence. */
+				let rev = row.revents & (w.events |
+					(EPOLLERR | EPOLLHUP | EPOLLRDHUP));
+				if (row.revents & POLLNVAL_BIT) rev |= EPOLLERR;
+				if (rev === 0) rev = EPOLLERR;
+				const at = out + n * EPOLL_EVENT_SIZE;
+				dv.setUint32(at, rev >>> 0, true);
+				dv.setBigUint64(at + 4, w.data, true);
+				n += 1;
+			}
+			return BigInt(n);
+		}
+
 		/* fcntl(2).  The c6os wasm-load kernel's legacy dispatcher (the one the
 		 * lifted guest reaches through linux.syscall) implements F_GETFL and
 		 * F_SETFL for non-blocking sockets and answers EINVAL for everything
@@ -7735,6 +7833,15 @@ export class Runtime {
 				case 54: return sysSetsockopt(a[0], a[1], a[2], a[3], a[4]);
 				case 55: return sysGetsockopt(a[0], a[1], a[2], a[3], a[4]);
 				case 7: return sysPoll(a[0], a[1], a[2]);
+				/* epoll(7): the kernel's linux_syscall() has no row for any of
+				 * the three numbers (its closed list stops at -ENOSYS), so the
+				 * adapter answers them -- with poll(2)'s own readiness, which
+				 * is what makes a relay socket, a pipe and the tty all
+				 * observable through one wait.  See the epoll block above
+				 * sysFcntl. */
+				case 291: return sysEpollCreate1(a[0]);
+				case 233: return sysEpollCtl(a[0], a[1], a[2], a[3]);
+				case 232: return sysEpollWait(a[0], a[1], a[2], a[3]);
 				/* ppoll(2): BusyBox's read_key()/safe_poll() use ppoll, not
 				 * poll.  The fixed x64 guest runtime converts the timespec to
 				 * milliseconds before forwarding, so this is the same
@@ -7798,6 +7905,12 @@ export class Runtime {
 						 * back (the kernel never marked it, so there is no
 						 * fd_close_desc for it). */
 						self._releaseHostFd(fd);
+						return 0n;
+					}
+					if (self.epollFds.has(fd)) {
+						/* Same for an adapter-owned epoll descriptor: the watch
+						 * set dies with the number. */
+						self._releaseEpoll(fd);
 						return 0n;
 					}
 					return BigInt(kernelCall(3, a[0]));
