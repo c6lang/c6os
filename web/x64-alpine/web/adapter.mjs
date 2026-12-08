@@ -1731,6 +1731,11 @@ export class Runtime {
 		 * point at the *console* pair are recorded here (see _ptyAlias): a
 		 * guest that dup2()s a pane of its own keeps the plain VFS answer. */
 		this.ptyAliases = new Map();
+		/* Armed by _guestHostFd() while it fstats the running process's row;
+		 * `undefined` means disarmed.  The kernel dispatches a file object's
+		 * fstat through c6_wasm_fs_fstat with its host descriptor, so the
+		 * import can hand that number back (see _ptyAt). */
+		this._fstatHostFd = undefined;
 		this.bootMs = Date.now();
 		/* Guest software-MMU capability (see detectSoftMmu above).  `present`
 		 * is a capability claim from the guest exports; `stats` is a
@@ -2960,29 +2965,125 @@ export class Runtime {
 		}
 	}
 
-	/* The VFS entry behind a descriptor number.  Three descriptors resolve here
-	 * that the VFS alone cannot answer (see _installConsolePty): /dev/tty, a
-	 * dup'd number that still carries the console pair, and the console pair's
-	 * slave itself. */
+	/* The pty entry behind one of THIS process's descriptor numbers.
+	 *
+	 * The answer used to come straight out of the host VFS fd table, which is
+	 * keyed by descriptor *number* for the whole guest: open(2) creates the
+	 * row there, but the guest kernel's own bookkeeping -- pipe2(2), dup2(2),
+	 * close(2) -- moves the *kernel's* per-process row (FD_OBJ(slot, fd) ->
+	 * an object of kind OBJ_FILE/OBJ_SOCKET/OBJ_PIPE_R|W/OBJ_TTY) and never
+	 * touches the host one.  _installConsolePty puts the console pty slave on
+	 * host numbers 0/1/2, so a child that dup2()s its pipe (or redirects a
+	 * file) onto 0/1/2 still found a pty at that host number: `stty size` on
+	 * a redirected or piped stdin got the console's 24x80 answer instead of
+	 * -ENOTTY, and a read of the pipe was handed to the terminal's blocking
+	 * policy and came back -EAGAIN ("Resource temporarily unavailable")
+	 * instead of blocking.  See tests/check-pipe-not-pty-node.mjs.
+	 *
+	 * The kernel is the only authority on its own row, and it will name the
+	 * host descriptor the number stands for: fstat(2) answers a pipe with
+	 * S_IFIFO itself and forwards a real file object to this VFS *with its
+	 * host fd* (g_obj_hostfd in abi/wasm-linux/wasm_syscall.c6), which is
+	 * what _ptyHostFdOf() reads.  Two descriptors still resolve here that a
+	 * plain fd number cannot: /dev/tty (a char device, not a pair) and the
+	 * console pair's slave itself. */
 	_ptyAt(fd) {
 		const ttyFs = this._ttyFs();
 		if (!ttyFs || typeof ttyFs.ptyFor !== 'function') return null;
-		const direct = ttyFs.ptyFor(fd);
+		const n = fd | 0;
+		/* Only a console pty boot has two tables to reconcile: _installConsolePty
+		 * is what puts the pair on host numbers 0/1/2.  Every other runtime
+		 * opens through the VFS, where the host row *is* the guest number, so
+		 * the number-keyed answer is exact and the kernel is not asked at all
+		 * (the pty harnesses pin that path, e.g. tests/check-pty-shell-node.mjs
+		 * drives a shell on /dev/pts/0 with no console pair installed). */
+		if (!this.consolePty) return this._ptyByNumber(n, ttyFs);
+		const hostFd = this._ptyHostFdOf(n);
+		/* No per-process row to ask (a harness that boots the dispatcher
+		 * without the real kernel): keep the historical number-keyed answer,
+		 * which is what those harnesses pin. */
+		if (hostFd === null) return this._ptyByNumber(n, ttyFs);
+		if (hostFd === false) return null;
+		const direct = ttyFs.ptyFor(hostFd);
 		if (direct) return direct;
-		if (this.ptyAliases && this.ptyAliases.size) {
-			const alias = this.ptyAliases.get(fd | 0);
-			if (alias) return alias;
-		}
 		/* /dev/tty *is* the controlling terminal, i.e. the same slave fd 0/1/2
 		 * point at.  Without this the node is just a char device: TCGETS and
 		 * tcgetpgrp() answer -ENOTTY, which is exactly how BusyBox ash decides
 		 * the shell has no tty. */
 		if (this.consolePty && this.consolePty.slave &&
 			ttyFs.fds && typeof ttyFs.fds.get === 'function') {
-			const e = ttyFs.fds.get(fd | 0);
-			if (e && e.kind === 'chr' && e.dev === 'tty') return this.consolePty.slave;
+			const e = ttyFs.fds.get(hostFd);
+			if (e && e.kind === 'chr' && e.dev === 'tty') {
+				return this.consolePty.slave;
+			}
 		}
 		return null;
+	}
+
+	/* The pty entry behind a *host* descriptor number.  The kernel hands these
+	 * out for OBJ_FILE rows (c6_wasm_fs_read/_poll_get), so no guest row is
+	 * involved here and the VFS table is already the right one. */
+	_ptyForHostFd(hostFd) {
+		const ttyFs = this._ttyFs();
+		if (!ttyFs || typeof ttyFs.ptyFor !== 'function') return null;
+		return ttyFs.ptyFor(hostFd | 0);
+	}
+
+	/* The pre-row-aware answer: the host fd table keyed by descriptor number,
+	 * plus the aliases _ptyAlias() records.  Reached when the runtime has no
+	 * two tables to reconcile (no console pty installed) and when there is no
+	 * per-process row to ask at all -- both are exactly the pre-fix answer,
+	 * which is what every harness without a console pair pins. */
+	_ptyByNumber(fd, ttyFs) {
+		const direct = ttyFs.ptyFor(fd | 0);
+		if (direct) return direct;
+		if (this.ptyAliases && this.ptyAliases.size) {
+			const alias = this.ptyAliases.get(fd | 0);
+			if (alias) return alias;
+		}
+		if (this.consolePty && this.consolePty.slave &&
+			ttyFs.fds && typeof ttyFs.fds.get === 'function') {
+			const e = ttyFs.fds.get(fd | 0);
+			if (e && e.kind === 'chr' && e.dev === 'tty') {
+				return this.consolePty.slave;
+			}
+		}
+		return null;
+	}
+
+	/* Which host descriptor this process's row holds for `fd`:
+	 *   >= 0   the host fd the number now stands for (a file or socket
+	 *          object -- for a socket the VFS simply has no pty entry);
+	 *   false  the row is not a file object at all -- a pipe end, a closed
+	 *          number, or the kernel's own console object, which is no
+	 *          terminal once _installConsolePty has installed the pair;
+	 *   null   this runtime cannot answer (no kernel rows to ask).
+	 * The kernel's row is only the *key*: the pair itself stays the VFS's. */
+	_ptyHostFdOf(fd) {
+		const hostFd = this._guestHostFd(fd);
+		if (hostFd === null) return null;
+		return hostFd >= 0 ? hostFd : false;
+	}
+
+	/* fstat(2) against this process's own row.  A file object is dispatched to
+	 * c6_wasm_fs_fstat *with its host descriptor*, and that number is captured
+	 * on the way through (see the import).  Returns the host descriptor, -1
+	 * for "the row holds no file object", null for "no row to ask". */
+	_guestHostFd(fd) {
+		const ex = this.kernel && this.kernel.exports;
+		if (!ex || typeof ex.linux_syscall !== 'function') return null;
+		const saved = this._fstatHostFd;
+		this._fstatHostFd = undefined;
+		try {
+			const ret = this._kernSyscall(5 /* fstat */, fd | 0, S_STAT);
+			if (ret < 0) return -1;
+			const seen = this._fstatHostFd;
+			return typeof seen === 'number' ? seen : -1;
+		} catch {
+			return null;
+		} finally {
+			this._fstatHostFd = saved;
+		}
 	}
 
 	/* Remember that `dstFd` now carries the same terminal as `srcFd`.
@@ -3013,7 +3114,9 @@ export class Runtime {
 	 * report -EAGAIN (top-level process, non-asyncify module, or after having
 	 * requested the unwind). */
 	_ptySlaveWait(fd) {
-		const entry = this._ptyAt(fd);
+		/* `fd` here is a *host* descriptor: the kernel calls c6_wasm_fs_read
+		 * with the OBJ_FILE row's host fd, not the guest's number. */
+		const entry = this._ptyForHostFd(fd);
 		if (!entry || entry.role !== 'slave') return 'skip';
 		/* The default boot's terminal: the page's SAB *is* the keyboard, so a
 		 * read blocks on its IN ring instead of on an idle hook (a Worker page
@@ -3954,7 +4057,17 @@ export class Runtime {
 			},
 			c6_wasm_fs_write: (fd, buf, len) => fs.write(self._kernelBytes(), fd, buf, len),
 			c6_wasm_fs_close: (fd) => fs.close(fd),
-			c6_wasm_fs_fstat: (fd, st) => fs.fstat(self._kernelBytes(), fd, st),
+			c6_wasm_fs_fstat: (fd, st) => {
+				/* The kernel dispatches an OBJ_FILE/OBJ_SOCKET row through the
+				 * host descriptor it holds (g_obj_hostfd), so this number is
+				 * the per-process answer to "which host fd is guest fd N?".
+				 * _guestHostFd() arms `_fstatHostFd` (undefined = disarmed)
+				 * and reads it back after the call returns. */
+				if (self.consolePty && self._fstatHostFd === undefined) {
+					self._fstatHostFd = Number(fd);
+				}
+				return fs.fstat(self._kernelBytes(), fd, st);
+			},
 			c6_wasm_fs_lseek: (fd, off, whence) => BigInt(fs.lseek(fd, off, whence)),
 			c6_wasm_fs_getcwd: (buf, len) => fs.getcwd(self._kernelBytes(), buf, len),
 			c6_wasm_fs_stat: (dirfd, pathPtr, pathLen, flags, st) =>
@@ -4457,10 +4570,15 @@ export class Runtime {
 		 * then reports -EAGAIN, which is the honest answer there. */
 		/* Is this descriptor one end of a pty pair?  See the read loop's pty
 		 * exclusion (a terminal's blocking policy is not this loop's).  Same
-		 * shape and scope as isSocketFd, which sits further down. */
+		 * shape and scope as isSocketFd, which sits further down.
+		 *
+		 * The answer is the *running process's* descriptor row, not the host
+		 * fd table: a pipeline child that dup2()s its pipe onto 0/1/2 still
+		 * has the console pty recorded on those host numbers, and asking that
+		 * table answered "pty" for the pipe -- the read then skipped the wait
+		 * and returned -EAGAIN to a blocking reader (`cat big | wc -c`). */
 		function isPtyFd(fd) {
-			return !!(self.fs && typeof self.fs.ptyFor === 'function' &&
-				self.fs.ptyFor(fd));
+			return !!self._ptyAt(fd);
 		}
 
 		function waitForFd(fdRaw, events, kind) {

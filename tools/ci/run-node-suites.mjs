@@ -312,6 +312,20 @@ const SUITES = [
 		why: 'real shell pipeline `echo hi | cat`',
 	},
 	{
+		id: 'pipe-not-pty',
+		file: 'web/x64-alpine/tests/check-pipe-not-pty-node.mjs',
+		args: [],
+		why: 'a redirected or piped descriptor is not a terminal: on the ' +
+			'page\'s default /2 container, `stty size` under `< /etc/passwd`, ' +
+			'`| stty size`, `stty -a < /etc/passwd` and `< /dev/null` answer ' +
+			'the container\'s own "stty: standard input: Not a tty" instead ' +
+			'of the console pty\'s 24x80 dump (the host fd table is keyed by ' +
+			'descriptor number for the whole guest, while the kernel\'s ' +
+			'per-process row is what dup2/pipe moved), and the console pty ' +
+			'still answers "24 80" while `cat /etc/passwd | wc -c` still ' +
+			'delivers 702 bytes',
+	},
+	{
 		id: 'x4d',
 		file: 'tests/x4d/test-x4d.mjs',
 		args: [],
