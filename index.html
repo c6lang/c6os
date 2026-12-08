@@ -406,18 +406,31 @@ window.__C6OS_PAGE = {
 	 * page/Worker console logs stay silent.  Set this to true (or open the
 	 * page with ?debug=1) to see them; guest output is identical either way. */
 	debug: false,
-	/* The guest wasm of a /1 image: the bundled x64lang build is only a
-	 * FALLBACK now.  The default image below is a `/2` container that carries
-	 * the docker image's own lifted /bin/busybox module, and the Worker boots
-	 * THAT (no separate guest download).  This URL is fetched only when the
-	 * chosen container has no module table (/1) or the user asks for it with
-	 * `?guest=` / the guest wasm box. */
+	/* The guest wasm: `/1` FALLBACK ONLY.  The default image below is a `/2`
+	 * container that carries the docker image's own lifted /bin/busybox as its
+	 * `kind:"image"` row, and the Worker boots THAT -- so page.js sends no
+	 * `guestUrl` at all while `firmwareUrl`/`rootfsVersionUrl` is configured
+	 * (the start message carries `guestFromFirmware: true` and the container's
+	 * module is the guest).  This URL is used only by a page whose container
+	 * has no module table (`/1`), where the Worker falls back to it, or by the
+	 * explicit `?guest=` / guest wasm box override. */
 	guestUrl: './build/busybox-sh-uya.wasm',
-	/* The raw uya-agent module is 115.7 MB, above GitHub's 100 MB per-file
-	 * limit, so it is not published.  The page loads the gzip copy only
-	 * (`uya-agent-tui.wasm.gz`, inflated with DecompressionStream). */
+	/* The uya-agent module is NOT downloaded by this page: it is the
+	 * `kind:"program"` row of the `/2` container below, i.e. the same bytes
+	 * already on disk inside the image, installed into the image VFS and
+	 * execve()d by bare name from the shell.  Fetching it again meant 15.7 MB
+	 * over the network on EVERY boot plus a 172.9 MB inflate, for bytes the
+	 * boot already had.
+	 *
+	 * `agentGzUrl`/`agentUrl` stay as the LEGACY gz-only delivery for a tree
+	 * that boots without a container (a `/1` page): set one of them there and
+	 * the page behaves exactly as before (the raw module is 115.7 MB, above
+	 * GitHub's 100 MB per-file limit, so the gz is the published form).  This
+	 * page sets both to null, and page.js drops the channel on its own as soon
+	 * as `firmwareUrl`/`rootfsVersionUrl` is configured -- a stale config
+	 * cannot bring the download back. */
 	agentUrl: null,
-	agentGzUrl: './build/uya-agent-tui.wasm.gz',
+	agentGzUrl: null,
 	c6osUrl: './c6os/build/wasm-load/c6os.wasm',
 	/* THE DEFAULT IMAGE, and how it reaches this page.  ONE `/2` container
 	 * (`image/image-uya.c6img.gz`): the alpine:3.22 rootfs, its own busybox as
@@ -486,10 +499,10 @@ window.__C6OS_PAGE = {
 <script type="importmap">
 {
 	"imports": {
-		"./web/tty-layout.mjs": "./web/tty-layout.mjs?v=1369cb981cd8"
+		"./web/tty-layout.mjs": "./web/tty-layout.mjs?v=dda3bd0f7919"
 	}
 }
 </script>
-<script type="module" src="./web/page.js?v=1369cb981cd8"></script>
+<script type="module" src="./web/page.js?v=dda3bd0f7919"></script>
 </body>
 </html>
