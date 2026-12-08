@@ -55,6 +55,7 @@ const sha256 = (bytes) => createHash('sha256').update(bytes).digest('hex');
 const firmware = await load(path.join(PAGE, 'web', 'image-firmware.mjs'));
 const vfs = await load(path.join(PAGE, 'web', 'vfs.mjs'));
 const adapter = await load(path.join(PAGE, 'web', 'adapter.mjs'));
+const ttyHost = await load(path.join(PAGE, 'web', 'tty-host.mjs'));
 
 /* ---- 0. the container, as committed ------------------------------------ */
 const CONTAINER_REL = 'image/image-uya.c6img.gz';
@@ -471,6 +472,221 @@ console.log('     page boot: ' + pageBootMs + ' ms through web/worker.js, '
  * pending, so give it the message the page sends when the tab goes away. */
 await globalThis.self.onmessage({ data: { type: 'close' } });
 
+/* ---- 4c. the container's resolver at a real prompt, local fake DNS -----
+ *
+ * The /2 container's guest is a *direct* x64lang module: it has no
+ * x64_runtime.c, so nothing in the guest folds recvmsg(47) onto
+ * recvfrom(45) the way the old IR guest does.  Before the adapter grew
+ * sendmsg/recvmsg, musl's resolver sent its UDP/53 query (the relay
+ * answered it) and then read -ENOSYS: `ping qq.com` printed `bad address`
+ * while the wire showed the answer.  This leg boots the same container
+ * guest and ImageFs as the page, with a *local* fake DNS server injected
+ * as the adapter's `net` -- no relay, no DoH, no network.  The shell is a
+ * real SabTty prompt: the commands are typed into the IN ring exactly as
+ * page.js does.  The fake zone answers A queries with DNS_A, so an address
+ * the guest prints can only come from a query this process served.
+ */
+const DNS_NAME = 'qq.com';
+const DNS_A = '1.2.3.4';
+
+function dnsQuestion(query) {
+	const q = Buffer.from(query instanceof Uint8Array ? query
+		: new Uint8Array(0));
+	const labels = [];
+	let at = 12;
+	while (at < q.length && q[at] !== 0) {
+		const len = q[at];
+		if (len > 63 || at + 1 + len > q.length) break;
+		labels.push(q.subarray(at + 1, at + 1 + len).toString('ascii'));
+		at += 1 + len;
+	}
+	const tail = at + 5 <= q.length;
+	return {
+		name: labels.join('.'),
+		qtype: tail ? q.readUInt16BE(at + 1) : -1,
+		qclass: tail ? q.readUInt16BE(at + 3) : -1,
+	};
+}
+
+function dnsReply(query, address) {
+	const q = Buffer.from(query);
+	const out = Buffer.from(q.subarray(0, 12));
+	let at = 12;
+	while (at < q.length && q[at] !== 0) at += 1 + q[at];
+	const questionEnd = Math.min(q.length, at + 5);
+	const question = q.subarray(12, questionEnd);
+	const qtype = q.length >= questionEnd
+		? q.readUInt16BE(questionEnd - 4) : 1;
+	out.writeUInt16BE(0x8180, 2);          /* QR|RD|RA, rcode 0 */
+	if (qtype !== 1) {                     /* AAAA: NOERROR, no records */
+		out.writeUInt16BE(0, 6);
+		return Buffer.concat([out, question]);
+	}
+	out.writeUInt16BE(1, 6);
+	const rr = Buffer.alloc(16);
+	rr.writeUInt16BE(0xc00c, 0);           /* name: pointer to offset 12 */
+	rr.writeUInt16BE(1, 2);                /* type A */
+	rr.writeUInt16BE(1, 4);                /* class IN */
+	rr.writeUInt32BE(60, 6);               /* ttl */
+	rr.writeUInt16BE(4, 10);
+	rr.set(address.split('.').map(Number), 12);
+	return Buffer.concat([out, question, rr]);
+}
+
+/* The shapes net-host.mjs's SocketHost calls: socket/connect/send/recv/
+ * sendto/recvfrom/poll/close.  A UDP connect only records the peer (a
+ * real one sends nothing), so nslookup's connected-socket path works. */
+class FakeDnsServer {
+	constructor(address) {
+		this.address = address;
+		this.queues = new Map();
+		this.peers = new Map();
+		this.queries = [];
+		this.answered = 0;
+		this.calls = [];
+	}
+	socket(fd, domain, type, protocol) {
+		this.calls.push({ op: 'socket', fd, domain, type, protocol });
+		this.queues.set(fd | 0, []);
+		return fd;
+	}
+	bind(fd, host, port) {
+		this.calls.push({ op: 'bind', fd, host, port });
+		return 0;
+	}
+	connect(fd, host, port) {
+		this.calls.push({ op: 'connect', fd, host, port });
+		this.peers.set(fd | 0, { host, port });
+		return 0;
+	}
+	shutdown() { return 0; }
+	send(fd, data) {
+		const peer = this.peers.get(fd | 0) || { host: '0.0.0.0', port: 0 };
+		return this.sendto(fd, data, peer.host, peer.port);
+	}
+	recv(fd, max) {
+		const queue = this.queues.get(fd | 0) || [];
+		if (!queue.length) return { n: -11 };
+		const first = queue.shift();
+		return { n: Math.min(first.bytes.length, max | 0),
+			bytes: first.bytes };
+	}
+	sendto(fd, data, host, port) {
+		const q = Buffer.from(data);
+		const question = dnsQuestion(q);
+		this.calls.push({ op: 'sendto', fd, host, port,
+			name: question.name });
+		this.queries.push({ ...question, host, port });
+		if (port !== 53) return -110;
+		const reply = dnsReply(q, this.address);
+		this.answered += 1;
+		this.queues.get(fd | 0).push({ bytes: Uint8Array.from(reply) });
+		return q.length;
+	}
+	recvfrom(fd, max) {
+		const queue = this.queues.get(fd | 0) || [];
+		if (!queue.length) return { n: -11 };
+		const first = queue.shift();
+		const n = Math.min(first.bytes.length, max | 0);
+		return { n, bytes: first.bytes.subarray(0, n),
+			host: '127.0.0.1', port: 53 };
+	}
+	poll(fd) {
+		const queue = this.queues.get(fd | 0) || [];
+		return queue.length ? 0x1 : 0;
+	}
+	close(fd) {
+		this.queues.delete(fd | 0);
+		this.peers.delete(fd | 0);
+		return 0;
+	}
+	getsockopt() { return -92; }             /* ENOPROTOOPT, like the worker */
+	getsockname() { return null; }
+	getpeername() { return null; }
+}
+
+/* Drain the OUT ring the way page.js does.  No concurrent reader exists
+ * inside rt.run(), so the tail is 0 and the whole run fits one read. */
+function drainDnsTty(views) {
+	const head = Atomics.load(views.ctrl, OUT_HEAD);
+	const tail = Atomics.load(views.ctrl, OUT_TAIL);
+	if (head <= tail) return '';
+	const cap = ttyLayout.TTY_LAYOUT.outputCap;
+	const len = Math.min(head - tail, cap);
+	const start = tail & ttyLayout.TTY_LAYOUT.outputMask;
+	const bytes = Buffer.alloc(len);
+	const first = Math.min(len, cap - start);
+	bytes.set(views.output.subarray(start, start + first), 0);
+	if (len > first) {
+		bytes.set(views.output.subarray(0, len - first), first);
+	}
+	return bytes.toString('utf8');
+}
+
+async function bootDnsPrompt(commands, dns) {
+	const sab = new SharedArrayBuffer(ttyLayout.TTY_LAYOUT.sabBytes);
+	const views = ttyLayout.attachTtyViews(sab);
+	const tty = new ttyHost.SabTty(sab, { log: () => {} });
+	ttyHost.sabPushInput(views.ctrl, views.input,
+		Buffer.from(commands.concat(['exit']).join('\n') + '\n'));
+	const fsObj = new vfs.ImageFs(manifest, parsed.blob);
+	fsObj.cwd = '/';
+	const rt = await adapter.createRuntime({
+		c6osWasm: fs.readFileSync(path.join(PAGE, 'c6os', 'build',
+			'wasm-load', 'c6os.wasm')),
+		guestWasm: Buffer.from(guest.bytes),
+		image: { manifest, blob: parsed.blob, fs: fsObj },
+		modules: { manifest, modules: parsed.modules },
+		fs: fsObj,
+		tty,
+		envp: PAGE_ENVP.slice(),
+		argv: ['/bin/sh'],
+		net: dns,
+		log: () => {},
+	});
+	const result = rt.run();
+	return {
+		exitCode: result.exitCode,
+		text: drainDnsTty(views)
+			.replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, ''),
+		stats: typeof rt.stats === 'function' ? rt.stats() : null,
+	};
+}
+
+const dnsServer = new FakeDnsServer(DNS_A);
+const dnsBoot = await bootDnsPrompt([
+	'cat /etc/resolv.conf',
+	'echo RESOLV-RC=$?',
+	'nslookup ' + DNS_NAME,
+	'echo NSLOOKUP-RC=$?',
+	'ping -c 1 ' + DNS_NAME,
+	'echo PING-RC=$?',
+], dnsServer);
+check('dns gate: `cat /etc/resolv.conf` names 127.0.0.1',
+	/^nameserver 127\.0\.0\.1$/m.test(dnsBoot.text),
+	JSON.stringify(dnsBoot.text.slice(0, 200)));
+check('dns gate: and the shell read the file (RESOLV-RC=0)',
+	/^RESOLV-RC=0$/m.test(dnsBoot.text),
+	(dnsBoot.text.match(/^RESOLV-RC=.*$/m) || [''])[0]);
+const nsPart = dnsBoot.text.slice(dnsBoot.text.indexOf('nslookup '));
+check('dns gate: `nslookup ' + DNS_NAME + '` returned the served address',
+	/^Name:\s+qq\.com$/m.test(nsPart)
+	&& /^Address:\s+1\.2\.3\.4$/m.test(nsPart),
+	JSON.stringify(nsPart.slice(0, 300)));
+check('dns gate: `nslookup` exited 0',
+	/^NSLOOKUP-RC=0$/m.test(dnsBoot.text),
+	(dnsBoot.text.match(/^NSLOOKUP-RC=.*$/m) || [''])[0]);
+check('dns gate: `ping -c 1 ' + DNS_NAME + '` printed the resolved IP',
+	/^PING qq\.com \(1\.2\.3\.4\): 56 data bytes$/m.test(dnsBoot.text),
+	(dnsBoot.text.match(/^PING .*$/m) || [''])[0]);
+check('dns gate: the fake zone served the A query the guest sent',
+	dnsServer.queries.some((q) => q.name === DNS_NAME && q.qtype === 1)
+	&& dnsServer.answered >= 1,
+	JSON.stringify(dnsServer.queries));
+check('dns gate: no recvmsg reached the kernel as an unknown syscall',
+	!!dnsBoot.stats && !('syscall_47' in dnsBoot.stats.syscalls),
+	dnsBoot.stats ? JSON.stringify(dnsBoot.stats.syscalls) : 'no stats');
+
 /* ---- 5. a command typed at a REAL prompt leaves the shell alive --------
  *
  * Everything above types into the SAB *before* the guest starts, so the
@@ -594,6 +810,13 @@ check('typed prompt: the page booted this container as the guest',
 check('typed prompt: and the shell reached its prompt', shellPrompt,
 	JSON.stringify(shellOut.slice(-200)));
 await shellSettle(700, 30000);
+
+/* The resolver file the page installs at boot (image-extra.mjs): the guest's
+ * musl asks 127.0.0.1:53, the only DNS transport this sandbox has. */
+const resolvOut = await shellCommand('cat /etc/resolv.conf');
+check('typed prompt: `/etc/resolv.conf` names the local resolver',
+	/^nameserver 127\.0\.0\.1$/m.test(resolvOut),
+	JSON.stringify(resolvOut.slice(0, 200)));
 
 /* THE command from the report.  `-a` is what makes it a directory walk with
  * `.`/`..`, `-h` the human sizes, `-l` the per-entry lstat. */

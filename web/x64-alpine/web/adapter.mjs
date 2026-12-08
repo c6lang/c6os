@@ -5448,6 +5448,167 @@ export class Runtime {
 			return BigInt(ret);
 		}
 
+		/* ---- sendmsg(46)/recvmsg(47) for a direct module -----------------
+		 * The x64lang IR runtime folds these two numbers onto sendto(44)/
+		 * recvfrom(45) in-guest (docs/x64lang-sendmsg-recvmsg-dns.md), so a
+		 * DNS answer is read as a recvfrom.  A direct module has no
+		 * x64_runtime.c to do that conversion: musl's resolver's recvmsg(47)
+		 * reached the kernel as `syscall_47` and came back -ENOSYS, the page
+		 * answered the UDP:53 query but the guest never read the reply, and
+		 * `ping qq.com` printed `bad address`.  A direct module's window
+		 * rows translate every guest address, so the adapter can do the
+		 * same gather/scatter the IR runtime does and re-enter 44/45.
+		 *
+		 * x86-64 `struct msghdr` is 56 B: msg_name@0, msg_namelen@8,
+		 * msg_iov@16, msg_iovlen@24, msg_control@32, msg_controllen@40,
+		 * msg_flags@48.  `struct iovec` is 16 B: base@0, len@8. */
+		const MSGHDR_BYTES = 56;
+		/* Same bounded bounce buffer the IR runtime documents (8 KiB; the
+		 * largest resolver read is 4800 B + the 2-byte TCP prefix). */
+		const MSG_SCRATCH_BYTES = 8192;
+
+		/* A scratch window in the *current process's* guest memory.  The
+		 * mmap row belongs to the process, so a fork child gets its own on
+		 * first use instead of scribbling through the parent's table. */
+		function msgScratchVA(size) {
+			const proc = self.currentProc;
+			if (!proc || !self.directWindows) return null;
+			const want = Math.max(MSG_SCRATCH_BYTES, size);
+			const have = proc.msgScratch;
+			if (have && have.table === self.directWindows && have.size >= want) {
+				return have.va;
+			}
+			const va = directMmap(self.directWindows, 0n, BigInt(want));
+			if (typeof va !== 'bigint' || va < 0n) return null;
+			proc.msgScratch = { va, size: want, table: self.directWindows };
+			return va;
+		}
+
+		function msgReadHeader(raw) {
+			if (BigInt.asUintN(64, BigInt(raw)) === 0n) return null;
+			const at = ptrOf(raw);
+			if (at === null || !guestRangeOk(at, MSGHDR_BYTES)) return null;
+			const dv = new DataView(guestBytes().buffer);
+			const iovlenRaw = dv.getBigUint64(at + 24, true);
+			if (iovlenRaw > BigInt(IOV_MAX)) return null;
+			return {
+				at,
+				raw: BigInt.asUintN(64, BigInt(raw)),
+				name: dv.getBigUint64(at, true),
+				namelen: dv.getUint32(at + 8, true),
+				iov: dv.getBigUint64(at + 16, true),
+				iovlen: Number(iovlenRaw),
+				control: dv.getBigUint64(at + 32, true),
+				controllen: dv.getBigUint64(at + 40, true),
+			};
+		}
+
+		function msgIovAt(iovRaw, index) {
+			const at = ptrOf(BigInt.asUintN(64, BigInt(iovRaw)) +
+				BigInt(index * IOVEC_BYTES));
+			if (at === null || !guestRangeOk(at, IOVEC_BYTES)) return null;
+			const dv = new DataView(guestBytes().buffer);
+			return {
+				base: dv.getBigUint64(at, true),
+				len: dv.getBigUint64(at + 8, true),
+			};
+		}
+
+		/* Sum the iovecs and refuse the shapes the bounce buffer cannot
+		 * carry.  A UDP datagram must stay one piece, so an oversized
+		 * sendmsg is -EMSGSIZE, exactly the IR runtime's boundary. */
+		function msgIovTotal(h) {
+			let total = 0;
+			for (let i = 0; i < h.iovlen; i += 1) {
+				const iov = msgIovAt(h.iov, i);
+				if (!iov) return { err: -E.EFAULT };
+				if (iov.len > BigInt(MSG_SCRATCH_BYTES)) {
+					return { err: -E.EMSGSIZE };
+				}
+				total += Number(iov.len);
+				if (total > MSG_SCRATCH_BYTES) return { err: -E.EMSGSIZE };
+			}
+			return { total };
+		}
+
+		function sysSendmsg(fdRaw, msgRaw, flagsRaw) {
+			if (!self.directWindows) {
+				return BigInt(kernelCall(46, fdRaw, msgRaw, flagsRaw));
+			}
+			const fd = Number(BigInt.asIntN(32, BigInt(fdRaw)));
+			if (socketIsControl(fd)) return BigInt(E.ENOSYS);
+			const h = msgReadHeader(msgRaw);
+			if (!h) return BigInt(-E.EFAULT);
+			if (h.control !== 0n && h.controllen > 0n) {
+				return BigInt(-E.EOPNOTSUPP);
+			}
+			const shape = msgIovTotal(h);
+			if (shape.err) return BigInt(shape.err);
+			const scratch = msgScratchVA(shape.total || 1);
+			if (scratch === null) return BigInt(-E.ENOMEM);
+			const dst = ptrOf(scratch);
+			if (dst === null) return BigInt(-E.EFAULT);
+			let at = 0;
+			for (let i = 0; i < h.iovlen; i += 1) {
+				const iov = msgIovAt(h.iov, i);
+				if (!iov) return BigInt(-E.EFAULT);
+				const n = Number(iov.len);
+				const base = ptrOf(iov.base);
+				if (n > 0 && (base === null || !guestRangeOk(base, n))) {
+					return BigInt(-E.EFAULT);
+				}
+				if (n > 0) {
+					guestBytes().set(guestBytes().subarray(base, base + n), dst + at);
+				}
+				at += n;
+			}
+			return sysSendto(fdRaw, scratch, BigInt(shape.total), flagsRaw,
+				h.name, BigInt(h.namelen));
+		}
+
+		function sysRecvmsg(fdRaw, msgRaw, flagsRaw) {
+			if (!self.directWindows) {
+				return BigInt(kernelCall(47, fdRaw, msgRaw, flagsRaw));
+			}
+			const fd = Number(BigInt.asIntN(32, BigInt(fdRaw)));
+			if (socketIsControl(fd)) return BigInt(E.ENOSYS);
+			const h = msgReadHeader(msgRaw);
+			if (!h) return BigInt(-E.EFAULT);
+			const shape = msgIovTotal(h);
+			if (shape.err) return BigInt(shape.err);
+			const scratch = msgScratchVA(shape.total || 1);
+			if (scratch === null) return BigInt(-E.ENOMEM);
+			/* re-enter recvfrom with the whole iovec as one buffer; its
+			 * blocking/timer semantics are the ones the resolver needs. */
+			const ret = sysRecvfrom(fdRaw, scratch, BigInt(shape.total), flagsRaw,
+				h.name, h.name !== 0n ? h.raw + 8n : 0n);
+			if (ret > 0n) {
+				const want = Number(ret);
+				const src = ptrOf(scratch);
+				if (src === null) return BigInt(-E.EFAULT);
+				let done = 0;
+				for (let i = 0; i < h.iovlen && done < want; i += 1) {
+					const iov = msgIovAt(h.iov, i);
+					if (!iov) return BigInt(-E.EFAULT);
+					const n = Math.min(Number(iov.len), want - done);
+					if (n > 0) {
+						const base = ptrOf(iov.base);
+						if (base === null || !guestRangeOk(base, n)) {
+							return BigInt(-E.EFAULT);
+						}
+						guestBytes().set(
+							guestBytes().subarray(src + done, src + done + n), base);
+					}
+					done += n;
+				}
+			}
+			/* recvmsg's output fields: no ancillary data, no flags. */
+			const dv = new DataView(guestBytes().buffer);
+			dv.setBigUint64(h.at + 40, 0n, true);   // msg_controllen
+			dv.setInt32(h.at + 48, 0, true);        // msg_flags
+			return ret;
+		}
+
 		function sysGetsockopt(fd, levelRaw, optRaw, valRaw, lenpRaw) {
 			if (socketIsControl(fd)) return BigInt(E.ENOSYS);
 			const hasVal = BigInt.asUintN(64, BigInt(valRaw)) !== 0n;
@@ -7094,6 +7255,10 @@ export class Runtime {
 						? E.ENOSYS : kernelCall(nr, a[0], a[1], a[2]));
 				case 44: return sysSendto(a[0], a[1], a[2], a[3], a[4], a[5]);
 				case 45: return sysRecvfrom(a[0], a[1], a[2], a[3], a[4], a[5]);
+				/* A direct module has no IR runtime to fold 46/47 onto the
+				 * 44/45 path (see sysSendmsg/sysRecvmsg above). */
+				case 46: return sysSendmsg(a[0], a[1], a[2]);
+				case 47: return sysRecvmsg(a[0], a[1], a[2]);
 				case 54: return sysSetsockopt(a[0], a[1], a[2], a[3], a[4]);
 				case 55: return sysGetsockopt(a[0], a[1], a[2], a[3], a[4]);
 				case 7: return sysPoll(a[0], a[1], a[2]);
