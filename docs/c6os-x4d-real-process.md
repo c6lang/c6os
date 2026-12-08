@@ -138,3 +138,64 @@ The x64lang-side patch is `tools/x64lang/x4d-process.patch` (baseline:
 - 页面/Worker 主机日志默认关闭；`?debug=1`（或
   `window.__C6OS_PAGE.debug = true`）恢复，错误仍显示。见
   `docs/x64lang-soft-mmu-page.md`。
+
+## 内存预算：重活必须串行（heavy-run）
+
+页面套件不是「跑一下就完」的轻活：它们把整个 `/2` 容器解开、把 guest 和
+uya-agent 都实例化成 wasm，峰值 RSS 以 GB 计。本机（64 GB / 44 核）实测：
+
+| 跑法 | 峰值 RSS | 墙钟 |
+|---|---:|---:|
+| `check-single-file-boot-node.mjs`（单跑页面测试） | **≈ 952 MiB** | 2.1 s |
+| guest 里跑 uya-agent 自测 ASYNC 轮（`run-guest.mjs`） | **8,347 MiB** | 12.3 s |
+| 上面两个并行 | **≈ 17 GB** | — |
+
+最后一行就是事故现场：两个重活叠在一起，再挂一个别的测试，64 GB 机器直接
+进 swap（当时 swap 用掉 9 GB，整机卡死）。所以规定：
+
+**凡是会 boot guest / agent 的任务（上表那些，以及任何峰值 RSS 超过
+~500 MiB 的新套件）都必须走 `tools/ci/heavy-run.mjs`，一次只跑一个。**
+
+```sh
+# 单跑：--max 是上限，-- 之后是要跑的命令（参数原样透传）
+node tools/ci/heavy-run.mjs --max 12G -- \
+    node web/x64-alpine/tests/check-single-file-boot-node.mjs
+
+# 输出末尾固定三行，日志里永远能看到代价
+# [heavy] peak RSS 966.6 MiB
+# [heavy] wall 2.2 s
+# [heavy] rc 0
+
+# 已有活锁时，第二个实例立刻退出 75：不排队、不等待、不启动子进程
+# [heavy] 另一个重活正在跑（pid=…，开始于 …），本次拒绝执行；锁：…
+```
+
+为什么是一个包装器，而不是三行 shell：
+
+* **互斥**：`$TMPDIR/c6os-heavy.lock` 用 `O_EXCL`
+  （`openSync`/`writeFileSync(..., { flag: 'wx' })`）原子创建，里面写 pid +
+  开始时间。持有者还活着 ⇒ 第二个实例**立刻** `exit 75`
+  （`EX_TEMPFAIL`）；持有者已经被杀（pid 查不到）⇒ 死锁被回收——一次
+  `kill -9` 不会让这台机器永远跑不了重活。
+* **内存上限**：优先
+  `systemd-run --user --scope -p MemoryMax=<上限>`（子进程直接成为该
+  scope 的 main pid，超限被内核 OOM 杀掉，rc=137）；没有 systemd-run
+  （或 `HEAVY_RUN_FORCE_PLAIN=1`）时退化为普通 spawn，只串行 + 报峰值。
+* **峰值**：读子进程 `/proc/<pid>/status` 的 `VmHWM`（内核记的高水位，
+  100 ms 采样不会漏掉真实峰值），结束时打 `peak RSS`。同一个页面测试在
+  本机重跑会在 943–1251 MiB 之间跳（V8 堆增长时机不同），**以 VmHWM 为
+  准**；外部 1 s 采样容易只看到 ~950 MiB，别用采样值做预算。
+
+### 为什么不用 `ulimit -v`
+
+实测过：`ulimit -v` 会把 wasm 误杀。V8 为 `WebAssembly.Memory` 预留了
+巨量**虚拟**地址（与实际 RSS 无关），`-v` 一压就变成
+`RangeError: WebAssembly.Instance(): Out of memory`，在真正吃到内存之前
+就失败——`-v` 限的是地址空间，不是 RSS。要限 RSS 只有 cgroup
+（`MemoryMax`）。用 `ulimit -v 12G` 跑上面那个页面测试会直接红，不是
+「跑得慢一点」。
+
+`tools/ci/check-heavy-run-node.mjs` 是这个闸自己的自测（36 条断言：并发
+第二个 rc=75 且不启动子进程、正常退出后锁清掉、非 0 退出码透传、
+`--max` 非法值 rc=2、peak/wall/rc 三行都在、死锁被回收、真实后端
+systemd-run 那一腿）。
