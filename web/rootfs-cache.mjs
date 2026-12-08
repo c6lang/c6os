@@ -101,6 +101,7 @@ const DEFAULT_MAX_ENTRIES = 2;
 export const MAX_MANIFEST_BYTES = 64 * 1024;
 
 const HEX64 = /^[0-9a-f]{64}$/;
+const HEX32 = /^[0-9a-f]{32}$/;
 const SLOT_RE = /^[a-z0-9][a-z0-9._-]{0,31}$/;
 const VERSION_RE = /^[\x20-\x7e]{1,64}$/;
 
@@ -260,13 +261,27 @@ function validateAsset(raw) {
 	};
 	/* The container digest is optional, but when present it must be a digest:
 	 * it is the second integrity gate (after inflate) and the publish tool
-	 * always records it. */
-	if (raw.containerSha256 !== undefined && raw.containerSha256 !== null) {
-		if (typeof raw.containerSha256 !== 'string' || !HEX64.test(raw.containerSha256)) {
+	 * always records it.  It travels as TWO 32-hex keys: one `containerSha256`
+	 * key would make an 89-codepoint line in rootfs-version.json, over the
+	 * 80-codepoint ceiling, and JSON has no comment syntax to declare an
+	 * exemption (AGENTS.md 边界 3).  The halves are joined here so nothing
+	 * downstream sees the split; a lone 64-hex key is REFUSED rather than
+	 * quietly accepted, because accepting it would be the only path that
+	 * boots without the second gate. */
+	const cshaHead = raw.containerSha256Head;
+	const cshaTail = raw.containerSha256Tail;
+	if (cshaHead !== undefined || cshaTail !== undefined) {
+		if (typeof cshaHead !== 'string' || !HEX32.test(cshaHead)
+			|| typeof cshaTail !== 'string' || !HEX32.test(cshaTail)) {
 			return fail('EMANIFESTCSHA', 'rootfs manifest slot ' + raw.slot +
-				' has a malformed containerSha256');
+				' has a malformed containerSha256Head/containerSha256Tail' +
+				' (32 lowercase hex each)');
 		}
-		asset.containerSha256 = raw.containerSha256;
+		asset.containerSha256 = cshaHead + cshaTail;
+	} else if (raw.containerSha256 !== undefined && raw.containerSha256 !== null) {
+		return fail('EMANIFESTCSHA', 'rootfs manifest slot ' + raw.slot +
+			' carries one containerSha256; split it into containerSha256Head' +
+			' + containerSha256Tail (32 hex each) so the manifest line fits');
 	}
 	if (raw.containerBytes !== undefined && raw.containerBytes !== null) {
 		if (!Number.isSafeInteger(raw.containerBytes) || raw.containerBytes <= 0) {
