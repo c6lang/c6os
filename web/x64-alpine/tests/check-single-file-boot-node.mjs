@@ -10,7 +10,7 @@
  *   /bin/busybox            kind:"image"    -> THE guest (no separate wasm)
  *   /usr/local/bin/uya-agent kind:"program" -> swapped in on execve()
  *
- * Two claims are checked here, both through the same `createRuntime()` the
+ * Three claims are checked here, all through the same `createRuntime()` the
  * page's Worker calls, with no browser and no network:
  *
  *   1. the busybox four do not regress — `echo hello`, `--list`,
@@ -19,7 +19,12 @@
  *      re-measurable with the command in README.md);
  *   2. `uya-agent --version` runs from the shell: the name is found through
  *      PATH, execve() resolves it to the container's `kind:"program"` row, and
- *      the module prints `uya-agent 1.1.0` and exits 0.
+ *      the module prints `uya-agent 1.1.0` and exits 0;
+ *   3. the PAGE's own boot path (§4) — version manifest -> rootfs-cache ->
+ *      container -> guest — is driven through the real `web/worker.js`, so a
+ *      wiring mistake between the Worker and `loadRootfsImage()` cannot ship
+ *      again (the cold start used to fail with "asset bytes must be a
+ *      Uint8Array/ArrayBuffer").
  *
  * Everything runs on the committed bytes: no build step, no docker, no
  * recompile.
@@ -245,6 +250,154 @@ eq('the manifest names it by the same-origin relative URL',
 	JSON.stringify(['./' + CONTAINER_REL]));
 eq('the manifest pins the same gz sha256', manifestDoc.assets[0].sha256,
 	GZ_SHA256);
+
+/* ---- 4. the page's own boot path: manifest -> container -> guest ---------
+ *
+ * Nothing above ran the PAGE's default boot.  Every check here hands
+ * `createRuntime()` a container this file parsed itself, and the rootfs tests
+ * (`check-rootfs-cache-node.mjs`) inject their OWN `fetchAsset`; the one thing
+ * never exercised was web/worker.js's wiring of `loadRootfsImage()`.  It
+ * passed on the measured `{ bytes, ... }` record while rootfs-cache.mjs hashes
+ * and parses the value itself (`asBytes(bytes, 'asset bytes')`), so every cold
+ * visit to the deployed page -- index.html configures `rootfsVersionUrl`, so
+ * the manifest path is THE boot path -- died with:
+ *
+ *   FAILED   asset bytes must be a Uint8Array/ArrayBuffer
+ *
+ * The boot below is the page's: the real Worker module, the real
+ * `rootfs-version.json`, the real container and the real guest, driven by the
+ * `start` message page.js posts (`rootfsVersionUrl` + `firmwareUrl`), with
+ * only `self` and `fetch` stubbed for Node.  The origin is a Pages one, so
+ * `rootfsDevAllowed()` is false and the dev fallback (`loadDefaultFirmware`)
+ * cannot mask a broken manifest path.
+ */
+const PAGE_ORIGIN = 'https://c6lang.github.io';
+const PAGE_BASE = PAGE_ORIGIN + '/c6os/';
+const pageRequests = [];
+const pagePosts = [];
+/* A Pages path -> the same file in the working tree, with the headers
+ * `streamFetchBytes()` reads.  A missing file answers exactly like Pages: an
+ * HTML body under a 404. */
+globalThis.fetch = async (url) => {
+	const href = String(url);
+	const rel = href.startsWith(PAGE_BASE)
+		? decodeURIComponent(href.slice(PAGE_BASE.length).split('?')[0]) : '';
+	const file = rel ? path.join(PAGE, rel) : null;
+	const found = !!file && fs.existsSync(file);
+	pageRequests.push({ url: href, status: found ? 200 : 404 });
+	if (!found) {
+		return new Response('<html>404</html>',
+			{ status: 404, headers: { 'content-type': 'text/html' } });
+	}
+	const bytes = fs.readFileSync(file);
+	return new Response(bytes, {
+		status: 200,
+		headers: {
+			'content-length': String(bytes.length),
+			'last-modified': fs.statSync(file).mtime.toUTCString(),
+		},
+	});
+};
+/* worker.js touches `self` at import time; the SAB is the page's own TTY
+ * transport (tty-layout.mjs), pre-loaded with the two lines a user types. */
+globalThis.self = {
+	location: new URL(PAGE_BASE + 'index.html'),
+	postMessage: (message) => { pagePosts.push(message); },
+	addEventListener: () => {},
+};
+const ttyLayout = await load(path.join(PAGE, 'web', 'tty-layout.mjs'));
+const pageSab = new SharedArrayBuffer(ttyLayout.TTY_LAYOUT.sabBytes);
+const pageViews = ttyLayout.attachTtyViews(pageSab);
+const { IN_HEAD, OUT_TAIL, OUT_HEAD } = ttyLayout.TTY_INDEX;
+const typed = Buffer.from('echo hello\nexit\n');
+pageViews.input.set(typed, 0);
+Atomics.store(pageViews.ctrl, IN_HEAD, typed.length);
+await load(path.join(PAGE, 'web', 'worker.js'));
+
+const rootfsDoc = JSON.parse(
+	fs.readFileSync(path.join(PAGE, 'rootfs-version.json'), 'utf8'));
+const rootfsRow = rootfsDoc.assets[0];
+const pageBootStarted = Date.now();
+await globalThis.self.onmessage({
+	data: {
+		type: 'start',
+		sab: pageSab,
+		ctrlInts: ttyLayout.TTY_LAYOUT.ctrlInts,
+		cols: 100,
+		rows: 30,
+		debug: false,
+		requireSoftMmu: false,
+		c6osUrl: PAGE_BASE + 'c6os/build/wasm-load/c6os.wasm',
+		guestUrl: PAGE_BASE + 'build/busybox-sh-uya.wasm',
+		guestFromFirmware: true,
+		agentUrl: null,
+		agentGzUrl: null,
+		imageManifestUrl: PAGE_BASE + 'image/manifest.json',
+		imageBlobUrl: PAGE_BASE + 'image/image.bin',
+		rootfsVersionUrl: './rootfs-version.json',
+		rootfsSlot: 'default',
+		firmwareUrl: './' + CONTAINER_REL,
+		firmwareName: 'image-uya.c6img.gz',
+		imageSource: 'default',
+		progress: true,
+		failFirst: null,
+	},
+});
+const pageBootMs = Date.now() - pageBootStarted;
+
+const pageErrors = pagePosts.filter((message) => message.type === 'error');
+check('page boot: the Worker reports no error', pageErrors.length === 0,
+	JSON.stringify(pageErrors));
+check('page boot: and not the cold-start `asset bytes must be ...` failure',
+	!pageErrors.some((message) =>
+		/asset bytes must be/.test(String(message.error))),
+	JSON.stringify(pageErrors));
+eq('page boot: no request was answered with a 404',
+	pageRequests.filter((row) => row.status === 404).length, 0);
+eq('page boot: the version manifest is fetched exactly once',
+	pageRequests.filter((row) => row.url.startsWith(
+		PAGE_BASE + 'rootfs-version.json')).length, 1);
+const containerFetches = pageRequests.filter((row) => row.url.startsWith(
+	PAGE_BASE + CONTAINER_REL));
+eq('page boot: the container is fetched exactly once',
+	containerFetches.length, 1);
+eq('page boot: and it is the URL the manifest names',
+	containerFetches[0] && containerFetches[0].url, PAGE_BASE + CONTAINER_REL);
+
+const pageMeta = pagePosts.find((message) => message.type === 'meta');
+const pageFirmware = pageMeta ? pageMeta.image.firmware : null;
+eq('page boot: the image came from the manifest version',
+	pageFirmware && pageFirmware.version, rootfsRow.version);
+eq('page boot: via a download, not a cache hit',
+	pageFirmware && pageFirmware.rootfs, 'download');
+eq('page boot: with the container size the manifest pins',
+	pageFirmware && pageFirmware.containerBytes, rootfsRow.containerBytes);
+eq('page boot: and the module table parsed out of it',
+	pageFirmware && pageFirmware.modules, 2);
+
+const transfer = pagePosts.find((message) => message.type === 'asset'
+	&& message.id === 'firmware' && message.done && message.status === 200);
+eq('page boot: one measured transfer row for the gz',
+	transfer && transfer.loaded, GZ_BYTES);
+check('page boot: the manifest went through the retryable asset path',
+	pagePosts.some((message) => message.type === 'asset'
+		&& message.id === 'rootfs' && message.done));
+
+const pageExit = pagePosts.find((message) => message.type === 'exit');
+eq('page boot: the guest ran to exit 0', pageExit && pageExit.rc, 0);
+check('page boot: from the container, with no boot error', !!pageExit
+	&& !pageExit.error, pageExit ? String(pageExit.error) : 'no exit message');
+const pageOut = Buffer.from(pageViews.output.slice(
+	Atomics.load(pageViews.ctrl, OUT_TAIL),
+	Atomics.load(pageViews.ctrl, OUT_HEAD))).toString('utf8');
+check('page boot: `echo hello` reached the terminal',
+	/hello\r?\n/.test(pageOut), JSON.stringify(pageOut));
+console.log('     page boot: ' + pageBootMs + ' ms through web/worker.js, '
+	+ pageRequests.length + ' requests, container ' + rootfsRow.version);
+/* The Worker keeps a 120 ms keep-alive interval after the guest exits (the
+ * page's TTY still needs draining).  A Node process would never exit with it
+ * pending, so give it the message the page sends when the tab goes away. */
+await globalThis.self.onmessage({ data: { type: 'close' } });
 
 /* ---- summary ---------------------------------------------------------- */
 console.log('\ncontainer: ' + CONTAINER_REL + ' ' + gz.length + ' B gz -> '

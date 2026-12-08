@@ -606,7 +606,14 @@ async function loadRootfsFirmware(message) {
 				? null
 				: async (url) => new TextDecoder().decode(
 					(await fetchAsset('rootfs', url, 'firmware')).bytes),
-			fetchAsset: (url) => fetchAsset('firmware', url, 'firmware'),
+			/* The BYTES, not the record. `loadRootfsImage` hashes + parses what
+			 * this returns (`asBytes(bytes, 'asset bytes')`), while the shared
+			 * path resolves to the measured `{ bytes, total, ... }` object --
+			 * the same unwrap `fetchManifestRetry` above does.  Returning the
+			 * wrapper made every cold deploy boot die with "asset bytes must
+			 * be a Uint8Array/ArrayBuffer". */
+			fetchAsset: async (url) =>
+				(await fetchAsset('firmware', url, 'firmware')).bytes,
 			/* The manifest's same-origin dev paths are candidates only off a Pages
 			 * origin -- see rootfsDevAllowed(). */
 			allowDevUrls: rootfsDevAllowed(),
