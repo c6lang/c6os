@@ -515,6 +515,32 @@ async function loadDefaultFirmware(message) {
 	return firmware;
 }
 
+/* The container's `kind:"program"` row, i.e. a wasm module the image installs
+ * into its own VFS for execve() (the single-file container's uya-agent).  Its
+ * presence means the boot ALREADY has that program: nothing else has to arrive
+ * over the network for `uya-agent` to run.  `null` for a `/1` container (no
+ * module table) or an image whose rows are all `kind:"image"`.
+ *
+ * @returns {{path:string, bytes:number, sha256:string}|null}
+ */
+function firmwareApplicationRow(firmware) {
+	const rows = firmware && firmware.manifest && firmware.modules
+		&& Array.isArray(firmware.manifest.modules)
+		? firmware.manifest.modules
+		: null;
+	if (!rows || firmware.modules.size === 0) return null;
+	const row = rows.find((entry) => entry && entry.kind === 'program');
+	if (!row) return null;
+	const key = row.path || row.module;
+	const bytes = key ? firmware.modules.get(key) : null;
+	if (!bytes || !bytes.byteLength) return null;
+	return {
+		path: String(key),
+		bytes: bytes.byteLength,
+		sha256: typeof row.sha256 === 'string' ? row.sha256 : '',
+	};
+}
+
 /* Whichever image this boot uses: bytes from the page (HUD upload, a cached
  * upload, `?firmware=`), the published rootfs resolved through the version
  * manifest, or the container URL this page ships by itself.  `null` means "no
@@ -771,6 +797,37 @@ async function boot(message) {
 	const fwGuest = firmware && message.guestFromFirmware !== false
 		? firmwareGuestModule(firmware)
 		: null;
+	/* The agent module the container already installs (`kind:"program"`): when
+	 * that row exists, an out-of-band `agentGzUrl`/`agentUrl` is a duplicate of
+	 * bytes this boot is holding anyway, so it is ignored -- and SAID so, with
+	 * the row and the URL, instead of silently staging 172.9 MB twice.  A page
+	 * that boots a container sends neither field (web/page.js), so this only
+	 * fires for a stale config or a hand-made start message. */
+	const fwProgram = firmwareApplicationRow(firmware);
+	const legacyAgentUrl = String(message.agentGzUrl || message.agentUrl || '');
+	const agentFromContainer = !!fwProgram && !!legacyAgentUrl;
+	/* The guest URL: the page's own (a `?guest=`/uploaded blob:, or a `/1`
+	 * page's configured wasm), or -- when a container boot withheld it -- the
+	 * legacy fallback reached for ONLY if the container carries no module
+	 * table.  A `/2` container therefore makes zero guest requests. */
+	const guestUrl = fwGuest
+		? ''
+		: String(message.guestUrl || message.guestFallbackUrl || '');
+	if (fwGuest && message.guestFallbackUrl) {
+		post({
+			type: 'log',
+			line: 'guest: ' + fwGuest.path + ' from the container; the legacy '
+				+ message.guestFallbackUrl + ' fallback was not requested',
+		});
+	}
+	if (agentFromContainer) {
+		post({
+			type: 'log',
+			line: 'agent module: the container already installs ' + fwProgram.path
+				+ ' (kind:"program", ' + fwProgram.bytes + ' B); ignoring the '
+				+ 'out-of-band ' + legacyAgentUrl,
+		});
+	}
 	/* Phase order is the user-visible order (see load-progress.mjs):
 	 * kernel download -> kernel compile -> guest download -> guest compile ->
 	 * image -> instantiate -> shell.  Downloads are streamed and measured;
@@ -800,9 +857,18 @@ async function boot(message) {
 			measured: false, carried: true, done: true, ms: 0, rate: 0, status: 0,
 		});
 	}
+	if (!fwGuest && !guestUrl) {
+		/* Nothing can supply the guest wasm: no module table in whatever image
+		 * this boot has, and no URL from the page.  Failing here is honest --
+		 * the alternative is fetchAsset(undefined), which would loop on the
+		 * retry gate forever. */
+		throw new Error('no guest module: the image carries no kind:"image" '
+			+ 'module table and the page sent no guestUrl '
+			+ '(a /1 page must configure PAGE.guestUrl)');
+	}
 	const [guestFetch, agentAsset] = await Promise.all([
-		fwGuest ? Promise.resolve(null) : fetchAsset('guest', message.guestUrl, 'guest'),
-		loadAgentAsset(message),
+		fwGuest ? Promise.resolve(null) : fetchAsset('guest', guestUrl, 'guest'),
+		agentFromContainer ? Promise.resolve(null) : loadAgentAsset(message),
 	]);
 	const guestBytes = fwGuest ? fwGuest.bytes : guestFetch.bytes;
 	phaseDone('guest', fwGuest ? 0 : now() - guestStarted);

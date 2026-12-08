@@ -46,7 +46,9 @@
  *   node tools/ci/run-node-suites.mjs --only single-file-boot
  */
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
+import vm from 'node:vm';
 import { createHash } from 'node:crypto';
 import { gunzipSync } from 'node:zlib';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -62,6 +64,7 @@ const firmware = await load(path.join(PAGE, 'web', 'image-firmware.mjs'));
 const vfs = await load(path.join(PAGE, 'web', 'vfs.mjs'));
 const adapter = await load(path.join(PAGE, 'web', 'adapter.mjs'));
 const ttyHost = await load(path.join(PAGE, 'web', 'tty-host.mjs'));
+const fakeOpfs = await load(path.join(HERE, 'fake-opfs.mjs'));
 
 /* ---- 0. the container, as committed ------------------------------------ */
 const CONTAINER_REL = 'image/image-uya.c6img.gz';
@@ -424,6 +427,17 @@ eq('the manifest pins the same gz sha256', manifestDoc.assets[0].sha256,
  * only `self` and `fetch` stubbed for Node.  The origin is a Pages one, so
  * `rootfsDevAllowed()` is false and the dev fallback (`loadDefaultFirmware`)
  * cannot mask a broken manifest path.
+ *
+ * The `start` message is DERIVED from the page's own config, not written out
+ * here: §4a evaluates the inline `window.__C6OS_PAGE` object out of
+ * index.html and applies page.js's asset rules to it.  The hand-written copy
+ * this used to be is what let the deployed page keep downloading
+ * `build/uya-agent-tui.wasm.gz` (15.7 MB, inflated to 172.9 MB) on every
+ * boot while this gate stayed green: the copy set `agentGzUrl: null` itself,
+ * so the one field the bug was in was never exercised.  See §4a for the
+ * assertions (no agent/guest URL in the message, zero requests for either
+ * legacy asset) and §5c for the second boot (OPFS hit: no container request
+ * at all).
  */
 const PAGE_ORIGIN = 'https://c6lang.github.io';
 const PAGE_BASE = PAGE_ORIGIN + '/c6os/';
@@ -487,35 +501,142 @@ await load(path.join(PAGE, 'web', 'worker.js'));
 const rootfsDoc = JSON.parse(
 	fs.readFileSync(path.join(PAGE, 'rootfs-version.json'), 'utf8'));
 const rootfsRow = rootfsDoc.assets[0];
-/* The message page.js posts.  Both boots below (this process, and the
- * threaded one in section 5) use it, so the two cannot drift. */
-const START_MESSAGE = {
-	type: 'start',
-	ctrlInts: ttyLayout.TTY_LAYOUT.ctrlInts,
-	cols: 100,
-	rows: 30,
-	debug: false,
-	requireSoftMmu: false,
-	c6osUrl: PAGE_BASE + 'c6os/build/wasm-load/c6os.wasm',
-	guestUrl: PAGE_BASE + 'build/busybox-sh-uya.wasm',
-	guestFromFirmware: true,
-	agentUrl: null,
-	agentGzUrl: null,
-	imageManifestUrl: PAGE_BASE + 'image/manifest.json',
-	imageBlobUrl: PAGE_BASE + 'image/image.bin',
-	rootfsVersionUrl: './rootfs-version.json',
-	rootfsSlot: 'default',
-	firmwareUrl: './' + CONTAINER_REL,
-	firmwareName: 'image-uya.c6img.gz',
-	imageSource: 'default',
-	progress: true,
-	failFirst: null,
+/* ---- 4a. the start message the PAGE actually posts ---------------------
+ *
+ * `window.__C6OS_PAGE` is the page's one source of truth for boot assets, so
+ * this reads THAT object out of index.html (the inline script, evaluated in a
+ * bare context: no DOM is needed for it) instead of hand-writing a config
+ * here.  The asset rules are not copied either: the two page.js regions that
+ * decide them -- the `LOAD_AGENT`/`LOAD_URLS` block and the
+ * `guestOverridden`..`startMessage` block -- are lifted out of the source and
+ * RUN here, with `document.baseURI`, `fetch`, the DOM and the SAB stubbed.
+ * A hand-written copy is exactly what let this gate stay green while the
+ * deployed page fetched `build/uya-agent-tui.wasm.gz` (15.7 MB, inflated to
+ * 172.9 MB) on every boot: the copy set `agentGzUrl: null` itself, so the
+ * field the bug was in was never exercised.  Lifting the real code cannot
+ * drift; if page.js is reformatted beyond these anchors, this leg fails loudly
+ * instead of silently testing a memory of the page.
+ */
+const PAGE_SCRIPT = /window\.__C6OS_PAGE\s*=\s*(\{[\s\S]*?\n\});/.exec(html);
+const PAGE_CONFIG = PAGE_SCRIPT
+	? vm.runInNewContext('window.__C6OS_PAGE = ' + PAGE_SCRIPT[1]
+		+ ';window.__C6OS_PAGE', { window: {} })
+	: null;
+check('index.html carries a readable window.__C6OS_PAGE object',
+	!!PAGE_CONFIG && typeof PAGE_CONFIG === 'object',
+	PAGE_SCRIPT ? 'unparsable' : 'no PAGE script');
+const PAGE_DOC = PAGE_BASE + 'index.html';        /* document.baseURI */
+const pageAsset = (value, rel) => (value
+	? new URL(value, PAGE_DOC).href
+	: new URL(rel, PAGE_BASE + 'web/page.js').href);
+const pageSrc = fs.readFileSync(path.join(PAGE, 'web', 'page.js'), 'utf8');
+/* `text.slice(from, to)` by anchor, with the anchor named in the failure so a
+ * reformat that loses it says which one. */
+function pageRegion(from, to) {
+	const at = pageSrc.indexOf(from);
+	const end = at < 0 ? -1 : pageSrc.indexOf(to, at + from.length);
+	check('page.js: the source still has `' + from.trim() + '`',
+		at >= 0, 'anchor not found');
+	check('page.js: and it still ends at `' + to.trim() + '`', end > at,
+		'end anchor not found');
+	return at >= 0 && end > at ? pageSrc.slice(at, end) : '';
+}
+const LOAD_REGION = pageRegion('const LOAD_AGENT = ',
+	'const query = new URLSearchParams');
+const FIRMWARE_REGION = pageRegion(
+	'const DEFAULT_FIRMWARE = LOAD_URLS.rootfs', ': null;') + ': null;';
+const START_REGION = pageRegion('const guestOverridden = ',
+	'failFirst: FAIL_FIRST,');
+/* The one line the startMessage literal closes on, after `failFirst`. */
+const START_TAIL = pageSrc.indexOf('};',
+	pageSrc.indexOf('failFirst: FAIL_FIRST,'));
+const PAGE_START_SCRIPT = LOAD_REGION + '\n' + FIRMWARE_REGION + '\n'
+	+ 'const guestSource = { kind: "default", url: LOAD_URLS.guest };\n'
+	+ START_REGION + 'failFirst: FAIL_FIRST,\n\t\t};\n'
+	+ ';({ startMessage, LOAD_URLS, CONTAINER_BOOT: '
+	+ 'typeof CONTAINER_BOOT === "undefined" ? null : CONTAINER_BOOT })';
+const pageEnv = {
+	PAGE: PAGE_CONFIG,
+	assetUrl: pageAsset,
+	location: { search: '' },
+	window: { __C6OS_PAGE: PAGE_CONFIG },
+	parseBootQuery: () => ({}),
+	Object,
+	status: { cols: 100, rows: 30 },
+	DEBUG: false,
+	TTY_LAYOUT: ttyLayout.TTY_LAYOUT,
+	sab: null,
+	pendingImage: null,
+	channel: { sab: null, payloadBytes: 0 },
+	HOSTFS: { DEFAULT_TIMEOUT_MS: 0 },
+	PROGRESS: true,
+	FAIL_FIRST: null,
 };
+let pageStart = null;
+try {
+	pageStart = vm.runInNewContext(PAGE_START_SCRIPT, pageEnv, { timeout: 5000 });
+} catch (err) {
+	check('page.js start message: the lifted code runs', false,
+		String((err && err.message) || err));
+}
+/* The `start` message page.js posts for the default boot (no `?guest=`, no
+ * `?firmware=`, no upload): the page's own code, the page's own config.  §4's
+ * boot and §5's threaded boot both use it. */
+const START_MESSAGE = pageStart ? pageStart.startMessage : {
+	type: 'start', ctrlInts: ttyLayout.TTY_LAYOUT.ctrlInts, cols: 100, rows: 30,
+	debug: false, progress: true, failFirst: null,
+};
+if (START_TAIL < 0) {
+	check('page.js: startMessage closes after failFirst', false);
+}
+check('page config: this page boots the /2 container route',
+	!!(PAGE_CONFIG.firmwareUrl || PAGE_CONFIG.rootfsVersionUrl),
+	JSON.stringify({ firmwareUrl: PAGE_CONFIG.firmwareUrl,
+		rootfsVersionUrl: PAGE_CONFIG.rootfsVersionUrl }));
+/* THE GATE for "为什么还要 uya_agent.gz，而且还要每次都下载？": on a container
+ * page the page posts neither legacy module, so the Worker has nothing to
+ * download for either of them. */
+check('start message: no agentGzUrl (the container\'s kind:"program" row IS '
+	+ 'the agent)', !START_MESSAGE.agentGzUrl,
+	String(START_MESSAGE.agentGzUrl));
+check('start message: no agentUrl either', !START_MESSAGE.agentUrl,
+	String(START_MESSAGE.agentUrl));
+check('start message: no guestUrl (the container\'s kind:"image" row IS the '
+	+ 'guest)', !START_MESSAGE.guestUrl, String(START_MESSAGE.guestUrl));
+eq('start message: the Worker is told to take the guest from the container',
+	START_MESSAGE.guestFromFirmware, true);
+check('start message: the /1 fallback URL is offered instead of a download',
+	START_MESSAGE.guestFallbackUrl === PAGE_BASE + 'build/busybox-sh-uya.wasm',
+	String(START_MESSAGE.guestFallbackUrl));
+check('index.html: no legacy agent gz is configured at all',
+	/agentGzUrl: null/.test(html) && /agentUrl: null/.test(html)
+	&& !/uya-agent-tui\.wasm/.test(html), '');
+/* An explicit `?guest=`/uploaded guest is the user asking for a DIFFERENT
+ * module than the container's, so that channel must stay open: the same page
+ * code, run with an override, still sends the guest URL. */
+{
+	const overrideEnv = { ...pageEnv };
+	const overrideScript = PAGE_START_SCRIPT.replace(
+		'const guestSource = { kind: "default", url: LOAD_URLS.guest };',
+		'const guestSource = { kind: "query", url: "blob:override" };');
+	const override = vm.runInNewContext(overrideScript, overrideEnv,
+		{ timeout: 5000 });
+	eq('start message: a ?guest= override still sends its guestUrl',
+		override.startMessage.guestUrl, 'blob:override');
+	eq('start message: and it still wins over the container guest',
+		override.startMessage.guestFromFirmware, false);
+}
+/* A real caching origin for the two boots: §4's cold one publishes the
+ * container, §5c's second one must find it and make no container request. */
+const OPFS_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'c6os-page-opfs-'));
+const opfs = fakeOpfs.installFakeOpfs(OPFS_DIR);
 const pageBootStarted = Date.now();
+const coldRequestMark = pageRequests.length;
 await globalThis.self.onmessage({
 	data: { ...START_MESSAGE, sab: pageSab },
 });
 const pageBootMs = Date.now() - pageBootStarted;
+const coldRequests = pageRequests.slice(coldRequestMark);
 
 const pageErrors = pagePosts.filter((message) => message.type === 'error');
 check('page boot: the Worker reports no error', pageErrors.length === 0,
@@ -525,16 +646,62 @@ check('page boot: and not the cold-start `asset bytes must be ...` failure',
 		/asset bytes must be/.test(String(message.error))),
 	JSON.stringify(pageErrors));
 eq('page boot: no request was answered with a 404',
-	pageRequests.filter((row) => row.status === 404).length, 0);
+	coldRequests.filter((row) => row.status === 404).length, 0);
 eq('page boot: the version manifest is fetched exactly once',
-	pageRequests.filter((row) => row.url.startsWith(
+	coldRequests.filter((row) => row.url.startsWith(
 		PAGE_BASE + 'rootfs-version.json')).length, 1);
-const containerFetches = pageRequests.filter((row) => row.url.startsWith(
+const containerFetches = coldRequests.filter((row) => row.url.startsWith(
 	PAGE_BASE + CONTAINER_REL));
 eq('page boot: the container is fetched exactly once',
 	containerFetches.length, 1);
 eq('page boot: and it is the URL the manifest names',
 	containerFetches[0] && containerFetches[0].url, PAGE_BASE + CONTAINER_REL);
+/* THE GATE for the reported bug: a cold boot of this page is the kernel, the
+ * version manifest and the container -- nothing else.  The 15.7 MB
+ * `build/uya-agent-tui.wasm.gz` and the 11.0 MB `build/busybox-sh-uya.wasm`
+ * must not be requested at all: both modules are rows inside the container
+ * that this boot is downloading anyway.  The reported boot plan stalled on
+ * `附加资源 (uya-agent gz) 112.3 KB / 15.0 MB` while the container that
+ * already held that module sat in OPFS. */
+/* The manifest URL carries a per-boot `?boot=` cache-buster (see
+ * rootfsManifestUrl in web/worker.js), so request sets are compared by path. */
+const pagePath = (url) => String(url).split('?')[0];
+const coldUrls = coldRequests.map((row) => pagePath(row.url)).sort();
+const coldWanted = [
+	PAGE_BASE + 'rootfs-version.json',
+	PAGE_BASE + CONTAINER_REL,
+	PAGE_BASE + 'c6os/build/wasm-load/c6os.wasm',
+].sort();
+eq('page boot: the request set is exactly kernel + manifest + container',
+	JSON.stringify(coldUrls), JSON.stringify(coldWanted));
+eq('page boot: zero requests for the legacy agent gz',
+	coldRequests.filter((row) => /uya-agent-tui\.wasm/.test(row.url)).length, 0);
+eq('page boot: zero requests for the legacy guest wasm',
+	coldRequests.filter((row) => /busybox-sh-uya\.wasm/.test(row.url)).length, 0);
+check('page boot: the guest row is the container\'s own module, not a download',
+	pagePosts.some((message) => message.type === 'asset' && message.id === 'guest'
+		&& message.carried === true
+		&& message.url === PAGE_BASE + CONTAINER_REL), '');
+check('page boot: and no agent asset row (nothing was fetched for it)',
+	!pagePosts.some((message) => message.type === 'asset'
+		&& (message.id === 'agent' || message.id === 'agent-inflate')), '');
+check('page boot: the container really was published to the (fake) OPFS',
+	opfs.bytes() >= GZ_BYTES, String(opfs.bytes()));
+/* The boot plan as the user sees it, printed once: the rows above are the
+ * overlay's, and a row that this boot does not need must say so (carried /
+ * not requested) instead of sitting on "已接收" or "等待". */
+{
+	const { LOAD_ASSETS, formatAssetRow } = await load(
+		path.join(PAGE, 'web', 'load-progress.mjs'));
+	const rows = new Map(pagePosts.filter((message) => message.type === 'asset')
+		.map((message) => [message.id, message]));
+	console.log('     page boot plan (cold, ' + pageBootMs + ' ms):');
+	for (const asset of LOAD_ASSETS) {
+		const row = rows.get(asset.id);
+		console.log('       ' + asset.label.padEnd(32) + ' | '
+			+ (row ? formatAssetRow(row) : '等待 (not requested by this page)'));
+	}
+}
 
 const pageMeta = pagePosts.find((message) => message.type === 'meta');
 const pageFirmware = pageMeta ? pageMeta.image.firmware : null;
@@ -1210,6 +1377,76 @@ eq('syscall: syslog(10) SIZE_BUFFER is -EPERM', sysCall(10), -1);
 eq('syscall: an unknown syslog action is -EINVAL', sysCall(99), -22);
 eq('syscall: the profile records every syslog call',
 	sysRt.stats().syscalls.syslog, 4);
+
+/* ---- 5c. the SAME page, booted a second time: an OPFS hit ----------------
+ *
+ * A reload keeps nothing in memory and everything on disk: a fresh Worker
+ * module, the same origin, the OPFS the cold boot (§4) wrote.  What a user
+ * sees on the second visit must be `rootfs-version.json` (a few hundred
+ * bytes) and the kernel -- and no container, because the version string did
+ * not move.  The reported bug made that second visit ALSO pull 15.0 MB of
+ * uya-agent gz (plus a 172.9 MB inflate), which is the transfer the user
+ * asked about: "为什么还要 uya_agent.gz，而且还要每次都下载？"
+ *
+ * A second instance of the same module file is exactly what a reload is
+ * here: `import()` with its own query string, against the same globals. */
+const warmPosts = [];
+globalThis.self = {
+	location: new URL(PAGE_BASE + 'index.html'),
+	postMessage: (message) => { warmPosts.push(message); },
+	addEventListener: () => {},
+};
+const warmSab = new SharedArrayBuffer(ttyLayout.TTY_LAYOUT.sabBytes);
+const warmViews = ttyLayout.attachTtyViews(warmSab);
+const warmTyped = Buffer.from('exit\n');
+warmViews.input.set(warmTyped, 0);
+Atomics.store(warmViews.ctrl, IN_HEAD, warmTyped.length);
+const warmRequestMark = pageRequests.length;
+await import(pathToFileURL(path.join(PAGE, 'web', 'worker.js')).href
+	+ '?boot=reload');
+const warmStarted = Date.now();
+await globalThis.self.onmessage({ data: { ...START_MESSAGE, sab: warmSab } });
+const warmMs = Date.now() - warmStarted;
+const warmRequests = pageRequests.slice(warmRequestMark);
+const warmUrls = warmRequests.map((row) => pagePath(row.url)).sort();
+/* The kernel is not cached anywhere (it is one 544 KB file, compiled per
+ * boot), so it is the one non-rootfs request a warm boot still makes. */
+eq('second boot: the request set is exactly kernel + version manifest',
+	JSON.stringify(warmUrls), JSON.stringify([
+		PAGE_BASE + 'rootfs-version.json',
+		PAGE_BASE + 'c6os/build/wasm-load/c6os.wasm',
+	].sort()));
+eq('second boot: zero rootfs requests beyond the manifest',
+	warmRequests.filter((row) => /image-uya\.c6img|rootfs-version/.test(row.url)
+		&& !/rootfs-version/.test(row.url)).length, 0);
+eq('second boot: zero requests for the legacy agent gz',
+	warmRequests.filter((row) => /uya-agent-tui\.wasm/.test(row.url)).length, 0);
+eq('second boot: zero requests for the legacy guest wasm',
+	warmRequests.filter((row) => /busybox-sh-uya\.wasm/.test(row.url)).length, 0);
+const warmMeta = warmPosts.find((message) => message.type === 'meta');
+const warmFirmware = warmMeta ? warmMeta.image.firmware : null;
+eq('second boot: the container came from the OPFS cache',
+	warmFirmware && warmFirmware.rootfs, 'cache');
+eq('second boot: at the version the manifest pins',
+	warmFirmware && warmFirmware.version, rootfsRow.version);
+eq('second boot: with zero bytes transferred',
+	warmFirmware && warmFirmware.transferBytes, 0);
+check('second boot: the guest row is still the container\'s own module',
+	warmPosts.some((message) => message.type === 'asset' && message.id === 'guest'
+		&& message.carried === true), '');
+eq('second boot: the guest ran to exit 0',
+	(warmPosts.find((message) => message.type === 'exit') || {}).rc, 0);
+const warmErrors = warmPosts.filter((message) => message.type === 'error');
+check('second boot: the Worker posted no {type:"error"}',
+	warmErrors.length === 0, JSON.stringify(warmErrors));
+console.log('     second boot (OPFS hit): ' + warmMs + ' ms, '
+	+ warmRequests.length + ' request(s): '
+	+ warmRequests.map((row) => row.url.slice(PAGE_BASE.length)).join(', '));
+/* The Worker keeps a keep-alive interval while it owns a live TTY; the page
+ * sends this when the tab goes away (same as the cold boot above), and a Node
+ * process would otherwise never exit with it pending. */
+await globalThis.self.onmessage({ data: { type: 'close' } });
+fs.rmSync(OPFS_DIR, { recursive: true, force: true });
 
 /* ---- summary ---------------------------------------------------------- */
 console.log('\ncontainer: ' + CONTAINER_REL + ' ' + gz.length + ' B gz -> '
