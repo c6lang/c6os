@@ -28,6 +28,9 @@ Pages root page and is served under the repository project prefix:
     image/image.c6img.gz                THE DEFAULT IMAGE: a c6os-x64-alpine-image/2 container built from the
                                         alpine:3.22 docker image's own rootfs, carrying the image's own
                                         /bin/busybox (+ libc.musl-x86_64.so.1) lifted to one wasm module
+    image/image-agent.c6img.gz          THE OPT-IN AGENT IMAGE: a second /2 container (alpine:3.22 + nodejs +
+                                        uya-agent as a kind:"program" row).  Staged and deployed, but only
+                                        ?firmware=./image/image-agent.c6img.gz ever fetches it
     image/manifest.json                 c6os-x64-alpine-image/1 manifest (520 entries): /1 fallback + node
     image/image.bin                     suites, NOT staged into web/dist any more
     c6os/build/wasm-load/c6os.wasm      shipped c6os wasm kernel (pinned in docs/PROVENANCE.md)
@@ -180,11 +183,14 @@ http://localhost:8080/?firmware=./image/image-agent.c6img.gz
 
 (The path is relative to the page; `index.html` still points
 `startMessage.firmwareUrl` at the 6.4 MB default container, and the test below
-asserts that.)  Serving `web/x64-alpine` directly is enough for this URL.  The
-Pages build stages only its own `REQUIRED` list, which does not include this
-file yet — `tools/wasm-browser/build-x64-alpine.mjs` (copy list + `REQUIRED`)
-and the `pages.yml` deploy gate each need `image/image-agent.c6img.gz` added
-before the opt-in URL resolves on the deployed site.
+asserts that.)  Serving `web/x64-alpine` directly is enough for this URL, and so
+is the deployed site: the Pages build ships this container too — it is in
+`tools/wasm-browser/build-x64-alpine.mjs`'s copy list **and** its `REQUIRED`
+list, its shipped gz (14,914,732 B) and inflated size + sha256 are pinned in
+`GZIP_ASSETS`, and `.github/workflows/pages.yml` requires it in both of its
+gates.  It is shipped but **opt-in**: `index.html`, `page.js` and `worker.js`
+never name it, so a default boot's download set is exactly what it was before
+this container existed.
 
 ### Rebuilding it
 
@@ -695,6 +701,15 @@ main x64 guest, its adapter and its sockets are unchanged.
 
 ## Build and test
 
+The deploy pipeline (`.github/workflows/pages.yml`) runs
+`node tools/wasm-browser/build-x64-alpine.mjs --root web/dist`, then requires
+the same file list the builder's `REQUIRED` list names, then force-pushes
+`web/dist` to `gh-pages`.  It ships **both** image containers —
+`image/image.c6img.gz` (the default boot) and `image/image-agent.c6img.gz` (the
+opt-in agent image, 14.9 MB, well under GitHub's 100 MB per-file limit).  The
+agent container is published but **opt-in**: no page file names it, so it only
+travels when a visitor opens `?firmware=./image/image-agent.c6img.gz`.
+
 ```sh
 # Stage web/dist (copies the committed files, writes .nojekyll, validates
 # required files and relative URLs).  The wasm binaries are never rebuilt.
@@ -774,7 +789,7 @@ with `DecompressionStream`.
 | `web/x64-alpine/build/busybox-sh-uya.wasm` | 11,346,777 | `e2edd99ddf121b1d343114ab8bfc84fd28ff36c954cc4167f7a3cbae6d6a9f54` |
 | `web/x64-alpine/build/uya-agent-tui.wasm.gz` | 15,769,072 | `413d1823fc3de6738f7a95992808e0e5c6a8fdb826c8765a4438997125e38762` |
 | `build/uya-agent-tui.wasm` (inflated from the shipped `.gz`; not committed) | 172,940,902 | `5857692cb7732d476d92128a896abdd66f66bacbe10a04bd0619442ce5bf0067` |
-| `web/x64-alpine/c6os/build/wasm-load/c6os.wasm` | 540,161 | `f89e9a747562b760b20c3a49989e3d35bd48c3e23a094be2e40c6bc5ff14f998` |
+| `web/x64-alpine/c6os/build/wasm-load/c6os.wasm` | 556,732 | `a6f943da3b0f07bcf1138cd545b8957fc1510b230029d483758cd3dbc487bb53` |
 | `web/x64-alpine/image/manifest.json` | 71,879 | `c7722ca87b34680aaff29fb7db26a4e6e30d3289b445f5f1ef605e26eb46f62e` |
 | `web/x64-alpine/image/image.bin` | 8,297,278 | `64327505bcfc30c828e68a3f1015f269ff50645747dd6803887eb0fcd521e7b1` |
 <!-- provenance:table:end -->
