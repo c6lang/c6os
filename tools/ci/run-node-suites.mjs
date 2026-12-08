@@ -154,6 +154,22 @@ const SUITES = [
 		why: 'adapter net imports: sockaddr encode/decode and the fd allocator contract',
 	},
 	{
+		id: 'sockopt',
+		file: 'web/x64-alpine/tests/check-sockopt-node.mjs',
+		args: [],
+		env: { GUEST },
+		why: 'setsockopt(2) on the options every guest listener sets first: ' +
+			'SO_REUSEADDR/SO_REUSEPORT/SO_SNDBUF/SO_RCVBUF/SO_BROADCAST answer 0 ' +
+			'like Linux (they were -92 ENOPROTOOPT from the kernel\'s four-option ' +
+			'allowlist, which killed every "start a server" path before bind), ' +
+			'optlen < sizeof(int) is -EINVAL and a bad optval -EFAULT (both used ' +
+			'to be returned with the wrong sign), unknown optnames and SO_LINGER/' +
+			'SO_RCVLOWAT stay -ENOPROTOOPT instead of a blanket 0, SO_KEEPALIVE/' +
+			'TCP_NODELAY still go through the kernel, bind+getsockname still work, ' +
+			'and when gcc + the alpine:3.22-uya image are present the same ' +
+			'option list is measured inside that image and must match',
+	},
+	{
 		id: 'heavy-run',
 		file: 'tools/ci/check-heavy-run-node.mjs',
 		args: [],
