@@ -23,8 +23,11 @@
  *      error path is reported as progress (the entry is now stale — remove it);
  *   4. P0-3: the 12 numbers the design says must stay honest refusals
  *      (12/43/46/47/48/49/50/51/52/53/288/299) are asserted three ways:
- *        - source: each is in `lx_reject_nr()` and in neither `lx_forward_nr()`
- *          nor a `linux_syscall()` dispatch branch (a legacy rewire fails here);
+ *        - source: each is in `lx_reject_nr()` (abi/wasm-linux/impl.c6) and in
+ *          neither `lx_forward_nr()` nor any dispatch branch — the semantic
+ *          `linux_abi_dispatch()` (abi/linux/linux_abi.c6), the arch-extra
+ *          dispatch (impl.c6) or the adapter's exit branch
+ *          (abi/wasm-linux/wasm_linux_abi.c6) (a legacy rewire fails here);
  *        - runtime: each probe returns exactly -38 (-ENOSYS) through the
  *          canonical entry;
  *        - corpus: every rejected (12) and unknown (273) number returns -38,
@@ -349,11 +352,11 @@ function main(argv) {
 	for (const [nr, why] of MUST_STAY_ENOSYS) {
 		expect(`refusal nr ${nr} in lx_reject_nr()`, sourceReject.has(nr),
 			`source: rejected (${why.split(' — ')[0]})`,
-			`${nr} is no longer rejected in abi/wasm-linux/wasm_linux_abi.c6 — ` +
+			`${nr} is no longer rejected in abi/wasm-linux/impl.c6 (lx_reject_nr) — ` +
 			'that silently changes the honest-refusal contract');
 		expect(`refusal nr ${nr} not dispatched`, !sourceDispatch.has(nr) && !sourceForward.has(nr),
 			'not in the dispatch/forward tables',
-			`${nr} now has a linux_syscall() branch or a legacy forward — exactly the ` +
+			`${nr} now has a semantic/arch-extra dispatch branch or a legacy forward — exactly the ` +
 			'"looks like success" rewire §5.5 forbids');
 		const row = rows.find((r) => r.nr === nr);
 		expect(`refusal nr ${nr} returns -38`, row?.bucket === 'rejected' && row?.valid === -E.ENOSYS,

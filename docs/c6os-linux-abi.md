@@ -60,6 +60,10 @@ linux.syscall(nr: i64, a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) -> 
   越界返回 `-EFAULT`。
 - 不使用 WASI；不使用 `env.uya_wasm_syscall` 或 Win32 控制台 ABI。
 
+实现分层（语义接口 / 每个架构一份实现 / 薄适配器，以及 `.c6i` 为什么不可用）
+见 `docs/linux-abi-layering.md`。入口本身仍是上面的 `linux.syscall`，号、结构、
+返回值都不变。
+
 `_start`、argv/envp 的装载方式属于 **loader 约定**，不是系统调用 ABI；
 本文不把 `wasm_get_args` 或 `linux.get_thread_area` 算作 x64 Linux 系统调用。
 

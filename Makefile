@@ -4814,7 +4814,7 @@ WASM_LL_LINK  ?= build/wasm-c6/wasm-ll-link.wasm
 WASM_MERGE    ?= build/wasm-c6/wasm-merge.wasm
 WASM_VALIDATE ?= build/wasm-c6/wasm-validate.wasm
 WASM_C6FLAGS := --target=wasm32-unknown-unknown -nostdlib -Iinclude \
-                -Iabi/wasm-linux -Iport/wasm --emit-llvm
+                -Iabi -Iabi/wasm-linux -Iport/wasm --emit-llvm
 WASM_CLANGFLAGS := --target=wasm32-unknown-unknown -nostdlib -Wl,--no-entry \
                 -Wl,--allow-undefined -Wl,--initial-memory=2097152 \
                 -Wl,--export=memory \
@@ -4851,7 +4851,9 @@ WASM_CLANGFLAGS := --target=wasm32-unknown-unknown -nostdlib -Wl,--no-entry \
                 -Wl,--export=wasm_arena_pages
 WASM_SRCS := kernel/tick.c6 \
              port/wasm/port_wasm.c6 port/wasm/c6os_wasm.c6 \
+             abi/linux/linux_abi.c6 \
              abi/wasm-linux/wasm_syscall.c6 \
+             abi/wasm-linux/impl.c6 \
              abi/wasm-linux/wasm_linux_abi.c6 \
              tests/wasm/wasm_core_main.c6
 # 手写 IR：memory.size/memory.grow 原语（c6 没有对应 __builtin，见文件头）。
@@ -4859,8 +4861,11 @@ WASM_SRCS := kernel/tick.c6 \
 WASM_MEM_LL  := abi/wasm-linux/wasm_mem.ll
 # c6 emits no dependency file: list the shared headers explicitly so editing
 # wasm_abi.h rebuilds every .ll.  Without this an incremental link silently
-# mixes .ll files generated from different headers/flags.
-WASM_HDRS := abi/wasm-linux/wasm_abi.h $(wildcard include/*.h) \
+# mixes .ll files generated from different headers/flags.  abi/linux/linux_abi.c6
+# is the semantic ABI interface: it is both a TU (defines linux_abi_dispatch)
+# and an #include target of impl.c6 / wasm_linux_abi.c6, so list it here too.
+WASM_HDRS := abi/wasm-linux/wasm_abi.h abi/linux/linux_abi.c6 \
+             $(wildcard include/*.h) \
              $(wildcard port/wasm/*.h)
 WASM_LLS  := $(patsubst %.c6,$(WASM_BUILD)/%.ll,$(WASM_SRCS)) \
              $(WASM_BUILD)/abi/wasm-linux/wasm_mem.ll

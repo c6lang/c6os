@@ -5,10 +5,14 @@
  * 它回答三个问题，全部来自实测而不是静态猜测：
  *
  *   1. 清单（静态）：x86-64 号表里每个号落在哪个桶 ——
- *        handled  : linux_syscall() 有分支（含 lx_forward_nr 白名单转发到
- *                   wasm_syscall() 的 18 个号），列出代码路径；
- *        rejected : lx_reject_nr() 明确 -ENOSYS（引用源码注释作为理由）；
- *        unknown  : 一路走到末尾 `return -WASM_ENOSYS`。
+ *        handled  : 有效入口有分支，列出代码路径。分层后分支分布在三处：
+ *                   语义分派 linux_abi_dispatch()（abi/linux/linux_abi.c6）、
+ *                   架构扩展 linux_abi_arch_extra()（abi/wasm-linux/impl.c6，
+ *                   含 lx_forward_nr 白名单转发到 wasm_syscall() 的号）、
+ *                   薄适配器 linux_syscall() 的 exit/exit_group
+ *                   （abi/wasm-linux/wasm_linux_abi.c6）；
+ *        rejected : impl.c6 的 lx_reject_nr() 明确 -ENOSYS（引用源码注释作理由）；
+ *        unknown  : 一路走到架构扩展末尾的 `return -WASM_ENOSYS`。
  *   2. 行为（动态）：直接调 c6os.wasm 的 `linux_syscall` 导出，对每个号打
  *      五组探针 —— 合法参数 / NULL 指针 / 窗口外指针 / 高 32 位指针 / 坏 fd
  *      —— 记录真实返回值。于是"这个号今天有没有成功路径断言"、"它有没有
@@ -52,7 +56,14 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 /** 仓库根（gate 用它拼默认产物路径）。 */
 export const REPO = path.resolve(HERE, '../..');
 
-const ABI_C6 = path.join(REPO, 'abi/wasm-linux/wasm_linux_abi.c6');
+/* 分层后的三个源文件（见 docs/linux-abi-layering.md）：
+ *   ADAPTER_C6   linux_syscall() 薄适配器：nr 高位 -EINVAL、exit 记账、分派路由；
+ *   IMPL_C6      c6os wasm 实现：lx_reject_nr / lx_forward_nr /
+ *                linux_abi_arch_extra 与全部 linux_abi_* 类型化实现；
+ *   SEMANTIC_C6  语义接口：linux_abi_dispatch() 的号->语义操作分派表。 */
+const ADAPTER_C6 = path.join(REPO, 'abi/wasm-linux/wasm_linux_abi.c6');
+const IMPL_C6 = path.join(REPO, 'abi/wasm-linux/impl.c6');
+const SEMANTIC_C6 = path.join(REPO, 'abi/linux/linux_abi.c6');
 const SYSCALL_C6 = path.join(REPO, 'abi/wasm-linux/wasm_syscall.c6');
 const ABI_HEADER = path.join(REPO, 'abi/wasm-linux/wasm_abi.h');
 const NR_TABLE = path.join(REPO, 'tools/wasm-abi/coverage.mjs');
@@ -165,16 +176,26 @@ function parseForward(src) {
 	return out;
 }
 
-/* linux_syscall() 的显式分支：按花括号配平取分支体，再从体里取第一条真正
- * 的调用（lx_* / wasm_* / c6_wasm_*）或 `return …;`。绝不越界到下一个分支
- * ——早期版本用固定窗口扫描，把 exit(60) 的路径误写成 lx_rt_sigaction()。 */
-function parseDispatch(src) {
-	const body = functionBody(
-		src,
-		'i64 linux_syscall(i64 nr, i64 a0, i64 a1, i64 a2, i64 a3, i64 a4, i64 a5)'
-	);
+/* 分派分支解析（通用）：按花括号配平取分支体，再从体里取第一条真正
+ * 的调用（c6_wasm_* / lx_* / linux_abi_* / wasm_*）或 `return …;`。绝不
+ * 越界到下一个分支 —— 早期版本用固定窗口扫描，把 exit(60) 的路径误写
+ * 成 lx_rt_sigaction()。
+ *
+ * 分层后分支分布在三处（coverage 清单按有效运行路径拼装，见
+ * buildInventory）：
+ *   - 语义：abi/linux/linux_abi.c6 的 linux_abi_dispatch()
+ *     （条件变量 nr，号带 ull 后缀）；
+ *   - 架构扩展：abi/wasm-linux/impl.c6 的 linux_abi_arch_extra()
+ *     （条件变量 sysnr）；
+ *   - 适配器：abi/wasm-linux/wasm_linux_abi.c6 的 linux_syscall()
+ *     （只剩 exit/exit_group 两号）。
+ * 注：语义分派的函数头在源码里先以无函数体的原型出现，functionBody 取
+ * 其后的第一个 `{`，正是定义体的花括号（原型没有花括号）。 */
+function parseDispatch(src, header, condVar) {
+	const body = functionBody(src, header);
 	const out = new Map();
-	for (const m of body.matchAll(/if \(((?:sysnr == \d+u[^)]*?))\)\s*\{/g)) {
+	const branchRe = new RegExp(`if \\((${condVar} == \\d+u[^)]*?)\\)\\s*\\{`, 'g');
+	for (const m of body.matchAll(branchRe)) {
 		const nums = numbersIn(m[1]);
 		if (nums.length === 0) continue;
 		const lineEnd = body.indexOf('\n', m.index);
@@ -186,12 +207,14 @@ function parseDispatch(src) {
 			if (c) note = c[1].replace(/\s+/g, ' ').trim();
 		}
 		/* 分支体里第一个"有意义"的调用：c6_wasm_*（宿主导入）优先，其次
-		 * lx_*（本文件的处理函数）与 wasm_syscall（legacy 转发），最后才
-		 * 是 wasm_guest_ptr/wasm_fd_mark_file 这类校验辅助 —— 只报校验
-		 * 函数无法说明"这个号最终落到哪"。 */
-		const calls = [...code.matchAll(/\b(c6_wasm_[a-z0-9_]+|lx_[a-z0-9_]+|wasm_[a-z0-9_]+)\s*\(/g)]
+		 * lx_*（impl 的处理函数）与 linux_abi_*（语义操作）同级，再次
+		 * wasm_syscall（legacy 转发），最后才是 wasm_guest_ptr/
+		 * wasm_fd_mark_file 这类校验辅助 —— 只报校验函数无法说明
+		 * "这个号最终落到哪"。 */
+		const calls = [...code.matchAll(/\b(c6_wasm_[a-z0-9_]+|lx_[a-z0-9_]+|linux_abi_[a-z0-9_]+|wasm_[a-z0-9_]+)\s*\(/g)]
 			.map((x) => x[1]);
-		const rank = (n) => (n.startsWith('c6_wasm_') ? 0 : n.startsWith('lx_') ? 1
+		const rank = (n) => (n.startsWith('c6_wasm_') ? 0
+			: (n.startsWith('lx_') || n.startsWith('linux_abi_')) ? 1
 			: n === 'wasm_syscall' ? 2 : 3);
 		calls.sort((a, b) => rank(a) - rank(b));
 		const call = calls.length ? [null, calls[0]] : null;
@@ -234,13 +257,52 @@ function legacyPath(nr, legacySrc) {
 }
 
 export function buildInventory() {
-	const abiSrc = fs.readFileSync(ABI_C6, 'utf8');
+	const adapterSrc = fs.readFileSync(ADAPTER_C6, 'utf8');
+	const implSrc = fs.readFileSync(IMPL_C6, 'utf8');
+	const semanticSrc = fs.readFileSync(SEMANTIC_C6, 'utf8');
 	const legacySrc = fs.readFileSync(SYSCALL_C6, 'utf8');
 	const x86 = loadX86Table();
 
-	const reject = parseReject(abiSrc);
-	const forward = parseForward(abiSrc);
-	const dispatch = parseDispatch(abiSrc);
+	/* 适配器的两条全号行为不进任何号桶（它们在分派之前对所有号生效）：
+	 *   - nr 高 32 位非 0 -> -EINVAL（lx_adapter_nr_ok）；
+	 *   - exit/exit_group 只记账并返回 0（下面 adapterDispatch 的两条分支）。
+	 * 前者缺失说明适配器退化了，清单直接失败而不是静默少一个桶的语义。 */
+	if (!adapterSrc.includes('lx_adapter_nr_ok') ||
+		!adapterSrc.includes('-WASM_EINVAL')) {
+		throw new Error('adapter nr high-bits -EINVAL guard not found in ' + ADAPTER_C6);
+	}
+
+	const reject = parseReject(implSrc);
+	const forward = parseForward(implSrc);
+	const archDispatch = parseDispatch(
+		implSrc,
+		'i64 linux_abi_arch_extra(i64 nr, i64 a0, i64 a1, i64 a2, i64 a3, i64 a4,',
+		'sysnr'
+	);
+	const semanticDispatch = parseDispatch(
+		semanticSrc,
+		'LinuxAbiRet linux_abi_dispatch(u64 nr, i64 a0, i64 a1, i64 a2, i64 a3,',
+		'nr'
+	);
+	const adapterDispatch = parseDispatch(
+		adapterSrc,
+		'i64 linux_syscall(i64 nr, i64 a0, i64 a1, i64 a2, i64 a3, i64 a4, i64 a5)',
+		'sysnr'
+	);
+
+	/* 有效运行路径的优先级与适配器一致：适配器先截 exit/exit_group，
+	 * 其次语义分派，最后才落到架构扩展。因此 archDispatch 里残留的
+	 * 60/231（已被适配器截走）与 79（已被 linux_abi_getcwd 截走）两条
+	 * 不可达分支被后两层覆盖；forward 白名单里与语义号重叠的 17 个号
+	 * 也由语义分派在清单里占先（实际实现仍委托 wasm_syscall()），
+	 * 只剩 pread64(17) 纯粹走 forward 尾巴。合并结果与分层前单文件
+	 * 的 ((dispatch ∪ forward) \ reject) 号集逐一相同 —— handled
+	 * 计数不变，少一个号就是分类错，不是期望变了。 */
+	const dispatch = new Map([
+		...archDispatch,
+		...semanticDispatch,
+		...adapterDispatch,
+	]);
 
 	const rows = [];
 	for (const [nr, name] of [...x86.entries()].sort((a, b) => a[0] - b[0])) {
@@ -998,7 +1060,7 @@ export function printMatrix({ summary, importCount }, { json = false } = {}) {
 		console.log(cells.map((c, i) => (w[i] ? c.slice(0, w[i] - 1).padEnd(w[i]) : c)).join(''));
 	}
 	console.log('');
-	console.log('## rejected (lx_reject_nr: must be -ENOSYS, comment = the rule)');
+	console.log('## rejected (impl.c6 lx_reject_nr: must be -ENOSYS, comment = the rule)');
 	for (const r of rejected) {
 		const why = r.why.length > 110 ? r.why.slice(0, 110) + '…' : r.why;
 		console.log(

@@ -1,0 +1,247 @@
+#ifndef C6OS_LINUX_ABI_IFACE_C6
+#define C6OS_LINUX_ABI_IFACE_C6
+
+#include "c6os/types.h"
+
+/* c6os Linux ABI：**语义接口**（与架构无关的那一半）。
+ *
+ * 层次（见 docs/linux-abi-layering.md）：
+ *
+ *     guest / 宿主桥
+ *         │  linux.syscall(nr:i64, a1..a6:i64) -> i64      ← 唯一原始入口
+ *         ▼
+ *     abi/wasm-linux/wasm_linux_abi.c6  linux_syscall()    ← 薄适配器：
+ *         │    · nr 高 32 位非 0 -> -EINVAL（不截断）
+ *         │    · exit/exit_group -> 记账（宿主抛 sentinel）
+ *         │    · 语义操作 -> 本文件的 linux_abi_dispatch()
+ *         │    · 其它 -> 架构扩展（impl.c6）
+ *         ▼
+ *     abi/linux/linux_abi.c6   ← **本文件**：一次声明，接口 + 分派表
+ *         │    linux_abi_read() / write() / ... 有类型参数，
+ *         │    结果 i64：>= 0 成功，-errno 失败（Linux 负值约定）
+ *         ▼
+ *     abi/<arch>/impl.c6       ← 每个架构一份实现（静态选择：链接期决定）
+ *         · abi/wasm-linux/impl.c6     c6os wasm 内核（当前唯一实现）
+ *         · abi/linux-x64/impl.c6      native x64（尚未落地，见 REMAINING）
+ *
+ * 选择是**静态**的：`linux_abi_dispatch()` 直接调用下面这些符号，链接时由
+ * Makefile 选中的 impl.c6 提供定义。没有函数指针表、没有运行时 vtables、
+ * 没有按架构的 #ifdef。换架构只换参与链接的 impl 文件。
+ *
+ * 为什么分派用 if 链而不是函数指针数组：c6 0.6.3 的 wasm32 后端在多元素
+ * `static const` 结构数组里**只初始化第一项**（函数的指针字段丢失），实测
+ * 见 docs/linux-abi-layering.md 的“工具链限制”。if 链是同一张表的 C 写法，
+ * 在两种工具链上都可靠。
+ *
+ * 为什么接口文件用 `.c6` 而不是 `.c6i`：`.c6i` / `--use-iface` 只有 c6c 0.6.7
+ * 支持；c6c 0.6.7 **拒绝** `--target=wasm32-unknown-unknown`，而 wasm 内核
+ * 必须用 c6 0.6.3（`/home/winger/.c6os/bin/c6.bak`），后者不认 `--use-iface`。
+ * 所以按任务约定回退到“普通 c6 声明模块 + C 风格分派表”，shape 不变。
+ * 详见 docs/linux-abi-layering.md。
+ *
+ * 号/结构唯一来源：include/c6os-linux-abi/c6os_linux_abi.h。本文件不引入
+ * 它，因为 c6 0.6.3 缺 stdint.h/_Static_assert；下面的结构视图与那份头逐字节
+ * 相同，并由 sizeof 断言钉死。wasm 实现复用 abi/wasm-linux/wasm_abi.h 的
+ * Wasm* 视图，二者布局一致。
+ */
+
+/* ====================================================================== */
+/* x86_64 内核 syscall 缓冲视图（固定宽度；小端；按 x64 对齐）            */
+/* ====================================================================== */
+
+/* fstat(5) / newfstatat(262)：144 字节。字段/偏移同 c6os_linux_abi.h。 */
+struct LinuxAbiStat {
+    u64 st_dev;         /*   0 */
+    u64 st_ino;         /*   8 */
+    u64 st_nlink;       /*  16 */
+    u32 st_mode;        /*  24 */
+    u32 st_uid;         /*  28 */
+    u32 st_gid;         /*  32 */
+    u32 st_pad0;        /*  36 */
+    u64 st_rdev;        /*  40 */
+    i64 st_size;        /*  48 */
+    i64 st_blksize;     /*  56 */
+    i64 st_blocks;      /*  64 */
+    i64 st_atime;       /*  72 */
+    u64 st_atime_nsec;  /*  80 */
+    i64 st_mtime;       /*  88 */
+    u64 st_mtime_nsec;  /*  96 */
+    i64 st_ctime;       /* 104 */
+    u64 st_ctime_nsec;  /* 112 */
+    i64 st_unused[3];   /* 120 */
+};
+
+/* clock_gettime(228)：16 字节。 */
+struct LinuxAbiTimespec {
+    i64 tv_sec;   /* 0 */
+    i64 tv_nsec;  /* 8 */
+};
+
+/* gettimeofday(96)：16 字节。 */
+struct LinuxAbiTimeval {
+    i64 tv_sec;   /* 0 */
+    i64 tv_usec;  /* 8 */
+};
+
+/* gettimeofday(96) 的 timezone 参数：8 字节（2×i32）。 */
+struct LinuxAbiTimezone {
+    i32 tz_minuteswest;  /* 0 */
+    i32 tz_dsttime;      /* 4 */
+};
+
+/* poll(7)：8 字节。events/revents 是位掩码，用 u16 保持布局。 */
+struct LinuxAbiPollfd {
+    i32 fd;       /* 0 */
+    u16 events;   /* 4 */
+    u16 revents;  /* 6 */
+};
+
+/* ioctl(16) TCGETS/TCSETS：**x64 内核** termios，36 字节。
+ * 不是 libc 的 60 字节 struct termios（libc 负责转换）。 */
+struct LinuxAbiTermios {
+    u32 c_iflag;   /*  0 */
+    u32 c_oflag;   /*  4 */
+    u32 c_cflag;   /*  8 */
+    u32 c_lflag;   /* 12 */
+    u8  c_line;    /* 16 */
+    u8  c_cc[19];  /* 17 */
+};
+
+/* ioctl(16) TIOCGWINSZ/TIOCSWINSZ：8 字节。 */
+struct LinuxAbiWinsize {
+    u16 ws_row;     /* 0 */
+    u16 ws_col;     /* 2 */
+    u16 ws_xpixel;  /* 4 */
+    u16 ws_ypixel;  /* 6 */
+};
+
+/* 编译期钉死布局：负数组长度在两种工具链上都是错误。 */
+typedef char LinuxAbiStatMustBe144[(sizeof(struct LinuxAbiStat) == 144u) ? 1 : -1];
+typedef char LinuxAbiTimespecMustBe16[(sizeof(struct LinuxAbiTimespec) == 16u) ? 1 : -1];
+typedef char LinuxAbiTimevalMustBe16[(sizeof(struct LinuxAbiTimeval) == 16u) ? 1 : -1];
+typedef char LinuxAbiTimezoneMustBe8[(sizeof(struct LinuxAbiTimezone) == 8u) ? 1 : -1];
+typedef char LinuxAbiPollfdMustBe8[(sizeof(struct LinuxAbiPollfd) == 8u) ? 1 : -1];
+typedef char LinuxAbiTermiosMustBe36[(sizeof(struct LinuxAbiTermios) == 36u) ? 1 : -1];
+typedef char LinuxAbiWinsizeMustBe8[(sizeof(struct LinuxAbiWinsize) == 8u) ? 1 : -1];
+
+/* ====================================================================== */
+/* 参数/结果类型                                                          */
+/* ====================================================================== */
+
+/* 内核线性内存里的 guest 偏移，按 ABI 的 8 字节槽传递。**保留原始 i64 字**：
+ * 高 32 位非 0 必须由实现回 -EFAULT，而不是在这里静默截断成合法低地址。
+ * 需要结构体视图时，实现先按 range/高 32 位校验，再 cast 成上面的 struct。 */
+typedef i64 LinuxAbiPtr;
+
+/* 结果：>= 0 成功（字节数 / fd / 0 …），-1..-4095 是 -errno。 */
+typedef i64 LinuxAbiRet;
+
+/* 分派表“不归我管”的哨兵：不在 -1..-4095 的 errno 区间内，不会与真实
+ * 失败值混淆。适配器据此继续走架构扩展（socket/信号/路径…）。 */
+#define LINUX_ABI_NOT_MINE (-4096)
+
+/* ====================================================================== */
+/* 语义操作（每个架构实现这些符号；结果统一为 Linux -errno 约定）          */
+/* ====================================================================== */
+
+LinuxAbiRet linux_abi_read(i32 fd, LinuxAbiPtr buf, i64 count);
+LinuxAbiRet linux_abi_write(i32 fd, LinuxAbiPtr buf, i64 count, i64 flags);
+LinuxAbiRet linux_abi_close(i32 fd);
+LinuxAbiRet linux_abi_fstat(i32 fd, LinuxAbiPtr statbuf);
+LinuxAbiRet linux_abi_poll(LinuxAbiPtr fds, i64 nfds, i64 timeout_ms);
+LinuxAbiRet linux_abi_lseek(i32 fd, i64 offset, i32 whence);
+LinuxAbiRet linux_abi_ioctl(i32 fd, u32 request, LinuxAbiPtr arg);
+LinuxAbiRet linux_abi_dup(i32 fd);
+LinuxAbiRet linux_abi_dup2(i32 oldfd, i32 newfd);
+LinuxAbiRet linux_abi_dup3(i32 oldfd, i32 newfd, i32 flags);
+LinuxAbiRet linux_abi_nanosleep(LinuxAbiPtr req, LinuxAbiPtr rem);
+LinuxAbiRet linux_abi_getpid(void);
+LinuxAbiRet linux_abi_gettid(void);
+LinuxAbiRet linux_abi_fcntl(i32 fd, i32 cmd, i64 arg);
+LinuxAbiRet linux_abi_getcwd(LinuxAbiPtr buf, i64 size);
+LinuxAbiRet linux_abi_gettimeofday(LinuxAbiPtr tv, LinuxAbiPtr tz);
+LinuxAbiRet linux_abi_clock_gettime(i32 clock_id, LinuxAbiPtr ts);
+LinuxAbiRet linux_abi_openat(i32 dirfd, LinuxAbiPtr path, i32 flags, i32 mode);
+/* exit/exit_group：只记账，返回 0。宿主桥在 nr=60/231 时抛 GuestExit；
+ * group 非 0 表示 exit_group(231)。 */
+LinuxAbiRet linux_abi_exit(i64 status, i32 group);
+
+/* ====================================================================== */
+/* 分派：x86_64 号 -> 上面的语义操作                                      */
+/*                                                                        */
+/* 只覆盖**原始入口今天承接的规范号**（read/write/close/fstat/poll/lseek/  */
+/* ioctl/dup/dup2/dup3/nanosleep/getpid/gettid/fcntl/getcwd/gettimeofday/  */
+/* clock_gettime/openat；exit/exit_group 由适配器直接调用）。其余号返回    */
+/* LINUX_ABI_NOT_MINE，交回 wasm_linux_abi.c6 的架构扩展。                */
+/*                                                                        */
+/* 本文件既可单独编译（Makefile 里一个 TU，定义 linux_abi_dispatch），也可 */
+/* 被 impl.c6 / wasm_linux_abi.c6 用 #include 引入。被引入时调用方先定义   */
+/* LINUX_ABI_IFACE_DECLS_ONLY，只拿原型/类型，避免重复定义。              */
+/* ====================================================================== */
+LinuxAbiRet linux_abi_dispatch(u64 nr, i64 a0, i64 a1, i64 a2, i64 a3,
+                               i64 a4, i64 a5);
+
+#ifndef LINUX_ABI_IFACE_DECLS_ONLY
+LinuxAbiRet linux_abi_dispatch(u64 nr, i64 a0, i64 a1, i64 a2, i64 a3,
+                               i64 a4, i64 a5) {
+    (void)a4;
+    (void)a5;
+    if (nr == 0ull) {                 /* read */
+        return linux_abi_read((i32)a0, a1, a2);
+    }
+    if (nr == 1ull) {                 /* write */
+        return linux_abi_write((i32)a0, a1, a2, a3);
+    }
+    if (nr == 3ull) {                 /* close */
+        return linux_abi_close((i32)a0);
+    }
+    if (nr == 5ull) {                 /* fstat */
+        return linux_abi_fstat((i32)a0, a1);
+    }
+    if (nr == 7ull) {                 /* poll */
+        return linux_abi_poll(a0, a1, a2);
+    }
+    if (nr == 8ull) {                 /* lseek */
+        return linux_abi_lseek((i32)a0, a1, (i32)a2);
+    }
+    if (nr == 16ull) {                /* ioctl */
+        return linux_abi_ioctl((i32)a0, (u32)a1, a2);
+    }
+    if (nr == 32ull) {                /* dup */
+        return linux_abi_dup((i32)a0);
+    }
+    if (nr == 33ull) {                /* dup2 */
+        return linux_abi_dup2((i32)a0, (i32)a1);
+    }
+    if (nr == 35ull) {                /* nanosleep */
+        return linux_abi_nanosleep(a0, a1);
+    }
+    if (nr == 39ull) {                /* getpid */
+        return linux_abi_getpid();
+    }
+    if (nr == 72ull) {                /* fcntl */
+        return linux_abi_fcntl((i32)a0, (i32)a1, a2);
+    }
+    if (nr == 79ull) {                /* getcwd */
+        return linux_abi_getcwd(a0, a1);
+    }
+    if (nr == 96ull) {                /* gettimeofday */
+        return linux_abi_gettimeofday(a0, a1);
+    }
+    if (nr == 186ull) {               /* gettid */
+        return linux_abi_gettid();
+    }
+    if (nr == 228ull) {               /* clock_gettime */
+        return linux_abi_clock_gettime((i32)a0, a1);
+    }
+    if (nr == 257ull) {               /* openat */
+        return linux_abi_openat((i32)a0, a1, (i32)a2, (i32)a3);
+    }
+    if (nr == 292ull) {               /* dup3 */
+        return linux_abi_dup3((i32)a0, (i32)a1, (i32)a2);
+    }
+    return (LinuxAbiRet)LINUX_ABI_NOT_MINE;
+}
+#endif /* !LINUX_ABI_IFACE_DECLS_ONLY */
+
+#endif /* C6OS_LINUX_ABI_IFACE_C6 */
