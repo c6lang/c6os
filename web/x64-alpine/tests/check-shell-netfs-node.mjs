@@ -67,7 +67,13 @@ const GUEST = process.env.GUEST
 const C6OS = path.join(BASE, 'c6os', 'build', 'wasm-load', 'c6os.wasm');
 const IMAGE_DIR = path.join(BASE, 'image');
 const LEGACY_CURL = path.join(REPO, 'web', 'alpine', 'image', 'usr', 'bin', 'curl');
-const CASE_TIMEOUT_MS = Number(process.env.CASE_TIMEOUT_MS || 60000);
+/* CI run 48226638109: curlShortFlags alone timed out at 60s with empty out
+ * while every sibling case is <1s locally (rc=0, helprc=0, versionrc=0);
+ * the child's @@CASE@@ JSON is buffered until exit, so a merely-slow
+ * shared-runner child (guest compile under load) reads as empty-out hang.
+ * 120s absorbs that load without masking a real hang (the 300s suite cap
+ * in run-node-suites.mjs still applies). */
+const CASE_TIMEOUT_MS = Number(process.env.CASE_TIMEOUT_MS || 120000);
 
 const ANSI = /\x1b\[[0-9;?]*[ -/]*[@-~]/g;
 

@@ -9475,6 +9475,10 @@ export class Runtime {
 		 * own table; every other process shares the module's one. */
 		if (proc.windows) this.directWindows = proc.windows;
 		else if (this._sharedWindows) this.directWindows = this._sharedWindows;
+		/* A process with no window table (the MODULE fallback shell) must
+		 * clear the table an installed-program child left selected, or its
+		 * pipe2 etc. are translated through the child's windows. */
+		else this.directWindows = null;
 		/* An exited or exec-replaced record owns no kernel row any more, yet
 		 * _runProcess's finally re-activates its saved predecessor after the
 		 * replacement has run and released that row (see _runProcess).  The
