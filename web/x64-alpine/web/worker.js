@@ -264,6 +264,20 @@ const ASSET_LABELS = {
  * `postKernelRow()`, and an asset must not report two different done rows
  * (the second one silently wins in the overlay, so the row would say
  * "measured download" on a boot that restored from disk). */
+/* Does this guest image link the runtime signal engine?  Only a guest that
+ * imports env.__x64_host_signal_take can receive handler delivery (the
+ * module-mode lift); a direct (--soft-mmu) guest cannot, so SIGALRM-driven
+ * applets such as BusyBox ping never send probes 2..N under it. */
+async function guestHasSignalEngine(bytes) {
+	try {
+		const mod = await WebAssembly.compile(bytes);
+		return WebAssembly.Module.imports(mod).some((imp) =>
+			imp.module === 'env' && imp.name === '__x64_host_signal_take');
+	} catch {
+		return false;
+	}
+}
+
 async function fetchAsset(id, url, phase, options = {}) {
 	const { finalRow = true } = options;
 	const label = ASSET_LABELS[id] || id;
@@ -929,6 +943,10 @@ async function boot(message) {
 	const fwGuest = firmware && message.guestFromFirmware !== false
 		? firmwareGuestModule(firmware)
 		: null;
+	/* Set below when the container guest links no signal engine and the
+	 * legacy fallback guest does: both the boot guest and the execve
+	 * module store then see the fallback bytes. */
+	let guestOverrideBytes = null;
 	/* The agent module the container already installs (`kind:"program"`): when
 	 * that row exists, an out-of-band `agentGzUrl`/`agentUrl` is a duplicate of
 	 * bytes this boot is holding anyway, so it is ignored -- and SAID so, with
@@ -946,11 +964,47 @@ async function boot(message) {
 		? ''
 		: String(message.guestUrl || message.guestFallbackUrl || '');
 	if (fwGuest && message.guestFallbackUrl) {
-		post({
-			type: 'log',
-			line: 'guest: ' + fwGuest.path + ' from the container; the legacy '
-				+ message.guestFallbackUrl + ' fallback was not requested',
-		});
+		/* A direct container guest links no signal engine: BusyBox ping's
+		 * probes 2..N are sent from its SIGALRM handler, which such a guest
+		 * can never run.  When the page's legacy fallback guest IS
+		 * signal-capable, boot it instead and splice its bytes over the
+		 * container row in the module store below, so execve sees the same
+		 * guest.  One attempt, no retry modal: failure keeps the container
+		 * guest and says so. */
+		if (await guestHasSignalEngine(fwGuest.bytes)) {
+			post({
+				type: 'log',
+				line: 'guest: ' + fwGuest.path + ' from the container (signal-capable); '
+					+ 'the legacy ' + message.guestFallbackUrl + ' fallback was not requested',
+			});
+		} else {
+			try {
+				const fetched = await streamFetchBytes(message.guestFallbackUrl);
+				if (fetched.bytes && await guestHasSignalEngine(fetched.bytes)) {
+					guestOverrideBytes = fetched.bytes;
+					post({
+						type: 'log',
+						line: 'guest: ' + fwGuest.path + ' from the container links no signal '
+							+ 'engine; substituted ' + message.guestFallbackUrl + ' ('
+							+ fetched.bytes.byteLength + ' B) for boot + execve',
+					});
+				} else {
+					post({
+						type: 'log',
+						line: 'guest: ' + fwGuest.path + ' from the container links no signal '
+							+ 'engine and the fallback ' + message.guestFallbackUrl
+							+ ' is not signal-capable either; keeping the container guest',
+					});
+				}
+			} catch (err) {
+				post({
+					type: 'log',
+					line: 'guest: ' + fwGuest.path + ' from the container links no signal '
+						+ 'engine; fallback ' + message.guestFallbackUrl + ' unavailable ('
+						+ String((err && err.message) || err) + '); keeping the container guest',
+				});
+			}
+		}
 	}
 	if (agentFromContainer) {
 		post({
@@ -991,7 +1045,8 @@ async function boot(message) {
 			type: 'asset', id: 'guest',
 			label: '客户机 (镜像内 ' + fwGuest.path + ')',
 			url: firmware.url || '', phase: 'guest',
-			loaded: fwGuest.bytes.byteLength, total: fwGuest.bytes.byteLength,
+			loaded: (guestOverrideBytes || fwGuest.bytes).byteLength,
+			total: (guestOverrideBytes || fwGuest.bytes).byteLength,
 			measured: false, carried: true, done: true, ms: 0, rate: 0, status: 0,
 		});
 	}
@@ -1008,7 +1063,7 @@ async function boot(message) {
 		fwGuest ? Promise.resolve(null) : fetchAsset('guest', guestUrl, 'guest'),
 		agentFromContainer ? Promise.resolve(null) : loadAgentAsset(message),
 	]);
-	const guestBytes = fwGuest ? fwGuest.bytes : guestFetch.bytes;
+	const guestBytes = guestOverrideBytes || (fwGuest ? fwGuest.bytes : guestFetch.bytes);
 	phaseDone('guest', fwGuest ? 0 : now() - guestStarted);
 
 	await measurePhase('guest-compile', async () => {
@@ -1093,9 +1148,11 @@ async function boot(message) {
 		 * sha256, and the sha256 of the native ELF it was lifted from). */
 		guest: fwGuest
 			? {
-				source: 'firmware', path: fwGuest.path,
-				bytes: fwGuest.bytes.byteLength, sha256: fwGuest.sha256,
-				elfSha256: fwGuest.elfSha256, needed: fwGuest.needed,
+				source: guestOverrideBytes ? 'fallback-substituted' : 'firmware',
+				path: fwGuest.path,
+				bytes: guestBytes.length, sha256: guestOverrideBytes ? '' : fwGuest.sha256,
+				elfSha256: guestOverrideBytes ? '' : fwGuest.elfSha256,
+				needed: guestOverrideBytes ? [] : fwGuest.needed,
 			}
 			: { source: 'url', path: null, bytes: guestBytes.length, sha256: '', elfSha256: '', needed: [] },
 	});
@@ -1112,10 +1169,14 @@ async function boot(message) {
 	post({
 		type: 'log',
 		line: fwGuest
-			? `guest: ${fwGuest.path} module ${guestBytes.length} B from the image container ` +
-				`(sha256 ${String(fwGuest.sha256).slice(0, 16)}…, lifted from ELF sha256 ` +
-				`${String(fwGuest.elfSha256).slice(0, 16)}…, needed ` +
-				`${JSON.stringify(fwGuest.needed || [])}); no separate guest download`
+			? (guestOverrideBytes
+				? `guest: ${fwGuest.path} replaced by the signal-capable fallback guest `
+					+ `(${guestBytes.length} B) for boot + execve; the container's own `
+					+ `direct guest (${fwGuest.bytes.byteLength} B) cannot run SIGALRM handlers`
+				: `guest: ${fwGuest.path} module ${guestBytes.length} B from the image container ` +
+					`(sha256 ${String(fwGuest.sha256).slice(0, 16)}…, lifted from ELF sha256 ` +
+					`${String(fwGuest.elfSha256).slice(0, 16)}…, needed ` +
+					`${JSON.stringify(fwGuest.needed || [])}); no separate guest download`)
 			: `guest: x64lang x86_64 wasm, ${guestBytes.length} B, imports [linux.syscall]`,
 	});
 	if (agentBytes) {
@@ -1173,6 +1234,21 @@ async function boot(message) {
 	post({ type: 'stage', stage: 'instantiate', arch: arch.describe() });
 	phaseBegin('instantiate');
 	const instantiateStarted = now();
+	/* The execve module store must see the same substituted guest the boot
+	 * process runs, or execve('/bin/busybox') swaps the direct container
+	 * guest back in.  Copy the Map/object and splice the override bytes
+	 * over the container row's key. */
+	const modulesForRuntime = !guestOverrideBytes || !fwGuest
+		? (firmware && firmware.modules)
+		: (() => {
+			const copy = firmware.modules instanceof Map
+				? new Map(firmware.modules)
+				: { ...firmware.modules };
+			if (copy instanceof Map) copy.set(fwGuest.path, guestOverrideBytes);
+			else copy[fwGuest.path] = guestOverrideBytes;
+			return copy;
+		})();
+
 	rt = await createRuntime({
 		c6osWasm: c6osBytes,
 		guestWasm: guestBytes,
@@ -1201,7 +1277,7 @@ async function boot(message) {
 		 * execve/dlopen through.  Undefined for every /1 image, which keeps the
 		 * old behaviour exactly. */
 		modules: firmware && firmware.modules
-			? { manifest: firmware.manifest, modules: firmware.modules }
+			? { manifest: firmware.manifest, modules: modulesForRuntime }
 			: null,
 		fs,
 		tty,
