@@ -2417,6 +2417,7 @@ export class Runtime {
 		const fd = this._allocHostFd();
 		if (!(fd >= 0)) return fd;   /* -EMFILE: the pool is full */
 		this.controlSockets.add(fd);
+		this._ownFd('ownedControlFds', fd);
 		this.log(`[socket] control fd=${fd} (${reason}); network I/O stays ENOSYS`);
 		return fd;
 	}
@@ -2444,6 +2445,7 @@ export class Runtime {
 		const fd = this._allocHostFd();
 		if (!(fd >= 0)) return fd;   /* -EMFILE: the pool is full */
 		this.epollFds.set(fd, { watches: new Map() });
+		this._ownFd('ownedEpollFds', fd);
 		this.log(`[epoll] epfd=${fd}`);
 		return fd;
 	}
@@ -3621,6 +3623,7 @@ export class Runtime {
 		const entry = this._ptyAt(srcFd);
 		if (!entry || entry.pair !== this.consolePty.pair) return;
 		this.ptyAliases.set(dstFd | 0, entry);
+		this._ownFd('ownedPtyAliasFds', dstFd | 0);
 	}
 
 	/* ---- Phase C/D2: blocking reads on a pty slave ----------------------
@@ -4344,12 +4347,64 @@ export class Runtime {
 				peerUnixPath: null,
 			};
 			this.sockNames.set(key, rec);
+			this._ownFd('ownedSockFds', key);
 		}
 		return rec;
 	}
 
 	_forgetSockName(fd) {
 		this.sockNames.delete(fd | 0);
+	}
+
+	/* Record that the running process created adapter fd `fd` in `field`.
+	 * No current process (host-side setup) or a forged proc literal without
+	 * the set lazily starts one; ownership is what the exit sweep keys on. */
+	_ownFd(field, fd) {
+		const proc = this.currentProc;
+		if (!proc) return;
+		if (!(proc[field] instanceof Set)) proc[field] = new Set();
+		proc[field].add(fd | 0);
+	}
+
+	/* True when a live process other than `except` still owns `fd`. */
+	_hasOtherOwner(field, fd, except) {
+		if (!this.processes) return false;
+		const key = fd | 0;
+		for (const p of this.processes.values()) {
+			if (!p || p === except) continue;
+			const set = p[field];
+			if (set instanceof Set && set.has(key)) return true;
+		}
+		return false;
+	}
+
+	/* Drop `proc`'s ownership of `fd`; true when no other live process owns
+	 * it, so the caller may release the global entry. */
+	_detachOwnedFd(proc, field, fd) {
+		const key = fd | 0;
+		if (proc && proc[field] instanceof Set) proc[field].delete(key);
+		return !this._hasOtherOwner(field, key, proc);
+	}
+
+	/* Exit sweep for adapter-owned fds: release each owned entry no other
+	 * live process still owns, then clear the sets so a second pass (and a
+	 * tombstone left in the process table) owns nothing. */
+	_releaseOwnedFds(proc) {
+		if (!proc) return;
+		const groups = [
+			['ownedEpollFds', (fd) => this._releaseEpoll(fd)],
+			['ownedControlFds', (fd) => this._releaseHostFd(fd)],
+			['ownedSockFds', (fd) => this._forgetSockName(fd)],
+			['ownedPtyAliasFds', (fd) => { this.ptyAliases.delete(fd | 0); }],
+		];
+		for (const [field, release] of groups) {
+			const set = proc[field];
+			if (!(set instanceof Set)) continue;
+			for (const fd of [...set]) {
+				if (!this._hasOtherOwner(field, fd, proc)) release(fd);
+			}
+			set.clear();
+		}
 	}
 
 	async instantiateKernel() {
@@ -4711,6 +4766,9 @@ export class Runtime {
 				const local = localIcmp.close(fd);
 				const remote = socketHost.has(fd) ? socketHost.close(fd) : undefined;
 				self._releaseHostFd(fd);
+				/* The kernel dropped the last reference; the name record must
+				 * die with the number or a reused fd reads the old bind name. */
+				self._forgetSockName(fd);
 				return remote !== undefined ? remote : local;
 			},
 			c6_wasm_getsockopt: (fd, level, optname, val, lenp) => {
@@ -8817,12 +8875,21 @@ export class Runtime {
 					return BigInt(kernelCall(nr, a[0], a[1], a[2], a[3], a[4], a[5]));
 				case 3: {
 					const fd = Number(BigInt.asIntN(32, a[0]));
+					/* Detach this process's ownership first: a fork sibling
+					 * may still own the same number, and then only this copy
+					 * dies (the global entry survives for the survivor);
+					 * with no other owner the releases below run as before. */
+					const closer = self.currentProc;
+					const lastPty = !closer || self._detachOwnedFd(closer, 'ownedPtyAliasFds', fd);
+					const lastSock = !closer || self._detachOwnedFd(closer, 'ownedSockFds', fd);
+					const lastControl = !closer || self._detachOwnedFd(closer, 'ownedControlFds', fd);
+					const lastEpoll = !closer || self._detachOwnedFd(closer, 'ownedEpollFds', fd);
 					/* A dup'd console number dies with the descriptor (see
 					 * _ptyAlias): a later open() may reuse it. */
-					if (self.ptyAliases.size) self.ptyAliases.delete(fd);
+					if (lastPty && self.ptyAliases.size) self.ptyAliases.delete(fd);
 					/* The adapter's name record dies with the descriptor:
 					 * a later open()/socket() may reuse the number. */
-					self._forgetSockName(fd);
+					if (lastSock) self._forgetSockName(fd);
 					if (self.currentProc && self.currentProc.pipeFds) {
 						self.currentProc.pipeFds.delete(fd);
 					}
@@ -8838,14 +8905,15 @@ export class Runtime {
 					if (self._isControlSocket(fd)) {
 						/* Adapter-owned socket: close it and give the pool slot
 						 * back (the kernel never marked it, so there is no
-						 * fd_close_desc for it). */
-						self._releaseHostFd(fd);
+						 * fd_close_desc for it).  A surviving fork sibling
+						 * keeps the number; only this copy's close reports. */
+						if (lastControl) self._releaseHostFd(fd);
 						return 0n;
 					}
 					if (self.epollFds.has(fd)) {
 						/* Same for an adapter-owned epoll descriptor: the watch
 						 * set dies with the number. */
-						self._releaseEpoll(fd);
+						if (lastEpoll) self._releaseEpoll(fd);
 						return 0n;
 					}
 					return BigInt(kernelCall(3, a[0]));
@@ -9356,6 +9424,14 @@ export class Runtime {
 			 * rows: fork copies the table, close(2) is per process, and the
 			 * shared pair object carries the reference counts. */
 			pairFds: new Map(),
+			/* Adapter-owned fds this process created from the shared recycled
+			 * pool (epoll/control/sockName/ptyAlias): the exit sweep releases
+			 * what no surviving process still owns.  Fork copies, exec
+			 * transfers, close detaches. */
+			ownedEpollFds: new Set(),
+			ownedControlFds: new Set(),
+			ownedSockFds: new Set(),
+			ownedPtyAliasFds: new Set(),
 			/* True while this process sits inside a pair wait (see
 			 * _pairWaitReady): a nested wait is refused so two blocked
 			 * processes cannot recurse into each other's scheduler loop. */
@@ -9887,6 +9963,10 @@ export class Runtime {
 		 * (same rules as the IR bridge above). */
 		child.itimerReal = null;
 		child.pairFds = new Map(proc.pairFds || []);
+		child.ownedEpollFds = new Set(proc.ownedEpollFds instanceof Set ? proc.ownedEpollFds : []);
+		child.ownedControlFds = new Set(proc.ownedControlFds instanceof Set ? proc.ownedControlFds : []);
+		child.ownedSockFds = new Set(proc.ownedSockFds instanceof Set ? proc.ownedSockFds : []);
+		child.ownedPtyAliasFds = new Set(proc.ownedPtyAliasFds instanceof Set ? proc.ownedPtyAliasFds : []);
 		child.pipeFds = new Map(proc.pipeFds || []);
 		for (const ep of child.pairFds.values()) ep.pair.refs[ep.end] += 1;
 		this.socketpairStats.ends += child.pairFds.size;
@@ -10039,6 +10119,12 @@ export class Runtime {
 		 * so the replacement process takes the parent's pair table as is -- no
 		 * reference bump: it is the same descriptors, not a copy. */
 		next.pairFds = proc.pairFds || new Map();
+		/* Same pid, same descriptors: transfer (share) the ownership sets
+		 * exactly like pairFds above, so the replaced record owns nothing. */
+		next.ownedEpollFds = proc.ownedEpollFds instanceof Set ? proc.ownedEpollFds : new Set();
+		next.ownedControlFds = proc.ownedControlFds instanceof Set ? proc.ownedControlFds : new Set();
+		next.ownedSockFds = proc.ownedSockFds instanceof Set ? proc.ownedSockFds : new Set();
+		next.ownedPtyAliasFds = proc.ownedPtyAliasFds instanceof Set ? proc.ownedPtyAliasFds : new Set();
 		next.pipeFds = proc.pipeFds || new Map();
 		proc.state = 'replaced';
 		proc.replacedBy = next;
@@ -10288,6 +10374,10 @@ export class Runtime {
 		 * surviving end its EOF.  Do it before the kernel row is recycled so a
 		 * blocked peer sees the hang-up, not a stale reference. */
 		this._releasePairFds(proc);
+		/* Adapter-owned fds the guest never closed die with the process
+		 * (Linux closes every descriptor at exit); without this each agent
+		 * run burned pool numbers until the recycled pool hit its ceiling. */
+		this._releaseOwnedFds(proc);
 		/* Linux drops a process's interval timers when it exits: a dead pid must
 		 * never keep a deadline that would fire into a recycled slot. */
 		this._timerDisarm(proc);
@@ -10323,6 +10413,10 @@ export class Runtime {
 				pair.ctty = null;
 			}
 		}
+		/* The per-pid cwd row dies with the process, ahead of both returns
+		 * below (including a failed proc_free): fork writes one per child
+		 * and nothing else ever deleted it. */
+		if (this.fs && this.fs.cwdByPid instanceof Map) this.fs.cwdByPid.delete(proc.pid);
 		if (!this.kernel || !this.kernel.exports ||
 			typeof this.kernel.exports.wasm_proc_free !== 'function') {
 			/* No kernel rows exist, so nothing can be aliased by reuse. */
@@ -10635,6 +10729,10 @@ export class Runtime {
 				 * have let go.  The pair object itself is shared, which is what
 				 * a real AF_UNIX pair does across fork. */
 				child.pairFds = new Map(proc.pairFds || []);
+				child.ownedEpollFds = new Set(proc.ownedEpollFds instanceof Set ? proc.ownedEpollFds : []);
+				child.ownedControlFds = new Set(proc.ownedControlFds instanceof Set ? proc.ownedControlFds : []);
+				child.ownedSockFds = new Set(proc.ownedSockFds instanceof Set ? proc.ownedSockFds : []);
+				child.ownedPtyAliasFds = new Set(proc.ownedPtyAliasFds instanceof Set ? proc.ownedPtyAliasFds : []);
 		child.pipeFds = new Map(proc.pipeFds || []);
 				for (const ep of child.pairFds.values()) ep.pair.refs[ep.end] += 1;
 				this.socketpairStats.ends += child.pairFds.size;
@@ -10888,6 +10986,7 @@ export class Runtime {
 		 * host import takes the real image from this JS-side buffer, exactly
 		 * like c6os/web/host-worker.js does for real modules. */
 		if (!bytes || bytes.length < 1000000) return E.ENOSYS;
+		let rec = null;
 		try {
 			if (!this.agentWebModule) this.agentWebModule = new WebAssembly.Module(bytes);
 			const imports = WebAssembly.Module.imports(this.agentWebModule);
@@ -10925,7 +11024,7 @@ export class Runtime {
 			/* Record first: the env closures below read argv/envp lazily, and
 			 * _moduleHostStart fills them from the shell's process record just
 			 * before the module's _start runs. */
-			const rec = {
+			rec = {
 				id, name, instance: null, memory: null, done: false,
 				rc: null, exitNr: null, returned: false, trap: null,
 				guestCalls: 0, started: false,
@@ -10968,6 +11067,7 @@ export class Runtime {
 			return id;
 		} catch (err) {
 			this.log(`[c6os] module_load failed: ${err && err.message}`);
+			if (rec) this.moduleRecords.delete(rec.id);
 			return E.EINVAL;
 		}
 	}
@@ -11095,10 +11195,12 @@ export class Runtime {
 		if (!parent) return BigInt(E.EIO);
 		let child = null;
 		let childPid = 0;
+		let childSlot = -1;
+		let savedFallbackTermios = null;
 		this._moduleActive = true;
 		try {
 			childPid = this.nextPid++;
-			const childSlot = this._allocKernelSlot();
+			childSlot = this._allocKernelSlot();
 			/* Same job model as fork: a direct child of the shell (pid 1 or
 			 * a pty holder) is its own process group; a deeper call inherits
 			 * the parent's group.  The terminal foreground is deliberately
@@ -11123,6 +11225,10 @@ export class Runtime {
 				personality: parent.personality >>> 0,
 			});
 			child.itimerReal = null;
+			child.ownedEpollFds = new Set(parent.ownedEpollFds instanceof Set ? parent.ownedEpollFds : []);
+			child.ownedControlFds = new Set(parent.ownedControlFds instanceof Set ? parent.ownedControlFds : []);
+			child.ownedSockFds = new Set(parent.ownedSockFds instanceof Set ? parent.ownedSockFds : []);
+			child.ownedPtyAliasFds = new Set(parent.ownedPtyAliasFds instanceof Set ? parent.ownedPtyAliasFds : []);
 			child.pairFds = new Map(parent.pairFds || []);
 			child.pipeFds = new Map(parent.pipeFds || []);
 			for (const ep of child.pairFds.values()) ep.pair.refs[ep.end] += 1;
@@ -11137,6 +11243,12 @@ export class Runtime {
 			}
 			parent.children.push(child);
 			this.log(`[c6os] runModule: no staged agent module; running installed program ${AGENT_PATH} as pid=${childPid}`);
+			try {
+				const fbMem = this._kernelBytes();
+				fbMem.fill(0, S_AUX, S_AUX + 60);
+				const fbR = this.kernel.exports.linux_syscall(16n, 0n, 0x5401n, BigInt(S_AUX), 0n, 0n, 0n);
+				if (Number(BigInt.asIntN(64, BigInt(fbR))) === 0) savedFallbackTermios = fbMem.slice(S_AUX, S_AUX + 60);
+			} catch { /* fd 0 is not a tty here */ }
 			const rc = this._runProcess(child);
 			/* _runProcess restores the parent's context in its finally; make
 			 * the restore explicit anyway so a child that exec'd or trapped
@@ -11159,17 +11271,64 @@ export class Runtime {
 			 * Recompute it from the parent's own module, exactly as
 			 * creation/exec does. */
 			if (parent && parent.module) this._noteImageSignalImports(parent.module);
+			if (savedFallbackTermios) {
+				try {
+					const fbMem = this._kernelBytes();
+					fbMem.set(savedFallbackTermios, S_AUX);
+					this.kernel.exports.linux_syscall(16n, 0n, 0x5402n, BigInt(S_AUX), 0n, 0n, 0n);
+				} catch { /* kernel state already gone */ }
+				if (this.tty && typeof this.tty.setTermios === 'function') {
+					try { this.tty.setTermios(savedFallbackTermios); } catch { /* host tty gone */ }
+				}
+				const fp = parent ? this._ptyOf(parent) : null;
+				if (fp && this.fs && typeof this.fs.ptySetTermios === 'function') {
+					try { this.fs.ptySetTermios(fp, savedFallbackTermios); } catch { /* no pty pair */ }
+				}
+			}
 			if (child) {
 				/* An execve inside the child swaps the children[] entry for
 				 * its replacement (see _runExec); reap whichever object the
-				 * registry now points at. */
+				 * registry now points at.  The release call is idempotent:
+				 * the child's own exit path already ran it on the normal
+				 * route, and this covers a child that never got to run. */
 				const live = child.replacedBy || child;
+				try { this._releaseProcessKernelFds(live); } catch (e) { this.log('[c6os] fallback pre-retire release failed: ' + (e && e.message)); }
+				/* Grandchildren the agent forked but never waited on (a TLS
+				 * copier) would otherwise stay live instances forever: no
+				 * parent ever steps them, and the 16-image ceiling then
+				 * refuses every later fork.  Release the whole subtree. */
+				{
+					const seen = new Set([live, child]);
+					const stack = [...(live.children || [])];
+					while (stack.length) {
+						const d = stack.pop();
+						if (!d || seen.has(d) || d.pid === 1) continue;
+						seen.add(d);
+						if (Array.isArray(d.children)) stack.push(...d.children);
+						const dd = d.replacedBy || d;
+						try { this._releaseProcessKernelFds(dd); } catch (e) { this.log('[c6os] fallback descendant release failed: ' + (e && e.message)); }
+						dd.reaped = true;
+						this._retireProcessMemory(dd);
+						if (this.processes.get(dd.pid) === dd) this.processes.delete(dd.pid);
+					}
+					if (Array.isArray(live.children)) live.children.length = 0;
+				}
 				live.reaped = true;
 				child.reaped = true;
 				const idx = parent.children.indexOf(child);
 				if (idx >= 0) parent.children.splice(idx, 1);
 				this._retireProcessMemory(live);
 				if (this.processes.get(childPid) === live) this.processes.delete(childPid);
+			} else if (childSlot >= 0) {
+				/* _createGuestProcess threw before `child` was assigned: the
+				 * slot was allocated but no process ever owned it. */
+				try {
+					if (this.kernel && this.kernel.exports &&
+						typeof this.kernel.exports.wasm_proc_free === 'function') {
+						Number(this.kernel.exports.wasm_proc_free(childSlot));
+					}
+				} catch { /* already gone */ }
+				this._releaseKernelSlot(childSlot);
 			}
 		}
 	}
@@ -11192,6 +11351,15 @@ export class Runtime {
 		}
 		argv = this._agentModuleArgv(argv.length ? argv : ['uya-agent'], envp);
 		this._moduleActive = true;
+		/* Fds the module run creates are recorded against the shell (there
+		 * is no module process record); snapshot the tables now so the
+		 * finally can release exactly what this run added. */
+		const snapEpoll = new Set(this.epollFds.keys());
+		const snapControl = new Set(this.controlSockets);
+		const snapSock = new Set(this.sockNames.keys());
+		const snapPty = new Set(this.ptyAliases.keys());
+		const snapRelay = (this.socketHost && this.socketHost.fds instanceof Set) ? new Set(this.socketHost.fds) : null;
+		const moduleCaller = this.currentProc;
 		const kernelMem = this._kernelBytes();
 		const TCGETS = 0x5401n;
 		const TCSETS = 0x5402n;
@@ -11248,6 +11416,45 @@ export class Runtime {
 				if (this.tty && typeof this.tty.setTermios === 'function') {
 					this.tty.setTermios(savedTermios);
 				}
+				const mp = this._ptyOf(moduleCaller);
+				if (mp && this.fs && typeof this.fs.ptySetTermios === 'function') {
+					try { this.fs.ptySetTermios(mp, savedTermios); } catch { /* no pty pair */ }
+				}
+			}
+			try {
+				const sweep = (label, keysNow, snap, field, release) => {
+					let n = 0;
+					for (const fd of keysNow) {
+						if (snap && snap.has(fd)) continue;
+						if (moduleCaller && this._hasOtherOwner(field, fd, moduleCaller)) {
+							if (moduleCaller[field] instanceof Set) moduleCaller[field].delete(fd);
+							continue;
+						}
+						release(fd);
+						if (moduleCaller && moduleCaller[field] instanceof Set) moduleCaller[field].delete(fd);
+						n += 1;
+					}
+					if (n) this.log(`[c6os] module sweep ${label} released ${n} fd(s)`);
+				};
+				sweep('epoll', [...this.epollFds.keys()], snapEpoll, 'ownedEpollFds', (fd) => this._releaseEpoll(fd));
+				sweep('control', [...this.controlSockets], snapControl, 'ownedControlFds', (fd) => this._releaseHostFd(fd));
+				sweep('sockName', [...this.sockNames.keys()], snapSock, 'ownedSockFds', (fd) => this._forgetSockName(fd));
+				sweep('ptyAlias', [...this.ptyAliases.keys()], snapPty, 'ownedPtyAliasFds', (fd) => this.ptyAliases.delete(fd | 0));
+				if (snapRelay && this.socketHost) {
+					let n = 0;
+					for (const fd of [...this.socketHost.fds]) {
+						if (snapRelay.has(fd)) continue;
+						if (moduleCaller && this._hasOtherOwner('ownedSockFds', fd, moduleCaller)) continue;
+						try { if (typeof this.socketHost.close === 'function') this.socketHost.close(fd); } catch { /* already gone */ }
+						this._releaseHostFd(fd);
+						this._forgetSockName(fd);
+						if (moduleCaller && moduleCaller.ownedSockFds instanceof Set) moduleCaller.ownedSockFds.delete(fd);
+						n += 1;
+					}
+					if (n) this.log(`[c6os] module sweep relay released ${n} fd(s)`);
+				}
+			} catch (err) {
+				this.log(`[c6os] module sweep failed: ${err && err.message}`);
 			}
 			this._moduleActive = false;
 			this._modulePendingArgv = null;
