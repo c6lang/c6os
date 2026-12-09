@@ -531,6 +531,12 @@ const SUITES = [
 		why: 'the /2 container route with the signal-capable fallback guest substituted for the direct kind:"image" guest at boot AND in the execve store (worker.js splice): ping -c 3 127.0.0.1 prints seq=0,1,2 with handlerDelivery true and no EAGAIN flood; CHECK_PING_CONTAINER_GUEST_NO_SPLICE=1 leaves the direct row resolvable by explicit `busybox ping` and must fail (the red control the suite never runs)',
 	},
 	{
+		id: 'uya-agent-container',
+		file: 'web/x64-alpine/tests/check-uya-agent-container-node.mjs',
+		args: [],
+		why: 'bare `uya-agent` under the substituted signal-capable guest on the /2 container route (no staged agentWasm): runModule falls back to the installed kind:"program" agent run as a child process, version banner prints with $?=0 twice in a row, the shell prompt survives and handlerDelivery is restored true afterwards; pre-fix it died with -ENOSYS -> `c6os module run failed` (126)',
+	},
+	{
 		id: 'sleep',
 		file: 'web/x64-alpine/tests/check-sleep-node.mjs',
 		args: [],
