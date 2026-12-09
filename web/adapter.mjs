@@ -6293,11 +6293,24 @@ export class Runtime {
 			 * kernel's fixed 24x80 is not the page size; interactive top
 			 * refuses rows<5 || cols<10 and sleeps forever on a zeroed
 			 * winsize.  Values are synthesised here, so the kernel never sees
-			 * the guest pointer. */
+			 * the guest pointer.
+			 *
+			 * The pointer checks and the geometry are this layer's, but
+			 * *whether the descriptor is a terminal at all* is the kernel's fd
+			 * table, and it has to be asked.  musl's isatty(3) is literally
+			 * `ioctl(fd, TIOCGWINSZ, &ws) == 0`, so answering a synthesised
+			 * geometry for a regular file, a pipe or a closed fd made
+			 * `test -t 1 > file` true for every descriptor, `[ -t 7 ]` true on
+			 * a closed fd, and `ls > file` lay out in columns -- while a real
+			 * Linux answers -ENOTTY there.  TCGETS succeeding only for
+			 * OBJ_TTY/OBJ_STDIN is that answer (and -EBADF/-ENOTTY otherwise,
+			 * which is propagated verbatim). */
 			if (req === GWINSZ || req === SWINSZ) {
 				const arg = ptrOf(argRaw);
 				if (arg === null || arg === 0) return BigInt(-E.EFAULT);
 				if (!guestRangeOk(arg, 8)) return BigInt(-E.EFAULT);
+				const ttyRc = kernelCall(16, fd, TCGETS, S_AUX);
+				if (ttyRc !== 0) return BigInt(ttyRc);
 				if (req === SWINSZ) return 0n; /* one shared tty: accepted */
 				let cols = 80;
 				let rows = 24;
