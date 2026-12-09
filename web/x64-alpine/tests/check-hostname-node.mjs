@@ -7,7 +7,7 @@
  * `alpine:3.22-uya`'s single-file container carries a 0 B /etc/hostname.
  * But the guest's `hostname`/`uname -n` never read that file — they print
  * the wasm kernel's uname() nodename, "c6os" (`lx_uts_field(ptr, 1u,
- * "c6os")` in abi/wasm-linux/wasm_linux_abi.c6, lx_uname(), forwarded
+ * "c6os")` in abi/wasm-linux/impl.c6, lx_uname(), forwarded
  * unchanged by the adapter's uname(63) path apart from the PER_LINUX32
  * machine rewrite).  Booted before the fix, the guest answered
  *
@@ -119,9 +119,9 @@ check('0: the minirootfs container carries a REAL /etc/hostname (the '
  * and the page constant must name the same host, or §3's guest boot fails
  * against whichever one moved. */
 const kernelSrc = fs.readFileSync(
-	path.join(REPO, 'abi', 'wasm-linux', 'wasm_linux_abi.c6'), 'utf8');
+	path.join(REPO, 'abi', 'wasm-linux', 'impl.c6'), 'utf8');
 check('0: the kernel uname nodename literal is `lx_uts_field(ptr, 1u, '
-	+ '"c6os")` (abi/wasm-linux/wasm_linux_abi.c6)',
+	+ '"c6os")` (abi/wasm-linux/impl.c6)',
 	kernelSrc.includes('lx_uts_field(ptr, 1u, "c6os")'));
 eq('0: GUEST_NODENAME mirrors it', imageExtra.GUEST_NODENAME, 'c6os');
 eq('0: HOSTNAME_FILE_CONTENT is "<nodename>\\n"',

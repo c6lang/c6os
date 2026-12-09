@@ -79,7 +79,7 @@ export const HOSTS_V4_LOOPBACK = '127.0.0.1\tlocalhost\n';
 /*
  * The guest nodename, verbatim from the wasm kernel's uname(): field 1 of
  * the six 65-byte utsname fields, written by lx_uname() in
- * abi/wasm-linux/wasm_linux_abi.c6 (lx_uts_field(ptr, 1u, "c6os"); the
+ * abi/wasm-linux/impl.c6 (lx_uts_field(ptr, 1u, "c6os"); the
  * adapter forwards uname(63) unchanged apart from the PER_LINUX32 machine
  * rewrite).  BusyBox `hostname` and `uname -n` print this value and never
  * read /etc/hostname, so this page constant is the one place the synthesized
