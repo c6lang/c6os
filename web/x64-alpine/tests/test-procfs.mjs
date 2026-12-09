@@ -61,6 +61,11 @@ const runtime = {
 	currentProc: p1,
 	fs,
 };
+/* Fake descriptor row for the /proc/<pid>/fd synthesis tests below:
+ * pid 1 holds fd 0 on /dev/pts/0 and fd 1 on pipe:[7]. */
+runtime._procFdTarget = (pid, fd) => pid === 1 && fd === 0 ? '/dev/pts/0'
+	: pid === 1 && fd === 1 ? 'pipe:[7]' : null;
+runtime._procFdEntries = (pid) => pid === 1 ? [0, 1] : [];
 fs.procfs = createProcfs(runtime);
 fs.procPid = 1;
 
@@ -336,5 +341,56 @@ const otherBuf = writeBuf(4096, 0x8000);
 const otherN = fdOther >= 0 ? fs.read(mem, fdOther, otherBuf, 4096) : -1;
 check('another process reads the same cpuinfo bytes', otherN === cin && readStr(otherBuf, otherN) === EXPECTED_CPUINFO, String(otherN));
 fs.procPid = 1;
+
+/* ---- /proc/self/fd: synthesized only without a real image row ---- */
+fs.procPid = 1;
+const proc1Dir = fs.lookup('/proc/1');
+const pidDirHasFd = proc1Dir.node &&
+	proc1Dir.node.entries.some((e) => e.name === 'fd' && e.d_type === 4);
+check('pid dir lists fd when synthesized', !!pidDirHasFd);
+const fdDirNode = fs.lookup('/proc/1/fd');
+const fdDirNames = fdDirNode.node &&
+	fdDirNode.node.entries.map((e) => e.name).join(' ');
+check('fd dir lists open descriptors', fdDirNames === '0 1');
+const rl0buf = writeBuf(64, 0x3000);
+const rl0Path = writeStr('/proc/self/fd/0', 0x4000);
+const rl0 = fs.readlinkat(mem, -100, rl0Path, 0, rl0buf, 64);
+const rl0Want = rl0 === 10 && readStr(0x3000, 10) === '/dev/pts/0';
+check('readlink fd/0', rl0Want, String(rl0));
+const rl1Path = writeStr('/proc/self/fd/1', 0x4000);
+const rl1 = fs.readlinkat(mem, -100, rl1Path, 0, rl0buf, 64);
+const rl1Want = rl1 === 8 && readStr(0x3000, 8) === 'pipe:[7]';
+check('readlink fd/1 pipe', rl1Want, String(rl1));
+const rl9Path = writeStr('/proc/self/fd/9', 0x4000);
+const rl9 = fs.readlinkat(mem, -100, rl9Path, 0, rl0buf, 64);
+check('readlink closed fd ENOENT', rl9 === -2, String(rl9));
+const rlBadPath = writeStr('/proc/self/fd/01', 0x4000);
+const rlBad = fs.readlinkat(mem, -100, rlBadPath, 0, rl0buf, 64);
+check('readlink non-canonical fd ENOENT', rlBad === -2, String(rlBad));
+const rlOtherPath = writeStr('/proc/2/fd/0', 0x4000);
+const rlOther = fs.readlinkat(mem, -100, rlOtherPath, 0, rl0buf, 64);
+check('readlink other pid fd ENOENT', rlOther === -2, String(rlOther));
+const followPipe = fs.procfs.lookup(1, '/proc/1/fd/1', { follow: true });
+const pipeLink = !!followPipe && followPipe.kind === 'link';
+check('pipe target never redirects', pipeLink);
+const followTty = fs.procfs.lookup(1, '/proc/1/fd/0', { follow: true });
+const ttyRedirect = !!followTty && followTty.kind === 'redirect' &&
+	followTty.path === '/dev/pts/0';
+check('tty target redirects when following', ttyRedirect);
+/* A real image row at /proc/<pid>/fd wins over synthesis entirely:
+ * the directory answers from the table and fd/0 is not invented. */
+const realRow = (path, ino) => ({
+	path, kind: 'dir', mode: 0o755, ino, mtimeMs: 1700000000000,
+});
+fs.nodes.set('/proc/1', realRow('/proc/1', 999000));
+fs.nodes.set('/proc/1/fd', realRow('/proc/1/fd', 999001));
+const realFdDir = fs.lookup('/proc/1/fd');
+const realFdWin = !!realFdDir.node && realFdDir.node.ino === 999001;
+check('real fd dir wins over synthesis', realFdWin);
+const rlRealPath = writeStr('/proc/1/fd/0', 0x4000);
+const rlReal = fs.readlinkat(mem, -100, rlRealPath, 0, rl0buf, 64);
+check('no synthesis under real fd dir', rlReal === -2, String(rlReal));
+fs.nodes.delete('/proc/1/fd');
+fs.nodes.delete('/proc/1');
 
 process.exit(failures ? 1 : 0);

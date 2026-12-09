@@ -181,6 +181,14 @@ const SUITES = [
 		why: '/proc text files (cpuinfo/meminfo/stat/uptime) are byte-exact and the cpuinfo model is not host-probed',
 	},
 	{
+		id: 'procfs-fd',
+		file: 'web/x64-alpine/tests/check-procfs-fd-node.mjs',
+		args: [],
+		why: '/proc/self/fd/<n> readlink answers from the caller fd row ' +
+			'(tty -> its /dev/pts/<n>, pipe -> pipe:[id], file -> its path, ' +
+			'closed -> ENOENT) so busybox tty works on the console pty',
+	},
+	{
 		id: 'proc-mem',
 		file: 'web/x64-alpine/tests/check-proc-mem-node.mjs',
 		args: [],
