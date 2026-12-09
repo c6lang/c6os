@@ -3855,6 +3855,23 @@ export class Runtime {
 		if (proc) proc.schedWait = kind || 1;
 		try {
 			if (ready()) return 'ready';
+			/* A stepped child must not starve its stepper: the agent waits on
+			 * the pane master's readiness, which only this child can produce,
+			 * so a full-budget wait here deadlocks the pair.  Yield back to
+			 * the stepper (Asyncify unwind, the _hostFork pattern); the
+			 * rewind re-entry answers 'timeout' at once. */
+			if (proc && this._step && this._step.proc === proc &&
+				proc.exports && typeof proc.exports.asyncify_start_unwind === 'function') {
+				const st0 = proc.exports.asyncify_get_state ? proc.exports.asyncify_get_state() : 0;
+				if (st0 === 2) return 'timeout';
+				this._stepRunnablePeers(proc);
+				if (ready()) return 'ready';
+				this._checkInterrupt(`sched-${kind || 'io'}`);
+				if (this._signalWantsEintr()) return 'intr';
+				proc.yieldToStepper = true;
+				proc.exports.asyncify_start_unwind(proc.asyncBuf);
+				return 'timeout';
+			}
 			const budget = Number.isFinite(maxWaitMs) && maxWaitMs > 0
 				? Math.min(maxWaitMs, PAIR_BLOCK_MS)
 				: PAIR_BLOCK_MS;
@@ -5431,6 +5448,21 @@ export class Runtime {
 				if (w === 'intr') return BigInt(E.EINTR);
 				if (w !== 'ready') break;
 				ret = Number(kernelCall(0, fd, S_DATA, want));
+			}
+			/* A stepped pane child spinning on its slave read must hand the
+			 * step back: its stepper (the agent) is the only writer to the
+			 * master side, and it cannot run while this loop owns the host
+			 * stack.  Unwind like _hostFork; the rewind re-entry (asyncify
+			 * state 2) answers -EAGAIN plainly and the loop re-reads. */
+			if (ret === E.EAGAIN && isPtyFd(fdN) && self._step &&
+				self._step.proc === self.currentProc && self.currentProc.exports &&
+				typeof self.currentProc.exports.asyncify_start_unwind === 'function') {
+				const proc = self.currentProc;
+				const stR = proc.exports.asyncify_get_state ? proc.exports.asyncify_get_state() : 0;
+				if (stR !== 2) {
+					proc.yieldToStepper = true;
+					proc.exports.asyncify_start_unwind(proc.asyncBuf);
+				}
 			}
 			if (ret > 0) {
 				const n = Math.min(ret, count);
@@ -10681,6 +10713,15 @@ export class Runtime {
 					this.log(`[x4d] pid=${proc.pid} host fault (SIG${sig}): ${proc.trap}`);
 					return proc.exitCode;
 				}
+			}
+			/* A stepped child yielded at its blocking wait (see _schedWaitReady):
+			 * park it runnable with a rewind startMode so the stepper regains
+			 * control; the next step resumes it at the yield point. */
+			if (proc.yieldToStepper) {
+				proc.yieldToStepper = false;
+				proc.state = 'runnable';
+				proc.startMode = 'rewind';
+				return undefined;
 			}
 			/* A fork request leaves `_start` through Asyncify. */
 			if (proc.forkRequests.length > 0) {
