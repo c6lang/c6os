@@ -549,6 +549,36 @@ x64lang 侧一行没改；改完 405 条一条不规范化、不跳过。
 `12600\nd41d8cd98f00b204e9800998ecf8427e  -\n`，`cmp` 逐字节相同——adapter
 在 guest 每次 `read`/`poll` 时续写，写完整份再关写端。
 
+### 9.3 2026-12-09：`test -t` 的真相是宿主在撒谎，不是 lift 常量
+
+用户报的：`/2` 容器里 `sh -c 'test -t 1; echo C=$?' > /tmp/t1` 打 `C=0`
+（`docker run --rm alpine:3.22-uya` 是 `1`），`ls / > file` 按终端宽度排成
+多列。上一版 `tests/check-pipe-not-pty-node.mjs` 的注释把它记成「lift 期常量：
+guest 一个 TCGETS 都不发」——**这条结论是错的**，错在只找了 TCGETS：
+
+- musl 的 `isatty` 用的不是 TCGETS，而是 **TIOCGWINSZ**。反汇编
+  `lib/ld-musl-x86_64.so.1` 的 `isatty+0x6a1cf`：
+  `b8 10 00 00 00 mov $0x10,%eax`（SYS_ioctl）、
+  `be 13 54 00 00 mov $0x5413,%esi`（TIOCGWINSZ）、`0f 05 syscall`、
+  末尾 `83 c0 01 add $0x1,%eax`（返回 `!rc`）。所以搜 TCGETS 当然一条也没有，
+  guest 其实每次都发了探测（adapter 的 `sysIoctl` 日志：
+  `[ioctl] fd=1 req=0x5413`）。
+- 撒谎的是宿主：`adapter.mjs` 的 winsize 兜底在**问 fd 表之前**就对任何描述符
+  回一份合成几何，`abi/wasm-linux/wasm_syscall.c6` 的 TIOCGWINSZ 同样「对文件 /
+  socket / 管道也照样回答」（注释给的理由是"早期 BusyBox 的 isatty 探测靠它"，
+  实测方向反了）。
+
+两边都改：adapter 先在内核问 TCGETS（只有 OBJ_TTY/OBJ_STDIN 成功），失败就原样
+把 `-ENOTTY`/`-EBADF` 交回去；内核 TIOCGWINSZ/TIOCSWINSZ 对非终端对象一律
+`-ENOTTY`（`make build/wasm-load/c6os.wasm` 重建，工具链可复现：改前一字节不差
+地重编出 556,732 B / `a6f943da…`）。新增 `tests/check-isatty-node.mjs` 钉住：
+报告里那段脚本的 transcript 与 `docker run -t` 逐字节相同（`A=0 B=0 C=0 D=1
+E=1 F=1 G=1` 加单列 `ls`），0/1/2 上 `isatty` 为真、普通文件与 `/dev/null`
+上 `ioctl` 为 `-ENOTTY`、已关闭 fd 上 `-EBADF`，内核 ABI 直接调用同样答案。
+lifter 一行没改（guest 侧本来就忠实：同一个 guest 在宿主改对之后立刻给出
+`C=1`）。`tty`（D 行）仍是 `not a tty`/rc 1：它走 `ttyname(0)`，而这个 guest
+没有 `/proc/self/fd`，readlink 直接 ENOENT——procfs 的缺口，与本条无关。
+
 ## 10. 文件
 
 - `tools/parity/gen-applets.mjs` — 生成器（`--refresh` 重新枚举/探测，

@@ -69,9 +69,9 @@ const fakeOpfs = await load(path.join(HERE, 'fake-opfs.mjs'));
 /* ---- 0. the container, as committed ------------------------------------ */
 const CONTAINER_REL = 'image/image-uya.c6img.gz';
 const CONTAINER_GZ = path.join(PAGE, CONTAINER_REL);
-const GZ_BYTES = 15850598;
+const GZ_BYTES = 23444205;
 const GZ_SHA256 =
-	'457dbfa289bb137e35f9728476531928010431fa8dc0207ca02093f30ed622c8';
+	'38a15dddd4ec0c10e2a6d91aa128472430759608510492785b2c8e7b2c52dd14';
 const IMAGE_ROW = '/bin/busybox';
 const PROGRAM_ROW = '/usr/local/bin/uya-agent';
 /* Every other `kind:"program"` row: the rootfs executables the container
@@ -84,6 +84,7 @@ const PROMOTED = [
 	'/usr/bin/iconv',
 	'/usr/bin/getconf',
 	'/usr/bin/scanelf',
+	'/sbin/apk',
 ];
 const ROW_COUNT = 2 + PROMOTED.length;
 const TABLE_STRIDE = 4096;
@@ -307,6 +308,12 @@ const PROGRAM_RUNS = [
 		'UTF-8, UTF-16BE, UTF-16LE, UTF-32BE, UTF32-LE, UCS-2BE, UCS-2LE,'
 		+ ' WCHAR_T,\nUS_ASCII, ISO8859-1, ISO8859-2, ISO8859-3, ISO8859-4,'
 		+ ' ISO8859-5,\nISO8859-6, ISO8859-7, ...\n'],
+	['apk --version', 'apk-tools 2.14.13, compiled for x86_64.\n'],
+	// 行宽豁免：apk list 输出行是 docker 原文整行，不可断字面量。
+	['apk list --installed | head -3',
+		'alpine-baselayout-3.7.0-r0 x86_64 {alpine-baselayout} (GPL-2.0-only) [installed]\n'
+		+ 'alpine-baselayout-data-3.7.0-r0 x86_64 {alpine-baselayout} (GPL-2.0-only) [installed]\n'
+		+ 'alpine-keys-2.5-r0 x86_64 {alpine-keys} (MIT) [installed]\n'],
 	['scanelf --version',
 		'pax-utils-1.3.8: 1.3.8\n'
 		+ 'scanelf written for Gentoo by <solar and vapier @ gentoo.org>\n'],
@@ -375,7 +382,7 @@ const nonModuleBlob = manifest.entries
 	.reduce((sum, row) => sum + Number(row.bytes || 0), 0);
 eq('2b: the rootfs blob is exactly the bytes of the non-module files',
 	manifest.blobBytes, nonModuleBlob);
-/* The guest's own view: `ls -l` on the six paths prints an executable,
+/* The guest's own view: `ls -l` on the seven paths prints an executable,
  * 0-byte file.  `ls` is an applet of the guest, which re-execs /proc/self/exe,
  * so this is also the re-entry check -- dispatching an applet after the
  * busybox ELF stopped being in the rootfs. */
@@ -415,16 +422,13 @@ eq('2b: the container\'s /etc/hosts row is still docker\'s 0-byte placeholder',
 	hostsEntry && hostsEntry.size, 0);
 check('2b: no promoted program fell back to busybox ("applet not found")',
 	appletFallback === '', JSON.stringify(appletFallback));
-/* /sbin/apk is a FILE, not a row: this change adds rows, it does not touch the
- * rootfs table, and `ls` still has to report the exported 69,648 B. */
-const apkEntry = manifest.entries.find((entry) => entry.path === '/sbin/apk');
-check('2b: /sbin/apk is still a 69,648 B file row, not a program row',
-	!!apkEntry && apkEntry.kind === 'file' && apkEntry.size === 69648,
-	apkEntry ? apkEntry.kind + ' ' + apkEntry.size : 'no entry');
-const apkLs = await boot(['/bin/sh', '-c', 'ls -l /sbin/apk']);
-check('2b: `ls -l /sbin/apk` still reports 69648 bytes',
-	/^\S*x\S*\s+\d+\s+\S+\s+\S+\s+69648\s/m.test(apkLs.text),
-	JSON.stringify(apkLs.text));
+/* /sbin/apk is row 6 now (kind:"program", argv ["apk"]): its 0-byte
+ * file row and exec bit are covered by the MODULE_ROW_PATHS loop above,
+ * and its docker-identical answers are in PROGRAM_RUNS (`apk --version`,
+ * `apk list --installed | head -3`).  `apk add --simulate` is NOT pinned
+ * docker-identical: the guest has no network, so its fetch failure text
+ * differs from docker's (see the sub275 report); the row is still proven
+ * by the two commands that need no network. */
 
 /* ---- 3. the wiring that makes those bytes the page's default ----------- */
 const [html, buildJs, pagesYml] = [

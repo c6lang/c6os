@@ -313,15 +313,15 @@ the human record for the same data.
     {
       "id": "kernel-c6os-wasm",
       "path": "web/x64-alpine/c6os/build/wasm-load/c6os.wasm",
-      "bytes": 556732,
-      "sha256": "a6f943da3b0f07bcf1138cd545b8957fc1510b230029d483758cd3dbc487bb53",
+      "bytes": 557467,
+      "sha256": "521e99a042bfa0815ac8bd9ef93aa229880466b8de65795ceafbd28a8d253c6a",
       "what": "c6os wasm kernel used by the page (wasm-load flavor: kernel + port/wasm + abi/wasm-linux syscall layer)",
       "record": {
         "source_tree": "this repository: kernel/, port/wasm/, abi/wasm-linux/, tests/wasm/wasm_load_main.c6 (built by the Makefile rule for $(WASM_LOAD_BUILD)/c6os.wasm)",
         "source_commit": "6665fac (last commit touching the kernel inputs: the guest sees the page real terminal geometry, /dev/ptmx gives a working pty; builds on 58aa947 dynamic per-process/object tables)",
         "toolchain": "c6 0.6.7 (sha256 73cd1078b1527d1290a940c945466970d450cc8f387edc503da4f13f36823199) at ~/.local/bin/c6, wasm-ld/clang 19.1.4 (/usr/lib/llvm-19/bin). The saved older compiler on this host is ~/.c6os/bin/c6.bak, c6 0.6.3 (TinyCC 0.9.28rc, sha256 e07e5a87315f4f8fa5eacfc3305e0b124dea16358eafac3fac9151f581e8f0df).",
         "build_command": "make build/wasm-load/c6os.wasm WASM_C6=/home/winger/.c6os/bin/c6.bak",
-        "measured": "reproducible from the committed tree: `make check-clean-tree-build` extracts exactly the tracked files and rebuilds in 0.66 s to the byte-identical 556,732 B / a6f943da… artifact (see tools/ci/check-clean-tree-build.mjs). The kernel reads the hand-written IR abi/wasm-linux/wasm_mem.ll (memory.size/memory.grow); it is a tracked source, and `make check-tracked-inputs` fails if any build input is untracked or ignored.",
+        "measured": "reproducible from the committed tree: `make check-clean-tree-build` extracts exactly the tracked files and rebuilds to the byte-identical 557,467 B / 521e99a0… artifact (earlier builds: 556,732 B / a6f943da…) (see tools/ci/check-clean-tree-build.mjs). The kernel reads the hand-written IR abi/wasm-linux/wasm_mem.ll (memory.size/memory.grow); it is a tracked source, and `make check-tracked-inputs` fails if any build input is untracked or ignored.",
         "inputs": [
           {
             "path": "abi/wasm-linux/wasm_mem.ll",
@@ -330,6 +330,11 @@ the human record for the same data.
         ]
       },
       "superseded": [
+        {
+          "bytes": 556732,
+          "sha256": "a6f943da3b0f07bcf1138cd545b8957fc1510b230029d483758cd3dbc487bb53",
+          "note": "kernel before the TIOCGWINSZ/TIOCSWINSZ -ENOTTY fix (abi/wasm-linux/wasm_syscall.c6): answered geometry for file/pipe/socket objects, so musl isatty(3) was true everywhere"
+        },
         {
           "bytes": 540161,
           "sha256": "f89e9a747562b760b20c3a49989e3d35bd48c3e23a094be2e40c6bc5ff14f998",
@@ -598,23 +603,25 @@ committed.
 
 | 项 | 值 |
 |---|---:|
-| `image-uya.c6img.gz` | 15,850,598 B，sha256 `457dbfa2…22c8`（全值见下） |
-| 容器（gunzip 后） | 178,258,248 B，sha256 `ef1e939f…c622` |
-| `entries` | 526 行（100 dir + 91 file + 335 symlink），rootfs blob 7,365,997 B |
-| `modules` | 6 行，合计 170,834,366 B |
-| `/bin/busybox`（`kind:"image"`） | 33,377,440 B，sha256 `4e5d6703…`；`carries` = `/bin/busybox` + `/lib/c6os/libc.musl-x86_64.so.1.c6wasm` |
+| `image-uya.c6img.gz` | 23,444,205 B，sha256 `38a15ddd…2dd14`（全值见下） |
+| 容器（gunzip 后） | 283,275,221 B，sha256 `49a1cf84…29c4` |
+| `entries` | 526 行（100 dir + 91 file + 335 symlink），rootfs blob 7,296,349 B |
+| `modules` | 7 行，合计 275,920,688 B |
+| `/bin/busybox`（`kind:"image"`） | 33,377,673 B，sha256 `1927207c…`；`carries` = `/bin/busybox` + `/lib/c6os/libc.musl-x86_64.so.1.c6wasm` |
 | `/usr/local/bin/uya-agent`（`kind:"program"`） | 100,203,406 B，sha256 `67d1e9b5…`，`argv` = `["uya-agent","--version"]` |
+| `/sbin/apk`（`kind:"program"`） | 105,085,157 B，sha256 `9b10aa34…`，ELF `ada6a5f4…`（69,648 B），`argv` = `["apk"]`，闭包 `libcrypto.so.3`/`libz.so.1`/`libapk.so.2.14.10`+musl，已 lift 入模块 (unsupported_insns=0) |
 | `manifest.generatedAt` | `2026-12-08T04:06:58.329Z`（镜像的 `Created`） |
 | `manifest.sourceSha256` | `617b834a…`（镜像 id，不是 tar 的 sha） |
 
 <!-- 行宽豁免：下面块里的 sha256 全值与对齐的模块行都是不可断的字面量。 -->
 
 ```
-image-uya.c6img.gz  457dbfa289bb137e35f9728476531928010431fa8dc0207ca02093f30ed622c8
-container (raw)     ef1e939fb032871a33adb6564a53e4d5d4c3528473d81370469fe8c2129bc622
-module /bin/busybox               4e5d6703448dc024456f18416322f19775329d1ced62ab4c76f5b2965c2e1c5e
+image-uya.c6img.gz  38a15dddd4ec0c10e2a6d91aa128472430759608510492785b2c8e7b2c52dd14
+container (raw)     49a1cf8406266750cfa582b553d4c3b8be313425ff30f0aedaf71a0a053a29c4
+module /bin/busybox               1927207c9b3da1996faf4744f304dc983a914a4f06b9626a736d8a88aebe8abd
   elf (pre-lift)                  6dcd5f0190e8f4b055c2823b3d97660704b97d70c60cd3d3cf9805922fde1302
 module /usr/local/bin/uya-agent   67d1e9b558fd61c1263da35616c44e7d8a0493f4b5f246c05ce1824fa92464a6
+module /sbin/apk                   9b10aa3429a484b531c9c8cc5134c3b1210a85dd0e5474428dc2951fe4d0e152
   elf (pre-lift, 8,207,592 B)     bbff24cf1211ec702e4fbe3a4a326cdf85dc8d0c03483fbe08d0f16e85fe8f4e
 image id (sourceSha256)           617b834ae828d6c5225817b48411e32987a78531ef8a5a8e17aa08559b993938
 ```
@@ -678,8 +685,8 @@ node web/x64-alpine/image/build-uya-image.mjs \
   重新 `docker export` + 解包会重新盖 11 条导出时才产生的目录/文件的
   mtime（`/`、`/dev`、`/dev/console`、`/dev/pts`、`/dev/shm`、`/.dockerenv`
   …），gzip 会随之差十几个字节。上表这组数字就是这样来的：从另一次
-  导出的树重打，与提交的 `457dbfa2…` 的差别**只有那 11 条 mtime**（raw 大小、
-  manifest 长度、blob 与六个 module 行都逐字节相同）。`--verify` 把这种差别
+  导出的树重打，与提交的 `38a15ddd…` 的差别**只有那 11 条 mtime**（raw 大小、
+  manifest 长度、blob 与七个 module 行都逐字节相同）。`--verify` 把这种差别
   变成硬失败，而不是悄悄换掉发布文件。
 - **历史（保留，但不再代表当前发布物）**：本文件 `guest-x64-alpine-agent-gz`
   那条记录的 `uya-agent-tui.wasm.gz`（15,769,072 B，膨胀后 **172,940,902 B**）

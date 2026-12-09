@@ -961,7 +961,7 @@ goal-acceptance: verdict — five rows, exit 0 only if all PASS
   1b  source-built guard  PASS     busybox ELF64 x86-64, ET_DYN, interp /lib/ld-musl-x86_64.so.1, NEEDED [libc.musl-x86_64.so.1], build-id 34b42ef6…, stripped, 23 sections, no .debug_*; not a source tree
   2   lift                PASS     refused=0 unsupported_insns=0; artifact 33377176 B sha256 7830ce563dc1fff0… — product path (--lift-all, the artifact tools/x64-docker-guest.mjs emits for the page)
   3   four commands       PASS     3/4 PASS byte-for-byte vs alpine:3.22 (echo hello, --list, sh -c 'echo hi'); df -h PASS via §5.3.2 — decided by s5-df-columns (header identical; byte-only FAIL: wasm 67 B vs native 6023 B; value columns + row set excluded by §5.3.2)
-  4   page boot           PASS     /2 container + ImageFs + createRuntime (/bin/busybox 33377152 B, x64-docker-guest's --lift-all program image): `busybox --list` 2031 B exit 0, byte-identical to Docker
+  4   page boot           PASS     /2 container + ImageFs + createRuntime (/bin/busybox 33377152 B at that date — the shipped row is now 33,377,673 B / `1927207c…`, x64-docker-guest's --lift-all program image): `busybox --list` 2031 B exit 0, byte-identical to Docker
 goal-acceptance: exit 0 — 5/5 PASS: the goal is proven
 ```
 
@@ -1004,7 +1004,7 @@ wasm 腿 `3/4` 逐字节 PASS，第四条 `df -h` 的原始字节行是 `byte-on
 
 第 4 行同样走 `--lift-all`（`x64-docker-guest.mjs` 打 `/2` 时传的就是
 `--backend=direct --soft-mmu --lift-all --argv busybox`），所以第 3、4 两行现在说的是同一件事：
-**产品产物**能跑目标的四条。两个数（第 2 行的 lift 产物、第 4 行的 `/2` 模块 33,377,440 B）
+**产品产物**能跑目标的四条。两个数（第 2 行的 lift 产物、第 4 行的 `/2` 模块）
 都是 `--lift-all` 的产物，但来自各自的 lift（第 4 行的是工具自己 lift 出来再打进 `/2` 的那个），
 字节数略有差别，不能互相替代；第 4 行只证"页面能把 guest 上传并真的跑起来"，并拿第 3 行
 `--list` 那一行的 native 字节做参照。默认 walk 的差距（33,067,257 B、`reachable=4159`、

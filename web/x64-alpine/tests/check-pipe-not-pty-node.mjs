@@ -40,15 +40,18 @@
  * Before the fix every redirected/piped line answered from the console pair:
  * `24 80` and a full `stty -a` dump where the container prints one line.
  *
- * NOT asserted here, on purpose: `[ -t 0 ]` / `[ -t 1 ]` / `test -t N` and
- * `ls`'s column layout.  In this image those answer true for *any* descriptor,
- * a regular file and /dev/null included, without issuing TCGETS/TCGETS-like
- * ioctl at all -- a lift-time constant of the /2 guest's BusyBox, not a row
- * question, so no fd-table change can move them (docs/parity.md §9.2 records
- * the same divergence for `test -t 1`).  Also not asserted: pipelines that
- * move more than the kernel's 4096-byte pipe buffer, which deadlock in the
- * scheduler (the writer holds the host frame while its reader waits), a
- * pre-existing limit of this runtime and independent of this suite.
+ * NOT asserted here: `[ -t 0 ]` / `[ -t 1 ]` / `test -t N` and `ls`'s column
+ * layout.  An earlier revision of this comment claimed those answered true for
+ * *any* descriptor "without issuing TCGETS at all -- a lift-time constant";
+ * that was wrong, and only because it looked for the wrong request: musl's
+ * isatty(3) is `ioctl(fd, TIOCGWINSZ, &ws) == 0` (isatty+0x6a1db:
+ * `be 13 54 00 00 mov $0x5413,%esi`), so the probe really is issued and the
+ * *host* lied (adapter winsize fallback + kernel TIOCGWINSZ for every object).
+ * Fixed 2026-12-09 and pinned by check-isatty-node.mjs (docs/parity.md §9.3).
+ * Also not asserted: pipelines that move more than the kernel's 4096-byte
+ * pipe buffer, which deadlock in the scheduler (the writer holds the host
+ * frame while its reader waits), a pre-existing limit of this runtime and
+ * independent of this suite.
  *
  * Usage:
  *   node web/x64-alpine/tests/check-pipe-not-pty-node.mjs

@@ -125,7 +125,7 @@ eq('container rootfs entry count (526 files/symlinks)',
 check('the blob is exactly manifest.blobBytes', parsed.blob.length === manifest.blobBytes,
 	parsed.blob.length + ' B');
 eq('container is /2 with one image row + one row per promoted executable',
-	Array.isArray(manifest.modules) && manifest.modules.length, 6);
+	Array.isArray(manifest.modules) && manifest.modules.length, 7);
 const row = (manifest.modules || [])[0] || {};
 const agentRow = (manifest.modules || [])[1] || {};
 const AGENT_WASM_SHA256 =
@@ -135,7 +135,7 @@ const AGENT_ELF_SHA256 =
 eq('module row path', row.path, '/bin/busybox');
 eq('module row kind', row.kind, 'image');
 eq('module row needed', row.needed, ['libc.musl-x86_64.so.1']);
-eq('module row bytes', row.bytes, 33377440);
+eq('module row bytes', row.bytes, 33377673);
 check('module row elfSha256 is the docker image\'s own busybox',
 	row.elfSha256 === '6dcd5f0190e8f4b055c2823b3d97660704b97d70c60cd3d3cf9805922fde1302',
 	row.elfSha256);
@@ -553,9 +553,9 @@ check('the build REQUIRED list requires the single container and the manifest',
 	/'image\/image-uya\.c6img\.gz',\n\s*\/\*/.test(buildJs)
 	&& /'rootfs-version\.json',\n\]/.test(buildJs));
 const GZ_SHA_RE =
-	/457dbfa289bb137e35f9728476531928010431fa8dc0207ca02093f30ed622c8/;
+	/38a15dddd4ec0c10e2a6d91aa128472430759608510492785b2c8e7b2c52dd14/;
 check('the build pins the container by gz size + sha256',
-	/gzBytes:\s*15850598/.test(buildJs) && GZ_SHA_RE.test(buildJs));
+	/gzBytes:\s*23444205/.test(buildJs) && GZ_SHA_RE.test(buildJs));
 check('pages.yml requires the single container in both gates',
 	pagesYml.split('\n')
 		.filter((line) => /^\s+image\/image-uya\.c6img\.gz\s*\\?$/.test(line))

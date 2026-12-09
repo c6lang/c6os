@@ -18,7 +18,8 @@
  *   Because the `kind:"image"` row IS the guest, a boot downloads no separate
  *   guest wasm (web/worker.js firmwareGuestModule()), and because the program
  *   rows are in the same container, a name typed at the prompt resolves to the
- *   image's own file: `uya-agent`, `getent`, `iconv`, `getconf`, `scanelf`.
+ *   image's own file: `uya-agent`, `getent`, `iconv`, `getconf`, `scanelf`,
+ *   `apk`.
  *   A module-row path therefore ships its ELF ONCE, inside that row: the
  *   rootfs table keeps the path as a `kind:"file"` row with `size:0` and an
  *   empty window (step 6), because execve() resolves the name to the module
@@ -96,6 +97,8 @@
  *                         ~/.local/bin/uya-agent; skipped when absent)
  *   --agent-wasm <file>   reuse an already-lifted agent module (no lifter, no
  *                         --agent)
+ *   --program-wasm <p=f>  reuse an already-lifted module for a PROGRAMS
+ *                         path (repeatable; that entry skips the lifter)
  *   --x64lang <bin>       the lifter (default $X64LANG_BIN, then build/x64lang,
  *                         then `x64lang` on PATH)
  *   --tag <ref>           docker tag to export (default alpine:3.22-uya)
@@ -162,17 +165,19 @@ const LIBC = '/lib/libc.musl-x86_64.so.1';
  *   argv         the fallback argv baked into the module; a shell's execve()
  *                replaces it, exactly as it does for PROGRAM above.
  *
- * `/sbin/apk` (libcrypto.so.3, libz.so.1, libapk.so.2.14.10) and
- * `/usr/bin/ssl_client` (libssl.so.3, libcrypto.so.3) are the two executables
- * this rootfs still cannot promote: the direct lifter refuses libcrypto.so.3
- * (`unsupported opcode [e2]` — AVX-512 vpternlogd/q — plus `9c/9d`
- * pushf/popf and `0f c4` pinsrw).  Both are table entries once the lifter
- * covers those opcodes; no code change is needed here. */
+ * `/usr/bin/ssl_client` (libssl.so.3, libcrypto.so.3) is the one
+ * executable this rootfs still cannot promote: the direct lifter refuses
+ * libcrypto.so.3 (`unsupported opcode [e2]` — AVX-512 vpternlogd/q —
+ * plus `9c/9d` pushf/popf and `0f c4` pinsrw).  It is a table entry
+ * once the lifter covers those opcodes; no code change is needed
+ * here.  `/sbin/apk` joined PROGRAMS once the lifter grew the EVEX/VEX
+ * fixed-length decode and the loader constructor pass it needs. */
 const PROGRAMS = [
 	{ path: '/usr/bin/getent', argv: ['getent'], libs: 'auto' },
 	{ path: '/usr/bin/iconv', argv: ['iconv'], libs: 'auto' },
 	{ path: '/usr/bin/getconf', argv: ['getconf'], libs: 'auto' },
 	{ path: '/usr/bin/scanelf', argv: ['scanelf'], libs: 'auto' },
+	{ path: '/sbin/apk', argv: ['apk'], libs: 'auto' },
 ];
 /* Where a DT_NEEDED soname is looked for inside the rootfs, musl's order. */
 const LIB_DIRS = ['/lib', '/usr/lib', '/lib64', '/usr/lib64'];
@@ -211,6 +216,7 @@ function parseArgs(argv) {
 	const opts = {
 		agent: path.join(os.homedir(), '.local', 'bin', 'uya-agent'),
 		agentWasm: null,
+		programWasm: new Map(),
 		x64lang: process.env.X64LANG_BIN || null,
 		tag: DEFAULT_TAG,
 		rootfs: null,
@@ -233,6 +239,17 @@ function parseArgs(argv) {
 		switch (arg) {
 			case '--agent': opts.agent = need(i, arg); i++; break;
 			case '--agent-wasm': opts.agentWasm = path.resolve(need(i, arg)); i++; break;
+			case '--program-wasm': {
+				const spec = need(i, arg);
+				const cut = spec.indexOf('=');
+				if (cut <= 0) {
+					throw fail('EUSAGE', '--program-wasm needs <path>=<file>');
+				}
+				opts.programWasm.set(spec.slice(0, cut),
+					path.resolve(spec.slice(cut + 1)));
+				i++;
+				break;
+			}
 			case '--x64lang': opts.x64lang = need(i, arg); i++; break;
 			case '--tag': opts.tag = need(i, arg); i++; break;
 			case '--rootfs': opts.rootfs = path.resolve(need(i, arg)); i++; break;
@@ -507,6 +524,22 @@ function resolveProgramLibs(rootfs, guestPath) {
 /** Lift one PROGRAMS entry: the program and its whole closure in a single
  * direct image, which is the shape a `kind:"program"` row describes. */
 function liftProgram(opts, rootfs, spec) {
+	if (opts.programWasm && opts.programWasm.has(spec.path)) {
+		const file = opts.programWasm.get(spec.path);
+		if (!fs.existsSync(file)) {
+			throw fail('EPROGRAMWASM', 'no lifted module at ' + file);
+		}
+		const libs = spec.libs === 'auto'
+			? resolveProgramLibs(rootfs, spec.path)
+			: spec.libs.map(String);
+		log('lift    ' + spec.path + '  reusing lifted module ' + file);
+		return {
+			wasm: fs.readFileSync(file),
+			command: '--program-wasm ' + spec.path + '=' + file,
+			stats: '',
+			libs,
+		};
+	}
 	const out = path.join(WORK_ROOT, 'program',
 		path.posix.basename(spec.path) + '.wasm');
 	fs.mkdirSync(path.dirname(out), { recursive: true });

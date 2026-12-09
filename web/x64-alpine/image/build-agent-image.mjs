@@ -31,7 +31,7 @@
  *   The agent module is 96,571,817 B of wasm (~92 MiB) — a boot that carries it
  *   inflates a ~140 MB container and compiles 96 MB of wasm before the shell
  *   prompt.  That is not the default boot's job (image/image.c6img.gz stays
- *   byte-identical, 8,983,782 B), so this container is a SEPARATE asset:
+ *   byte-identical, 8,983,878 B), so this container is a SEPARATE asset:
  *   image/image-agent.c6img.gz, booted with `?firmware=./image/image-agent.c6img.gz`.
  *   See the README section "The agent image" for the measured numbers.
  *

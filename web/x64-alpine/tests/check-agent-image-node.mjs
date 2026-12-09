@@ -115,7 +115,7 @@ const defaultRow = defaultParsed.manifest.modules[0];
 /* ---- 1a. the entry row is the default container's row, unchanged ------- */
 eq('entry row path', entryRow.path, '/bin/busybox');
 eq('entry row kind', entryRow.kind, 'image');
-eq('entry row bytes (the default image\'s own busybox module)', entryRow.bytes, 33377440);
+eq('entry row bytes (the default image\'s own busybox module)', entryRow.bytes, 33377673);
 eq('entry row sha256 is the default container\'s row sha256', entryRow.sha256, defaultRow.sha256);
 eq('entry row elfSha256 is the default container\'s row elfSha256', entryRow.elfSha256, defaultRow.elfSha256);
 eq('entry row needed is the default container\'s row needed', entryRow.needed, defaultRow.needed);
@@ -356,7 +356,7 @@ check('index.html boots the SINGLE-FILE firmware (which supersedes this one)',
 eq('the default container still has exactly one module row',
 	defaultParsed.manifest.modules.length, 1);
 eq('the default container is still the published 8.6 MB file',
-	defaultGz.length, 8983782);
+	defaultGz.length, 8983878);
 check('the default container does not carry the agent',
 	!defaultParsed.manifest.modules.some((m) => m.path === '/usr/local/bin/uya-agent'), '');
 check('the agent container is a SEPARATE asset (not the default file)',

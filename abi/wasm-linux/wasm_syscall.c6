@@ -1262,24 +1262,33 @@ static i64 wasm_syscall_impl(i64 nr, i64 a0, i64 a1, i64 a2, i64 a3, i64 a4,
         if (req == WASM_TIOCGWINSZ) {
             u16 rows = 0u;
             u16 cols = 0u;
+            /* 真实几何（以前是写死的 24×80 —— TUI 的对话框边框因此错位）。
+             * 控制台对象（OBJ_STDIN/OBJ_TTY）共用同一份终端尺寸。
+             *
+             * 只有终端才知道自己的几何：文件 / 管道 / socket 一律 -ENOTTY，
+             * 和 Linux 一致。以前这里对非终端 fd 也照样回答，理由是"早期
+             * BusyBox 的 isatty 探测靠它"；实测反了 —— musl 的 isatty(3) 就是
+             * ioctl(fd, TIOCGWINSZ, &ws) == 0（isatty+0xc: mov $0x5413,%esi;
+             * syscall），探测真的发得出来，撒谎的是这一层：`test -t 1 > file`
+             * 对任何 fd 都返真，`[ -t 7 ]` 在已关闭的 fd 上返真，`ls > file`
+             * 也按终端宽度排成多列。 */
+            if (kind != OBJ_TTY && kind != OBJ_STDIN) {
+                return (i64)(-WASM_ENOTTY);
+            }
             if (wasm_guest_ptr(a2, (u32)sizeof(WasmWinSize)) == 0) {
                 return (i64)(-WASM_EFAULT);
             }
-            /* 真实几何（以前是写死的 24×80 —— TUI 的对话框边框因此错位）。
-             * 控制台对象（OBJ_STDIN/OBJ_TTY）共用同一份终端尺寸；对文件 /
-             * socket / 管道 fd 也照样回答（保持旧行为：早期 BusyBox 的
-             * isatty 探测靠它，Linux 会 -ENOTTY，这里不收紧以免回归）。 */
             winsize_current(&rows, &cols);
             winsize_fill((u32)a2, rows, cols);
             return 0;
         }
         if (req == WASM_TIOCSWINSZ) {
             WasmWinSize *ws = (WasmWinSize *)(void *)a2;
+            if (kind != OBJ_TTY && kind != OBJ_STDIN) {
+                return (i64)(-WASM_ENOTTY);  /* 非终端 fd：没有几何可设 */
+            }
             if (wasm_guest_ptr(a2, (u32)sizeof(WasmWinSize)) == 0) {
                 return (i64)(-WASM_EFAULT);
-            }
-            if (kind != OBJ_TTY && kind != OBJ_STDIN) {
-                return 0;           /* 非终端 fd：接受，但没有终端状态可设 */
             }
             /* 0 行/0 列不是"清空"，是坏参数（页面 pty 路径同样 -EINVAL）。 */
             if (ws->ws_row == 0u || ws->ws_col == 0u) {

@@ -414,6 +414,17 @@ const SUITES = [
 			'guest side (a 60-byte copy overran the caller and killed the uClibc guest)',
 	},
 	{
+		id: 'isatty',
+		file: 'web/x64-alpine/tests/check-isatty-node.mjs',
+		args: [],
+		env: { GUEST },
+		why: 'isatty(3) is ioctl(fd, TIOCGWINSZ) == 0, not TCGETS: only a terminal ' +
+			'may answer it (0/1/2 -> 0, a regular file or a pipe -> ENOTTY, a closed ' +
+			'fd -> EBADF), on the page path and on the raw kernel syscall alike — the ' +
+			'fs-ioctl fallback used to synthesize geometry for every descriptor, so ' +
+			'`test -t` was true for a redirected stdout',
+	},
+	{
 		id: 'winsize',
 		file: 'web/x64-alpine/tests/check-winsize-node.mjs',
 		args: [],
