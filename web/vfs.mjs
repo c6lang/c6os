@@ -475,9 +475,13 @@ export class ImageFs {
 		p = norm(p);
 		if (this.procfs && (p === '/proc' || p.startsWith('/proc/'))) {
 			const pn = this.procfs.lookup(this.procPid, p, { follow });
-			if (!pn) return { err: E.ENOENT };
-			if (pn.kind === 'redirect') return this.lookup(pn.path, depth + 1, follow);
-			return { node: procToNode(pn, p) };
+			if (pn) {
+				if (pn.kind === 'redirect') return this.lookup(pn.path, depth + 1, follow);
+				return { node: procToNode(pn, p) };
+			}
+			/* No synthesized node: fall through to the image table
+			 * below.  Real image rows under /proc win over synthesis,
+			 * and anything else still answers ENOENT there. */
 		}
 		if (p === '/') return { node: this.nodes.get('/') };
 		const pty = this.ptyNodeAt(p);

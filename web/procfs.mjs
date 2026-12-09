@@ -520,6 +520,28 @@ export function createProcfs(runtime) {
 	const PID_FILES = ['stat', 'status', 'cmdline', 'comm', 'maps'];
 	const PID_LINKS = ['exe', 'cwd', 'root'];
 
+	/* Does the image table carry a real row at `path`?  The fs may be a
+	 * facade over the real ImageFs (see the adapter's _ttyFs), so walk
+	 * the `inner` chain a few levels.  A real row always wins over
+	 * synthesis: an image that ships /proc/<pid>/fd keeps its own
+	 * directory and links, byte for byte. */
+	function imageHas(path) {
+		let cur = runtime.fs;
+		for (let depth = 0; cur && depth < 4; depth++) {
+			if (cur.nodes instanceof Map && cur.nodes.has(path)) return true;
+			cur = cur.inner;
+		}
+		return false;
+	}
+	/* Open descriptors of `pid` for a synthesized fd directory, or
+	 * null when synthesis is off (no runtime hook, or the image
+	 * carries a real /proc/<pid>/fd row). */
+	function fdDirOf(pid) {
+		if (typeof runtime._procFdEntries !== 'function') return null;
+		if (imageHas('/proc/' + pid + '/fd')) return null;
+		return runtime._procFdEntries(pid);
+	}
+
 	function lookup(callerPid, guestPath, options = {}) {
 		const follow = options.follow !== false;
 		if (guestPath === '/proc') {
@@ -576,7 +598,47 @@ export function createProcfs(runtime) {
 		const pid = Number(segs[0]);
 		const p = findProc(pid);
 		if (!p) return null;
-		if (segs.length === 1) return dirNode(`/proc/${pid}`, [...PID_LINKS.map((n) => ({ name: n, d_type: 10 })), ...PID_FILES.map((n) => ({ name: n, d_type: 8 }))]);
+		if (segs.length === 1) {
+			const names = [...PID_LINKS.map((n) => ({ name: n, d_type: 10 })),
+				...PID_FILES.map((n) => ({ name: n, d_type: 8 }))];
+			/* The fd directory exists only as long as it would be
+			 * synthesized (caller row, no real image row): listing a
+			 * directory the lookup below cannot open would be a lie. */
+			if (pid === callerPid && fdDirOf(pid) !== null) {
+				names.push({ name: 'fd', d_type: 4 });
+			}
+			return dirNode(`/proc/${pid}`, names);
+		}
+		/* /proc/<pid>/fd[/<n>]: synthesized from the caller's own
+		 * descriptor row (adapter _procFdTarget/_procFdEntries).
+		 * Only the caller's pid is served, only a canonical decimal
+		 * descriptor number is accepted ('01' or '-1' is not a name
+		 * Linux would list), and a real image row at the fd directory
+		 * or at the concrete link suppresses synthesis entirely.
+		 * A closed descriptor answers null here, which the VFS turns
+		 * into ENOENT.  Following a link redirects only to an
+		 * absolute-path target; pipe:[...]/socket:[...] are link
+		 * text, never paths to recurse into. */
+		if (segs[1] === 'fd' && pid === callerPid &&
+			(segs.length === 2 || segs.length === 3)) {
+			const dirPath = `/proc/${pid}/fd`;
+			if (segs.length === 2) {
+				const open = fdDirOf(pid);
+				if (open === null) return null;
+				const entries = open.map((n) => ({ name: String(n), d_type: 10 }));
+				return dirNode(dirPath, entries);
+			}
+			if (!/^(0|[1-9]\d*)$/.test(segs[2])) return null;
+			if (imageHas(dirPath) || imageHas(dirPath + '/' + segs[2])) return null;
+			if (typeof runtime._procFdTarget !== 'function') return null;
+			const target = runtime._procFdTarget(pid, Number(segs[2]));
+			if (target === null) return null;
+			const path = dirPath + '/' + segs[2];
+			if (follow && target.startsWith('/')) {
+				return { kind: 'redirect', path: target };
+			}
+			return linkNode(path, target);
+		}
 		if (segs.length !== 2) return null;
 		const name = segs[1];
 		const path = `/proc/${pid}/${name}`;

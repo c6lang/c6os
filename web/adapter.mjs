@@ -329,9 +329,10 @@ const AT_EXECFN = 31n;
  * from it; every other request still runs live. */
 export const DIRECT_REPLAY_ANSWERED = new Set([
 	0, 1, 2, 3, 7, 9, 10, 11, 12, 17, 18, 19, 20, 22, 28, 32, 33, 35, 37, 39, 41,
+	89,
 	43, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 61, 62, 74, 75, 76, 77, 78,
 	82, 83, 84, 85, 86, 87, 88, 90, 92, 93, 94, 96, 102, 104, 107, 108, 110,
-	115, 121, 124, 133, 160, 186, 199, 201, 213, 217, 228, 230, 235, 254, 257,
+	115, 121, 124, 133, 160, 186, 199, 201, 213, 217, 228, 230, 235, 254, 257, 267,
 	258, 259, 260, 261, 263, 264, 265, 266, 268, 280, 288, 292, 293, 302, 316,
 	318,
 ]);
@@ -1675,6 +1676,17 @@ export class Runtime {
 		 * in instantiateGuest(). */
 		this.sockPairs = new Map();
 		this.nextPairId = 1;
+		/* /proc/<pid>/fd synthesis state (see _procFdTarget): while a
+		 * probe fstat(2) runs, the c6_wasm_fs_fstat import records the
+		 * host descriptor the kernel named, or -1 when the kernel
+		 * answered the stat itself (tty/console object, pipe). */
+		this._fstatArm = false;
+		this._fstatHostFd = -1;
+		/* pipe:[<id>] identities, per process in proc.pipeFds (guest fd
+		 * -> id), mirroring proc.pairFds: kernel pipes answer fstat with
+		 * S_IFIFO and no inode, so the id is allocated at pipe2(2) time
+		 * and copied by dup/dup2/dup3 and cloned by fork/exec. */
+		this.nextPipeId = 1;
 		this.socketpairStats = {
 			created: 0,     /* socketpair(2) calls that returned a pair */
 			ends: 0,        /* descriptors installed (2 per pair + every dup) */
@@ -1838,6 +1850,20 @@ export class Runtime {
 		return new Uint8Array(this.kernelMemory.buffer);
 	}
 
+	/* The VFS entry behind a *host* descriptor number, unwrapping the
+	 * MountedFs facade (whose fstat/open answer for mounted paths but
+	 * which carries no fd table of its own: hostdir-mount.mjs keeps the
+	 * real ImageFs in `inner`).  _procFdTarget reads entries through
+	 * here, never through a number-keyed guest-fd table. */
+	_vfsEntry(hostFd) {
+		let cur = this.fs;
+		for (let depth = 0; cur && depth < 4; depth++) {
+			if (cur.fds instanceof Map) return cur.fds.get(hostFd) || null;
+			cur = cur.inner;
+		}
+		return null;
+	}
+
 	_kernelRangeOk(ptr, len) {
 		const size = this.kernelMemory.buffer.byteLength;
 		const p = asU32(ptr);
@@ -1968,6 +1994,8 @@ export class Runtime {
 		const wfd = view.getInt32(S_PIPE + 4, true);
 		const dup = this._kernSyscallIn(slot, 33 /* dup2 */, rfd, 0);
 		if (dup !== 0) throw new Error(`stdin pipe: dup2(${rfd}, 0) = ${dup}`);
+		if (!proc.pipeFds) proc.pipeFds = new Map();
+		proc.pipeFds.set(0, this.nextPipeId++);
 		this._kernSyscallIn(slot, 3 /* close */, rfd);   /* fd 0 keeps the read end alive */
 		this.stdinFeed = { slot, wfd, data: this.stdinBytes, pos: 0 };
 		this._pumpStdinFeed();
@@ -2053,6 +2081,199 @@ export class Runtime {
 	_releaseEpoll(fd) {
 		this.epollFds.delete(fd | 0);
 		return this._releaseHostFd(fd);
+	}
+
+	/* pipe:[<id>] number for guest fd `fd` of `proc`, allocating one
+	 * when `alloc` (the FIFO mode is already confirmed by a probe, so
+	 * allocating here cannot resurrect a stale entry for a reused
+	 * number -- mode is re-asked on every _procFdTarget call). */
+	_pipeIdFor(proc, fd, alloc) {
+		if (!proc) return fd;
+		if (!proc.pipeFds) proc.pipeFds = new Map();
+		let id = proc.pipeFds.get(fd);
+		if (id === undefined && alloc) {
+			id = this.nextPipeId++;
+			proc.pipeFds.set(fd, id);
+		}
+		return id === undefined ? fd : id;
+	}
+
+	/* Path of the terminal behind guest descriptor `fd`, or null.
+	 *
+	 * A guest pty is resolved through the host descriptor the kernel
+	 * named during the fstat probe (`hostFd`, captured by the
+	 * c6_wasm_fs_fstat import): its VFS entry is a pty slave/master and
+	 * the pair owns the /dev/pts/<n> name.  The fallback prefix is
+	 * _ptyAt(fd), the number-keyed console-alias table (the VFS entries
+	 * _installConsolePty mirrored onto 0/1/2, dup'd console numbers in
+	 * ptyAliases, and a /dev/tty char entry, which is the console
+	 * slave).  The last fallback is the console alias for the stdio
+	 * numbers only: a kernel TTY object cloned onto 0/1/2 by fork has
+	 * no host descriptor of its own in the child row. */
+	_ptyPathForGuestFd(proc, fd, hostFd) {
+		if (hostFd >= 0) {
+			const e = this._vfsEntry(hostFd);
+			if (e && e.kind === 'pty') {
+				return e.role === 'master' ? '/dev/ptmx' : e.pair.node.path;
+			}
+			if (e && e.kind === 'chr' && e.dev === 'tty' &&
+				this.consolePty && this.consolePty.slave) {
+				return this.consolePty.slave.path;
+			}
+			if (e && typeof e.path === 'string' && e.path.startsWith('/')) {
+				return e.path;
+			}
+		}
+		const aliased = this._ptyAt(fd);
+		if (aliased && aliased.pair) {
+			return aliased.role === 'master'
+				? '/dev/ptmx' : aliased.pair.node.path;
+		}
+		if (this.consolePty && fd >= 0 && fd <= 2) {
+			return this.consolePty.pair.node.path;
+		}
+		return null;
+	}
+
+	/* The readlink(2) target of guest descriptor `fd` in process
+	 * `pid`'s own row, or null when that process holds no such
+	 * descriptor (procfs turns null into ENOENT).  This is the only
+	 * place the target strings are minted, and every one of them comes
+	 * from the descriptor row itself:
+	 *
+	 *   adapter-owned descriptors first -- they have no kernel row at
+	 *   all, so probing them would answer -EBADF for a live fd:
+	 *   socketpair ends (socket:[pair id]), epoll (anon_inode),
+	 *   control sockets and relay sockets (socket:[host fd]).
+	 *
+	 *   everything else is asked of the kernel *in that process's
+	 *   slot* (_kernSyscallIn, fstat(5) into S_STAT; S_STAT is disjoint
+	 *   from the S_PATH/S_LINK slots the outer readlinkat is using, so
+	 *   the re-entrant call cannot clobber the request in flight).
+	 *   The c6os kernel answers TTY/STDIN and pipe objects itself
+	 *   (fill_chr_stat/fill_fifo_stat in wasm_syscall.c6, no host
+	 *   descriptor, no rdev) and forwards file/socket objects to
+	 *   c6_wasm_fs_fstat with g_obj_hostfd -- which the import above
+	 *   captures while armed.  Classification is by S_IFMT:
+	 *     FIFO  -> pipe:[<id>] (registered at pipe2 time, see above)
+	 *     SOCK  -> socket:[<st_ino or host fd>]
+	 *     CHR   -> the pty path (_ptyPathForGuestFd); a kernel console
+	 *              object with no host descriptor and no console pair
+	 *              is /dev/console.  A char device the VFS owns keeps
+	 *              its entry path (/dev/null, /dev/tty, ...).
+	 *     REG/DIR -> the VFS entry's path behind the captured host
+	 *              descriptor, else anon_inode:[<ino or pid>].
+	 *   A target is never a relative path: entry paths are absolute
+	 *   by construction (the VFS normalizes to '/...'), anything else
+	 *   falls back to the anon_inode/socket/pipe spellings. */
+	_procFdTarget(pid, fd) {
+		const proc = this.processes.get(pid);
+		if (!proc || !Number.isInteger(fd) || fd < 0 || fd > 255) return null;
+		if (proc.pairFds && proc.pairFds.has(fd)) {
+			return 'socket:[' + proc.pairFds.get(fd).pair.id + ']';
+		}
+		if (this.epollFds.has(fd)) return 'anon_inode:[eventpoll]';
+		if (this._isControlSocket(fd)) return 'socket:[' + fd + ']';
+		if (this.socketHost && typeof this.socketHost.has === 'function' &&
+			this.socketHost.has(fd)) {
+			return 'socket:[' + fd + ']';
+		}
+		const slot = this._procSlot(proc);
+		if (!(slot >= 0) || !this.kernelMemory) return null;
+		const mem = this._kernelBytes();
+		mem.fill(0, S_STAT, S_STAT + 144);
+		this._fstatArm = true;
+		this._fstatHostFd = -1;
+		let rc;
+		try {
+			rc = this._kernSyscallIn(slot, 5, fd, S_STAT);
+		} finally {
+			this._fstatArm = false;
+		}
+		const hostFd = this._fstatHostFd;
+		if (rc !== 0) {
+			/* A closed row answers -EBADF and never reaches the
+			 * import, so hostFd stays -1: EBADF here means the
+			 * descriptor does not exist (procfs ENOENT).  Only a
+			 * positive error with a named host descriptor is the
+			 * relay-socket case below. */
+			if (hostFd < 0) return null;
+			/* The kernel named a host descriptor but the VFS has no
+			 * entry for it: a relay socket whose host-side stat is
+			 * not modelled.  It is still a socket, with its host
+			 * number as the id. */
+			return 'socket:[' + hostFd + ']';
+		}
+		const dv = new DataView(mem.buffer, S_STAT, 144);
+		const mode = dv.getUint32(24, true);
+		const ino = Number(dv.getBigUint64(8, true));
+		const type = mode & 0o170000;
+		if (type === 0o010000) {
+			return 'pipe:[' + this._pipeIdFor(proc, fd, true) + ']';
+		}
+		if (type === 0o140000) {
+			return 'socket:[' + (ino || hostFd || fd) + ']';
+		}
+		if (type === 0o020000) {
+			const ptyPath = this._ptyPathForGuestFd(proc, fd, hostFd);
+			if (ptyPath) return ptyPath;
+			if (hostFd < 0) return '/dev/console';
+			const e = this._vfsEntry(hostFd);
+			if (e && typeof e.path === 'string' && e.path.startsWith('/')) {
+				return e.path;
+			}
+			return '/dev/console';
+		}
+		if (type === 0o100000 || type === 0o040000) {
+			if (hostFd >= 0) {
+				const e = this._vfsEntry(hostFd);
+						/* dupAssign mirrored the entry onto the guest number
+				 * (lowest-free move / installConsolePty), and a symlink
+				 * entry's path is the link *target* path: its readlink
+				 * answer is the target text, never the link's own path.
+				 * Keyed by host descriptor first, then the guest number
+				 * (the mirror), so a moved file still resolves.  The
+				 * /proc/self/fd walk itself also answers here: when the
+				 * guest is reading a link under the directory ls just
+				 * opened, the re-entrant probe re-reads state the outer
+				 * walk already holds, so fall back to entry.path even
+				 * when neither lookup resolves a table row. */
+				for (const cand of [e, this._vfsEntry(fd)]) {
+					if (!cand) continue;
+					if (cand.kind === 'symlink' &&
+						typeof cand.target === 'string' &&
+						cand.target.startsWith('/')) {
+						return cand.target;
+					}
+					const fp = cand.path || (cand.node && cand.node.path);
+					if (typeof fp === 'string' && fp.startsWith('/')) return fp;
+				}
+				/* A probe re-entered from inside a /proc/<pid>/fd walk
+				 * (ls -l, or readlink following a redirect) can miss the
+				 * table rows the outer walk already enumerated: the
+				 * entry's own path is still the honest answer here. */
+				{
+					const cand = e || this._vfsEntry(fd);
+					const fp = cand && (cand.path || (cand.node && cand.node.path));
+					if (typeof fp === 'string' && fp.startsWith('/')) return fp;
+				}
+			}
+			return 'anon_inode:[' + (ino || pid) + ']';
+		}
+		return null;
+	}
+
+	/* Every open descriptor of process `pid`, ascending, for the
+	 * /proc/<pid>/fd directory listing.  Same probe as _procFdTarget,
+	 * wider fan-out: the kernel's table is 256 rows (WASM_FD_MAX), and
+	 * an empty row answers -EBADF without reaching the host. */
+	_procFdEntries(pid) {
+		if (!this.processes.get(pid)) return null;
+		const open = [];
+		for (let fd = 0; fd < 256; fd++) {
+			if (this._procFdTarget(pid, fd) !== null) open.push(fd);
+		}
+		return open;
 	}
 
 	/* Reserve a *specific* descriptor number for an adapter-owned object.
@@ -3983,7 +4204,14 @@ export class Runtime {
 			},
 			c6_wasm_fs_write: (fd, buf, len) => fs.write(self._kernelBytes(), fd, buf, len),
 			c6_wasm_fs_close: (fd) => fs.close(fd),
-			c6_wasm_fs_fstat: (fd, st) => fs.fstat(self._kernelBytes(), fd, st),
+			c6_wasm_fs_fstat: (fd, st) => {
+				const rc = fs.fstat(self._kernelBytes(), fd, st);
+				/* While _procFdTarget probes, remember which host
+				 * descriptor the kernel named for this guest fd: the
+				 * VFS entry behind it decides the readlink target. */
+				if (self._fstatArm) self._fstatHostFd = fd | 0;
+				return rc;
+			},
 			c6_wasm_fs_lseek: (fd, off, whence) => BigInt(fs.lseek(fd, off, whence)),
 			c6_wasm_fs_getcwd: (buf, len) => fs.getcwd(self._kernelBytes(), buf, len),
 			c6_wasm_fs_stat: (dirfd, pathPtr, pathLen, flags, st) =>
@@ -4738,6 +4966,13 @@ export class Runtime {
 				const gv = new DataView(guestMemoryRef.mem.buffer);
 				gv.setInt32(fds, kv.getInt32(S_PIPE, true), true);
 				gv.setInt32(fds + 4, kv.getInt32(S_PIPE + 4, true), true);
+				const proc = self.currentProc;
+				if (proc) {
+					if (!proc.pipeFds) proc.pipeFds = new Map();
+					const pipeId = self.nextPipeId++;
+					proc.pipeFds.set(kv.getInt32(S_PIPE, true), pipeId);
+					proc.pipeFds.set(kv.getInt32(S_PIPE + 4, true), pipeId);
+				}
 			}
 			return BigInt(ret);
 		}
@@ -4823,6 +5058,12 @@ export class Runtime {
 				if (self.fs && typeof self.fs.dupAssign === 'function') {
 					self.fs.dupAssign(fd, hole);
 				}
+				const proc = self.currentProc;
+				if (proc && proc.pipeFds && proc.pipeFds.has(fd)) {
+					const pipeId = proc.pipeFds.get(fd);
+					proc.pipeFds.delete(fd);
+					proc.pipeFds.set(hole, pipeId);
+				}
 				kernelCall(3, BigInt(fd));
 				return BigInt(hole);
 			}
@@ -4837,6 +5078,52 @@ export class Runtime {
 		function sysOpenat(dirfd, pathRaw, flagsRaw, modeRaw) {
 			if (copyPathIn(pathRaw) === null) return BigInt(-E.EFAULT);
 			return BigInt(kernelCall(257, dirfd, S_PATH, flagsRaw, modeRaw));
+		}
+
+		/* Guest C-string for the proc-fd fast path, or null when the
+		 * pointer does not resolve: the slow path then answers its own
+		 * -EFAULT through kernelCall exactly as before. */
+		function guestCStrForProcFd(raw) {
+			const ptr = ptrOf(raw);
+			const n0 = ptr === null ? null : guestCstr(ptr, 4096);
+			if (ptr === null) return null;
+			const n = n0;
+			if (n === null) return null;
+			return new TextDecoder().decode(guestBytes().subarray(ptr, ptr + n));
+		}
+
+		/* Answer a /proc/<pid>/fd/<n> readlink from the caller's own
+		 * descriptor row (adapter _procFdTarget), without re-entering
+		 * the kernel: the nested fstat probe inside kernelCall(267) is
+		 * what the ttyname path already does successfully, but the
+		 * same probe is *not* re-entrant when the outer call is itself
+		 * a /proc/<pid>/fd walk (ls -l / procfs redirect): the inner
+		 * probe then re-reads state the outer walk is iterating and
+		 * the file arm loses its entry.  So the dispatch layer asks
+		 * the row directly and only falls through to the kernel for
+		 * every other path.  Only the caller's pid is served, only a
+		 * canonical decimal descriptor number, and only an absolute
+		 * dirfd (a relative path is the dirfd's directory, not ours). */
+		function procFdReadlink(dirfd, path, bufRaw, bufsizRaw) {
+			const proc = self.currentProc;
+			if (!proc || dirfd !== AT_FDCWD || typeof path !== 'string') return null;
+			const m = path.match(/^\/proc\/(?:self|thread-self|\d+)\/fd\/(0|[1-9]\d*)$/);
+			if (!m) return null;
+			if (!/^\/proc\/(?:self|thread-self)\//.test(path) &&
+				Number(path.split('/')[2]) !== proc.pid) return null;
+			const target = self._procFdTarget(proc.pid, Number(m[1]));
+			if (target === null) return BigInt(E.ENOENT);
+			const bufsiz = Number(BigInt.asIntN(32, bufsizRaw));
+			if (bufsiz <= 0) {
+				return BigInt(kernelCall(267, AT_FDCWD, S_PATH, 0, bufsizRaw));
+			}
+			const buf = ptrOf(bufRaw);
+			if (buf === null) return BigInt(-E.EFAULT);
+			if (!guestRangeOk(buf, bufsiz)) return BigInt(-E.EFAULT);
+			const bytes = new TextEncoder().encode(target);
+			const n = Math.min(bytes.length, bufsiz);
+			guestBytes().set(bytes.subarray(0, n), buf);
+			return BigInt(n);
 		}
 
 		function sysReadlinkat(dirfdRaw, pathRaw, bufRaw, bufsizRaw) {
@@ -7617,6 +7904,11 @@ export class Runtime {
 			}
 			if (ret >= 0 && nr === 201 && a[0] !== 0n) return { ptrRaw: a[0], len: 8 };
 			if (ret > 0 && nr === 318) return { ptrRaw: a[0], len: ret };
+			/* readlink(2)/readlinkat(2): ret bytes of a path string.  This lets
+			 * a *recorded* /proc/<pid>/fd answer (or any link answer) travel
+			 * with the record so a fork replay does not need the bytes again. */
+			if (ret > 0 && nr === 267) return { ptrRaw: a[2], len: ret };
+			if (ret > 0 && nr === 89) return { ptrRaw: a[1], len: ret };
 			/* poll(2)/ppoll(2): the answer is not only the count, it is the
 			 * revents word of every entry.  The child has to see the parent's
 			 * readiness, not today's: a replayed shell polls the terminal it is
@@ -7750,6 +8042,35 @@ export class Runtime {
 			try {
 				const answered = replaySyscall(nr, a);
 				if (answered !== null) return answered;
+				/* /proc/<pid>/fd/<n> readlink: answered from the
+				 * caller's descriptor row at dispatch, before the kernel
+				 * switch re-enters through the readlinkat import chain.
+				 * The nested fstat probe inside that chain is what the
+				 * ttyname path uses, but it loses the file entry when
+				 * the outer call is itself a /proc/<pid>/fd walk, so the
+				 * row is asked directly here instead.  A fork-replay
+				 * child that reaches this point has raced ahead of its
+				 * record (replaySyscall returned null while a replay is
+				 * still open): procFdReadlink sees the child's own
+				 * cloned row, which is exactly the row the parent's
+				 * readlink would have named -- same descriptor, same
+				 * object, same path -- so answering live is faithful.
+				 * Only a canonical /proc/(self|pid)/fd/<n> path with an
+				 * absolute dirfd takes this branch; everything else
+				 * falls through to the kernel switch below. */
+				if (nr === 267 || nr === 89) {
+					let _path = null;
+					try {
+						_path = nr === 267 ? guestCStrForProcFd(a[1]) : guestCStrForProcFd(a[0]);
+					} catch { _path = null; }
+					const pfd = nr === 267
+						? procFdReadlink(Number(BigInt.asIntN(32, a[0])), _path, a[2], a[3])
+						: procFdReadlink(AT_FDCWD, _path, a[1], a[2]);
+					if (pfd !== null) {
+						recordSyscall(nr, a, pfd);
+						return pfd;
+					}
+				}
 				const ret = dispatchInner(nr, a);
 				recordSyscall(nr, a, ret);
 				return ret;
@@ -7904,6 +8225,9 @@ export class Runtime {
 					/* The adapter's name record dies with the descriptor:
 					 * a later open()/socket() may reuse the number. */
 					self._forgetSockName(fd);
+					if (self.currentProc && self.currentProc.pipeFds) {
+						self.currentProc.pipeFds.delete(fd);
+					}
 					/* socketpair end: close *this process's* copy.  The pair
 					 * object's reference count is what decides EOF/EPIPE for
 					 * the surviving end, and the descriptor number itself goes
@@ -7934,6 +8258,12 @@ export class Runtime {
 					const out = lowestFdOf(BigInt(kernelCall(32, a[0])));
 					self._ptyAlias(Number(BigInt.asIntN(32, a[0])),
 						Number(BigInt.asIntN(32, out)));
+					const srcFd = Number(BigInt.asIntN(32, a[0]));
+					const dstFd = Number(BigInt.asIntN(32, out));
+					const proc = self.currentProc;
+					if (proc && proc.pipeFds && proc.pipeFds.has(srcFd)) {
+						proc.pipeFds.set(dstFd, proc.pipeFds.get(srcFd));
+					}
 					return out;
 				}
 				case 33: {
@@ -7945,6 +8275,14 @@ export class Runtime {
 					if (self.ptyAliases.size) self.ptyAliases.delete(dst);
 					const out = BigInt(kernelCall(33, a[0], a[1]));
 					self._ptyAlias(src, dst);
+					const proc = self.currentProc;
+					if (proc && proc.pipeFds && Number(out) === dst) {
+						if (proc.pipeFds.has(src)) {
+							proc.pipeFds.set(dst, proc.pipeFds.get(src));
+						} else {
+							proc.pipeFds.delete(dst);
+						}
+					}
 					return out;
 				}
 				case 22: return sysPipe2(a[0], 0);
@@ -7955,7 +8293,17 @@ export class Runtime {
 					if (a[0] === 0x434F5301n) {
 						return self.runModule(a[1], a[2], a[3], a[4]);
 					}
-					return BigInt(kernelCall(292, a[0], a[1], a[2]));
+					const rc292 = kernelCall(292, a[0], a[1], a[2]);
+					const proc = self.currentProc;
+					if (proc && proc.pipeFds && rc292 >= 0) {
+						const srcFd = Number(BigInt.asIntN(32, a[0]));
+						if (proc.pipeFds.has(srcFd)) {
+							proc.pipeFds.set(rc292 | 0, proc.pipeFds.get(srcFd));
+						} else {
+							proc.pipeFds.delete(rc292 | 0);
+						}
+					}
+					return BigInt(rc292);
 				/* X4d: the host process table is authoritative for pid/ppid;
 				 * c6os's single-task scheduler has no per-process pid. */
 				case 39: return BigInt(self.currentProc ? self.currentProc.pid : 1);
@@ -8928,6 +9276,7 @@ export class Runtime {
 		 * (same rules as the IR bridge above). */
 		child.itimerReal = null;
 		child.pairFds = new Map(proc.pairFds || []);
+		child.pipeFds = new Map(proc.pipeFds || []);
 		for (const ep of child.pairFds.values()) ep.pair.refs[ep.end] += 1;
 		this.socketpairStats.ends += child.pairFds.size;
 		if (this.fs && this.fs.cwdByPid instanceof Map) {
@@ -9079,6 +9428,7 @@ export class Runtime {
 		 * so the replacement process takes the parent's pair table as is -- no
 		 * reference bump: it is the same descriptors, not a copy. */
 		next.pairFds = proc.pairFds || new Map();
+		next.pipeFds = proc.pipeFds || new Map();
 		proc.state = 'replaced';
 		proc.replacedBy = next;
 		/* The kernel row (fd table + signal row) now belongs to the
@@ -9674,6 +10024,7 @@ export class Runtime {
 				 * have let go.  The pair object itself is shared, which is what
 				 * a real AF_UNIX pair does across fork. */
 				child.pairFds = new Map(proc.pairFds || []);
+		child.pipeFds = new Map(proc.pipeFds || []);
 				for (const ep of child.pairFds.values()) ep.pair.refs[ep.end] += 1;
 				this.socketpairStats.ends += child.pairFds.size;
 				/* fork(2) inherits the parent's cwd.  The VFS keys cwd by pid
