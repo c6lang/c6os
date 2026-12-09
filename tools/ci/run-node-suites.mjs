@@ -498,6 +498,45 @@ const SUITES = [
 		why: 'raw ICMP through the relay, real RTT, honest errno, DNS via the relay answer',
 	},
 	{
+		id: 'ping-loopback',
+		file: 'web/x64-alpine/tests/check-ping-loopback-node.mjs',
+		args: [],
+		env: { GUEST },
+		why: '`ping -c 3 127.0.0.1` with NO net bridge (the wasm kernel links no ' +
+			'ICMP stack, so a loopback probe used to die in socket(2) with ' +
+			'"can\'t create raw socket"): three real probes, three replies with ' +
+			'seq=0,1,2, a true 3/3 0%-loss statistics block, not one ' +
+			'"recvfrom: Resource temporarily unavailable" line, every reply backed ' +
+			'by a probe the host really reflected, and 192.0.2.1 refused ' +
+			'(sendto: Network unreachable) instead of answered',
+	},
+	{
+		id: 'ping-loopback-bridge',
+		file: 'web/x64-alpine/tests/check-ping-loopback-bridge-node.mjs',
+		args: [],
+		env: { GUEST },
+		why: '`ping -c 3 127.0.0.1` on the DEPLOYED page shape, i.e. WITH a ' +
+			'relay configured (that is what index.html sets, so SocketHost owns ' +
+			'the raw ICMP descriptor): three replies seq=0,1,2 with ttl=64, a true ' +
+			'3/3 0%-loss statistics block, no "recvfrom: Resource temporarily ' +
+			'unavailable", and a relay stub that counts every ICMP echo request it ' +
+			'was asked for records ZERO for 127/8 (it answers such a probe with ' +
+			'-EAGAIN on purpose, so a regression cannot hide); 127.0.0.53 is local ' +
+			'too, and a non-loopback probe is still measured by the relay',
+	},
+	{
+		id: 'sleep',
+		file: 'web/x64-alpine/tests/check-sleep-node.mjs',
+		args: [],
+		env: { GUEST },
+		why: '`sleep` takes real wall time on the wasm port (the kernel\'s nanosleep ' +
+			'used to jump its virtual clock and return at once): `sleep 1` in the real ' +
+			'guest shell returns in [0.9 s, 2.5 s] with $?=0, `sleep 5` + ^C gives the ' +
+			'prompt back in < 1.5 s with $?=130 in the SAME shell and never trips the ' +
+			'page\'s 1 s frozen-beat restart, and CLOCK_MONOTONIC before/after the sleep ' +
+			'moved by >= the requested time and no further than the wall clock',
+	},
+	{
 		id: 'ping-interrupt',
 		file: 'web/x64-alpine/tests/check-ping-interrupt-node.mjs',
 		args: [],

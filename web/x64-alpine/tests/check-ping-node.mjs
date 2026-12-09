@@ -28,13 +28,18 @@
  *
  * So the cases here are:
  *
- *   - `ping -c 1 127.0.0.1` gets a real BusyBox reply line (`time=`) plus the
- *     relay's measured `ttl=64`, the "1 packets received" summary, exit 0;
+ *   - `ping -c 1 1.2.3.4` (a remote literal) gets a real BusyBox reply line
+ *     (`time=`) plus the relay's measured `ttl=64`, the "1 packets received"
+ *     summary, exit 0.  The probe *target* is never 127/8 here: the adapter
+ *     answers a loopback destination itself and must never ask the relay to
+ *     ping it (LocalIcmpHost; check-ping-loopback-bridge-node.mjs pins that
+ *     with a relay that counts what it was asked).  The reply *source* is
+ *     127.0.0.1 because that is the source the relay really measured;
  *   - `ping -c N host` really sends N probes.  BusyBox sends probe 1 inline
  *     and arms ITIMER_REAL with setitimer(38) so probes 2..N come out of its
  *     SIGALRM handler; the adapter now runs that timer per process and raises
  *     SIGALRM through the same signal engine ^C uses (no second delivery
- *     path).  `ping -c 2 127.0.0.1` and `ping -c 3 qq.com` must therefore show
+ *     path).  `ping -c 2 1.2.3.4` and `ping -c 3 qq.com` must therefore show
  *     N distinct seqs on the wire, N measured reply lines, "N packets
  *     transmitted, N packets received, 0% packet loss" and exit 0 -- with no
  *     `recvfrom: Resource temporarily unavailable` diagnostic anywhere.  The
@@ -851,21 +856,26 @@ if (process.argv[2] === '--case') {
 				{ at: 5600, text: PRC_ALIVE },
 			],
 		},
-		/* The real echo path: the relay measures, BusyBox prints the reply. */
+		/* The real echo path: the relay measures, BusyBox prints the reply.
+		 * The probed address is a *remote* literal on purpose: 127/8 never
+		 * reaches the relay any more (the adapter reflects it locally, see
+		 * LocalIcmpHost and check-ping-loopback-bridge-node.mjs), so a
+		 * loopback probe here would leave the relay with nothing to measure
+		 * and this case with nothing to prove. */
 		pingEchoOne: {
 			mode: 'answer', icmp: 'ok', marker: /PRC=\d/,
-			steps: [{ at: CMD_AT, text: 'ping -c 1 127.0.0.1; echo "PRC=$?"\r' }],
+			steps: [{ at: CMD_AT, text: 'ping -c 1 1.2.3.4; echo "PRC=$?"\r' }],
 		},
 		/*
-		 * `-c 2` on the literal address: BusyBox sends probe 1 inline and
-		 * arms ITIMER_REAL (setitimer 38) with it_interval = 0 to send probe
-		 * 2 from its SIGALRM handler, which is exactly the timer path this
-		 * case is here to pin.  The command terminates on its own, so the
-		 * case never needs ^C.
+		 * `-c 2` on a remote literal (same reason): BusyBox sends probe 1
+		 * inline and arms ITIMER_REAL (setitimer 38) with it_interval = 0 to
+		 * send probe 2 from its SIGALRM handler, which is exactly the timer
+		 * path this case is here to pin.  The command terminates on its own,
+		 * so the case never needs ^C.
 		 */
 		pingEchoTwo: {
 			mode: 'answer', icmp: 'ok', marker: /PRC=\d/,
-			steps: [{ at: CMD_AT, text: 'ping -c 2 127.0.0.1; echo "PRC=$?"\r' }],
+			steps: [{ at: CMD_AT, text: 'ping -c 2 1.2.3.4; echo "PRC=$?"\r' }],
 		},
 		/* `-c 3` on a name: resolution through the relay's zone first, then
 		 * three real probes, three measured replies and a clean exit. */
@@ -883,7 +893,7 @@ if (process.argv[2] === '--case') {
 		pingNoIcmpBridge: {
 			mode: 'answer', icmp: 'missing', marker: /ALIVE-OK/,
 			steps: [
-				{ at: CMD_AT, text: 'ping -c 1 127.0.0.1; echo "PRC=$?"\r' },
+				{ at: CMD_AT, text: 'ping -c 1 1.2.3.4; echo "PRC=$?"\r' },
 				{ at: 3000, text: ALIVE },
 			],
 		},
@@ -891,7 +901,7 @@ if (process.argv[2] === '--case') {
 		pingIcmpUnreachable: {
 			mode: 'answer', icmp: 'unreachable', marker: /ALIVE-OK/,
 			steps: [
-				{ at: CMD_AT, text: 'ping -c 1 127.0.0.1; echo "PRC=$?"\r' },
+				{ at: CMD_AT, text: 'ping -c 1 1.2.3.4; echo "PRC=$?"\r' },
 				{ at: 3000, text: ALIVE },
 			],
 		},
@@ -900,7 +910,7 @@ if (process.argv[2] === '--case') {
 		pingIcmpHang: {
 			mode: 'answer', icmp: 'hang', marker: /ALIVE-OK/,
 			steps: [
-				{ at: CMD_AT, text: 'ping -c 1 127.0.0.1; echo "PRC=$?"\r' },
+				{ at: CMD_AT, text: 'ping -c 1 1.2.3.4; echo "PRC=$?"\r' },
 				{ at: 3000, text: ALIVE },
 			],
 		},
@@ -915,7 +925,7 @@ if (process.argv[2] === '--case') {
 		pingIcmpSilent: {
 			mode: 'answer', icmp: 'silent', marker: /PRC=\d/,
 			steps: [
-				{ at: CMD_AT, text: 'ping -c 1 -W 2 127.0.0.1; echo "PRC=$?"\r' },
+				{ at: CMD_AT, text: 'ping -c 1 -W 2 1.2.3.4; echo "PRC=$?"\r' },
 				{ at: 4000, text: ALIVE },
 			],
 		},
@@ -1632,7 +1642,7 @@ for (const spec of [
  * the synthetic IPv4 header.
  */
 for (const [name, label, count] of [
-	['pingEchoOne', 'ping -c 1 127.0.0.1 (relay measures, reply synthetic)', 1],
+	['pingEchoOne', 'ping -c 1 1.2.3.4 (relay measures, reply synthetic)', 1],
 ]) {
 	const r = runCase(name);
 	notes.push(`${label}: ${r.timedOut ? 'TIMED OUT' : ('child ' + r.elapsed + 'ms')}`);
@@ -1665,7 +1675,7 @@ for (const [name, label, count] of [
 		`${label}: the relay saw ${attempts.length} echo request(s), want ${count}`)) {
 		check(attempts.every((a) => a.type === 8 && a.code === 0),
 			`${label}: not an ICMP echo request: ${JSON.stringify(attempts)}`);
-		check(attempts.every((a) => a.host === '127.0.0.1'),
+		check(attempts.every((a) => a.host === '1.2.3.4'),
 			`${label}: wrong probe host: ${JSON.stringify(attempts)}`);
 		check(attempts.every((a) => a.payloadLen > 0),
 			`${label}: the echo request carried no payload: ${JSON.stringify(attempts)}`);
@@ -1686,12 +1696,12 @@ for (const [name, label, count] of [
 
 /* ---- `-c 2` / `-c 3`: the timer really schedules probes 2..N ----------- */
 {
-	const label = 'ping -c 2 127.0.0.1 (probe 2 scheduled by SIGALRM)';
+	const label = 'ping -c 2 1.2.3.4 (probe 2 scheduled by SIGALRM)';
 	const r = runCase('pingEchoTwo');
 	notes.push(`${label}: ${r.timedOut ? 'TIMED OUT' : ('child ' + r.elapsed + 'ms')}`);
 	if (check(!r.timedOut && !r.error, `${label}: ${r.error || 'timed out'}`)) {
 		const { attempts } = assertRepeatContract(r, label, {
-			count: 2, host: '127.0.0.1',
+			count: 2, host: '1.2.3.4',
 		});
 		/* The shell and the ping child are different processes: the timer must
 		 * live on the child that armed it, and the shell must not inherit one
@@ -1748,19 +1758,19 @@ for (const [name, label, count] of [
 for (const spec of [
 	{
 		name: 'pingNoIcmpBridge',
-		label: "ping -c 1 127.0.0.1 (bridge has no icmpEcho -> EOPNOTSUPP)",
+		label: "ping -c 1 1.2.3.4 (bridge has no icmpEcho -> EOPNOTSUPP)",
 		diag: /can't create raw socket|Not supported/i,
 		echoes: 0,
 	},
 	{
 		name: 'pingIcmpUnreachable',
-		label: 'ping -c 1 127.0.0.1 (icmpEcho throws syserrno -113)',
+		label: 'ping -c 1 1.2.3.4 (icmpEcho throws syserrno -113)',
 		diag: /No route to host|Network is unreachable|sendto|unreachable/i,
 		echoes: 1,
 	},
 	{
 		name: 'pingIcmpHang',
-		label: 'ping -c 1 127.0.0.1 (icmpEcho never settles)',
+		label: 'ping -c 1 1.2.3.4 (icmpEcho never settles)',
 		diag: /timed out|Connection timed out|sendto/i,
 		echoes: 1,
 	},
@@ -1771,7 +1781,7 @@ for (const spec of [
 		 * still reaches its *own* timeout instead of hanging: the standard
 		 * summary, 0 received, exit non-zero, and a live prompt. */
 		name: 'pingIcmpSilent',
-		label: 'ping -c 1 -W 2 127.0.0.1 (relay accepts the probe, answers nothing)',
+		label: 'ping -c 1 -W 2 1.2.3.4 (relay accepts the probe, answers nothing)',
 		diag: /\b0 packets received\b/,
 		echoes: 1,
 		summary: /\b1 packets transmitted, 0 packets received, 100% packet loss\b/,
