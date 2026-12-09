@@ -1438,7 +1438,7 @@ for (const line of PS_USAGE_LINES) {
  *   `ls / | head -1; echo RC=$?` -> RC=0
  *   `cat /etc/hosts | wc -l`     -> 7 (docker's run-time file; the guest has
  *                                   the page's two-line record — loopback +
- *                                   the kernel nodename at 127.0.0.1's neighbour
+ *                                   the kernel nodename, 127.0.0.1's neighbour
  *                                   127.0.1.1 — so this leg pins "the pipe
  *                                   agrees with the direct read" instead of
  *                                   docker's count)

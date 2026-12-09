@@ -172,7 +172,8 @@ async function bootUya(argv, fsObj = new vfs.ImageFs(uyaManifest, uya.blob)) {
 }
 
 const hostnameOut = await bootUya(['/bin/sh', '-c', 'hostname']);
-eq('2: guest `hostname` prints the kernel nodename', hostnameOut.text, 'c6os\n');
+eq('2: guest `hostname` prints the kernel nodename',
+	hostnameOut.text, 'c6os\n');
 const unameOut = await bootUya(['/bin/sh', '-c', 'uname -n']);
 eq('2: guest `uname -n` prints the same name', unameOut.text, 'c6os\n');
 const catOut = await bootUya(['/bin/sh', '-c', 'cat /etc/hostname']);
