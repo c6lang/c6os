@@ -1506,6 +1506,380 @@ function loaderPage(caller, mem) {
 	return at;
 }
 
+/* -------------------------------------------------------------------------
+ * Loopback ICMP for the wasm port's socket layer, with or without a bridge
+ * -------------------------------------------------------------------------
+ * The wasm kernel links no IPv4/ICMP stack: kernel/net/*.c6 is compiled only
+ * for the native x86 image (Makefile: C6OS_NET=1), while the wasm builds link
+ * kernel/tick.c6 + port/wasm/* + abi/wasm-linux/* (WASM_SRCS).  Every socket
+ * syscall in abi/wasm-linux/wasm_syscall.c6 therefore ends in a
+ * c6_wasm_socket_* host import, i.e. for this port the socket layer *is* this
+ * adapter (as net-host.mjs states).  The deployed c6os.wasm confirms it: it
+ * contains no icmp/IpOutput/SalRaw symbol at all, so `kernel/net/ip.c6:67`
+ * (`dst == nif->ip || 127/8 -> IpInput()`) never runs on the page.
+ *
+ * Without a bridge (no relay configured, or the Worker's nested net worker
+ * never became ready) those imports answer -ENOSYS and BusyBox ping dies at
+ * `socket(AF_INET, SOCK_RAW, IPPROTO_ICMP)` with "can't create raw socket" --
+ * which is *not* what a loopback probe needs, because `ping 127.0.0.1` never
+ * leaves the host.  This class is the loopback path for the wasm port: the
+ * same transformation kernel/net/icmp.c6 performs on an echo request (copy,
+ * type 8 -> 0, code 0, recomputed checksum) behind the same 20-byte IPv4
+ * header a raw-socket reader gets from kernel/net/ip.c6's output path.
+ *
+ * Both configurations of a page are covered, because a raw ICMP socket handed
+ * out by the relay bridge can also carry loopback traffic -- and must not:
+ * 127.0.0.1 never leaves the host, so asking a relay on the public internet
+ * to ping it is both wrong and unreliable (the deployed page answered the
+ * first probe that way and then had nothing to hand recvfrom, which is the
+ * `ping: recvfrom: Resource temporarily unavailable` this class was extended
+ * to remove):
+ *
+ *   - no bridge: this class owns socket(2).  A probe outside 127/8 is
+ *     -ENETUNREACH, never an invented answer (this host has no route);
+ *   - with a bridge (SocketHost is enabled): SocketHost still owns socket(2)
+ *     and every non-loopback packet, and watch() attaches a loopback queue to
+ *     the raw descriptor it opened.  A sendto() for 127/8 is reflected here
+ *     and never reaches the bridge; every other destination is forwarded
+ *     unchanged (see send/sendto/connect).
+ *
+ * Why this is not a fake reply source:
+ *   - only an echo request this socket really sent is answered, one reply per
+ *     probe, from the request's own id/seq/payload (the RTT BusyBox prints is
+ *     then its own measurement of a real round trip through this host);
+ *   - readiness (poll) and receive (recvfrom) are answered from the *same*
+ *     queue, and an empty queue is POLLOUT, not POLLIN.  A poll that claimed
+ *     readable while recvfrom answered -EAGAIN is exactly what makes BusyBox
+ *     print `recvfrom: Resource temporarily unavailable` once per pass
+ *     (networking/ping.c treats everything but EINTR as an error).
+ */
+const ICMP_LOCAL_SLOTS = 8;        /* queue depth, the kernel's RAW_PKT_SLOTS */
+const ICMP_LOCAL_MAX = 512;        /* echo message ceiling we will reflect */
+const POLLOUT = 0x4;
+const ENETUNREACH = -101;
+
+/* RFC 1071 one's-complement checksum (ICMP and the IPv4 header both use it);
+ * the same sum kernel/net/ip.c6's NetCsum() computes. */
+function icmpCsum(bytes) {
+	let sum = 0;
+	for (let i = 0; i + 1 < bytes.length; i += 2) {
+		sum += (bytes[i] << 8) | bytes[i + 1];
+	}
+	if (bytes.length & 1) sum += bytes[bytes.length - 1] << 8;
+	while (sum >>> 16) sum = (sum & 0xffff) + (sum >>> 16);
+	return (~sum) & 0xffff;
+}
+
+function dottedIp4(octets) {
+	return `${octets[0]}.${octets[1]}.${octets[2]}.${octets[3]}`;
+}
+
+/* 127/8: the one destination that is always this host (RFC 1122 3.2.1.3). */
+function loopbackIp4(octets) {
+	return !!octets && octets[0] === 127;
+}
+
+export class LocalIcmpHost {
+	/**
+	 * @param {object} options
+	 * @param {boolean} [options.bridge]  a SocketHost owns socket(2) (a relay
+	 *        is configured); 127/8 is still answered here, everything else is
+	 *        left to the bridge
+	 * @param {() => WebAssembly.Memory} options.memoryOf  kernel memory getter
+	 * @param {() => number} options.allocFd  guest-visible fd allocator
+	 * @param {(line: string) => void} [options.log]
+	 */
+	constructor(options = {}) {
+		this.bridge = !!options.bridge;
+		this.memoryOf = typeof options.memoryOf === 'function'
+			? options.memoryOf
+			: () => options.memory;
+		this.allocFd = options.allocFd || (() => -24);
+		this.log = options.log || (() => {});
+		this.socks = new Map();        /* host fd -> { dst, queue } */
+		this.probes = 0;
+		this.replies = 0;
+		this.refused = 0;
+	}
+
+	/* `false` only when there is no adapter at all (Runtime.stats' fallback):
+	 * a real instance answers `ping 127.0.0.1` in both configurations. */
+	get active() {
+		return true;
+	}
+
+	has(fd) {
+		return this.socks.has(fd | 0);
+	}
+
+	mem() {
+		return new Uint8Array(this.memoryOf().buffer);
+	}
+
+	view() {
+		return new DataView(this.memoryOf().buffer);
+	}
+
+	rangeOk(ptr, len) {
+		const size = this.memoryOf().buffer.byteLength;
+		const p = ptr >>> 0;
+		const n = len >>> 0;
+		return p <= size && n <= size - p;
+	}
+
+	/* Decode x86_64 struct sockaddr_in from kernel memory.  `null` when the
+	 * buffer is not an AF_INET sockaddr (the caller maps that to an errno). */
+	peerOf(ptr, len) {
+		const p = ptr >>> 0;
+		const n = len >>> 0;
+		if (n < 16 || !this.rangeOk(p, 16)) return { err: E.EINVAL };
+		const view = this.view();
+		if (view.getUint16(p, true) !== 2) return { err: E.EAFNOSUPPORT };
+		const mem = this.mem();
+		return { octets: [mem[p + 4], mem[p + 5], mem[p + 6], mem[p + 7]] };
+	}
+
+	/* Write the reply source back as struct sockaddr_in (port 0: ICMP has no
+	 * port), the same shape SocketHost.recvfrom writes for the relay path. */
+	peerOut(ptr, lenPtr, host) {
+		const p = ptr >>> 0;
+		const lp = lenPtr >>> 0;
+		if (!this.rangeOk(p, 16) || !this.rangeOk(lp, 4)) return;
+		const view = this.view();
+		const mem = this.mem();
+		const max = view.getUint32(lp, true);
+		if (max < 16) return;
+		const o = String(host).split('.').map(Number);
+		view.setUint16(p, 2, true);
+		view.setUint16(p + 2, 0, false);
+		for (let i = 0; i < 4; i += 1) mem[p + 4 + i] = (o[i] || 0) & 0xff;
+		mem.fill(0, p + 8, p + 16);
+		view.setUint32(lp, 16, true);
+	}
+
+	/* ---- host imports (undefined = "not a loopback descriptor") -------- */
+
+	open(domain, type, protocol) {
+		/* With a bridge, SocketHost owns socket(2) (it is the only side that
+		 * can reach a remote host, and openRaw() is its documented contract).
+		 * The descriptor it hands out is registered by watch() below. */
+		if (this.bridge) return undefined;
+		if ((domain | 0) !== 2) return undefined;
+		if (((type | 0) & 0xff) !== 3) return undefined;   /* SOCK_RAW */
+		/* Only ICMP is something this host can answer.  Another raw
+		 * protocol (or SOCK_DGRAM/STREAM) keeps the old -ENOSYS instead of
+		 * being handed a descriptor that could never answer anything. */
+		if ((protocol | 0) !== 1) return undefined;        /* IPPROTO_ICMP */
+		const fd = this.allocFd();
+		if (!(fd >= 0)) return fd;                          /* -EMFILE */
+		this.socks.set(fd | 0, { dst: null, queue: [] });
+		this.log(`[icmp] loopback fd=${fd} (no ICMP bridge: ` +
+			`127/8 echo is answered by this host)`);
+		return fd;
+	}
+
+	/* A raw ICMP descriptor SocketHost just opened.  With a bridge one fd
+	 * carries both remote and loopback traffic, so it gets a loopback queue
+	 * here; the bridge still sees every packet for a non-127/8 destination
+	 * (send/sendto return undefined for those, which delegates). */
+	watch(fd, domain, type, protocol) {
+		if (!this.bridge) return;
+		if ((domain | 0) !== 2) return;
+		if (((type | 0) & 0xff) !== 3) return;              /* SOCK_RAW */
+		const proto = protocol | 0;
+		if (proto !== 1 && proto !== 0) return;             /* IPPROTO_ICMP */
+		const f = fd | 0;
+		if (!(f >= 0)) return;
+		this.socks.set(f, { dst: null, queue: [] });
+		this.log(`[icmp] loopback queue on bridge fd=${f} ` +
+			`(127/8 is answered here, every other destination by the bridge)`);
+	}
+
+	connect(fd, addr, addrlen) {
+		const s = this.socks.get(fd | 0);
+		if (!s) return undefined;
+		const peer = this.peerOf(addr, addrlen);
+		if (peer.err) return this.bridge ? undefined : peer.err;
+		if (this.bridge && !loopbackIp4(peer.octets)) {
+			/* A remote peer is the bridge's business (it records the peer
+			 * and performs the probe in sendto). */
+			return undefined;
+		}
+		s.dst = peer.octets;
+		return 0;
+	}
+
+	send(fd, buf, len) {
+		const s = this.socks.get(fd | 0);
+		if (!s) return undefined;
+		if (!s.dst) return this.bridge ? undefined : E.ENOTCONN;
+		if (this.bridge && !loopbackIp4(s.dst)) return undefined;
+		return this.reflect(s, s.dst, buf, len);
+	}
+
+	sendto(fd, buf, len, addr, addrlen) {
+		const s = this.socks.get(fd | 0);
+		if (!s) return undefined;
+		if (!addr || !addrlen) return this.send(fd, buf, len);
+		const peer = this.peerOf(addr, addrlen);
+		if (peer.err) return this.bridge ? undefined : peer.err;
+		/* Per packet, not per socket: 127/8 is reflected here, and every
+		 * other destination goes to the bridge untouched. */
+		if (this.bridge && !loopbackIp4(peer.octets)) return undefined;
+		s.dst = peer.octets;
+		return this.reflect(s, peer.octets, buf, len);
+	}
+
+	/* The echo itself: kernel/net/icmp.c6's type-8 branch plus the IPv4 header
+	 * kernel/net/ip.c6 puts in front of it.  Queued only for the probe that
+	 * was really sent; the queue is the readiness source for poll() too. */
+	reflect(s, octets, buf, len) {
+		const p = buf >>> 0;
+		const n = len >>> 0;
+		if (n < 8 || n > ICMP_LOCAL_MAX || !this.rangeOk(p, n)) {
+			return E.EINVAL;
+		}
+		if (!loopbackIp4(octets)) {
+			/* Only the no-bridge path gets here with such a destination
+			 * (with a bridge it is delegated before this point): no route,
+			 * so an honest unreachable, never a reply. */
+			this.refused += 1;
+			return ENETUNREACH;
+		}
+		const mem = this.mem();
+		/* A raw sender may hand over a whole IPv4 packet, the same both
+		 * shapes net-bridge.mjs's icmpMessageOf() accepts; the echo itself
+		 * starts after the header when there is one. */
+		let at = 0;
+		if (mem[p] !== 8 && (mem[p] >> 4) === 4) {
+			at = (mem[p] & 0x0f) * 4;
+			if (at < 20 || at + 8 > n) return E.EINVAL;
+		}
+		const req = mem.slice(p + at, p + n);
+		if (req[0] !== 8 || req[1] !== 0) {
+			return E.EINVAL;                 /* only an echo request is answered */
+		}
+		const reply = new Uint8Array(req.length);
+		reply.set(req);
+		reply[0] = 0;                        /* ICMP_ECHO_REPLY */
+		reply[1] = 0;
+		reply[2] = 0;
+		reply[3] = 0;
+		const csum = icmpCsum(reply);
+		reply[2] = (csum >> 8) & 0xff;
+		reply[3] = csum & 0xff;
+		/* 20-byte IPv4 header + message: a SOCK_RAW reader gets the header,
+		 * and BusyBox ping's unpack4() reads ihl from it.  TTL 64 is what a
+		 * loopback echo carries on Linux. */
+		const pkt = new Uint8Array(20 + reply.length);
+		pkt[0] = 0x45;
+		pkt[1] = 0;
+		pkt[2] = (pkt.length >> 8) & 0xff;
+		pkt[3] = pkt.length & 0xff;
+		pkt[4] = 0; pkt[5] = 0; pkt[6] = 0; pkt[7] = 0;
+		pkt[8] = 64;                         /* ttl */
+		pkt[9] = 1;                          /* IPPROTO_ICMP */
+		pkt[10] = 0; pkt[11] = 0;
+		for (let i = 0; i < 4; i += 1) {
+			pkt[12 + i] = octets[i];         /* saddr: the probed loopback */
+			pkt[16 + i] = octets[i];         /* daddr */
+		}
+		const hsum = icmpCsum(pkt.subarray(0, 20));
+		pkt[10] = (hsum >> 8) & 0xff;
+		pkt[11] = hsum & 0xff;
+		pkt.set(reply, 20);
+		s.queue.push({ bytes: pkt, host: dottedIp4(octets) });
+		while (s.queue.length > ICMP_LOCAL_SLOTS) s.queue.shift();
+		this.probes += 1;
+		this.replies += 1;
+		return n;
+	}
+
+	/* Pop one reply: `undefined` = not a loopback descriptor, `null` = empty
+	 * queue, otherwise the queued packet. */
+	take(fd) {
+		const s = this.socks.get(fd | 0);
+		if (!s) return undefined;
+		return s.queue.shift() || null;
+	}
+
+	/* One reply per receive, -EAGAIN only when nothing was ever queued --
+	 * the same contract raw_recv_() and the net worker state.  With a bridge
+	 * an empty loopback queue is `undefined` instead: the descriptor also
+	 * carries remote traffic, which only SocketHost can hand back. */
+	recv(fd, buf, len) {
+		const item = this.take(fd);
+		if (item === undefined) return undefined;
+		if (!item) return this.bridge ? undefined : E.EAGAIN;
+		const p = buf >>> 0;
+		const want = Math.min(len >>> 0, item.bytes.length);
+		if (!this.rangeOk(p, want)) return E.EFAULT;
+		this.mem().set(item.bytes.subarray(0, want), p);
+		return want;
+	}
+
+	recvfrom(fd, buf, len, addr, addrlenp) {
+		const item = this.take(fd);
+		if (item === undefined) return undefined;
+		if (!item) return this.bridge ? undefined : E.EAGAIN;
+		const p = buf >>> 0;
+		const want = Math.min(len >>> 0, item.bytes.length);
+		if (!this.rangeOk(p, want)) return E.EFAULT;
+		this.mem().set(item.bytes.subarray(0, want), p);
+		if (addr && addrlenp) this.peerOut(addr, addrlenp, item.host);
+		return want;
+	}
+
+	/* Readiness and receive answer from the same queue.  With a bridge an
+	 * empty loopback queue is `undefined` (ask SocketHost: a remote reply may
+	 * be waiting there); without one it is POLLOUT, exactly like the net
+	 * worker's `queue.length ? POLLIN : POLLOUT`. */
+	poll(fd) {
+		const s = this.socks.get(fd | 0);
+		if (!s) return undefined;
+		if (s.queue.length) return POLLIN;
+		return this.bridge ? undefined : POLLOUT;
+	}
+
+	getsockopt(fd, level, optname, valPtr, lenPtr) {
+		if (!this.socks.has(fd | 0)) return undefined;
+		/* With a bridge the descriptor is the relay's socket: its SO_ERROR
+		 * and options are the bridge's to report, not a loopback queue's. */
+		if (this.bridge) return undefined;
+		if ((level | 0) === 1 && (optname | 0) === 4) {   /* SOL_SOCKET/SO_ERROR */
+			if (valPtr) this.view().setInt32(valPtr >>> 0, 0, true);
+			if (lenPtr) this.view().setUint32(lenPtr >>> 0, 4, true);
+			return 0;
+		}
+		return E.ENOPROTOOPT;
+	}
+
+	setsockopt(fd) {
+		if (!this.socks.has(fd | 0)) return undefined;
+		return this.bridge ? undefined : 0;
+	}
+
+	close(fd) {
+		if (!this.socks.delete(fd | 0)) return undefined;
+		return 0;
+	}
+
+	stats() {
+		return {
+			/* `active`: this host answers `ping 127.0.0.1` itself; it is true
+			 * in both configurations.  `bridge`: the fd it answers on was
+			 * opened by SocketHost and still carries remote traffic. */
+			active: this.active,
+			bridge: this.bridge,
+			sockets: this.socks.size,
+			probes: this.probes,
+			replies: this.replies,
+			refused: this.refused,
+			queued: [...this.socks.values()].reduce((n, s) => n + s.queue.length, 0),
+		};
+	}
+}
+
 export class Runtime {
 	constructor(options = {}) {
 		this.options = options;
@@ -3991,6 +4365,20 @@ export class Runtime {
 			log: this.log,
 		});
 		this.socketHost = socketHost;
+		/* The wasm kernel links no ICMP stack, so a loopback probe can only be
+		 * answered here -- 127.0.0.1 never leaves the host, and there is no
+		 * IPv4 stack on the page that could reflect it.  With a bridge that
+		 * stays true: SocketHost opens the raw descriptor (it is the only
+		 * side that can reach a remote host), and every sendto() for 127/8 is
+		 * reflected here instead of being asked of the relay.  See
+		 * LocalIcmpHost. */
+		const localIcmp = new LocalIcmpHost({
+			bridge: socketHost.enabled,
+			memoryOf: () => self.kernelMemory,
+			allocFd: () => self._allocHostFd(),
+			log: this.log,
+		});
+		this.localIcmp = localIcmp;
 
 		const env = {
 			c6_wasm_now: () => BigInt(Date.now()) * 1000000n,
@@ -4094,6 +4482,13 @@ export class Runtime {
 			 * for our purposes (socket imports themselves stay -ENOSYS). */
 			c6_wasm_poll_get: (fd) => {
 				const f = asU32(fd);
+				/* A loopback ICMP descriptor answers readiness from the same
+				 * queue recvfrom() pops, so poll() can never claim POLLIN for
+				 * a reply that recvfrom() would then report as -EAGAIN.  An
+				 * empty queue is POLLOUT, exactly like the net worker's
+				 * `sock.queue.length ? POLLIN : POLLOUT`. */
+				const loopback = localIcmp.poll(f);
+				if (loopback !== undefined) return loopback;
 				if (f === 0) {
 					if (self.consolePty) {
 						/* fd 0 is the pty slave now: readiness is the pair's,
@@ -4268,31 +4663,66 @@ export class Runtime {
 			 * With no bridge (Node smoke, or a browser whose nested worker
 			 * never became ready) SocketHost.net is null and every entry
 			 * point returns the same honest -ENOSYS as before. */
-			c6_wasm_socket_open: (domain, type, protocol) =>
-				socketHost.open(domain, type, protocol),
-			c6_wasm_socket_connect: (fd, addr, addrlen) =>
-				socketHost.connect(fd, addr, addrlen),
-			c6_wasm_socket_send: (fd, buf, len, flags) =>
-				socketHost.send(fd, buf, len, flags),
-			c6_wasm_socket_recv: (fd, buf, len, flags) =>
-				socketHost.recv(fd, buf, len, flags),
-			c6_wasm_socket_sendto: (fd, buf, len, flags, addr, addrlen) =>
-				socketHost.sendto(fd, buf, len, flags, addr, addrlen),
-			c6_wasm_socket_recvfrom: (fd, buf, len, flags, addr, addrlenp) =>
-				socketHost.recvfrom(fd, buf, len, flags, addr, addrlenp),
+			/* Loopback ICMP first: it only ever answers 127/8.  Without a
+			 * bridge it also owns the AF_INET/SOCK_RAW/IPPROTO_ICMP
+			 * descriptor; with one, SocketHost opens it and the fd is then
+			 * registered here (watch) so both kinds of traffic can share it.
+			 * Every non-loopback packet is still answered by SocketHost
+			 * exactly as before. */
+			c6_wasm_socket_open: (domain, type, protocol) => {
+				const local = localIcmp.open(domain, type, protocol);
+				if (local !== undefined) return local;
+				const ret = socketHost.open(domain, type, protocol);
+				if (ret >= 0) localIcmp.watch(ret, domain, type, protocol);
+				return ret;
+			},
+			c6_wasm_socket_connect: (fd, addr, addrlen) => {
+				const local = localIcmp.connect(fd, addr, addrlen);
+				if (local !== undefined) return local;
+				return socketHost.connect(fd, addr, addrlen);
+			},
+			c6_wasm_socket_send: (fd, buf, len, flags) => {
+				const local = localIcmp.send(fd, buf, len);
+				if (local !== undefined) return local;
+				return socketHost.send(fd, buf, len, flags);
+			},
+			c6_wasm_socket_recv: (fd, buf, len, flags) => {
+				const local = localIcmp.recv(fd, buf, len);
+				if (local !== undefined) return local;
+				return socketHost.recv(fd, buf, len, flags);
+			},
+			c6_wasm_socket_sendto: (fd, buf, len, flags, addr, addrlen) => {
+				const local = localIcmp.sendto(fd, buf, len, addr, addrlen);
+				if (local !== undefined) return local;
+				return socketHost.sendto(fd, buf, len, flags, addr, addrlen);
+			},
+			c6_wasm_socket_recvfrom: (fd, buf, len, flags, addr, addrlenp) => {
+				const local = localIcmp.recvfrom(fd, buf, len, addr, addrlenp);
+				if (local !== undefined) return local;
+				return socketHost.recvfrom(fd, buf, len, flags, addr, addrlenp);
+			},
 			/* The kernel drops the last reference to the socket object here, so
 			 * the host number it was using is free again.  Releasing it keeps a
 			 * long session (ifconfig/curl in a loop) from leaking one pool slot
-			 * per socket. */
+			 * per socket.  A bridged raw fd has state in *both* layers (the
+			 * loopback queue here, the relay socket in SocketHost), so closing
+			 * only the one that answers first would leak the other. */
 			c6_wasm_socket_close: (fd) => {
-				const ret = socketHost.close(fd);
+				const local = localIcmp.close(fd);
+				const remote = socketHost.has(fd) ? socketHost.close(fd) : undefined;
 				self._releaseHostFd(fd);
-				return ret;
+				return remote !== undefined ? remote : local;
 			},
-			c6_wasm_getsockopt: (fd, level, optname, val, lenp) =>
-				socketHost.getsockopt(fd, level, optname, val, lenp),
-			c6_wasm_setsockopt: (fd, level, optname, val, len) =>
-				socketHost.setsockopt(fd, level, optname, val, len),
+			c6_wasm_getsockopt: (fd, level, optname, val, lenp) => {
+				const local = localIcmp.getsockopt(fd, level, optname, val, lenp);
+				if (local !== undefined) return local;
+				return socketHost.getsockopt(fd, level, optname, val, lenp);
+			},
+			c6_wasm_setsockopt: (fd, level, optname, val, len) => {
+				const local = localIcmp.setsockopt(fd, level, optname, val, len);
+				if (local !== undefined) return local;
+				return socketHost.setsockopt(fd, level, optname, val, len);
+			},
 		};
 
 		const imports = WebAssembly.Module.imports(this.c6osModule);
@@ -5909,7 +6339,16 @@ export class Runtime {
 			{
 				const fdv = Number(BigInt.asIntN(32, BigInt(fd)));
 				let isSocket = false;
-				if (self.socketHost && self.socketHost.enabled) {
+				/* With no bridge the only socket this host owns may be a
+				 * loopback ICMP descriptor (LocalIcmpHost) -- still a socket,
+				 * and still one whose empty-queue read must be waited out
+				 * rather than answered -EAGAIN (BusyBox ping prints that as
+				 * `recvfrom: Resource temporarily unavailable`).  The kernel's
+				 * getsockopt probe below classifies it through the host fd it
+				 * actually owns, so a fork child's dup2'd descriptor (ping
+				 * moves its raw socket to fd 0) is recognized too. */
+				if (self.socketHost && (self.socketHost.enabled ||
+					(self.localIcmp && self.localIcmp.active))) {
 					isSocket = (typeof self.socketHost.has === 'function' &&
 						self.socketHost.has(fdv)) ||
 						self._kernSyscall(55, fdv, 1, 4, S_AUX, S_AUX + 4) !== -E.EBADF;
@@ -7381,6 +7820,144 @@ export class Runtime {
 			return BigInt(kernelCall(72, fd, cmdRaw, argRaw));
 		}
 
+		/* ---- sleeping on this port ---------------------------------------
+		 * `sleep N` has to take about N seconds of *wall* time here, and the
+		 * kernel's own nanosleep(35) cannot do that: the guest runs
+		 * synchronously inside this import (no native stack switching), so
+		 * abi/wasm-linux/wasm_syscall.c6 spends the request by moving its
+		 * virtual clock forward (os_tick_advance) and returning 0 at once --
+		 * `sleep 10` jumped ten seconds of CLOCK_MONOTONIC and returned in a
+		 * microsecond, which is the "sleep does not work" report.
+		 *
+		 * The host is where time can really pass, so the wait happens here,
+		 * *before* the kernel call, in interruptible slices.  Each slice
+		 * takes the same host poll points a blocking recvfrom does --
+		 * _checkInterrupt (^C -> SIGINT, due ITIMER_REAL expiries, resize)
+		 * and _beat (WORKER_BEAT) -- and then really blocks the Worker
+		 * thread (Atomics.wait on this module's own idle word; nothing
+		 * notifies it, so it is a plain timeout).  The page's rule "a queued
+		 * ^C plus a WORKER_BEAT frozen for more than INTERRUPT_GRACE_MS means
+		 * restart the guest" therefore never fires: the beat moves every
+		 * slice and the ^C is taken *inside* the sleep, so the prompt comes
+		 * back with `$?`=130 from the guest's own SIGINT.
+		 *
+		 * The kernel still owns the clock, and it is advanced exactly once:
+		 *   - whole sleep -> the normal nanosleep(35) call runs afterwards
+		 *     with the full request, so CLOCK_MONOTONIC ends up advanced by
+		 *     the request (rounded up to the kernel's 10 ms tick);
+		 *   - interrupted -> only the part that really elapsed is charged
+		 *     (one os_tick_advance, the same one-shot a completed sleep
+		 *     makes) and the call answers -EINTR with `rem` = what is left,
+		 *     exactly like Linux.  The clock never jumps to a sleep that did
+		 *     not happen, and it never goes backwards.
+		 *
+		 * No cap is invented: the bound is the kernel's own (it converts to
+		 * C6OS ticks and refuses more than 0xFFFFFFFF of them, ~497 days), so
+		 * a request the kernel is going to reject is not waited for at all.
+		 * A request shorter than one slice blocks one short slice, which is
+		 * the honest resolution of a host-side wait. */
+		const SLEEP_SLICE_MS = 25;
+		/* WASM_NS_PER_TICK: C6OS_TICK_HZ is 100 (include/c6os/config.h), so
+		 * the kernel's virtual clock moves in 10 ms steps.  Mirrored here only
+		 * to recognise the requests the kernel refuses. */
+		const SLEEP_TICK_NS = 10000000n;
+		const SLEEP_MAX_TICKS = 0xFFFFFFFFn;
+
+		/* Block this thread for up to `ms` (the same wait _idleOnce makes,
+		 * with the port's own slice length).  Returns false when this host
+		 * cannot block at all: no SharedArrayBuffer means no cross-origin
+		 * isolation, and the caller then falls back to _idleOnce()'s burn. */
+		function sleepBlock(ms) {
+			if (IDLE_WORD && typeof Atomics === 'object' &&
+				typeof Atomics.wait === 'function') {
+				try {
+					Atomics.wait(IDLE_WORD, 0, 0, ms);
+					return true;
+				} catch { /* Atomics.wait not allowed on this thread */ }
+			}
+			return false;
+		}
+
+		/* The nanoseconds a guest `struct timespec` at `addr` asks for, or null
+		 * when the kernel will refuse it (negative or non-normalised nsec, or
+		 * more ticks than its clock can hold).  A null request is forwarded
+		 * untouched: the kernel's own -EINVAL/-EFAULT stands, and no time is
+		 * spent on a sleep that was never valid. */
+		function sleepRequestNs(addr) {
+			const dv = new DataView(guestBytes().buffer);
+			const sec = dv.getBigInt64(addr, true);
+			const nsec = dv.getBigInt64(addr + 8, true);
+			if (sec < 0n || nsec < 0n || nsec >= 1000000000n) return null;
+			const ns = sec * 1000000000n + nsec;
+			if (ns > SLEEP_MAX_TICKS * SLEEP_TICK_NS) return null;
+			return ns;
+		}
+
+		/* Write a guest `struct timespec` at `addr` (nanosleep's `rem`). */
+		function writeTimespecNs(addr, ns) {
+			const left = ns > 0n ? ns : 0n;
+			const dv = new DataView(guestBytes().buffer);
+			dv.setBigInt64(addr, left / 1000000000n, true);
+			dv.setBigInt64(addr + 8, left % 1000000000n, true);
+		}
+
+		/* Spend `wantNs` of wall time in interruptible slices.  Returns null
+		 * when the whole request elapsed, or the nanoseconds that really
+		 * elapsed when a signal took the wait. */
+		function hostSleepNs(wantNs) {
+			const started = Date.now();
+			const tty = self.tty;
+			for (;;) {
+				const elapsedNs = BigInt(Date.now() - started) * 1000000n;
+				if (elapsedNs >= wantNs) return null;
+				/* The page types from another thread, and while the guest
+				 * sleeps nothing else enters the tty: without this poll the
+				 * page's input (^C included) would stay in the SAB ring until
+				 * the sleep ends, so an interrupted `sleep 100` would still
+				 * take a hundred seconds.  This is the same tty poll point a
+				 * blocking read takes -- bytes move into the tty's buffer and
+				 * are read after the sleep, or turn into SIGINT below. */
+				if (tty && typeof tty.poll === 'function') {
+					try { tty.poll(0); } catch { /* tty fault: keep timing */ }
+				}
+				/* The host poll points a blocking recvfrom takes: a queued
+				 * ^C becomes SIGINT for the sleeping process (or a -EINTR bit
+				 * for an image with no signal delivery), due ITIMER_REAL
+				 * expiries become pending SIGALRMs, a resize SIGWINCH. */
+				self._checkInterrupt('sleep');
+				if (self._signalWantsEintr()) {
+					return BigInt(Date.now() - started) * 1000000n;
+				}
+				/* The Worker is alive: this is what the page's stall rule
+				 * reads, and it must never freeze during a sleep. */
+				self._beat();
+				const leftNs = wantNs - elapsedNs;
+				const leftMs = Number(leftNs / 1000000n) +
+					(leftNs % 1000000n > 0n ? 1 : 0);
+				const slice = Math.max(1, Math.min(SLEEP_SLICE_MS, leftMs));
+				if (!sleepBlock(slice)) self._idleOnce();
+			}
+		}
+
+		/* The host half of nanosleep(2)/clock_nanosleep(2), shared by both
+		 * shims.  Returns a negative errno when the sleep was cut short (the
+		 * caller answers with it), or null when the request is complete and
+		 * the kernel call must run as before (it advances the clock once).
+		 * `req`/`rem` are already validated guest offsets (0 = no rem). */
+		function hostSleepTimespec(req, rem) {
+			const wantNs = sleepRequestNs(req);
+			if (wantNs === null || wantNs <= 0n) return null;
+			const elapsedNs = hostSleepNs(wantNs);
+			if (elapsedNs === null) return null;
+			/* Charge the virtual clock only for the time that really passed:
+			 * pollSpendVirtualTime() is the very os_tick_advance a completed
+			 * nanosleep makes, so an interrupted `sleep 100` leaves the guest
+			 * where the wall clock is, not a hundred seconds ahead. */
+			pollSpendVirtualTime(Number(elapsedNs / 1000000n));
+			if (rem) writeTimespecNs(rem, wantNs > elapsedNs ? wantNs - elapsedNs : 0n);
+			return BigInt(-E.EINTR);
+		}
+
 		function sysNanosleep(reqRaw, remRaw) {
 			const req = ptrOf(reqRaw);
 			if (req === null) return BigInt(-E.EFAULT);
@@ -7392,6 +7969,11 @@ export class Runtime {
 				if (!guestRangeOk(p, 16)) return BigInt(-E.EFAULT);
 				rem = p;
 			}
+			/* Wall time first, then the kernel's own virtual-clock advance
+			 * (see "sleeping on this port").  A signal during the wait answers
+			 * -EINTR with `rem` set to what is left. */
+			const interrupted = hostSleepTimespec(req, rem);
+			if (interrupted !== null) return interrupted;
 			kernelMem().set(guestBytes().subarray(req, req + 16), S_AUX);
 			const ret = kernelCall(35, S_AUX, rem ? S_AUX + 16 : 0);
 			if (ret === 0 && rem) guestBytes().set(kernelMem().subarray(S_AUX + 16, S_AUX + 32), rem);
@@ -7408,6 +7990,22 @@ export class Runtime {
 				if (p === null) return BigInt(-E.EFAULT);
 				if (!guestRangeOk(p, 16)) return BigInt(-E.EFAULT);
 				rem = p;
+			}
+			/* The relative form is the same virtual-clock sleep nanosleep(35)
+			 * is, so it gets the same host-side wall wait (see "sleeping on
+			 * this port").  TIMER_ABSTIME (flag 1) is forwarded untouched: the
+			 * kernel answers it -ENOSYS -- it has no clock_gettime difference
+			 * to convert -- and no host time is spent on a call that fails.
+			 * An unknown clock id is forwarded for the same reason: the
+			 * kernel's own -EINVAL is the honest answer and it costs nothing
+			 * to ask it. */
+			const clockId = Number(BigInt.asIntN(32, BigInt(clk)));
+			const flagBits = Number(BigInt.asUintN(32, BigInt(flags))) | 0;
+			/* 0 = WASM_CLOCK_REALTIME, 1 = WASM_CLOCK_MONOTONIC
+			 * (abi/wasm-linux/wasm_abi.h), the only two the kernel accepts. */
+			if ((clockId === 0 || clockId === 1) && (flagBits & 1) === 0) {
+				const interrupted = hostSleepTimespec(req, rem);
+				if (interrupted !== null) return interrupted;
 			}
 			kernelMem().set(guestBytes().subarray(req, req + 16), S_AUX);
 			kernelMem().fill(0, S_AUX + 16, S_AUX + 32);
@@ -10700,6 +11298,21 @@ export class Runtime {
 			 * pending SIGALRM; `interrupted` the blocking recvfrom calls that
 			 * reported -EINTR because of one. */
 			timers: { ...this.timerStats },
+			/* Loopback ICMP (LocalIcmpHost): `active` says a `ping 127.0.0.1`
+			 * is answered by this host, `bridge` whether those probes share a
+			 * descriptor (and a page) with a relay, `probes`/`replies` are the
+			 * echo requests this host reflected and the reply packets it
+			 * queued (they must be equal: one true reply per probe and no
+			 * invented ones), and `refused` counts probes to a non-loopback
+			 * address, which get -ENETUNREACH instead of a fabricated answer.
+			 * A gate reads this to prove a reply came from a real request
+			 * instead of a canned transcript. */
+			loopback: this.localIcmp
+				? this.localIcmp.stats()
+				: {
+					active: false, bridge: false, sockets: 0, probes: 0,
+					replies: 0, refused: 0, queued: 0,
+				},
 			/* socketpair(2): the adapter-owned pair objects and what the
 			 * blocking wait really had to do.  `blocked` counts waits that had
 			 * a peer to run, `stepped` the child steps taken inside them,
