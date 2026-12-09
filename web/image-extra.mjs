@@ -19,6 +19,17 @@
  *       synthesized here, and ONLY when the image's copy is empty/missing: a
  *       rootfs that carries real hosts content keeps it byte for byte.
  *
+ *   /etc/hostname      0644  the kernel nodename, one name plus a newline
+ *       Same docker-export placeholder (0 B in the export; docker run writes
+ *       the random container id there).  The guest `hostname`/`uname -n`
+ *       answers come from the wasm kernel's uname() nodename ("c6os", see
+ *       GUEST_NODENAME below), never from this file, so an empty file left
+ *       `getent hosts $(hostname)` at rc 2 while `hostname` printed a name.
+ *       Synthesized here, ONLY when the image's copy is empty/missing, with
+ *       exactly the kernel's nodename: the alignment that matters is
+ *       file == `hostname` output, not equality with docker's random id.
+ *
+
  *   /etc/resolv.conf   0644  nameserver 127.0.0.1
  *       The net worker answers the guest's own UDP/53 queries (and turns them
  *       into DNS-over-HTTPS) only for 127.0.0.1, so musl getaddrinfo() and
@@ -65,6 +76,22 @@ export const RESOLV_CONF = 'nameserver 127.0.0.1\n';
  */
 export const HOSTS_V4_LOOPBACK = '127.0.0.1\tlocalhost\n';
 
+/*
+ * The guest nodename, verbatim from the wasm kernel's uname(): field 1 of
+ * the six 65-byte utsname fields, written by lx_uname() in
+ * abi/wasm-linux/wasm_linux_abi.c6 (lx_uts_field(ptr, 1u, "c6os"); the
+ * adapter forwards uname(63) unchanged apart from the PER_LINUX32 machine
+ * rewrite).  BusyBox `hostname` and `uname -n` print this value and never
+ * read /etc/hostname, so this page constant is the one place the synthesized
+ * /etc/hostname (and the 127.0.1.1 record below) can take the name from:
+ * change the kernel string and this must change with it — check-hostname-
+ * node.mjs boots the real guest and fails if the two ever disagree.
+ */
+export const GUEST_NODENAME = 'c6os';
+
+/** /etc/hostname synthesized over docker's placeholder: the kernel nodename. */
+export const HOSTNAME_FILE_CONTENT = GUEST_NODENAME + '\n';
+
 /**
  * The text /etc/hosts gets when the image's copy is docker's placeholder.
  *
@@ -73,7 +100,9 @@ export const HOSTS_V4_LOOPBACK = '127.0.0.1\tlocalhost\n';
  * when there is no name to put there, so the file never names a host that
  * nothing else agrees with (`hostname`/`uname -n` come from the kernel).
  * The shipped images export /etc/hostname as a zero-byte placeholder too, so
- * in practice this is the single loopback line.
+ * in practice the name is the kernel nodename GUEST_NODENAME (installHosts
+ * passes it in): without that record `getent hosts $(hostname)` — the name
+ * every guest tells the shell it has — answered rc 2.
  */
 export function hostsFileContent(hostname = '') {
 	const name = String(hostname || '');
@@ -104,6 +133,33 @@ function imageHostname(fs) {
 }
 
 /**
+ * Install /etc/hostname when — and only when — the image's copy carries no
+ * name (docker's zero-byte placeholder, a blank/all-NUL file, or no row at
+ * all).  The content is the kernel nodename (GUEST_NODENAME), the very value
+ * `hostname`/`uname -n` print, so the file and the kernel agree by
+ * construction.  A file that really names the host is left exactly as it is
+ * (no row is written for it at all, so its bytes, mode and mtime stay the
+ * image's) — alignment with the kernel is then the image's own business,
+ * exactly as a non-empty /etc/hosts is.
+ */
+function installHostname(fs) {
+	if (imageHostname(fs)) return;
+	const existing = fs.nodes.get('/etc/hostname');
+	const data = encoder.encode(HOSTNAME_FILE_CONTENT);
+	fs.nodes.set('/etc/hostname', {
+		path: '/etc/hostname',
+		kind: 'file',
+		/* Same inode/mode/mtime as the row it replaces, as in installHosts:
+		 * repairing docker's placeholder is not a new file for the guest. */
+		mode: existing ? existing.mode : 0o644,
+		ino: existing && existing.ino ? existing.ino : fs.nextIno++,
+		mtimeMs: (existing && existing.mtimeMs) || EXTRA_MTIME_MS,
+		data,
+		extra: true,
+	});
+}
+
+/**
  * Install /etc/hosts when — and only when — the image's copy is a placeholder.
  * A non-empty image file is left exactly as it is (no row is written for it at
  * all, so its bytes, mode and mtime stay the image's).
@@ -111,7 +167,13 @@ function imageHostname(fs) {
 function installHosts(fs) {
 	const existing = fs.nodes.get('/etc/hosts');
 	if (!isPlaceholder(existing)) return;
-	const data = encoder.encode(hostsFileContent(imageHostname(fs)));
+	/* The name recorded at 127.0.1.1 is the one the guest answers to: the
+	 * image's own /etc/hostname when it has one, otherwise the kernel
+	 * nodename installHostname just synthesized (or this fallback when this
+	 * runs standalone).  Never a nameless file: `getent hosts $(hostname)`
+	 * must find the name `hostname` prints. */
+	const data = encoder.encode(
+		hostsFileContent(imageHostname(fs) || GUEST_NODENAME));
 	fs.nodes.set('/etc/hosts', {
 		path: '/etc/hosts',
 		kind: 'file',
@@ -463,7 +525,10 @@ export function installImageExtras(fs) {
 			extra: true,
 		});
 	}
-	/* /etc/hosts: docker's run-time bind mount, not image content. */
+	/* /etc/hostname before /etc/hosts: both are docker run-time bind
+	 * mounts, and the synthesized hosts record names the hostname this
+	 * step just installed. */
+	installHostname(fs);
 	installHosts(fs);
 	/* The devfs rows.  A directory replaces the image's empty /dev; a char
 	 * device carries `dev` (which behaviour) and `rdev` (the Linux device
