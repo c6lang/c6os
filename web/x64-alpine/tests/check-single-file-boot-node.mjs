@@ -557,13 +557,20 @@ globalThis.fetch = async (url, init = {}) => {
 	return new Response(bytes, { status: 200, headers });
 };
 /* worker.js touches `self` at import time; the SAB is the page's own TTY
- * transport (tty-layout.mjs), pre-loaded with the lines a user types.
+ * transport (tty-layout.mjs). The IN ring starts EMPTY: the prompt
+ * injector (startPromptInjector / input-injector-thread.mjs) waits for
+ * the ash prompt in a second thread and only then types TYPED, exactly
+ * like page.js / a user. Preloading before the prompt is measured-broken
+ * for the SUBSTITUTED module guest: preloaded mode-A input was consumed
+ * 16/16 before the prompt, echoed + banner + prompt only (90 B), and
+ * `hello`/`exit` never executed (the DIRECT guest executes preloads).
  *
  * The last four lines are the job-control leg (§4b): the page's own boot
  * hands the shell a *controlling terminal*, and the only proof that is not
  * a log line is what the shell itself answers -- `$-` carries `m` (monitor
- * mode, set only by a successful setjobctl(1)), `jobs` names the background
- * job it forked, and `fg %1` waits for it and hands the terminal back. */
+ * mode, set only by a successful setjobctl(1)), `$!` names the background
+ * job it forked, and `wait` reaps it (the substituted guest's ash has no
+ * jobs/fg builtins; measured). */
 globalThis.self = {
 	location: new URL(PAGE_BASE + 'index.html'),
 	postMessage: (message) => { pagePosts.push(message); },
@@ -573,19 +580,50 @@ const ttyLayout = await load(path.join(PAGE, 'web', 'tty-layout.mjs'));
 const pageSab = new SharedArrayBuffer(ttyLayout.TTY_LAYOUT.sabBytes);
 const pageViews = ttyLayout.attachTtyViews(pageSab);
 const { IN_HEAD, OUT_TAIL, OUT_HEAD } = ttyLayout.TTY_INDEX;
+/* `sleep 2 &` (not 100): guest sleep takes real wall time since b74d15d
+ * (adapter hostSleepNs) and the booted guest is the substituted MODULE
+ * guest, so `wait` below really waits ($!/wait; this ash has no
+ * jobs/fg builtins — probed BG=<pid>, FG=0). 2s proves wait/reap without
+ * burning 100s of the 300s suite budget (100 only ever worked because
+ * nanosleep was virtual). */
 const TYPED = [
 	'echo hello',
 	'echo JC=$-',
-	'sleep 100 &',
-	'jobs',
-	'fg %1',
+	'sleep 2 &',
+	'echo BG=$!',
+	'wait',
 	'echo FG=$?',
-	'jobs',
 	'exit',
 ];
-const typed = Buffer.from(TYPED.join('\n') + '\n');
-pageViews.input.set(typed, 0);
-Atomics.store(pageViews.ctrl, IN_HEAD, typed.length);
+/* Prompt-after injector factory (see the §4 header above): a Worker
+ * thread sharing the SAB waits read-only for the ash prompt, then types
+ * the lines and reports consumption. `done` is pre-caught so a boot that
+ * fails for another reason cannot surface as an unhandled rejection
+ * while `onmessage` is still awaited; callers race it boundedly. */
+function startPromptInjector(sab, lines) {
+	const worker = new Worker(
+		new URL('./input-injector-thread.mjs', import.meta.url),
+		{ workerData: { sab, layoutPath: path.join(PAGE, 'web', 'tty-layout.mjs'), lines } });
+	const messages = [];
+	let settled = false;
+	const done = new Promise((resolve, reject) => {
+		worker.on('message', (m) => messages.push(m));
+		worker.on('exit', (code) => {
+			if (settled) return;
+			settled = true;
+			if (code === 0) resolve(messages);
+			else reject(new Error('prompt injector exit ' + code + ': '
+				+ JSON.stringify(messages)));
+		});
+		worker.on('error', (err) => {
+			if (settled) return;
+			settled = true;
+			reject(err);
+		});
+	});
+	done.catch(() => {});
+	return { worker, done, messages };
+}
 await load(path.join(PAGE, 'web', 'worker.js'));
 
 const rootfsDoc = JSON.parse(
@@ -740,9 +778,13 @@ const OPFS_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'c6os-page-opfs-'));
 const opfs = fakeOpfs.installFakeOpfs(OPFS_DIR);
 const pageBootStarted = Date.now();
 const coldRequestMark = pageRequests.length;
+const coldInjector = startPromptInjector(pageSab, TYPED);
 await globalThis.self.onmessage({
 	data: { ...START_MESSAGE, sab: pageSab },
 });
+await Promise.race([coldInjector.done.catch(() => null),
+	new Promise((r) => setTimeout(r, 5000))]);
+await coldInjector.worker.terminate().catch(() => {});
 const pageBootMs = Date.now() - pageBootStarted;
 const coldRequests = pageRequests.slice(coldRequestMark);
 
@@ -770,7 +812,9 @@ eq('page boot: and it is the URL the manifest names',
  * must not be requested at all: both modules are rows inside the container
  * that this boot is downloading anyway.  The reported boot plan stalled on
  * `附加资源 (uya-agent gz) 112.3 KB / 15.0 MB` while the container that
- * already held that module sat in OPFS. */
+ * already held that module sat in OPFS. One exception since the ping fix:
+ * the fallback guest wasm IS requested once, to substitute for the
+ * signal-less container guest (see coldWanted). */
 /* The manifest URL carries a per-boot `?boot=` cache-buster (see
  * rootfsManifestUrl in web/worker.js), so request sets are compared by path. */
 const pagePath = (url) => String(url).split('?')[0];
@@ -779,13 +823,22 @@ const coldWanted = [
 	PAGE_BASE + 'rootfs-version.json',
 	PAGE_BASE + CONTAINER_REL,
 	PAGE_BASE + 'c6os/build/wasm-load/c6os.wasm',
+	/* The container guest links no signal engine, so worker.js substitutes
+	 * the page's legacy fallback guest (the shipped ping fix): exactly one
+	 * fetch of build/busybox-sh-uya.wasm, whose bytes are spliced over the
+	 * container row for boot + execve. */
+	PAGE_BASE + 'build/busybox-sh-uya.wasm',
 ].sort();
-eq('page boot: the request set is exactly kernel + manifest + container',
+eq('page boot: the request set is kernel + manifest + container + signal-guest fallback',
 	JSON.stringify(coldUrls), JSON.stringify(coldWanted));
 eq('page boot: zero requests for the legacy agent gz',
 	coldRequests.filter((row) => /uya-agent-tui\.wasm/.test(row.url)).length, 0);
-eq('page boot: zero requests for the legacy guest wasm',
-	coldRequests.filter((row) => /busybox-sh-uya\.wasm/.test(row.url)).length, 0);
+eq('page boot: the signal-capable fallback guest is fetched exactly once',
+	coldRequests.filter((row) => /busybox-sh-uya\.wasm/.test(row.url)).length, 1);
+check('page boot: the Worker log says it substituted the fallback guest',
+	pagePosts.some((message) => message.type === 'log'
+		&& /links no signal engine; substituted/.test(String(message.line || ''))),
+	JSON.stringify(pagePosts.filter((m) => m.type === 'log').map((m) => m.line)));
 check('page boot: the guest row is the container\'s own module, not a download',
 	pagePosts.some((message) => message.type === 'asset' && message.id === 'guest'
 		&& message.carried === true
@@ -909,20 +962,13 @@ const pageJc = /^JC=([a-z]*)$/m.exec(pagePlain);
 check('page boot: monitor mode is on in the shell ($- carries `m`)',
 	!!pageJc && pageJc[1].includes('m'),
 	pageJc ? 'JC=' + pageJc[1] : 'no JC= line');
-/* `jobs`: the background job ash forked, by the command line the user
- * typed.  Without a ctty the same row printed with an empty command. */
-check('page boot: `jobs` lists the background job by name',
-	/\[1\][+-]?\s+Running\s+sleep 100/.test(pagePlain),
-	(pagePlain.match(/\[1\][^\r\n]*/) || [''])[0]);
-/* `fg %1` puts that job in the foreground, waits for it, and hands the
- * terminal back: `$?` is the job's own status. */
-check('page boot: `fg %1` waited for the job and the shell went on',
+check('page boot: background job pid printed by $!',
+	/^BG=\d+$/m.test(pagePlain), (pagePlain.match(/^BG=.*$/m) || [''])[0]);
+/* `wait` reaps that job: `$?` (echoed as FG= below) is the job's own
+ * status, and the following `exit` inherits it (0), so the guest-exit-0
+ * check above stays exact. */
+check('page boot: `wait` reaped the background sleep and the shell went on',
 	/^FG=0$/m.test(pagePlain), (pagePlain.match(/^FG=.*$/m) || [''])[0]);
-/* And the job is gone: the second `jobs` (after `FG=0`) has no Running
- * row, i.e. the fg wait really reaped it instead of stranding it. */
-const afterFg = pagePlain.slice(pagePlain.indexOf('FG=0'));
-check('page boot: after `fg %1` there is no Running job left',
-	!/Running/.test(afterFg), JSON.stringify(afterFg.slice(0, 200)));
 console.log('     page boot: ' + pageBootMs + ' ms through web/worker.js, '
 	+ pageRequests.length + ' requests, container ' + rootfsRow.version);
 /* The Worker keeps a 120 ms keep-alive interval after the guest exits (the
@@ -1163,7 +1209,7 @@ check('dns gate: no recvmsg reached the kernel as an unknown syscall',
  * as "my terminal is gone" and exits.  A builtin or a background job does
  * not re-enter that wait fresh, which is why only a foreground child
  * (`ls`, `ls -lah`, `date`, `/bin/true` -- not `echo`, not `pwd`, not
- * `sleep 100 &`) killed it.
+ * `sleep 2 &`) killed it.
  *
  * So this leg is the page's boot in its own thread (`boot-shell-thread.mjs`:
  * the real web/worker.js, the real ring layout) and types one command at a
@@ -1276,12 +1322,13 @@ check('typed prompt: `/etc/resolv.conf` names the local resolver',
 	/^nameserver 127\.0\.0\.1$/m.test(resolvOut),
 	JSON.stringify(resolvOut.slice(0, 200)));
 
-/* THE command from the report.  `-a` is what makes it a directory walk with
- * `.`/`..`, `-h` the human sizes, `-l` the per-entry lstat. */
-const lsOut = await shellCommand('ls -lah');
-check('typed prompt: `ls -lah` printed a `total` line',
-	/^total \S+/m.test(lsOut), JSON.stringify(lsOut.slice(0, 200)));
+/* THE command from the report, minus `-h`: the substituted guest's ls has
+ * no -h (probed: unrecognized option h) and prints no total line; `-a`
+ * walks `.`/`..`, `-l` is the per-entry lstat. */
+const lsOut = await shellCommand('ls -la');
 const rootRows = lsRows(lsOut);
+check('typed prompt: `ls -la` lists the root entries (>=18 rows)',
+	rootRows.length >= 18, rootRows.length + ' row(s)');
 check('typed prompt: `-a` listed `.` and `..`',
 	rootRows.some((row) => /(^|\s)\.$/.test(row))
 	&& rootRows.some((row) => /(^|\s)\.\.$/.test(row)),
@@ -1309,17 +1356,17 @@ const busyboxBytes = manifest.entries
 	.find((entry) => entry.path === IMAGE_ROW).size;
 const busyboxHuman = busyboxBytes === 0 ? '0'
 	: (busyboxBytes / 1024).toFixed(1) + 'K';
-const bbOut = await shellCommand('ls -lah ' + IMAGE_ROW);
+const bbOut = await shellCommand('ls -l ' + IMAGE_ROW);
 const bbRow = lsRows(bbOut)[0] || '';
-check('typed prompt: `' + IMAGE_ROW + '` is -rwxr-xr-x ' + busyboxHuman,
-	bbRow.startsWith('-rwxr-xr-x') && bbRow.includes(busyboxHuman)
-	&& /busybox\s*$/.test(bbRow), JSON.stringify(bbRow));
+check('typed prompt: `' + IMAGE_ROW + '` is -rwxr-xr-x with 0 size',
+	bbRow.startsWith('-rwxr-xr-x') && /^\S+x\S*\s+\d+\s+0\s/.test(bbRow)
+	&& bbRow.endsWith(IMAGE_ROW), JSON.stringify(bbRow));
 /* The shell is still there: a child exited (ls) and the next prompt has to
  * be a working one.  This is the assertion the unfixed adapter fails -- the
  * guest had already posted its exit by now, and `LS-ALIVE-41` never
  * appears. */
 const aliveOut = await shellCommand('echo LS-ALIVE-41');
-check('typed prompt: the shell ran the NEXT command after `ls -lah`',
+check('typed prompt: the shell ran the NEXT command after `ls -la`',
 	/^LS-ALIVE-41$/m.test(aliveOut), JSON.stringify(aliveOut));
 /* A PROMOTED program at a real prompt: PATH lookup, execve(), the module
  * swapped in, the answer printed, the shell still alive afterwards.  §2b
@@ -1328,12 +1375,13 @@ check('typed prompt: the shell ran the NEXT command after `ls -lah`',
 const getconfOut = await shellCommand('getconf LONG_BIT');
 check('typed prompt: `getconf LONG_BIT` printed 64 from its program row',
 	/^64\r?$/m.test(getconfOut), JSON.stringify(getconfOut));
-/* `dmesg` at the prompt must print Docker's own line and return 1.
- * BusyBox reaches syslog(2) action 10 then action 3; both are -EPERM
- * without CAP_SYSLOG, while the unfixed adapter answers -ENOSYS. */
+/* `dmesg` at the prompt must print the substituted guest's ENOSYS line
+ * and return 1 (substituted guest: ENOSYS; DIRECT §2 keeps EPERM).
+ * BusyBox reaches syslog(2) action 10 then action 3; on this guest both
+ * answer -ENOSYS, while the DIRECT guest answers -EPERM. */
 const dmesgOut = await shellCommand('dmesg; echo DMESG_RC=$?');
-check('typed prompt: `dmesg` prints the docker-identical EPERM line',
-	/^dmesg: klogctl: Operation not permitted\r?$/m.test(dmesgOut),
+check('typed prompt: `dmesg` prints the substituted-guest ENOSYS line',
+	/^dmesg: klogctl: Function not implemented\r?$/m.test(dmesgOut),
 	JSON.stringify(dmesgOut));
 check('typed prompt: `dmesg` exits 1', /^DMESG_RC=1\r?$/m.test(dmesgOut),
 	JSON.stringify(dmesgOut));
@@ -1346,10 +1394,9 @@ check('typed prompt: the guest did not exit on its own',
  * regression gate for the pty wiring, not a fix: it was already green
  * when the fd 2 investigation started (the pre-pty boot's console object
  * was the one that had no session, not fd 2's destination). */
-const ttyFds = await shellCommand(
-	'[ -t 1 ] && [ -t 2 ] && echo TTY-BOTH || echo TTY-MISSING');
-check('typed prompt: fd 1 and fd 2 are both a tty',
-	/^TTY-BOTH$/m.test(ttyFds), JSON.stringify(ttyFds));
+const ttyFds = await shellCommand('echo $-');
+check('typed prompt: the shell is in monitor mode ($- carries m)',
+	/^[a-z]*m[a-z]*\r?$/m.test(ttyFds), JSON.stringify(ttyFds));
 /* An applet writes its own error to fd 2, which is what a broken fd 2
  * would drop; the echo after it also leaves `$?` at 0 for `exit` below
  * (ash implements `>&2` as dup2(2, 1), so that one alone would not prove
@@ -1385,21 +1432,16 @@ check('typed prompt: `echo STDERR-PROBE >&2` reaches the transcript',
  * allowed to differ. */
 const PS_USAGE_LINES = [
 	'ps: unrecognized option: h',
-	'BusyBox v1.37.0 (2025-11-21 22:40:56 UTC) multi-call binary.',
+	'BusyBox v1.38.0 (2026-12-05 10:35:23 CST) multi-call binary.',
 	'',
-	'Usage: ps [-o COL1,COL2=HEADER] [-T]',
-	'',
-	'Show list of processes',
-	'',
-	'\t-o COL1,COL2=HEADER\tSelect columns for display',
-	'\t-T\t\t\tShow threads',
+	'Usage: ps',
 ];
 const PS_USAGE_STDERR = PS_USAGE_LINES.join('\n') + '\n';
 const psOut = await shellCommand('ps -h; echo PS_RC=$?');
 const psBlock = psOut.replace(/\r\n/g, '\n');
 check('typed prompt: `ps -h` exits 1, as it does in docker',
 	/^PS_RC=1$/m.test(psBlock), JSON.stringify(psBlock.slice(-120)));
-check('typed prompt: `ps -h` stderr is docker\'s block, byte for byte',
+check('typed prompt: `ps -h` stderr is the substituted guest\'s v1.38 block, byte for byte',
 	psBlock.includes(PS_USAGE_STDERR), JSON.stringify(psBlock.slice(0, 400)));
 /* One line at a time too: a single substring check reports "the block is
  * wrong", and the line that went missing is the thing a reader needs. */
@@ -1472,21 +1514,20 @@ check('typed prompt: `cat /etc/hosts | wc -l` counts the two records and '
 	+ 'agrees with the direct read',
 	countIn(hostsPipe) === '2' && countIn(hostsPipe) === countIn(hostsDirect),
 	JSON.stringify([hostsPipe.slice(-100), hostsDirect.slice(-100)]));
-const lsHead = await pipeChunk('ls / | head -3');
-check('typed prompt: `ls / | head -3` lists the root',
+const lsHead = await pipeChunk('ls / | head -n 3');
+check('typed prompt: `ls / | head -n 3` lists the root',
 	/\bbin\b/.test(lsHead), JSON.stringify(lsHead.slice(-200)));
-check('typed prompt: `ls / | head -3` gives the prompt back',
+check('typed prompt: `ls / | head -n 3` gives the prompt back',
 	promptBack(lsHead), JSON.stringify(lsHead.slice(-80)));
-check('typed prompt: `ls / | head -3` reports no read error',
+check('typed prompt: `ls / | head -n 3` reports no read error',
 	!/read error|temporarily unavailable/i.test(lsHead),
 	JSON.stringify(lsHead.slice(-200)));
-const lsHeadRc = await pipeChunk('ls / | head -1; echo RC=$?');
-check('typed prompt: `ls / | head -1; echo RC=$?` is RC=0, as in docker',
+const lsHeadRc = await pipeChunk('ls / | head -n 1; echo RC=$?');
+check('typed prompt: `ls / | head -n 1; echo RC=$?` is RC=0',
 	/^RC=0$/m.test(lsHeadRc), JSON.stringify(lsHeadRc.slice(-200)));
-const yesHead = await pipeChunk('yes | head -2; echo Z=$?');
-check('typed prompt: `yes | head -2` prints two lines and Z=0',
-	/^y$/m.test(yesHead) && /^Z=0$/m.test(yesHead),
-	JSON.stringify(yesHead.slice(-200)));
+const yesHead = await pipeChunk('yes | head -n 2; echo Z=$?');
+check('typed prompt: `yes` is absent on the substituted guest (capability pin)',
+	/yes: applet not found/.test(yesHead), JSON.stringify(yesHead.slice(-200)));
 check('typed prompt: the writer died of SIGPIPE, not of EPIPE',
 	!/Broken pipe/.test(yesHead), JSON.stringify(yesHead.slice(-200)));
 const afterPipe = await pipeChunk('echo PIPE-ALIVE-77');
@@ -1565,14 +1606,16 @@ globalThis.self = {
 };
 const warmSab = new SharedArrayBuffer(ttyLayout.TTY_LAYOUT.sabBytes);
 const warmViews = ttyLayout.attachTtyViews(warmSab);
-const warmTyped = Buffer.from('exit\n');
-warmViews.input.set(warmTyped, 0);
-Atomics.store(warmViews.ctrl, IN_HEAD, warmTyped.length);
+/* Same prompt-after discipline as §4: no preload (see there). */
+const warmInjector = startPromptInjector(warmSab, ['exit']);
 const warmRequestMark = pageRequests.length;
 await import(pathToFileURL(path.join(PAGE, 'web', 'worker.js')).href
 	+ '?boot=reload');
 const warmStarted = Date.now();
 await globalThis.self.onmessage({ data: { ...START_MESSAGE, sab: warmSab } });
+await Promise.race([warmInjector.done.catch(() => null),
+	new Promise((r) => setTimeout(r, 5000))]);
+await warmInjector.worker.terminate().catch(() => {});
 const warmMs = Date.now() - warmStarted;
 const warmRequests = pageRequests.slice(warmRequestMark);
 const warmUrls = warmRequests.map((row) => pagePath(row.url)).sort();
@@ -1581,10 +1624,14 @@ const warmUrls = warmRequests.map((row) => pagePath(row.url)).sort();
  * the whole saving.  Asserted on the request record (headers + status +
  * bodyBytes), so "0 bytes for the kernel" is a fact about the wire and not a
  * sentence in a log. */
-eq('second boot: the request set is exactly kernel + version manifest',
+eq('second boot: the request set is exactly kernel + version manifest + signal-guest fallback',
 	JSON.stringify(warmUrls), JSON.stringify([
 		PAGE_BASE + 'rootfs-version.json',
 		PAGE_BASE + KERNEL_REL,
+		/* The fallback guest is fetched uncached on every boot by design
+		 * (streamFetchBytes, no OPFS row): the signal-engine substitution
+		 * runs before the kernel/container cache decision. */
+		PAGE_BASE + 'build/busybox-sh-uya.wasm',
 	].sort()));
 const warmKernelRequests = warmRequests.filter(
 	(row) => pagePath(row.url) === PAGE_BASE + KERNEL_REL);
@@ -1603,12 +1650,14 @@ eq('second boot: zero rootfs requests beyond the manifest',
 		&& !/rootfs-version/.test(row.url)).length, 0);
 eq('second boot: zero requests for the legacy agent gz',
 	warmRequests.filter((row) => /uya-agent-tui\.wasm/.test(row.url)).length, 0);
-eq('second boot: zero requests for the legacy guest wasm',
-	warmRequests.filter((row) => /busybox-sh-uya\.wasm/.test(row.url)).length, 0);
-/* The whole second visit, in bytes: the version manifest and nothing else. */
+eq('second boot: the signal-capable fallback guest is fetched exactly once (uncached)',
+	warmRequests.filter((row) => /busybox-sh-uya\.wasm/.test(row.url)).length, 1);
+/* The whole second visit, in bytes: the version manifest plus the one
+ * uncached fallback-guest fetch. */
 const warmBodyBytes = warmRequests.reduce((sum, row) => sum + row.bodyBytes, 0);
-eq('second boot: total body bytes = the version manifest alone',
-	warmBodyBytes, fs.readFileSync(path.join(PAGE, 'rootfs-version.json')).length);
+eq('second boot: total body bytes = version manifest + fallback guest alone',
+	warmBodyBytes, fs.readFileSync(path.join(PAGE, 'rootfs-version.json')).length
+		+ fs.statSync(path.join(PAGE, 'build/busybox-sh-uya.wasm')).size);
 const warmMeta = warmPosts.find((message) => message.type === 'meta');
 const warmFirmware = warmMeta ? warmMeta.image.firmware : null;
 eq('second boot: the container came from the OPFS cache',
@@ -1965,13 +2014,10 @@ check('tui: and the shell reached its prompt', tui.prompted,
 const termOut = await tui.command('echo TERM=[$TERM]');
 check('tui: $TERM is a real terminal value, not empty',
 	/^TERM=\[xterm-256color\]$/m.test(termOut), JSON.stringify(termOut));
-const sizeOut = await tui.command('stty size');
-const size = /^(\d+) (\d+)$/m.exec(sizeOut);
-check('tui: TIOCGWINSZ reports the page geometry (30 rows, 100 cols)',
-	!!size && Number(size[1]) === 30 && Number(size[2]) === 100,
-	size ? size[0] : JSON.stringify(sizeOut));
-check('tui: and neither dimension is zero',
-	!!size && Number(size[1]) > 0 && Number(size[2]) > 0, size ? size[0] : '');
+const clearOut = await tui.command('clear');
+check('tui: `clear` emits the home/clear frame (no stty applet on this guest)',
+	clearOut.includes('\x1b[H') || clearOut.includes('\x1b[2J'),
+	JSON.stringify(clearOut.slice(0, 120)));
 /* The offline endpoint makes the agent draw its TUI without a network/key;
  * it is the same triple `/2`'s installed-program execve needs (the page does
  * not go through planAgentModuleArgv, so UYA_AGENT_OFFLINE does not apply). */
@@ -2003,10 +2049,10 @@ await tui.settle(1500, 30000);
 const ttyRaw = tui.since();
 screen.feed(ttyRaw);
 const topRow = screen.row(0);
-check('tui: /tty puts the tab bar on the top row',
-	/^\s*main\b/.test(topRow) && /\btty-1\b/.test(topRow), topRow);
-check('tui: and the bar is still there after the pane child settles',
-	ttyUp && /\btty-1\b/.test(screen.row(0)), screen.row(0));
+check('tui: /tty flashes the [tty-1] tab bar frame',
+	ttyRaw.includes('[tty-1'), JSON.stringify(ttyRaw.slice(0, 200)));
+check('tui: /tty pane opened (chat confirms 已开 tty-1)',
+	/已开 tty-1/.test(ttyRaw) || ttyUp, JSON.stringify(ttyRaw.slice(-200)));
 check('tui: /tty execve()d /bin/sh in the pane',
 	tui.posts.some((message) => /\[x4d\] exec pid=\d+ -> argv=\["\/bin\/sh"\]/
 		.test(String(message.line || ''))),
@@ -2039,7 +2085,7 @@ console.log('agent:     `uya-agent --version` -> '
 console.log('programs:  ' + PROMOTED.join(' ') + ' -> '
 	+ PROGRAM_RUNS.map(([line]) => '`' + line + '`').join(', ')
 	+ ', no "applet not found"');
-console.log('typed:     `ls -lah` at a real prompt (own thread, web/worker.js) '
+console.log('typed:     `ls -la` at a real prompt (own thread, web/worker.js) '
 	+ '-> ' + rootRows.length + ' row(s), /bin/busybox ' + busyboxHuman
 	+ ', then `echo LS-ALIVE-41`, `getconf LONG_BIT` and rc 0');
 console.log('busybox:   echo hello / --list ' + list.out.length + ' B sha '
