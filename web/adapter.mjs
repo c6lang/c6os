@@ -9454,6 +9454,15 @@ export class Runtime {
 		/* A retired process has no instance left; activating it would leave
 		 * the runtime pointing at freed guest memory. */
 		if (!proc || !proc.instance) return;
+		/* The signal fact is per-IMAGE, but stored runtime-globally and
+		 * flipped at creation (fork/exec/fallback).  Re-activating the
+		 * parent after a child of a different image ran (the runModule
+		 * installed-program fallback, an execve'd child) must put it back,
+		 * or the shell keeps the child's fact (handlerDelivery=false for a
+		 * MODULE shell).  _noteImageSignalImports is a pure imports scan
+		 * with a changed-check, so this is cheap and idempotent on the
+		 * scheduler's activation path. */
+		if (proc.module) this._noteImageSignalImports(proc.module);
 		this.currentProc = proc;
 		if (this.fs) this.fs.procPid = proc.pid;
 		this.processArgv = proc.argv;
@@ -9466,6 +9475,10 @@ export class Runtime {
 		 * own table; every other process shares the module's one. */
 		if (proc.windows) this.directWindows = proc.windows;
 		else if (this._sharedWindows) this.directWindows = this._sharedWindows;
+		/* A process with no window table (the MODULE fallback shell) must
+		 * clear the table an installed-program child left selected, or its
+		 * pipe2 etc. are translated through the child's windows. */
+		else this.directWindows = null;
 		/* An exited or exec-replaced record owns no kernel row any more, yet
 		 * _runProcess's finally re-activates its saved predecessor after the
 		 * replacement has run and released that row (see _runProcess).  The
@@ -11042,9 +11055,127 @@ export class Runtime {
 	 * module instance exists, then served to the agent through the runtime's
 	 * env.__x64_host_arg* imports.  Drives the kernel's own module load ->
 	 * start -> scheduler -> exit path. */
+	/* No staged agent module (the container route): run the installed
+	 * kind:"program" agent as a child of the calling shell instead of
+	 * answering -ENOSYS.  Never throws GuestExec -- that would replace the
+	 * calling (pid-1) shell's image and lose the prompt; the builtin must
+	 * return an exit code to ash.  argv/envp are the guest's own, exactly as
+	 * the pre-builtin PATH execve handed them over, so `--version` behaves
+	 * identically on both routes.  This is not a kernel module run: no
+	 * moduleRecords/lastModuleRun entry is faked. */
+	_runModuleInstalledFallback(argv, envp) {
+		const AGENT_PATH = '/usr/local/bin/uya-agent';
+		let installed = null;
+		try {
+			const r = resolveInstalledModule(this.moduleStore, AGENT_PATH);
+			if (r.entry && r.entry.kind === 'program') {
+				/* Prefer the execve cache's compiled module when present
+				 * (same pattern as _installedProgramFor), and fill that
+				 * cache so a repeat call does not recompile a ~100 MB
+				 * module. */
+				const cached = this._installedPrograms && this._installedPrograms.get(AGENT_PATH);
+				const module = cached && cached.module ? cached.module
+					: new WebAssembly.Module(r.bytes);
+				installed = { entry: r.entry, module };
+				if (!this._installedPrograms) this._installedPrograms = new Map();
+				this._installedPrograms.set(AGENT_PATH,
+					{ entry: r.entry, module, bytes: r.bytes.length });
+			}
+		} catch (err) {
+			if (err && err.code !== 'ENOTFOUND' && err.code !== 'ENOSTORE') {
+				this._noteModuleError(AGENT_PATH, err);
+			}
+		}
+		if (!installed) {
+			this.log('[c6os] runModule: no staged agent module and no installed ' +
+				AGENT_PATH + ' in the module store');
+			return BigInt(E.ENOSYS);
+		}
+		const parent = this.currentProc;
+		if (!parent) return BigInt(E.EIO);
+		let child = null;
+		let childPid = 0;
+		this._moduleActive = true;
+		try {
+			childPid = this.nextPid++;
+			const childSlot = this._allocKernelSlot();
+			/* Same job model as fork: a direct child of the shell (pid 1 or
+			 * a pty holder) is its own process group; a deeper call inherits
+			 * the parent's group.  The terminal foreground is deliberately
+			 * NOT taken here: the builtin runs synchronously inside the
+			 * shell's own syscall, so the shell never stops owning the tty. */
+			const pane = this._ptyOf(parent);
+			const shellChild = parent.pid === 1 || pane !== null;
+			const childPgrp = shellChild ? childPid : (parent.pgrp || parent.pid);
+			child = this._createGuestProcess({
+				module: installed.module,
+				pid: childPid,
+				ppid: parent.pid,
+				kernelSlot: childSlot,
+				argv: argv && argv.length ? argv : ['uya-agent'],
+				envp: envp || [],
+				execPath: AGENT_PATH,
+				startMode: 'normal',
+				pgrp: childPgrp,
+				forePgrp: 0,
+				sid: parent.sid | 0,
+				niceValue: parent.niceValue | 0,
+				personality: parent.personality >>> 0,
+			});
+			child.itimerReal = null;
+			child.pairFds = new Map(parent.pairFds || []);
+			child.pipeFds = new Map(parent.pipeFds || []);
+			for (const ep of child.pairFds.values()) ep.pair.refs[ep.end] += 1;
+			this.socketpairStats.ends += child.pairFds.size;
+			if (this.fs && this.fs.cwdByPid instanceof Map) {
+				const parentCwd = this.fs.cwdByPid.get(parent.pid);
+				if (parentCwd !== undefined) this.fs.cwdByPid.set(childPid, parentCwd);
+			}
+			if (this.kernel && this.kernel.exports &&
+				typeof this.kernel.exports.wasm_proc_clone === 'function') {
+				this.kernel.exports.wasm_proc_clone(parent.kernelSlot, childSlot);
+			}
+			parent.children.push(child);
+			this.log(`[c6os] runModule: no staged agent module; running installed program ${AGENT_PATH} as pid=${childPid}`);
+			const rc = this._runProcess(child);
+			/* _runProcess restores the parent's context in its finally; make
+			 * the restore explicit anyway so a child that exec'd or trapped
+			 * cannot leave the shell pointing at the child's memory. */
+			this._activateProcess(parent);
+			const code = child.termSignal !== null && child.termSignal !== undefined
+				? 128 + (child.termSignal | 0)
+				: (child.exitCode !== null && child.exitCode !== undefined
+					? child.exitCode : (rc ?? 0));
+			return BigInt(code & 0xff);
+		} catch (err) {
+			this.log(`[c6os] runModule installed-program fallback failed: ${err && err.message}`);
+			return BigInt(E.EIO);
+		} finally {
+			this._moduleActive = false;
+			/* The child image overwrote the runtime-global signal fact
+			 * (_createGuestProcess -> _noteImageSignalImports): a direct
+			 * agent has no signal engine, so without this the MODULE shell
+			 * would keep handlerDelivery=false after the builtin returns.
+			 * Recompute it from the parent's own module, exactly as
+			 * creation/exec does. */
+			if (parent && parent.module) this._noteImageSignalImports(parent.module);
+			if (child) {
+				/* An execve inside the child swaps the children[] entry for
+				 * its replacement (see _runExec); reap whichever object the
+				 * registry now points at. */
+				const live = child.replacedBy || child;
+				live.reaped = true;
+				child.reaped = true;
+				const idx = parent.children.indexOf(child);
+				if (idx >= 0) parent.children.splice(idx, 1);
+				this._retireProcessMemory(live);
+				if (this.processes.get(childPid) === live) this.processes.delete(childPid);
+			}
+		}
+	}
+
 	runModule(argvPtrRaw, argcRaw, envPtrRaw, envcRaw) {
 		this.log('[c6os] runModule requested');
-		if (!this.agentWasmBytes) return BigInt(E.ENOSYS);
 		if (this._moduleActive) return BigInt(E.EBUSY);
 		const shellMem = this._guestMemRef ? this._guestMemRef.mem : null;
 		let argv;
@@ -11055,6 +11186,9 @@ export class Runtime {
 		} catch (err) {
 			this.log(`[c6os] runModule rejected the guest argv/env: ${err && err.message}`);
 			return BigInt(E.EFAULT);
+		}
+		if (!this.agentWasmBytes) {
+			return this._runModuleInstalledFallback(argv, envp);
 		}
 		argv = this._agentModuleArgv(argv.length ? argv : ['uya-agent'], envp);
 		this._moduleActive = true;
