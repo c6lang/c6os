@@ -127,12 +127,33 @@ const SUITES = [
 		why: 'the /etc/hosts record the page installs over docker\'s 0-byte ' +
 			'placeholder (`docker export` writes the run-time bind mount out ' +
 			'empty, so `getent hosts localhost` answered rc 2 and `ping ' +
-			'localhost` "bad address"): the installed bytes are ' +
-			'`127.0.0.1<TAB>localhost\\n` exactly, the guest reads 20 B and ' +
-			'`getent hosts localhost` / `getent hosts 127.0.0.1` answer ' +
-			'`127.0.0.1 localhost localhost` with rc 0, the record is read-only, ' +
+			'localhost` "bad address"): the installed bytes are the two lines ' +
+			'`127.0.0.1<TAB>localhost\\n127.0.1.1<TAB>c6os\\n` exactly (35 B — ' +
+			'the second names the kernel nodename; /etc/hostname is synthesized ' +
+			'FIRST by installHostname and this record names it, see the hostname ' +
+			'suite), the guest reads 35 B and `getent hosts localhost` answers ' +
+			'`127.0.0.1 localhost localhost` with rc 0 (measured reverse lookup: ' +
+			'`getent hosts 127.0.0.1` still answers localhost, the first record; ' +
+			'`getent hosts 127.0.1.1` answers c6os), the record is read-only, ' +
 			'the container\'s own row is still the zero-byte export, and a REAL ' +
 			'image /etc/hosts (the minirootfs\'s 79 B file) is never replaced ' +
+			'(no browser, no docker)',
+	},
+	{
+		id: 'hostname',
+		file: 'web/x64-alpine/tests/check-hostname-node.mjs',
+		args: [],
+		why: 'the /etc/hostname record synthesized over docker\'s 0-byte ' +
+			'placeholder from the wasm kernel uname nodename "c6os" ' +
+			'(abi/wasm-linux/wasm_linux_abi.c6, lx_uname field 1): the installed ' +
+			'bytes are `c6os\\n` exactly (5 B, page-installed row, image mode ' +
+			'kept), in the real guest `hostname` == `uname -n` == ' +
+			'`cat /etc/hostname`, `getent hosts $(hostname)` rc 0 naming c6os ' +
+			'and `getent hosts localhost` still rc 0, blank/all-NUL nameless ' +
+			'files are synthesized, a REAL image /etc/hostname (the minirootfs ' +
+			'`localhost\\n` and a synthetic `c6os-test\\n`) is never replaced, ' +
+			'and the neighbouring placeholders are gated as-is (/etc/resolv.conf ' +
+			'already synthesized, /.dockerenv the untouched 0 B marker) ' +
 			'(no browser, no docker)',
 	},
 	{

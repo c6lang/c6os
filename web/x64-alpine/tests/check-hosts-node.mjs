@@ -26,23 +26,29 @@
  * placeholder (empty or missing).  It names `localhost` at 127.0.0.1 only:
  * docker's run-time file also names it at ::1, musl then prefers that record
  * (see the measurement above), and every loopback service this page installs
- * is the v4 one (the UDP/53 DNS proxy in RESOLV_CONF).
+ * is the v4 one (the UDP/53 DNS proxy in RESOLV_CONF).  Since the hostname
+ * fix, a second line names the host itself at 127.0.1.1 — /etc/hostname is
+ * synthesized FIRST (installHostname, from the kernel nodename), and this
+ * record names the hostname that step installed, so
+ * `getent hosts $(hostname)` resolves too (check-hostname-node.mjs).
  *
  * WHAT IS GATED (all on the committed bytes, no docker, no browser):
  *
  *   1. the container's own /etc/hosts and /etc/hostname ROWS are still the
  *      zero-byte files docker exported — the page adds a table row, it never
  *      rewrites the container;
- *   2. the installed record is `127.0.0.1\tlocalhost\n` byte for byte, and the
- *      guest reads 20 bytes out of it;
+ *   2. the installed record is the two lines
+ *      `127.0.0.1\tlocalhost\n127.0.1.1\tc6os\n` byte for byte (35 B), and
+ *      the guest reads 35 bytes out of it;
  *   3. `getent hosts localhost` answers `127.0.0.1 localhost localhost` with
  *      rc 0 and `ping localhost` resolves (the two failures above are gone);
  *   4. NOT OVERWRITTEN: the minirootfs container (image/image.c6img.gz) carries
  *      a real 79-byte /etc/hosts, and booting that one must keep those bytes,
  *      the image's mode, and no page-installed row;
- *   5. the `<hostname>` line appears only when the image names the host: a
- *      0-byte /etc/hostname yields the loopback line alone, a real one yields
- *      `127.0.1.1 <name>` as well.
+ *   5. the `127.0.1.1 <name>` line names the image's /etc/hostname when it
+ *      has one, and the kernel nodename `c6os` when the image's copy is
+ *      nameless (the shipped 0-byte export): never no line at all, so
+ *      `getent hosts $(hostname)` resolves in both branches.
  *
  * Run:
  *   node web/x64-alpine/tests/check-hosts-node.mjs
@@ -98,7 +104,8 @@ const uyaEntry = (p) => uyaManifest.entries.find((e) => e.path === p);
  * installing a record nobody needs. */
 eq('0: the single-file container\'s /etc/hosts row is docker\'s 0-byte '
 	+ 'placeholder', uyaEntry('/etc/hosts') && uyaEntry('/etc/hosts').size, 0);
-eq('0: and its /etc/hostname row is one too (so no hostname line below)',
+eq('0: and its /etc/hostname row is one too (synthesized below; '
+	+ 'check-hostname-node.mjs gates that file)',
 	uyaEntry('/etc/hostname') && uyaEntry('/etc/hostname').size, 0);
 check('0: the minirootfs container carries a REAL /etc/hosts (the '
 	+ 'non-overwrite case)',
@@ -107,21 +114,23 @@ check('0: the minirootfs container carries a REAL /etc/hosts (the '
 	JSON.stringify(baseManifest.entries.find((e) => e.path === '/etc/hosts')));
 
 /* ---- 1. the installed record, on the real VFS ------------------------- */
-const HOSTS_WANT = '127.0.0.1\tlocalhost\n';
+const HOSTS_LOOPBACK = '127.0.0.1\tlocalhost\n';
+const HOSTS_WANT = HOSTS_LOOPBACK + '127.0.1.1\tc6os\n';
 const uyaFs = new vfs.ImageFs(uyaManifest, uya.blob);
 const hostsNode = uyaFs.nodes.get('/etc/hosts');
 if (check('1: /etc/hosts resolved to a file node',
 	!!hostsNode && hostsNode.kind === 'file' && !!hostsNode.data)) {
-	eq('1: the installed /etc/hosts is `127.0.0.1\\tlocalhost\\n`, byte for byte',
+	eq('1: the installed /etc/hosts is the two records, byte for byte',
 		Buffer.from(hostsNode.data).toString('latin1'), HOSTS_WANT);
-	eq('1: ... 20 bytes', hostsNode.data.length, 20);
+	eq('1: ... 35 bytes', hostsNode.data.length, 35);
 	eq('1: it is marked as a page-installed row', hostsNode.extra, true);
 	eq('1: and it keeps the image row\'s mode (0755 as docker exported it)',
 		hostsNode.mode, 0o755);
 }
 const hostsContent = typeof imageExtra.hostsFileContent === 'function'
 	? imageExtra.hostsFileContent() : null;
-eq('1: hostsFileContent() is that same text', hostsContent, HOSTS_WANT);
+eq('1: hostsFileContent() with no name is the loopback line alone',
+	hostsContent, HOSTS_LOOPBACK);
 
 /* ---- 2. the guest answers, through the promoted getent ---------------- */
 const PAGE_ENVP = ['PATH=/usr/local/bin:/bin:/sbin:/usr/bin:/usr/sbin',
@@ -161,12 +170,19 @@ const getentSelf = await bootUya(['/bin/sh', '-c',
 	'getent hosts 127.0.0.1; echo A=$?']);
 eq('2: `getent hosts 127.0.0.1` reverse-resolves to localhost, as in docker',
 	getentSelf.text, '127.0.0.1         localhost  localhost\nA=0\n');
+const getentNodename = await bootUya(['/bin/sh', '-c',
+	'getent hosts 127.0.1.1; echo A=$?']);
+eq('2: `getent hosts 127.0.1.1` reverse-resolves to the kernel nodename',
+	getentNodename.text, '127.0.1.1         c6os  c6os\nA=0\n');
 const hostsCat = await bootUya(['/bin/sh', '-c', 'cat /etc/hosts']);
-eq('2: `cat /etc/hosts` prints the one record', hostsCat.text, HOSTS_WANT);
+eq('2: `cat /etc/hosts` prints the two records', hostsCat.text, HOSTS_WANT);
 const hostsBytes = await bootUya(['/bin/sh', '-c', 'wc -c < /etc/hosts']);
-check('2: `wc -c < /etc/hosts` is 20',
-	/^20$/m.test(hostsBytes.text), JSON.stringify(hostsBytes.text));
-/* `ping` cannot open its raw socket in this guest (a separate, pre-existing
+check('2: `wc -c < /etc/hosts` is 35',
+	/^35$/m.test(hostsBytes.text), JSON.stringify(hostsBytes.text));
+/* Reverse lookup with BOTH lines installed, measured on the real guest:
+ * `getent hosts 127.0.0.1` still answers localhost (the first record, in
+ * file order) — the 127.0.1.1 line does not shadow it. `ping` cannot
+ * open its raw socket in this guest (a separate, pre-existing
  * gap), so what is gated here is the RESOLUTION: the old answer was
  * "ping: bad address 'localhost'". */
 const pingLocalhost = await bootUya(['/bin/sh', '-c', 'ping -c 1 localhost']);
@@ -200,9 +216,10 @@ eq('4: the page-installed row count for /etc/hosts is zero on that image',
 		.length, 0);
 
 /* ---- 5. the `<hostname>` line, both branches -------------------------- */
-/* A /etc/hostname with content is the only thing that adds the 127.0.1.1
- * line; the shipped images export it as 0 bytes, so the loopback line alone is
- * what the page installs in practice (checked in §1). */
+/* installHostname runs FIRST: a named /etc/hostname is kept and named at
+ * 127.0.1.1; a nameless one (the shipped 0-byte export) is synthesized as
+ * the kernel nodename `c6os`, and installHosts names that.  The loopback
+ * line alone is NOT what the shipped image installs any more (§1). */
 const withHostname = (name) => {
 	const blob2 = Buffer.concat([Buffer.from(uya.blob), Buffer.from(name)]);
 	const entries = uyaManifest.entries.map((entry) => {
@@ -219,12 +236,12 @@ const withHostname = (name) => {
 	return new vfs.ImageFs({ ...uyaManifest, entries }, blob2);
 };
 const emptyHosts = withHostname('').nodes.get('/etc/hosts');
-eq('5: a 0-byte /etc/hostname installs the loopback line alone',
+eq('5: a 0-byte /etc/hostname installs loopback + the kernel nodename line',
 	Buffer.from(emptyHosts.data).toString('latin1'), HOSTS_WANT);
 const namedHosts = withHostname('c6os-test\n').nodes.get('/etc/hosts');
 eq('5: a real /etc/hostname adds `127.0.1.1 <name>`',
 	Buffer.from(namedHosts.data).toString('latin1'),
-	HOSTS_WANT + '127.0.1.1\tc6os-test\n');
+	HOSTS_LOOPBACK + '127.0.1.1\tc6os-test\n');
 
 /* ---- verdict ---------------------------------------------------------- */
 console.log('');
@@ -234,5 +251,6 @@ if (failures) {
 	process.exit(1);
 }
 console.log('PASS: /etc/hosts record installed over docker\'s 0-byte '
-	+ 'placeholder — `getent hosts localhost` and `ping localhost` resolve, a '
+	+ 'placeholder — `getent hosts localhost` and `ping localhost` resolve, '
+	+ '`getent hosts $(hostname)` resolves via the 127.0.1.1 nodename line, a '
 	+ 'real image file is never replaced, the container is unmodified');

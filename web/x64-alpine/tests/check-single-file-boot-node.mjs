@@ -1437,9 +1437,11 @@ for (const line of PS_USAGE_LINES) {
  *   `ls / | head -3`             -> 3 lines, then the prompt
  *   `ls / | head -1; echo RC=$?` -> RC=0
  *   `cat /etc/hosts | wc -l`     -> 7 (docker's run-time file; the guest has
- *                                   the page's one-line loopback record, so
- *                                   this leg pins "the pipe agrees with the
- *                                   direct read" instead of docker's count)
+ *                                   the page's two-line record — loopback +
+ *                                   the kernel nodename at 127.0.0.1's neighbour
+ *                                   127.0.1.1 — so this leg pins "the pipe
+ *                                   agrees with the direct read" instead of
+ *                                   docker's count)
  *   `yes | head -2; echo Z=$?`   -> y, y, Z=0
  */
 /* The shell's own prompt is the last thing it writes before it waits again;
@@ -1460,13 +1462,15 @@ check('typed prompt: `echo hi | cat` prints its one line',
 	/^hi$/m.test(pipeHi), JSON.stringify(pipeHi.slice(-200)));
 check('typed prompt: ``echo hi | cat`` gives the prompt back',
 	promptBack(pipeHi), JSON.stringify(pipeHi.slice(-80)));
-/* The guest's /etc/hosts is the page-installed one-line loopback record (§2b),
- * so the pipe must count that record and agree with the direct read. */
+/* The guest's /etc/hosts is the page-installed two-line record (§2b: the
+ * loopback record plus the 127.0.1.1 kernel-nodename line installed since
+ * the hostname fix), so the pipe must count both records and agree with
+ * the direct read. */
 const hostsPipe = await pipeChunk('cat /etc/hosts | wc -l');
 const hostsDirect = await pipeChunk('wc -l < /etc/hosts');
-check('typed prompt: `cat /etc/hosts | wc -l` counts the one record and '
+check('typed prompt: `cat /etc/hosts | wc -l` counts the two records and '
 	+ 'agrees with the direct read',
-	countIn(hostsPipe) === '1' && countIn(hostsPipe) === countIn(hostsDirect),
+	countIn(hostsPipe) === '2' && countIn(hostsPipe) === countIn(hostsDirect),
 	JSON.stringify([hostsPipe.slice(-100), hostsDirect.slice(-100)]));
 const lsHead = await pipeChunk('ls / | head -3');
 check('typed prompt: `ls / | head -3` lists the root',
