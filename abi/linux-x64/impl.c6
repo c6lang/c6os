@@ -1,0 +1,409 @@
+#define LINUX_ABI_IFACE_DECLS_ONLY 1
+#include "linux/linux_abi.c6"
+
+/* c6os Linux ABI 的 **native x64 Linux 实现**（abi/<arch>/impl.c6 的 native 一份）。
+ *
+ * 与 wasm 版（abi/wasm-linux/impl.c6）同形：实现 abi/linux/linux_abi.c6 声明的
+ * 语义操作（linux_abi_read/write/...），并把其余号作为**架构扩展**
+ * linux_abi_arch_extra() 暴露给入口；native 入口 linux_syscall() 与 wasm 适配器
+ * 同构（三条硬语义不变：nr 高 32 位 -> -EINVAL、exit 真正退出、NOT_MINE 转架构扩展）。
+ *
+ * Native 语义与 wasm 的根本区别：指针是**真实宿主指针**，结构布局是内核布局，
+ * 每个操作直接发一条真实宿主 syscall，内核原样回结果（-errno 约定天然一致，
+ * 不需要 wasm 的 scratch 桥、fd->宿主 fd 映射或 32 位偏移校验）。errno 值与
+ * x86_64 Linux 一致（见 include/c6os-linux-abi/c6os_linux_abi.h 的权威表）。
+ *
+ * syscall 机制（实测定案，c6c 0.6.7 直编后端）：
+ *   - 单条 `__asm__ volatile("syscall")` + 约束寄存器（"a"=nr、"D"=a0、
+ *     "S"=a1、"d"=a2）在 c6c 上可靠执行（探针 write 返回字节数正确）；
+ *   - 多行模板 / 逐条 mov 语句给 r10/r8/r9 传第 4~6 参数在 c6c 上**不可靠**
+ *     （mov 操作数替换不生效、register 变量不落位），故本实现只发 <=3 参数的
+ *     syscall；需要第 4+ 参数的号在架构扩展里如实回 -ENOSYS（见文件尾清单），
+ *     这是 c6c asm 操作数替换的工具链限制，不是语义缺失的假成功；
+ *   - openat(257) 的 mode 是第 4 参数：dirfd==AT_FDCWD 或路径为绝对路径时
+ *     等价于 open(2)（mode 落第三参数 rdx，可走裸 syscall）；其余 dirfd 相对
+ *     路径走 libc openat 包装并把 errno 映射回 -errno。
+ *
+ * linux_abi_exit 在 native 上**真正结束进程**（exit_group(231)），不只记账：
+ * native 没有宿主桥可抛 sentinel，继续执行等于谎报退出。
+ */
+
+/* libc openat 包装：仅 openat 的 dirfd 相对路径分支使用（见上）。固定参数
+ * 原型：第 4 参数 mode 按 SysV 落 rcx，正是变参 openat 读取的位置。 */
+extern i64 openat(i32 dirfd, void *path, i64 flags, i64 mode);
+extern i32 *__errno_location(void);
+
+/* x86_64 errno（与 c6os_linux_abi.h 权威表一致；本文件只收用到的）。 */
+#define LX64_EFAULT 14
+#define LX64_EINVAL 22
+#define LX64_ENOSYS 38
+
+#define LX64_AT_FDCWD (-100)
+#define LX64_O_CREAT  0100
+
+/* nr 高 32 位非 0（含负数）= 不是 x86_64 Linux 号，与 wasm 适配器同一条语义：
+ * 不做 32 位截断。 */
+static int lx64_nr_ok(i64 nr) {
+    u64 un = (u64)nr;
+    if ((un >> 32) != 0ull) {
+        return 0;
+    }
+    return 1;
+}
+
+/* ====================================================================== */
+/* 裸 syscall 助手（<=3 参数；结果即内核 rax：>= 0 成功，-errno 失败）      */
+/* ====================================================================== */
+
+static i64 lx64_sys0(i64 nr) {
+    i64 r = 0;
+    __asm__ volatile ("syscall" : "=a"(r) : "a"(nr)
+                      : "rcx", "r11", "memory");
+    return r;
+}
+
+static i64 lx64_sys1(i64 nr, i64 a0) {
+    i64 r = 0;
+    __asm__ volatile ("syscall" : "=a"(r) : "a"(nr), "D"(a0)
+                      : "rcx", "r11", "memory");
+    return r;
+}
+
+static i64 lx64_sys2(i64 nr, i64 a0, i64 a1) {
+    i64 r = 0;
+    __asm__ volatile ("syscall" : "=a"(r) : "a"(nr), "D"(a0), "S"(a1)
+                      : "rcx", "r11", "memory");
+    return r;
+}
+
+static i64 lx64_sys3(i64 nr, i64 a0, i64 a1, i64 a2) {
+    i64 r = 0;
+    __asm__ volatile ("syscall" : "=a"(r) : "a"(nr), "D"(a0), "S"(a1), "d"(a2)
+                      : "rcx", "r11", "memory");
+    return r;
+}
+
+/* ====================================================================== */
+/* abi/linux/linux_abi.c6 的 native 实现                                  */
+/*                                                                        */
+/* 号与参数顺序同接口表。指针是真实宿主指针，不做 32 位截断/范围校验：     */
+/* 坏指针由内核回 -EFAULT，count==0 的 read/write 由内核回 0，与真实      */
+/* Linux 进程逐字一致。                                                  */
+/* ====================================================================== */
+
+LinuxAbiRet linux_abi_read(i32 fd, LinuxAbiPtr buf, i64 count) {
+    return lx64_sys3(0ll, (i64)fd, buf, count);
+}
+
+/* x64 的 write 只有 3 个参数，第 4 个 ABI 字（flags）在 native 上无对应物，
+ * 忽略（wasm 版保留它是为了 legacy obj_write 的 flags 约定）。 */
+LinuxAbiRet linux_abi_write(i32 fd, LinuxAbiPtr buf, i64 count, i64 flags) {
+    (void)flags;
+    return lx64_sys3(1ll, (i64)fd, buf, count);
+}
+
+LinuxAbiRet linux_abi_close(i32 fd) {
+    return lx64_sys1(3ll, (i64)fd);
+}
+
+/* fstat：内核直接写 144 字节 LinuxAbiStat 到调用方缓冲，不走任何桥。 */
+LinuxAbiRet linux_abi_fstat(i32 fd, LinuxAbiPtr statbuf) {
+    return lx64_sys2(5ll, (i64)fd, statbuf);
+}
+
+LinuxAbiRet linux_abi_poll(LinuxAbiPtr fds, i64 nfds, i64 timeout_ms) {
+    return lx64_sys3(7ll, fds, nfds, timeout_ms);
+}
+
+LinuxAbiRet linux_abi_lseek(i32 fd, i64 offset, i32 whence) {
+    return lx64_sys3(8ll, (i64)fd, offset, (i64)whence);
+}
+
+/* ioctl：裸发内核，TCGETS 的 36 字节 x64 termios 与 TCSETS 的回写都由内核
+ * 按内核布局完成（如 /dev/null 上回 -ENOTTY(25)）。 */
+LinuxAbiRet linux_abi_ioctl(i32 fd, u32 request, LinuxAbiPtr arg) {
+    return lx64_sys3(16ll, (i64)fd, (i64)request, arg);
+}
+
+LinuxAbiRet linux_abi_dup(i32 fd) {
+    return lx64_sys1(32ll, (i64)fd);
+}
+
+LinuxAbiRet linux_abi_dup2(i32 oldfd, i32 newfd) {
+    return lx64_sys2(33ll, (i64)oldfd, (i64)newfd);
+}
+
+LinuxAbiRet linux_abi_dup3(i32 oldfd, i32 newfd, i32 flags) {
+    return lx64_sys3(292ll, (i64)oldfd, (i64)newfd, (i64)flags);
+}
+
+LinuxAbiRet linux_abi_nanosleep(LinuxAbiPtr req, LinuxAbiPtr rem) {
+    return lx64_sys2(35ll, req, rem);
+}
+
+LinuxAbiRet linux_abi_getpid(void) {
+    return lx64_sys0(39ll);
+}
+
+LinuxAbiRet linux_abi_gettid(void) {
+    return lx64_sys0(186ll);
+}
+
+LinuxAbiRet linux_abi_fcntl(i32 fd, i32 cmd, i64 arg) {
+    return lx64_sys3(72ll, (i64)fd, (i64)cmd, arg);
+}
+
+/* getcwd(79)：内核直接回**含结尾 NUL** 的长度（与 wasm 语义一致；wasm 要
+ * 手工 +1 是因为宿主通道不回 NUL，native 没有这层）。缓冲太小（含 0）由
+ * 内核回 -ERANGE。 */
+LinuxAbiRet linux_abi_getcwd(LinuxAbiPtr buf, i64 size) {
+    return lx64_sys2(79ll, buf, size);
+}
+
+LinuxAbiRet linux_abi_gettimeofday(LinuxAbiPtr tv, LinuxAbiPtr tz) {
+    return lx64_sys2(96ll, tv, tz);
+}
+
+LinuxAbiRet linux_abi_clock_gettime(i32 clock_id, LinuxAbiPtr ts) {
+    return lx64_sys2(228ll, (i64)clock_id, ts);
+}
+
+/* openat(257)：mode 是第 4 参数（r10），c6c 的多参数 asm 落位不可靠（见
+ * 文件头）。AT_FDCWD / 绝对路径等价于 open(2)：mode 落第三参数 rdx，走
+ * 裸 syscall 精确发内核；其余相对 dirfd 路径走 libc openat 包装。
+ * OPEN 的 flags/access 模式校验（负值、O_ACCMODE==3 -> EINVAL）与内核一致，
+ * 由内核判定，这里不重复（wasm 版因 fd 对象表需要预检，native 不需要）。 */
+LinuxAbiRet linux_abi_openat(i32 dirfd, LinuxAbiPtr path, i32 flags,
+                             i32 mode) {
+    i64 fd = 0;
+    if (dirfd == (i32)LX64_AT_FDCWD ||
+        (path != 0 && ((u8 *)(void *)path)[0] == (u8)0x2f)) {
+        return lx64_sys3(2ll, path, (i64)flags, (i64)mode);
+    }
+    fd = openat(dirfd, (void *)path, (i64)flags, (i64)mode);
+    if (fd < 0) {
+        i32 e = *__errno_location();
+        if (e > 0) {
+            return (i64)(-e);
+        }
+        return (i64)(-LX64_EINVAL);
+    }
+    return fd;
+}
+
+/* exit/exit_group：native 上真正结束进程。exit(60) 与 exit_group(231) 对
+ * 单线程进程等价（都发 exit_group；多线程时 exit 只退当前线程——native
+ * 宿主进程语义以整进程退出为准，与契约的目标一致）。syscall 不返回；
+ * 万一返回（不可能）死循环等待，不谎报成功。 */
+LinuxAbiRet linux_abi_exit(i64 status, i32 group) {
+    (void)group;
+    (void)lx64_sys1(231ll, status);
+    for (;;) {
+        __asm__ volatile ("" ::: "memory");
+    }
+    return 0;
+}
+
+/* ====================================================================== */
+/* 架构扩展：语义接口之外的号                                             */
+/*                                                                        */
+/* Native 取向是真实的：范围内的号（<=3 参数）直接发宿主内核，拿回内核    */
+/* 的真实结果（包括真实 pid、真实 uname、真实随机数……）。第 4+ 参数的号  */
+/* （rt_sigaction 13、rt_sigprocmask 14、readlinkat 267、renameat 264、  */
+/* renameat2 316、statx 332、rseq 334、prlimit64 302、newfstatat 262、  */
+/* faccessat2 439、clock_nanosleep 230、socket 的 sendto/recvfrom/       */
+/* setsockopt/getsockopt 44/45/54/55 等）受 c6c asm 限制发不出去，如实   */
+/* 回 -ENOSYS：明确缺口，不伪造成功。待 c6c 支持多参数 asm 后逐号放开。  */
+/* ====================================================================== */
+
+i64 linux_abi_arch_extra(i64 nr, i64 a0, i64 a1, i64 a2, i64 a3, i64 a4,
+                         i64 a5) {
+    u32 sysnr = 0;
+
+    (void)a3;
+    (void)a4;
+    (void)a5;
+
+    if (lx64_nr_ok(nr) == 0) {
+        return (i64)(-LX64_EINVAL);
+    }
+    sysnr = (u32)nr;
+
+    /* exit(60)/exit_group(231)：适配器已在入口接走（linux_abi_exit），
+     * 这里再兜一次，保证直调 arch_extra 的调用方同样真正退出。 */
+    if (sysnr == 60u || sysnr == 231u) {
+        return linux_abi_exit(a0, (sysnr == 231u) ? 1 : 0);
+    }
+
+    /* open(2)：x64 的 open(path,flags,mode) 与 openat(AT_FDCWD,...) 等价。 */
+    if (sysnr == 2u) {
+        return lx64_sys3(2ll, a0, a1, a2);
+    }
+
+    /* stat(4)：newfstatat(262) 需要第 4 参数发不出，stat 是它的 2 参数等价形。 */
+    if (sysnr == 4u) {
+        return lx64_sys2(4ll, a0, a1);
+    }
+
+    if (sysnr == 22u) {                 /* pipe(fds) */
+        return lx64_sys1(22ll, a0);
+    }
+    if (sysnr == 293u) {                /* pipe2(fds, flags) */
+        return lx64_sys2(293ll, a0, a1);
+    }
+
+    /* socket 客户端子集里 <=3 参数的部分：socket/connect 直接发内核。
+     * sendto/recvfrom/setsockopt/getsockopt（44/45/54/55）需要 5~6 参数，
+     * 落到末尾 -ENOSYS（明确缺口）。 */
+    if (sysnr == 41u) {                 /* socket(domain, type, protocol) */
+        return lx64_sys3(41ll, a0, a1, a2);
+    }
+    if (sysnr == 42u) {                 /* connect(fd, addr, len) */
+        return lx64_sys3(42ll, a0, a1, a2);
+    }
+
+    /* 信号面：kill/tkill/tgkill 是 <=3 参数，直接发内核（真实投递）。
+     * rt_sigaction/rt_sigprocmask 需要第 4 参数（sigsetsize），-ENOSYS。 */
+    if (sysnr == 62u) {                 /* kill */
+        return lx64_sys2(62ll, a0, a1);
+    }
+    if (sysnr == 200u) {                /* tkill */
+        return lx64_sys2(200ll, a0, a1);
+    }
+    if (sysnr == 234u) {                /* tgkill */
+        return lx64_sys3(234ll, a0, a1, a2);
+    }
+
+    /* 路径变更（<=3 参数子集；带 dirfd 且需第 4 参数的变体见末尾说明）。 */
+    if (sysnr == 21u) {                 /* access(path, mode) */
+        return lx64_sys2(21ll, a0, a1);
+    }
+    if (sysnr == 80u) {                 /* chdir */
+        return lx64_sys1(80ll, a0);
+    }
+    if (sysnr == 81u) {                 /* fchdir */
+        return lx64_sys1(81ll, a0);
+    }
+    if (sysnr == 82u) {                 /* rename(old, new) */
+        return lx64_sys2(82ll, a0, a1);
+    }
+    if (sysnr == 83u) {                 /* mkdir(path, mode) */
+        return lx64_sys3(83ll, a0, a1, a2);
+    }
+    if (sysnr == 87u) {                 /* unlink */
+        return lx64_sys1(87ll, a0);
+    }
+    if (sysnr == 88u) {                 /* symlink(target, linkpath) */
+        return lx64_sys2(88ll, a0, a1);
+    }
+    if (sysnr == 89u) {                 /* readlink(path, buf, bufsiz) */
+        return lx64_sys3(89ll, a0, a1, a2);
+    }
+    if (sysnr == 90u) {                 /* chmod(path, mode) */
+        return lx64_sys2(90ll, a0, a1);
+    }
+    if (sysnr == 91u) {                 /* fchmod */
+        return lx64_sys2(91ll, a0, a1);
+    }
+    if (sysnr == 95u) {                 /* umask */
+        return lx64_sys1(95ll, a0);
+    }
+    if (sysnr == 137u) {                /* statfs(path, buf) */
+        return lx64_sys2(137ll, a0, a1);
+    }
+    if (sysnr == 138u) {                /* fstatfs(fd, buf) */
+        return lx64_sys2(138ll, a0, a1);
+    }
+    if (sysnr == 160u) {                /* setrlimit(resource, rlim) */
+        return lx64_sys2(160ll, a0, a1);
+    }
+    if (sysnr == 217u) {                /* getdents64(fd, buf, count) */
+        return lx64_sys3(217ll, a0, a1, a2);
+    }
+    if (sysnr == 218u) {                /* set_tid_address(tidptr) */
+        return lx64_sys1(218ll, a0);
+    }
+    if (sysnr == 263u) {                /* unlinkat(dirfd, path, flags) */
+        return lx64_sys3(263ll, a0, a1, a2);
+    }
+    if (sysnr == 266u) {                /* symlinkat(target, dirfd, path) */
+        return lx64_sys3(266ll, a0, a1, a2);
+    }
+    if (sysnr == 268u) {                /* fchmodat(dirfd, path, mode) 三参数形 */
+        return lx64_sys3(268ll, a0, a1, a2);
+    }
+    if (sysnr == 273u) {                /* set_robust_list(head, len) */
+        return lx64_sys2(273ll, a0, a1);
+    }
+
+    /* 身份/进程状态：真实内核值（wasm 版回退的单进程常量在 native 不需要）。 */
+    if (sysnr == 39u) {                 /* getpid（语义面已有，兜底） */
+        return lx64_sys0(39ll);
+    }
+    if (sysnr == 63u) {                 /* uname */
+        return lx64_sys1(63ll, a0);
+    }
+    if (sysnr == 102u || sysnr == 107u || sysnr == 104u || sysnr == 108u) {
+        return lx64_sys0((i64)sysnr);   /* getuid/geteuid/getgid/getegid */
+    }
+    if (sysnr == 110u) {                /* getppid */
+        return lx64_sys0(110ll);
+    }
+    if (sysnr == 111u) {                /* getpgrp */
+        return lx64_sys0(111ll);
+    }
+    if (sysnr == 115u) {                /* getgroups */
+        return lx64_sys2(115ll, a0, a1);
+    }
+    if (sysnr == 118u || sysnr == 120u) { /* getresuid / getresgid */
+        return lx64_sys3((i64)sysnr, a0, a1, a2);
+    }
+    if (sysnr == 157u) {                /* prctl(option, arg2) */
+        return lx64_sys2(157ll, a0, a1);
+    }
+    if (sysnr == 204u) {                /* sched_getaffinity */
+        return lx64_sys3(204ll, a0, a1, a2);
+    }
+    if (sysnr == 318u) {                /* getrandom(buf, len, flags) */
+        return lx64_sys3(318ll, a0, a1, a2);
+    }
+
+    /* madvise(28)：3 参数，直接发内核。 */
+    if (sysnr == 28u) {
+        return lx64_sys3(28ll, a0, a1, a2);
+    }
+
+    /* 未收录、或需要第 4+ 参数发不出去的号（清单见本节开头）：-ENOSYS，
+     * 与 wasm 版对未收录号的口径一致，绝不伪造成功。 */
+    return (i64)(-LX64_ENOSYS);
+}
+
+/* ====================================================================== */
+/* native 入口：与 wasm 适配器（abi/wasm-linux/wasm_linux_abi.c6）同构    */
+/*                                                                        */
+/* 三条硬语义：                                                          */
+/*   1. nr 高 32 位非 0（含负数）-> -EINVAL，不做 32 位截断；              */
+/*   2. exit/exit_group -> linux_abi_exit() 真正退出（native 无宿主桥）； */
+/*   3. 语义号 -> linux_abi_dispatch()；NOT_MINE -> linux_abi_arch_extra()。*/
+/* ====================================================================== */
+
+i64 linux_syscall(i64 nr, i64 a0, i64 a1, i64 a2, i64 a3, i64 a4, i64 a5) {
+    u32 sysnr = 0;
+    i64 r = 0;
+
+    if (lx64_nr_ok(nr) == 0) {
+        return (i64)(-LX64_EINVAL);
+    }
+    sysnr = (u32)nr;
+
+    if (sysnr == 60u || sysnr == 231u) {
+        return linux_abi_exit(a0, (sysnr == 231u) ? 1 : 0);
+    }
+
+    r = linux_abi_dispatch((u64)sysnr, a0, a1, a2, a3, a4, a5);
+    if (r != (i64)LINUX_ABI_NOT_MINE) {
+        return r;
+    }
+
+    return linux_abi_arch_extra(nr, a0, a1, a2, a3, a4, a5);
+}

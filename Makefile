@@ -4929,6 +4929,39 @@ check-wasm-linux-abi: $(WASM_BUILD)/c6os.wasm
 	$(WASM_NODE) tools/wasm-linux-abi/check-socket-echo.mjs $<
 	$(WASM_NODE) tools/wasm-linux-abi/check-signals.mjs $<
 
+# ---- native x64 Linux ABI 实现（abi/linux-x64/impl.c6，静态选择）----
+# 与 wasm 链互为镜像：wasm 链选 abi/wasm-linux/impl.c6，本节选
+# abi/linux-x64/impl.c6（同一组 linux_abi_* 符号 + linux_abi_dispatch）。
+# 逐 TU 用 c6c -c 编 .o（不能整程序直编：c6c 自带运行时预lude拉的
+# sys/stat.h 会宏展开 st_atime 与接口结构字段冲突），再用系统 cc 链
+# glibc(SysV) 收尾——c6c 的 .o 遵循 SysV ABI，与 glibc 符号互通。
+# 验收：tests/t_linux_abi_x64.c6 打真实宿主内核（write/openat/read/
+# fstat/getpid/ioctl TCGETS=-ENOTTY/unclaimed=-4096）。
+NATIVE_ABI_BUILD := build/native-x64-linux-abi
+NATIVE_ABI_OBJS := $(NATIVE_ABI_BUILD)/t_linux_abi_x64.o \
+                   $(NATIVE_ABI_BUILD)/linux_abi.o \
+                   $(NATIVE_ABI_BUILD)/linux-x64_impl.o
+NATIVE_ABI_C6FLAGS := -c -Iinclude -Iabi
+
+$(NATIVE_ABI_BUILD)/t_linux_abi_x64.o: tests/t_linux_abi_x64.c6 abi/linux/linux_abi.c6 include/c6os/types.h
+	@mkdir -p $(dir $@)
+	$(C6CC) $(NATIVE_ABI_C6FLAGS) -o $@ $<
+
+$(NATIVE_ABI_BUILD)/linux_abi.o: abi/linux/linux_abi.c6 include/c6os/types.h
+	@mkdir -p $(dir $@)
+	$(C6CC) $(NATIVE_ABI_C6FLAGS) -o $@ $<
+
+$(NATIVE_ABI_BUILD)/linux-x64_impl.o: abi/linux-x64/impl.c6 abi/linux/linux_abi.c6 include/c6os/types.h
+	@mkdir -p $(dir $@)
+	$(C6CC) $(NATIVE_ABI_C6FLAGS) -o $@ $<
+
+$(NATIVE_ABI_BUILD)/t_linux_abi_x64: $(NATIVE_ABI_OBJS)
+	cc -o $@ $(NATIVE_ABI_OBJS)
+
+.PHONY: native-x64-linux-abi-test
+native-x64-linux-abi-test: $(NATIVE_ABI_BUILD)/t_linux_abi_x64
+	./$(NATIVE_ABI_BUILD)/t_linux_abi_x64
+
 # Host-side wrapper for the full V4 guest-make acceptance: this node driver
 # builds the guest images, then the guest make itself runs check-wasm-core.
 .PHONY: check-wasm-core-guest

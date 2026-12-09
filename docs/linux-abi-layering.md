@@ -27,8 +27,8 @@ abi/linux/linux_abi.c6   一次声明：类型、原型、分派表
    │   openat/exit
    ▼
 abi/<arch>/impl.c6       每个架构一份实现（链接期二选一）
-   · abi/wasm-linux/impl.c6   c6os wasm 内核（当前唯一实现）
-   · abi/linux-x64/impl.c6    native x64（尚未落地）
+   · abi/wasm-linux/impl.c6   c6os wasm 内核
+   · abi/linux-x64/impl.c6    native x64（已落地，见 §6）
 ```
 
 没有函数指针表、没有 vtables、没有运行时“按架构”分支：`linux_abi_dispatch()`
@@ -108,15 +108,34 @@ c6os 的 wasm 内核**必须**用 c6 0.6.3（`/home/winger/.c6os/bin/c6.bak`）�
   语义接口只覆盖规范入口。socket/信号/路径/进程状态等规范号暂时留在
   `impl.c6` 的架构扩展里，号表仍由 `wasm_linux_abi.c6` 的拒绝表把关。
 
-## 6. native x64 实现还缺什么
+## 6. native x64 实现（已落地）
 
-`abi/linux-x64/impl.c6` 需要：
+`abi/linux-x64/impl.c6` 已实现与 wasm 版同形的四件事：
 
-1. 用 `syscall` 指令（或 `include/c6os/linux_abi.h` 的 dispatcher）实现同一组
-   `linux_abi_*` 符号，参数/返回仍是 `-errno`；
-2. `fstat`/`ioctl`/`gettimeofday`/`clock_gettime` 直接写 x64 内核缓冲，
-   不走 wasm 的 scratch 桥；
-3. `linux_abi_exit` 在 native 上应真正结束进程（或交给上层 runtime），而不是
-   只记账；
-4. `Makefile` 里按 target 选择链接 `abi/linux-x64/impl.c6` 而不是
-   `abi/wasm-linux/impl.c6`——这正是“静态选择”的落点。
+1. **同一组 `linux_abi_*` 符号**：语义操作（read/write/close/fstat/poll/lseek/
+   ioctl/dup/dup2/dup3/nanosleep/getpid/gettid/fcntl/getcwd/gettimeofday/
+   clock_gettime/openat）用裸 `syscall` 指令直发宿主内核，参数/返回仍是 `-errno`；
+2. **结构直写**：`fstat`/`ioctl`/`gettimeofday`/`clock_gettime` 直接写调用方
+   的 x64 内核缓冲，不走 wasm 的 scratch 桥，指针是真实宿主指针；
+3. **`linux_abi_exit` 真正退出**：发 `exit_group(231)` 结束进程，不只记账
+  （native 没有宿主桥可抛 sentinel）；入口 `linux_syscall()` 与 wasm 适配器
+   同构（高 32 位 `-EINVAL`、exit 真退出、`NOT_MINE` 转架构扩展）；
+4. **Makefile 静态选择**：`make native-x64-linux-abi-test` 选
+   `abi/linux-x64/impl.c6`（逐 TU `c6c -c` + 系统 `cc` 链 glibc），wasm 链
+   `make check-wasm-linux-abi` 仍选 `abi/wasm-linux/impl.c6`，两条链互不干扰。
+   验收 `tests/t_linux_abi_x64.c6` 打真实宿主内核（39 条断言全过）。
+
+### 仍缺（工具链限制，不是语义缺失）
+
+c6c 0.6.7 的多参数内联汇编落位不可靠（多行模板/`mov` 语句/register 变量
+给 r10/r8/r9 传第 4~6 参数均实测失败），故 native 实现只发 ≤3 参数的 syscall：
+
+- 带第 4+ 参数的号（rt_sigaction 13、rt_sigprocmask 14、newfstatat 262、
+  faccessat2 439、renameat 264、renameat2 316、readlinkat 267、statx 332、
+  rseq 334、prlimit64 302、clock_nanosleep 230、sendto/recvfrom/setsockopt/
+  getsockopt 44/45/54/55 等）在 `linux_abi_arch_extra` 里如实回 `-ENOSYS`，
+  明确缺口，不伪造成功；
+- `openat(257)` 的 mode 是第 4 参数：AT_FDCWD/绝对路径走 `open(2)` 形态
+  （mode 落 rdx，裸 syscall 精确）；其余 dirfd 相对路径走 libc `openat`
+  包装，errno 经 `__errno_location` 映射回 `-errno`；
+- `exit(60)` 与 `exit_group(231)` 在 native 上同走 exit_group（整进程退出）。

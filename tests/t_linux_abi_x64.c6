@@ -1,0 +1,251 @@
+#define LINUX_ABI_IFACE_DECLS_ONLY 1
+#include "linux/linux_abi.c6"
+
+/* native x64 Linux ABI 真机验收（tests/t_linux_abi_x64.c6）。
+ *
+ * 链接 abi/linux/linux_abi.c6 的 linux_abi_dispatch + abi/linux-x64/impl.c6，
+ * 每条断言都走**真实宿主内核**（路径用真实文件、pid 与本进程 getpid() 对比、
+ * ioctl 打真实 /dev/null），不是 mock。
+ *
+ * 构建（见 Makefile 的 `native-x64-linux-abi-test` 目标）：各 TU 用
+ * `c6c -c -Iinclude -Iabi` 单独编出 .o，再用系统 cc 链 glibc 成可执行文件。
+ * 逐 TU 编译是必须的：c6c 的自带运行时预lude会拉它的 sys/stat.h，其中
+ * st_atime/st_mtime/st_ctime 被宏展开成 st_atim.tv_sec，与接口结构体的
+ * 同名字段冲突（"这里要 ';'（当前是 '.'）"）——单 TU 编译没有这层预lude。
+ * c6c 还要求局部变量先初始化（"variable X must be initialized"），故本
+ * 文件所有局部量都写了花括号初始化。
+ *
+ * 期望输出：ok: ... 若干行 + PASS 行；g_bad>0 时 FAIL 且退出码 1。
+ */
+
+extern i64 linux_abi_dispatch(u64 nr, i64 a0, i64 a1, i64 a2, i64 a3, i64 a4,
+                              i64 a5);
+extern i64 linux_syscall(i64 nr, i64 a0, i64 a1, i64 a2, i64 a3, i64 a4, i64 a5);
+extern i32 getpid(void);
+extern i64 write(i32 fd, void *buf, i64 count);
+
+static i64 g_ok = 0;
+static i64 g_bad = 0;
+
+static i64 slen(const char *s) {
+    i64 n = 0;
+    while (s[n] != '\0') {
+        n++;
+    }
+    return n;
+}
+
+static void says(const char *s) {
+    (void)write(1, (void *)s, slen(s));
+}
+
+static void sayi(i64 v) {
+    char b[24] = {0};
+    i64 i = 0;
+    i64 t = 0;
+    if (v < 0) {
+        says("-");
+        v = -v;
+    }
+    if (v == 0) {
+        says("0");
+        return;
+    }
+    while (v > 0) {
+        b[i] = (char)('0' + (v % 10));
+        v /= 10;
+        i++;
+    }
+    t = i - 1;
+    while (t >= 0) {
+        char c = b[t];
+        (void)write(1, (void *)&c, 1);
+        t--;
+    }
+}
+
+static void check(const char *name, i64 got, i64 want) {
+    if (got == want) {
+        g_ok++;
+        says("ok: ");
+        says(name);
+        says("\n");
+    } else {
+        g_bad++;
+        says("FAIL: ");
+        says(name);
+        says(" got=");
+        sayi(got);
+        says(" want=");
+        sayi(want);
+        says("\n");
+    }
+}
+
+int main(void) {
+    const char *msg = "hello native x64 abi\n";
+    i64 mlen = slen(msg);
+    char rbuf[64] = {0};
+    char cwd[256] = {0};
+    i64 r = 0;
+    i64 fd = 0;
+    i64 n = 0;
+    i64 i = 0;
+    struct LinuxAbiStat st = {0};
+    struct LinuxAbiTimespec ts = {0};
+    struct LinuxAbiTimeval tv = {0};
+    struct LinuxAbiTimezone tz = {0};
+    struct LinuxAbiTermios tios = {0};
+    struct LinuxAbiPollfd pfd = {0};
+    struct LinuxAbiTimespec req = {0};
+    struct LinuxAbiTimespec rem = {0};
+
+    /* write(1): 返回字节数 */
+    r = linux_abi_dispatch(1ull, 1, (i64)msg, mlen, 0, 0, 0);
+    check("write-returns-n", r, mlen);
+
+    /* openat(AT_FDCWD, 绝对路径)：mode 是第 4 参数，impl 走 open(2) 形态发内核 */
+    fd = linux_abi_dispatch(257ull, -100, (i64)"/tmp/c6os-native-abi-test.txt",
+                            65, 420, 0, 0); /* O_CREAT|O_WRONLY, 0644 */
+    check("openat-abs-fd>=0", fd >= 0 ? 1 : 0, 1);
+    if (fd >= 0) {
+        r = linux_abi_dispatch(1ull, fd, (i64)msg, mlen, 0, 0, 0);
+        check("openat-file-write", r, mlen);
+        r = linux_abi_dispatch(3ull, fd, 0, 0, 0, 0, 0);
+        check("close-file", r, 0);
+    }
+
+    /* openat 读回 + close 闭环 */
+    fd = linux_abi_dispatch(257ull, -100,
+                            (i64)"/tmp/c6os-native-abi-test.txt", 0, 0, 0, 0);
+    check("openat-read-fd>=0", fd >= 0 ? 1 : 0, 1);
+    if (fd >= 0) {
+        n = linux_abi_dispatch(0ull, fd, (i64)rbuf, 64, 0, 0, 0);
+        check("read-bytes", n, mlen);
+        check("read-content", (n == mlen && rbuf[0] == 'h' && rbuf[5] == ' ')
+                                  ? 1
+                                  : 0,
+              1);
+        r = linux_abi_dispatch(3ull, fd, 0, 0, 0, 0, 0);
+        check("close-readfd", r, 0);
+    }
+
+    /* fstat 144B：size 与文件一致、mode 是普通文件 */
+    fd = linux_abi_dispatch(257ull, -100,
+                            (i64)"/tmp/c6os-native-abi-test.txt", 0, 0, 0, 0);
+    if (fd >= 0) {
+        r = linux_abi_dispatch(5ull, fd, (i64)&st, 0, 0, 0, 0);
+        check("fstat-ret", r, 0);
+        check("fstat-size", st.st_size, mlen);
+        check("fstat-mode-reg", ((st.st_mode & 0170000u) == 0100000u) ? 1 : 0,
+              1);
+        r = linux_abi_dispatch(3ull, fd, 0, 0, 0, 0, 0);
+        check("close-fstatfd", r, 0);
+    } else {
+        check("fstat-open", 0, 1);
+    }
+
+    /* getpid == 本进程真实 pid（libc getpid）；gettid 单线程 == pid */
+    r = linux_abi_dispatch(39ull, 0, 0, 0, 0, 0, 0);
+    check("getpid", r, (i64)getpid());
+    r = linux_abi_dispatch(186ull, 0, 0, 0, 0, 0, 0);
+    check("gettid-eq-pid", r, (i64)getpid());
+
+    /* ioctl(/dev/null, TCGETS=0x5401) == -ENOTTY(25)，不是 -ENOSYS/NOT_MINE */
+    fd = linux_abi_dispatch(257ull, -100, (i64)"/dev/null", 2, 0, 0, 0);
+    check("open-devnull", fd >= 0 ? 1 : 0, 1);
+    if (fd >= 0) {
+        r = linux_abi_dispatch(16ull, fd, 0x5401, (i64)&tios, 0, 0, 0);
+        check("ioctl-devnull-TCGETS", r, -25);
+        r = linux_abi_dispatch(3ull, fd, 0, 0, 0, 0, 0);
+        check("close-devnull", r, 0);
+    }
+
+    /* lseek */
+    fd = linux_abi_dispatch(257ull, -100,
+                            (i64)"/tmp/c6os-native-abi-test.txt", 0, 0, 0, 0);
+    if (fd >= 0) {
+        r = linux_abi_dispatch(8ull, fd, 0, 0, 0, 0, 0);
+        check("lseek-set0", r, 0);
+        r = linux_abi_dispatch(8ull, fd, 5, 0, 0, 0, 0);
+        check("lseek-set5", r, 5);
+        r = linux_abi_dispatch(3ull, fd, 0, 0, 0, 0, 0);
+        check("close-lseekfd", r, 0);
+    }
+
+    /* dup / dup2 / dup3 */
+    r = linux_abi_dispatch(32ull, 1, 0, 0, 0, 0, 0);
+    check("dup-stdout", r >= 3 ? 1 : 0, 1);
+    if (r >= 3) {
+        i64 d2 = linux_abi_dispatch(33ull, r, 7, 0, 0, 0, 0);
+        check("dup2-to-7", d2, 7);
+        i64 d3 = linux_abi_dispatch(292ull, r, 8, 0, 0, 0, 0);
+        check("dup3-to-8", d3, 8);
+        r = linux_abi_dispatch(3ull, r, 0, 0, 0, 0, 0);
+        check("close-dupsrc", r, 0);
+        r = linux_abi_dispatch(3ull, 7, 0, 0, 0, 0, 0);
+        check("close-dup2dst", r, 0);
+        r = linux_abi_dispatch(3ull, 8, 0, 0, 0, 0, 0);
+        check("close-dup3dst", r, 0);
+    }
+
+    /* poll(7)：stdout POLLOUT 就绪 */
+    pfd.fd = 1;
+    pfd.events = 4; /* POLLOUT */
+    pfd.revents = 0;
+    r = linux_abi_dispatch(7ull, (i64)&pfd, 1, 0, 0, 0, 0);
+    check("poll-stdout-ready", r, 1);
+    check("poll-revents", (pfd.revents & 4u) != 0u ? 1 : 0, 1);
+
+    /* nanosleep(35) 1ms */
+    req.tv_sec = 0;
+    req.tv_nsec = 1000000;
+    rem.tv_sec = 0;
+    rem.tv_nsec = 0;
+    r = linux_abi_dispatch(35ull, (i64)&req, (i64)&rem, 0, 0, 0, 0);
+    check("nanosleep", r, 0);
+
+    /* fcntl(72) F_GETFD=1 */
+    r = linux_abi_dispatch(72ull, 1, 1, 0, 0, 0, 0);
+    check("fcntl-getfd", r >= 0 ? 1 : 0, 1);
+
+    /* getcwd(79)：返回含结尾 NUL 的长度 */
+    r = linux_abi_dispatch(79ull, (i64)cwd, 256, 0, 0, 0, 0);
+    check("getcwd-len", r > 0 ? 1 : 0, 1);
+    if (r > 0) {
+        check("getcwd-nul", cwd[r - 1] == '\0' ? 1 : 0, 1);
+    }
+
+    /* gettimeofday(96) / clock_gettime(228) */
+    r = linux_abi_dispatch(96ull, (i64)&tv, (i64)&tz, 0, 0, 0, 0);
+    check("gettimeofday", r, 0);
+    check("gettimeofday-sec", tv.tv_sec > 0 ? 1 : 0, 1);
+    r = linux_abi_dispatch(228ull, 0, (i64)&ts, 0, 0, 0, 0);
+    check("clock_gettime", r, 0);
+    check("clock-sec", ts.tv_sec > 0 ? 1 : 0, 1);
+
+    /* unclaimed nr（9999）经 dispatch == LINUX_ABI_NOT_MINE(-4096) */
+    r = linux_abi_dispatch(9999ull, 0, 0, 0, 0, 0, 0);
+    check("unclaimed-notmine", r, -4096);
+
+    /* linux_syscall 入口：高 32 位 nr -> -EINVAL(22)；arch_extra 未收录 -> -ENOSYS(38) */
+    r = linux_syscall((i64)0x100000001ll, 0, 0, 0, 0, 0, 0);
+    check("syscall-high32", r, -22);
+    r = linux_syscall(9999, 0, 0, 0, 0, 0, 0);
+    check("syscall-unclaimed-enosys", r, -38);
+
+    for (i = 0; i < 1; i++) {
+        (void)i;
+    }
+    says("ok=");
+    sayi(g_ok);
+    says(" bad=");
+    sayi(g_bad);
+    says("\n");
+    if (g_bad == 0) {
+        says("PASS\n");
+        return 0;
+    }
+    says("FAIL\n");
+    return 1;
+}
