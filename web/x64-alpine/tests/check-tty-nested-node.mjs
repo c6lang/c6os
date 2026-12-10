@@ -66,6 +66,36 @@
  *   because this transcript also carries the TUI's chat box, which echoes
  *   typed text and would otherwise fake the hit count on its own.
  *
+ * WHAT THE EXIT/ENDPOINT ASSERTIONS READ ON THIS ROUTE
+ *   The two-asset route answered the last two assertions from the adapter's
+ *   *module* record: `stats.moduleRuns[0].returned` (false = the agent left
+ *   through `exit(2)` rather than returning from main) and `stats.agent.offline`
+ *   (the launch policy's `UYA_AGENT_OFFLINE=1` opt-in, see
+ *   planAgentModuleArgv).  Neither exists here.  The agent is an installed
+ *   `kind:"program"` started through `execve`, so there is no module run at all,
+ *   and `_agentModuleArgv` -- the only writer of `stats.agent` -- is never
+ *   called; `stats.agent` stays null.  The two assertions at the end of the
+ *   case read the evidence this route really has:
+ *     - `stats.processes` rows (`stats()`).  execve keeps the pid, so the row
+ *       whose argv names uya-agent is the agent's own record, carrying `state`
+ *       ('done' once its image stopped) and `exitCode` (the status the adapter
+ *       recorded, `proc.exitCode = rc & 0xff`).  A signal death shows
+ *       128+sig, so requiring 0 excludes that too;
+ *     - the execve request's `envp`, captured by wrapping `_runExec` in the
+ *       worker (`_runExec(proc, req)` takes `req.envp` from the syscall arm).
+ *       `stats()` publishes no envp, so on this route that capture is the only
+ *       way to read the environment the agent started with.  The case exports
+ *       the dead endpoint in the *shell*, and the agent inherits it through
+ *       that execve -- the container route configures the endpoint by envp, not
+ *       by the `UYA_AGENT_OFFLINE` opt-in (planAgentModuleArgv is not on this
+ *       path; check-single-file-boot-node.mjs documents the same limit).
+ *   The honest limit: no per-process field separates "left through exit(2)"
+ *   from "returned from main()" -- both converge on the same
+ *   `proc.exitCode = rc & 0xff; proc.state = 'done'` -- so these assertions pin
+ *   the stop, the exit status and the endpoint source, and additionally assert
+ *   that NO module-return record exists.  They do not reproduce the old
+ *   `returned === false` bit, which this route cannot express.
+ *
  * OWNERSHIP NOTE
  *   The agent binary is a prebuilt artifact.  This case asserts the
  *   *user-visible* contract ("/tty opens a real pane inside the agent, and the
@@ -207,6 +237,29 @@ if (!isMainThread && workerData && workerData.mode === 'agent-run') {
 			}
 		},
 	});
+	/* The execve requests this boot handed to the adapter's image swap, in
+	 * order.  `stats()` publishes no envp, so on the container route this
+	 * capture is the only readable record of the environment the agent
+	 * started with -- which is what tells the endpoint apart from the
+	 * `UYA_AGENT_OFFLINE` opt-in (that one lives in planAgentModuleArgv, and
+	 * this route never calls it).  `_runExec(proc, req)` is the single image
+	 * swap for both the syscall arm and the Asyncify `__x64_host_execve`
+	 * bridge, and every call site reaches it through `this.`, so wrapping the
+	 * prototype observes the deployed code path without replacing it. */
+	const execReqs = [];
+	const rtProto = Object.getPrototypeOf(rt);
+	const origRunExec = rtProto._runExec;
+	rtProto._runExec = function (proc, req) {
+		try {
+			execReqs.push({
+				pid: proc ? proc.pid : null,
+				path: req && req.path,
+				argv: (req && Array.isArray(req.argv)) ? req.argv.slice() : [],
+				envp: (req && Array.isArray(req.envp)) ? req.envp.slice() : [],
+			});
+		} catch { /* never let bookkeeping break the swap */ }
+		return origRunExec.call(this, proc, req);
+	};
 	parentPort.postMessage({ type: 'ready' });
 	let out;
 	try {
@@ -214,13 +267,13 @@ if (!isMainThread && workerData && workerData.mode === 'agent-run') {
 		out = {
 			type: 'exit', rc: result.exitCode, returned: !!result.returned,
 			stats: rt.stats(), ptyCalls, fdCounts: fsys.fdCounts(),
-			x4dLogs,
+			x4dLogs, execReqs,
 		};
 	} catch (err) {
 		out = {
 			type: 'error', error: String((err && err.stack) || err),
 			stats: rt.stats(), ptyCalls, fdCounts: fsys.fdCounts(),
-			x4dLogs,
+			x4dLogs, execReqs,
 		};
 	}
 	parentPort.postMessage(out);
@@ -915,6 +968,98 @@ if (process.argv[2] === '--case') {
 				afterPane.masters - beforeTty.masters >= 1 &&
 				afterPane.slaves - beforeTty.slaves >= 1,
 				JSON.stringify({ beforeTty, afterPane }));
+			/* ---- how the agent stopped (replaces the two-asset route's -----
+			 * `moduleRuns[0].returned` check, which this route cannot feed:
+			 * the agent is an installed program reached by execve, so it
+			 * leaves no module record at all).
+			 *
+			 * The evidence is its own process row.  execve keeps the pid, so
+			 * the row whose argv names uya-agent is the agent's record, and
+			 * `stats()` publishes its `state` and `exitCode` (`proc.exitCode`,
+			 * written as `rc & 0xff` on a normal stop, `128 + sig` on a signal
+			 * death).  A row that never stopped stays 'runnable'/'running' and
+			 * has `exitCode === null`, and a signal death (^C reaching the
+			 * agent, harness SIGKILL) lands on 130/137 -- none of which is 0.
+			 * So `state === 'done' && exitCode === 0` is the honest statement
+			 * of "the agent finished through its own exit path", and it is
+			 * falsifiable: make the agent die from a signal, or leave it
+			 * running, and this goes red.
+			 *
+			 * NOTE ON THE OLD LABEL: it read "exited through exit(2), not by
+			 * returning", but the `2` there named the *module-exit* mechanism
+			 * (the C6OS_NR_MODULE_RUN family), and the assertion itself only
+			 * compared `!run.returned && !run.trap` -- it never compared a
+			 * status of 2.  On this route the installed agent stops with
+			 * status 0 (measured on the same container boot in
+			 * check-agent-tui-epoll-node.mjs: `[x4d] exit pid=2 rc=0
+			 * mode=normal`, `wait4 ... status=0 exit=0`), so asserting a "2"
+			 * here would be wrong.  What the pair below preserves is the
+			 * substance: the agent ran as the installed program, stopped
+			 * through its own exit path, and did NOT go through a module
+			 * return. */
+			/* Identify the agent's launch by the *basename* of the path it was
+			 * exec'd with (or of argv[0]), not by a substring: the agent
+			 * re-execs busybox as `cat /root/.uya-agent/tls_pins`, whose argv
+			 * carries "uya-agent" inside the argument, and a `includes()`
+			 * filter would happily pick that row instead of the agent.  The
+			 * route resolves the bare `uya-agent` typed at the prompt through
+			 * PATH, so the execve names the absolute path (see
+			 * check-agent-tui-epoll-node.mjs: `installed image
+			 * /usr/local/bin/uya-agent`). */
+			const baseName = (p) =>
+				(p === undefined || p === null ? '' : String(p)).split('/').pop();
+			const isAgentRequest = (r) => r &&
+				(baseName(r.path) === 'uya-agent' ||
+					baseName((Array.isArray(r.argv) ? r.argv : [])[0]) ===
+						'uya-agent');
+			const execReqs = (fin && fin.execReqs) || [];
+			const agentReq = execReqs.filter(isAgentRequest).pop() || null;
+			const reqEnv = (agentReq && Array.isArray(agentReq.envp))
+				? agentReq.envp : [];
+			/* ---- how the agent stopped -------------------------------------
+			 * The row is the agent's own: execve keeps the pid, so the pid
+			 * captured with the launch above names the live process *and* the
+			 * record it leaves behind.  Linking them (rather than scanning
+			 * argv) is what keeps the `cat /root/.uya-agent/tls_pins` rows out
+			 * of this assertion. */
+			const procRows = (fin && fin.stats && fin.stats.processes) || [];
+			const agentPid = agentReq ? agentReq.pid : null;
+			const agentRow = agentPid === null ? null :
+				(procRows.filter((r) => r.pid === agentPid).pop() || null);
+			const moduleRuns = (fin && fin.stats && fin.stats.moduleRuns) || [];
+			wantTrue('the agent stopped through its own exit path ' +
+				'(process row done, status 0, no module-return record)',
+				!!agentRow && agentRow.state === 'done' &&
+				agentRow.exitCode === 0 && !agentRow.trap &&
+				moduleRuns.length === 0,
+				'pid=' + JSON.stringify(agentPid) +
+				' agentRow=' + JSON.stringify(agentRow) +
+				' moduleRuns=' + JSON.stringify(moduleRuns.length) +
+				' (a still-running agent shows state runnable/running with a ' +
+				'null status; a ^C or harness signal death shows 130/137; a ' +
+				'module-return route would leave a moduleRuns record)');
+			/* ---- the endpoint the agent was launched with ------------------
+			 * The container route configures uya-agent through the envp of the
+			 * execve that starts it: `planAgentModuleArgv` -- the only writer
+			 * of `stats.agent`, and with it the `UYA_AGENT_OFFLINE` opt-in --
+			 * runs on the module path, which this boot never takes.  So the
+			 * case exports the dead endpoint in the shell (above) and reaches
+			 * for the request the adapter actually performed: the captured
+			 * execve `envp`.  If the launch stopped inheriting the
+			 * environment, or these exports stopped reaching it, the strings
+			 * are absent and this fails; a worker that captured no request at
+			 * all fails it too. */
+			const MISSING = ['UYA_AGENT_BASE_URL=http://127.0.0.1:9/v1',
+				'UYA_AGENT_API_KEY=sk-c6os-x4b-offline',
+				'UYA_AGENT_MODEL=deepseek-chat'].filter(
+				(k) => !reqEnv.includes(k));
+			wantTrue('the TUI launch carried the endpoint this case configured ' +
+				'(agent execve envp)',
+				!!agentReq && MISSING.length === 0,
+				(agentReq ? '' : 'no captured execve for uya-agent; ') +
+				'execReqs=' + JSON.stringify(execReqs.map((r) => r && r.path)) +
+				' envp=' + JSON.stringify(reqEnv) +
+				' missing=' + JSON.stringify(MISSING));
 		} catch (err) {
 			fail.push('agent case threw: ' + String((err && err.stack) || err));
 		} finally {
@@ -927,6 +1072,13 @@ if (process.argv[2] === '--case') {
 			pane: paneCheck,
 			paneEvidence,
 			x4dLogs: (reply && reply.x4dLogs) || [],
+			/* The execve requests the worker captured, so the driver's
+			 * endpoint assertion keeps its raw evidence in the JSON report
+			 * (paths only: a full envp per request would bloat every run). */
+			execReqs: ((reply && reply.execReqs) || []).map((r) => ({
+				pid: r && r.pid, path: r && r.path,
+				envc: (r && Array.isArray(r.envp)) ? r.envp.length : 0,
+			})),
 			notes,
 			stats: stats ? { syscalls: stats.syscalls, traps: stats.traps } : null,
 			transcriptTail: plain(transcript).slice(-1200),
