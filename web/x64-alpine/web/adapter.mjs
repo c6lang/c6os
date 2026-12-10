@@ -8562,6 +8562,17 @@ export class Runtime {
 			 * Everything else keeps the kernel's honest failure. */
 			const pipeEpF = pipeEndAt(Number(BigInt.asIntN(32, BigInt(fd))));
 			if (pipeEpF) {
+				/* A pipe end has a kernel row, but the F_DUPFD family below
+				 * has to go through pipeDupFd() so the duplicate lands on the
+				 * host queue, and the adapter is the one that answers the
+				 * other four.  Either way the *guest* asked fcntl(2), so the
+				 * request is recorded here: answering it without a counter
+				 * would make stats().syscalls depend on which fd the guest
+				 * happened to point at (the same request on a kernel-owned
+				 * fd shows up through kernelCall).  pipeDupFd's own dup(32)
+				 * is counted by the kernelCall inside it, the same double
+				 * entry sysWritev documents for writev(20). */
+				bump(72);
 				if (cmd === F_DUPFD || cmd === F_DUPFD_CLOEXEC)
 					return pipeDupFd(Number(BigInt.asIntN(32, BigInt(fd))));
 				if (cmd === F_GETFD || cmd === F_SETFD) return 0n;
@@ -9671,7 +9682,12 @@ export class Runtime {
 						return 0n;
 					}
 					if (pipeEndAt(fd)) {
-						bump(3);
+						/* A pipe end has a kernel row, so this is a real
+						 * close(2) and kernelCall() records it -- exactly once.
+						 * (The pair branch above needs its own bump(3)
+						 * because a socketpair end has no kernel row; the
+						 * pipe end must not get a second entry here, or one
+						 * guest close would count as two.) */
 						self._pipeDropFd(self.currentProc, fd);
 						kernelCall(3, a[0]);
 						return 0n;
