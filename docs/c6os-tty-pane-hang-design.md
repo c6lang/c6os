@@ -313,3 +313,47 @@ master。修法方向是**保留墙钟 sleep，但让 sleep 期间的 poll 点�
 `yieldToStepper` 块（1 绿 2 红）、`_hostWait4` 的 round-robin 主体
 （HEAD+tty 无 pipe 也 3/3 红）、以及把这条子句当成纯 harness 竞态的
 假设（未改产品 3/3 红，harness 修好后仍红）。
+
+## 10 收尾：真正的修法与集成结果
+
+上面第 9 节把墙钟 sleep 判为**触发者**是对的（拆分实验把 ICMP 那一半
+排除得干干净净），但它只开出了竞态窗口，不是丢失字节的地方。逐字节
+排除后的机理是 `LineDiscipline` 的**双队列**：canonical 读走 `line`、
+raw 读走 `rawBytes`，`pendingQueue()` 按**当前** ICANON 位二选一，
+而 `setTermios` 改 ICANON 时**不迁移**已在队里的字节。于是
+"字节到达时 discipline 处于 raw、读之前已回到 canonical" 的序列把
+10 字节永久留在 `rawBytes` 里：canonical 读只查 `line`，探针连续
+12 次都读到 `pendingInput()=0, line.length=0, rawBytes.length=10`，
+正是永久 EAGAIN。墙钟 sleep 的作用只是把那个序列变成常态。
+
+修法（`web/x64-alpine/web/tty-host.mjs`，`LineDiscipline.setTermios`）：
+在赋新 flags 之前记下 `wasCanonical`，翻转时迁移队列 —— 切到
+canonical 时把 `rawBytes` 按新 `iflag` 做 CR/NL 映射
+（`IGNCR` 丢弃、`ICRNL` → `\n`，`\n` 在 `INLCR` 时 → `\r`）后
+`concat` 到 `line` 头部并清空 `rawBytes`；切离 canonical 时反向
+`rawBytes = line.concat(rawBytes); line = []`。`resetTermios` 只在
+构造函数里调用，故无同类风险；`PtyDiscipline extends LineDiscipline`
+未重写该方法，继承即可覆盖。同批还修了 harness 一处判据竞态
+（`T0` 令牌在两次等待之间取值），断言本身未放宽。
+
+集成后的验收（全部在集成分支上亲跑）：
+
+- `tty-freeze` **3/3 绿**（12.87 / 13.04 / 13.46 s），pristine 基线是
+  128.69 s 冻死；`single-file-boot` ok 75.50 s；`tty-nested` ok 7.69 s
+  （agent case 17 checks / nested 24 checks，两条被路由改造丢掉的断言
+  已按可达证据补回：进程行的 `state==='done'` + `exitCode===0` +
+  无 `moduleRuns`，以及 agent execve 的 envp 携带三个离线端点变量）。
+- 回归批（`seq,pipe2,isatty,pty,kill-semantics`）5/5 绿。
+- 全量门禁 **64/65**。唯一的红是 `parity`，它在未改动的 pristine
+  `5bae9807` 上同样红（`AssertionError: /^BUILD /`，`TEST_TRAP direct:
+  trap at 0x406f30 reason 0x4`），属既有红，不在本次改动范围内。
+
+集成时另修了一处**计数缺陷**（不是行为回归）：我的 pipe 提交给
+`sysFcntl` 加的 `pipeEndAt` 快路径自答 F_GETFD/F_SETFD/F_GETFL/F_SETFL
+却不 `bump(72)`（只有通用尾部走 `kernelCall(72)` 才计数），使
+`stats().syscalls` 的"guest 问了什么"完整性依赖 fd 恰好指向谁；
+`case 3:` 的 `pipeEndAt` 分支又同时 `bump(3)` 与 `kernelCall(3,…)`，
+一次 guest close 记两次。前者让语料里 `sh -c printf … | sort -r |
+head -n 2` 的 `fcntl` 记丢（1 → 0），后者让 `close` 恰好翻倍
+（10 → 20）——两版的 rc（0）与输出（`c\nb\n`）完全一致，正是"计数
+而非行为"的证据。修好后门禁回到 `numbers=27 lost=0`。
