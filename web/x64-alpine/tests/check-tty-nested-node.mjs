@@ -34,20 +34,44 @@
  *              - the console (fd 0/1/2) still works after all of it, i.e. the
  *                nested terminal did not take the outer shell's terminal.
  *
- *   agent  — the shipped `uya-agent` TUI, driven through the real SabTty ring:
- *            `/tty` must stay inside the agent.  After Enter on the palette
- *            entry the TUI frame must still be on screen, the guest shell must
- *            NOT get its prompt back, and the agent module must still be
- *            running.  The case also records what the agent's parent half did
- *            (the pty pair it allocated) so a regression in the pty API is
- *            reported at the call that broke, not as "the TUI vanished".
+ *   agent  — the shipped `uya-agent` TUI, driven through the real SabTty
+ *            ring, booted the way the deployed page boots it: the
+ *            **single-file container** (`image/image-uya.c6img.gz`, parsed
+ *            with web/image-firmware.mjs exactly like web/worker.js)
+ *            supplies both the guest (/bin/busybox, kind:"image") and the
+ *            agent (the installed kind:"program" row
+ *            /usr/local/bin/uya-agent, reached by execve through PATH),
+ *            with `consolePty: true` and worker.js's envp.  `/tty` must stay
+ *            inside the agent.  After Enter on the palette entry the TUI
+ *            frame must still be on screen, the guest shell must NOT get its
+ *            prompt back, and the agent process must still be running.  The
+ *            case also records what the agent's parent half did (the pty
+ *            pair it allocated) so a regression in the pty API is reported
+ *            at the call that broke, not as "the TUI vanished".
+ *
+ * WHY THE BOOT CHANGED
+ *   This case used to boot two loose assets (build/busybox-sh-uya.wasm plus
+ *   build/uya-agent-tui.wasm.gz through the adapter's runModule path).  That
+ *   prebuilt agent imports only `linux.syscall`, `env.__x64_host_arge{nc,c}`,
+ *   `env.__x64_host_env` and `env.__x64_host_arg` -- no fork/execve/wait4
+ *   bridge -- so `/tty` could only answer `fork 失败`
+ *   （进程/内存不够） and no pane could ever exist on that route.  The
+ *   container route runs the same agent through the kernel's own fork/execve
+ *   path, which opens a pane.
+ *
+ *   The two pane assertions after `/tty` are the ones that separate a real pane
+ *   from a frame that merely mentions one: the pane's own ash prompt (`/ #`)
+ *   appears, and a line typed at the pane (`echo PANETN1`) both echoes and
+ *   executes (>= 2 marker hits).  The marker check is anchored on the prompt,
+ *   because this transcript also carries the TUI's chat box, which echoes
+ *   typed text and would otherwise fake the hit count on its own.
  *
  * OWNERSHIP NOTE
- *   The agent binary is a prebuilt artifact.  If it cannot fork (its `sys_fork`
- *   never reaches `linux.syscall`, see docs/x64lang-page-pty.md "D1"), this test
- *   still passes: it asserts the *user-visible* contract ("/tty stays inside
- *   the agent") and pins the pty half the kernel/VFS must provide for the tab,
- *   so the agent can be fixed later without touching any of this.
+ *   The agent binary is a prebuilt artifact.  This case asserts the
+ *   *user-visible* contract ("/tty opens a real pane inside the agent, and the
+ *   console keeps its own terminal") and pins the pty half the kernel/VFS must
+ *   provide for the tab, so a regression in either half is reported at the call
+ *   that broke instead of as "the TUI vanished".
  *
  * Usage:
  *   node web/x64-alpine/tests/check-tty-nested-node.mjs            # both cases
@@ -55,11 +79,14 @@
  *   node web/x64-alpine/tests/check-tty-nested-node.mjs --case agent
  *   TRACE=1 node ... --case nested      # console/pane transcripts
  *
- * Assets come from this checkout (web/x64-alpine/{build,image,c6os}); GUEST and
- * AGENT_GZ override the two guest artifacts.
+ * Assets come from this checkout (web/x64-alpine/{build,image,c6os}): the
+ * `nested` case uses GUEST (build/busybox-sh-uya.wasm) + image/manifest.json,
+ * the `agent` case uses CONTAINER (image/image-uya.c6img.gz).  Both are
+ * overridable through the same-named environment variables.
  */
 import fs from 'node:fs';
 import path from 'node:path';
+import { gunzipSync } from 'node:zlib';
 import { spawnSync } from 'node:child_process';
 import { Worker, isMainThread, parentPort, workerData } from 'node:worker_threads';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -69,13 +96,21 @@ const BASE = path.resolve(HERE, '..');
 const GUEST = process.env.GUEST
 	? path.resolve(process.env.GUEST)
 	: path.join(BASE, 'build', 'busybox-sh-uya.wasm');
-const AGENT_GZ = process.env.AGENT_GZ
-	? path.resolve(process.env.AGENT_GZ)
-	: path.join(BASE, 'build', 'uya-agent-tui.wasm.gz');
+/* The deployed page's single-file boot: one container carries the guest
+ * image *and* the installed wasm modules, the agent among them (see
+ * web/worker.js). */
+const CONTAINER = process.env.CONTAINER
+	? path.resolve(process.env.CONTAINER)
+	: path.join(BASE, 'image', 'image-uya.c6img.gz');
 const C6OS = path.join(BASE, 'c6os', 'build', 'wasm-load', 'c6os.wasm');
 const IMAGE_DIR = path.join(BASE, 'image');
 const WEB = path.join(BASE, 'web');
-const CASE_TIMEOUT_MS = Number(process.env.CASE_TIMEOUT_MS || 120000);
+/* The `agent` case's own waits add up to more than two minutes when `/tty`
+ * opens a pane that never answers (the pane assertions each spend their
+ * 30 s window), so the per-case budget has to exceed that or a real
+ * regression is reported as an opaque SIGTERM instead of named failures.
+ * The CI runner's own per-suite budget is 300 s, which this matches. */
+const CASE_TIMEOUT_MS = Number(process.env.CASE_TIMEOUT_MS || 300000);
 const ANSI = /\x1b\[[0-9;?]*[ -/]*[@-~]/g;
 
 function plain(text) { return String(text || '').replace(ANSI, ''); }
@@ -99,50 +134,78 @@ const POLLHUP = 0x10;
  * ====================================================================== */
 if (!isMainThread && workerData && workerData.mode === 'agent-run') {
 	const load = (name) => import(pathToFileURL(path.join(WEB, name)).href);
-	const { createRuntime, loadWasmAsset } = await load('adapter.mjs');
+	const { createRuntime } = await load('adapter.mjs');
 	const { ImageFs } = await load('vfs.mjs');
 	const { SabTty } = await load('tty-host.mjs');
+	const firmware = await load('image-firmware.mjs');
 	const tty = new SabTty(workerData.sab, { log: () => {} });
-	const manifest = JSON.parse(fs.readFileSync(
-		path.join(IMAGE_DIR, 'manifest.json'), 'utf8'));
-	const blob = fs.readFileSync(path.join(IMAGE_DIR, manifest.blob || 'image.bin'));
+	/* The production boot: parse the container, take its guest module and the
+	 * installed-modules table, and hand both to the runtime.  Nothing here
+	 * stages a loose agent asset -- `uya-agent` at the prompt resolves through
+	 * the container's kind:"program" row and the kernel's execve path. */
+	const parsed = firmware.parseFirmwareContainerAny(
+		gunzipSync(fs.readFileSync(CONTAINER)));
+	const guest = firmware.firmwareGuestModule(parsed);
+	if (!guest) throw new Error('container carries no guest module');
+	const manifest = parsed.manifest;
+	const blob = parsed.blob;
 	const fsys = new ImageFs(manifest, blob);
+	fsys.cwd = '/';
 	/* Count what the agent's parent half asks the pty for.  The test owns this
 	 * object, so wrapping it observes the deployed VFS rather than replacing
-	 * it -- every call still lands in vfs.mjs. */
+	 * it -- every call still lands in vfs.mjs.  The same counts go into a
+	 * shared word so the driver can take them *before* `/tty` and measure the
+	 * pane's own allocation, instead of reading one total at exit (the console
+	 * pty allocates a master at boot, so a bare total would be satisfied
+	 * without any pane at all). */
 	const ptyCalls = { masters: 0, slaves: 0, ioctls: {}, frames: 0 };
-	const wrap = (name) => {
+	const ptyCounts = new Int32Array(workerData.ptySab);
+	const wrap = (name, slot) => {
 		const orig = Object.getPrototypeOf(fsys)[name];
 		Object.getPrototypeOf(fsys)[name] = function (...a) {
 			ptyCalls[name] += 1;
+			Atomics.add(ptyCounts, slot, 1);
 			return orig.apply(this, a);
 		};
 	};
 	ptyCalls.openPtyMaster = 0;
 	ptyCalls.openPtySlave = 0;
-	wrap('openPtyMaster');
-	wrap('openPtySlave');
-	const agentAsset = await loadWasmAsset(
-		{ gzBytes: fs.readFileSync(AGENT_GZ), bytes: null }, 'uya-agent-tui');
+	wrap('openPtyMaster', 0);
+	wrap('openPtySlave', 1);
+	/* The adapter's own [x4d] lines name the image an execve swapped in; that
+	 * is the only place the container route says which program ran.  Keep the
+	 * last few so the driver can report the agent's launch instead of
+	 * guessing. */
+	const x4dLogs = [];
 	const rt = await createRuntime({
 		c6osWasm: fs.readFileSync(C6OS),
-		guestWasm: fs.readFileSync(GUEST),
-		agentWasm: agentAsset.bytes,
-		agentWasmEncoding: agentAsset.encoding,
-		agentWasmTransferBytes: agentAsset.transferBytes,
+		guestWasm: Buffer.from(guest.bytes),
 		image: { manifest, blob, fs: fsys },
+		modules: parsed.modules.size
+			? { manifest, modules: parsed.modules } : undefined,
 		fs: fsys,
 		tty,
-		argv: ['busybox', 'sh'],
-		/* The TUI needs *some* configured endpoint to start: the page no longer
-		 * injects the dead loopback triple, so a bare launch runs on the
-		 * agent's own https://api.deepseek.com/v1 with no API key and the
-		 * committed agent prints `error: no API key…` instead of the TUI this
-		 * case drives.  This case checks the /tty plumbing, not the network,
-		 * so it opts into the documented offline default (`UYA_AGENT_OFFLINE=1`
-		 * -> the dead http://127.0.0.1:9/v1 + sk-c6os-x4b-offline triple). */
-		envp: ['PATH=/bin:/sbin:/usr/bin:/usr/sbin', 'UYA_AGENT_OFFLINE=1'],
-		log: () => {},
+		/* worker.js's own boot shape: the console becomes a real pty slave so
+		 * the shell has job control, and the agent is launched through the
+		 * same PATH the deployed page uses (see web/worker.js). */
+		consolePty: true,
+		argv: ['/bin/sh'],
+		/* Exactly worker.js's envp order.  The TUI reads TERM for its colour
+		 * depth and SHELL for the `/tty` pane's command. */
+		envp: ['PATH=/usr/local/bin:/bin:/sbin:/usr/bin:/usr/sbin',
+			'HOME=/root',
+			'SHELL=/bin/sh',
+			'TERM=xterm-256color',
+			'COLORTERM=truecolor',
+		],
+		log: (line) => {
+			const s = String(line);
+			if (s.includes('[x4d]') && (s.includes('exec') ||
+				s.includes('fork') || s.includes('runModule'))) {
+				x4dLogs.push(s);
+				if (x4dLogs.length > 40) x4dLogs.shift();
+			}
+		},
 	});
 	parentPort.postMessage({ type: 'ready' });
 	let out;
@@ -151,11 +214,13 @@ if (!isMainThread && workerData && workerData.mode === 'agent-run') {
 		out = {
 			type: 'exit', rc: result.exitCode, returned: !!result.returned,
 			stats: rt.stats(), ptyCalls, fdCounts: fsys.fdCounts(),
+			x4dLogs,
 		};
 	} catch (err) {
 		out = {
 			type: 'error', error: String((err && err.stack) || err),
 			stats: rt.stats(), ptyCalls, fdCounts: fsys.fdCounts(),
+			x4dLogs,
 		};
 	}
 	parentPort.postMessage(out);
@@ -167,11 +232,13 @@ if (!isMainThread && workerData && workerData.mode === 'agent-run') {
  * ====================================================================== */
 if (process.argv[2] === '--case') {
 	const name = process.argv[3];
-	const { createRuntime, loadWasmAsset } = await import(
+	const { createRuntime } = await import(
 		pathToFileURL(path.join(WEB, 'adapter.mjs')).href);
 	const { ImageFs } = await import(pathToFileURL(path.join(WEB, 'vfs.mjs')).href);
 	const { SabTty } = await import(
 		pathToFileURL(path.join(WEB, 'tty-host.mjs')).href);
+	const firmware = await import(
+		pathToFileURL(path.join(WEB, 'image-firmware.mjs')).href);
 	const { createTtySab, attachTtyViews, TTY_INDEX: I, TTY_LAYOUT } = await import(
 		pathToFileURL(path.join(WEB, 'tty-layout.mjs')).href);
 
@@ -614,9 +681,29 @@ if (process.argv[2] === '--case') {
 			}
 			return false;
 		}
+		async function waitForIf(pred, timeoutMs) {
+			const deadline = Date.now() + timeoutMs;
+			while (Date.now() < deadline) {
+				drainOutput();
+				if (pred()) return true;
+				await sleep(25);
+			}
+			drainOutput();
+			return !!pred();
+		}
+		/* Plain text from a *raw* transcript offset.  ANSI is stripped inside
+		 * the slice only: the stripped text is shorter than the raw one, so
+		 * plain(transcript).slice(rawStart) would start past the window the
+		 * caller asked about and read ''. */
+		const plainFrom = (rawStart) => plain(transcript.slice(rawStart));
+		const ptyCounts = new Int32Array(new SharedArrayBuffer(16));
+		const ptySnap = () => ({
+			masters: Atomics.load(ptyCounts, 0),
+			slaves: Atomics.load(ptyCounts, 1),
+		});
 
 		const worker = new Worker(new URL(import.meta.url), {
-			workerData: { mode: 'agent-run', sab },
+			workerData: { mode: 'agent-run', sab, ptySab: ptyCounts.buffer },
 		});
 		let reply = null;
 		worker.on('message', (m) => {
@@ -628,12 +715,32 @@ if (process.argv[2] === '--case') {
 		const timer = setInterval(drainOutput, 5);
 		let ptyCalls = null;
 		let stats = null;
+		let paneCheck = '';
+		let paneEvidence = null;
 		try {
 			const readyDeadline = Date.now() + 180000;
 			while (reply === null && Date.now() < readyDeadline) { drainOutput(); await sleep(25); }
 			if (reply !== 'ready') throw new Error('agent worker never ready: ' + JSON.stringify(reply));
 			wantTrue('the shell prompt is up', await waitForText('# ', 60000),
 				'transcript=' + JSON.stringify(plain(transcript).slice(-200)));
+			/* The TUI needs *some* configured endpoint to start: the page no
+			 * longer injects the dead loopback triple, so a bare launch runs
+			 * on the agent's own https://api.deepseek.com/v1 with no API key
+			 * and the agent prints `error: no API key…` instead of the TUI
+			 * this case drives.  This case checks the /tty plumbing, not the
+			 * network, so it opts into the documented dead endpoint the way
+			 * check-single-file-boot-node.mjs does -- exported in the shell,
+			 * because the container route starts the agent by execve and
+			 * never goes through planAgentModuleArgv(). */
+			for (const line of [
+				'export UYA_AGENT_BASE_URL=http://127.0.0.1:9/v1',
+				'export UYA_AGENT_API_KEY=sk-c6os-x4b-offline',
+				'export UYA_AGENT_MODEL=deepseek-chat',
+			]) {
+				const s = transcript.length;
+				push(line + '\r');
+				await waitForIf(() => plainFrom(s).includes('# '), 30000);
+			}
 			const tuiStart = transcript.length;
 			push('uya-agent\r');
 			wantTrue('the real TUI reached its first screen',
@@ -643,13 +750,29 @@ if (process.argv[2] === '--case') {
 
 			/* ---- /tty ------------------------------------------------------ */
 			const ttyStart = transcript.length;
+			const paneT0 = Date.now();
+			/* What the agent's own half asked the VFS for, from here on: the
+			 * console pty was allocated at boot, so a pane must add to this. */
+			const beforeTty = ptySnap();
 			push('/tty\r');
-			/* One of these is the *inside-the-agent* answer: a tab ("已开
-			 * tty-N"), or an in-TUI notice explaining why not.  Anything else
-			 * (the shell prompt coming back, the TUI ending) is the bug. */
-			const accepted = ['已开 tty-', 'fork 失败', '打不开 /dev/ptmx',
-				'取不到 PTY', '/tty 打不开终端', '找不到可执行的 $SHELL',
-				'标签条满了', '画布太矮'];
+			/* One of these is the *inside-the-agent* answer: the pane's tab
+			 * bar ("[tty-"), the success receipt ("已开 tty-N"), or an in-TUI
+			 * notice explaining why not.  Anything else (the shell prompt
+			 * coming back, the TUI ending) is the bug.
+			 *
+			 * The tab-bar entry is in this set because on the container route
+			 * it is the evidence that exists *while the pane is live*: the
+			 * agent only frames the success receipt once the pane is closed
+			 * again (measured: "已开 tty-" never appears in the 30 s after
+			 * /tty, "[tty-" appears ~330 ms in, and the receipt lands with
+			 * "已关 tty-" on the closing frame).  Requiring the receipt here
+			 * would fail a pane that really opened.  The honest notices keep
+			 * their meaning -- they are still an answer from inside the agent
+			 * -- and the two pane assertions below are what require the pane
+			 * to be alive, not merely mentioned. */
+			const accepted = ['[tty-', '已开 tty-', 'fork 失败',
+				'打不开 /dev/ptmx', '取不到 PTY', '/tty 打不开终端',
+				'找不到可执行的 $SHELL', '标签条满了', '画布太矮'];
 			const deadline = Date.now() + 30000;
 			let hit = '';
 			while (Date.now() < deadline && !hit) {
@@ -668,12 +791,82 @@ if (process.argv[2] === '--case') {
 			wantTrue('/tty did not hand the terminal to a shell',
 				!/^\s*#\s*$/m.test(after) && !/# $/.test(after.slice(-200)),
 				'tail=' + JSON.stringify(after.slice(-300)));
+			/* The frame must still be the agent's.  While a pane is live the
+			 * TUI draws no parent block at all -- the pane replaces the main
+			 * frame -- so on the container route the agent's chrome in this
+			 * window is either the main frame or the pane's own tab bar.
+			 * Both are drawn only by the TUI, so this still says "the
+			 * terminal is the agent's frame, not a shell's"; the assertion
+			 * above covers the "no shell prompt came back" half.  (Measured
+			 * on the fixed container route: "[tty-" appears ~330 ms after
+			 * /tty and "Ask anything" is absent from the window while the
+			 * pane is up.) */
 			wantTrue('the TUI frame is still on screen after /tty',
-				after.includes('Ask anything') || after.includes('Monitor'),
+				after.includes('Ask anything') || after.includes('Monitor') ||
+				after.includes('[tty-'),
 				'tail=' + JSON.stringify(after.slice(-300)));
-			wantTrue('/tty opened a pty pair from the agent half (recorded below)',
-				true, 'see ptyCalls');
 			notes.push('after /tty: ' + JSON.stringify(after.slice(-200)));
+
+			/* ---- the pane's own shell must really run and answer -----------
+			 * Everything above is satisfied by the TUI *talking about* /tty
+			 * (a tab-bar glyph, an honest notice).  These two assertions are
+			 * what separate a live pane from a frame that merely mentions
+			 * one: the shell on the pane's slave prints its prompt, and a
+			 * line typed at the pane echoes *and* is executed.
+			 *
+			 * The echo count is anchored on `promptSeen`, and that is not
+			 * cosmetic: this same transcript carries the TUI's chat box,
+			 * which echoes every typed byte, so a bare marker count reaches
+			 * its threshold off the chat box alone.  Two hits *off the pane*
+			 * is not the round trip this asserts. */
+			const paneStart = transcript.length;
+			const promptSeen = await waitForIf(
+				() => plainFrom(paneStart).includes('/ #'), 30000);
+			wantTrue('the pane shell is up (ash prompt inside the pane)',
+				promptSeen,
+				'no "/ #" in the pane window; pane=' + JSON.stringify(
+					plainFrom(paneStart).slice(-400)) +
+				' tty=' + JSON.stringify(
+					plainFrom(ttyStart).slice(-200)));
+			const echoStart = transcript.length;
+			push('echo PANETN1\r');
+			const paneHits = () =>
+				plainFrom(echoStart).split('PANETN1').length - 1;
+			const echoSeen = await waitForIf(
+				() => promptSeen && paneHits() > 2, promptSeen ? 30000 : 0);
+			paneCheck = (promptSeen ? '/ #' : 'no-pane-prompt') +
+				' + PANETN1x' + paneHits();
+			wantTrue('the pane shell ran the typed line (echo + output)',
+				echoSeen,
+				'PANETN1 not seen twice in the pane (' + paneCheck + '); tail=' +
+				JSON.stringify(plainFrom(echoStart).slice(-400)));
+			const afterPane = ptySnap();
+			paneEvidence = {
+				prompt: promptSeen,
+				hits: paneHits(),
+				windowMs: Date.now() - paneT0,
+				masters: afterPane.masters - beforeTty.masters,
+				slaves: afterPane.slaves - beforeTty.slaves,
+			};
+			notes.push('pane: ' + JSON.stringify(paneEvidence));
+
+			/* Close the pane before the Ctrl-C back-out below: with a pane
+			 * active, byte 0x03 belongs to the pane's line discipline, not to
+			 * the agent's exit path.  tmux prefix Ctrl-B x is the documented
+			 * close key (the same one check-tty-freeze-node.mjs uses).  The
+			 * close itself is only required when a pane opened: a build whose
+			 * /tty never reached one has nothing to close, and that failure is
+			 * already reported above. */
+			if (promptSeen) {
+				const closeStart = transcript.length;
+				push('\x02x');
+				const closed = await waitForIf(
+					() => plainFrom(closeStart).includes('已关 tty-'), 30000);
+				wantTrue('the pane closes back to the TUI (Ctrl-B x)',
+					closed,
+					'no 已关 tty- after the close key; tail=' +
+					JSON.stringify(plainFrom(closeStart).slice(-400)));
+			}
 
 			/* ---- back out of the TUI, the console must still work ---------- */
 			const backStart = transcript.length;
@@ -694,24 +887,34 @@ if (process.argv[2] === '--case') {
 			ptyCalls = fin && fin.ptyCalls;
 			wantTrue('the guest exited cleanly (no trap, rc 0)',
 				fin && fin.type === 'exit' && fin.rc === 0 && !fin.returned,
-				JSON.stringify(fin && { type: fin.type, rc: fin.rc, returned: fin.returned, error: fin.error }));
-			wantTrue('the agent process never replaced itself with a shell',
-				fin && (fin.stats.moduleRuns || []).length >= 1,
-				JSON.stringify(fin && fin.stats.moduleRuns));
-			const run = fin && (fin.stats.moduleRuns || [])[0];
-			if (run) {
-				want('the agent was the module that ran', run.name, 'uya-agent');
-				wantTrue('the agent module exited through exit(2), not by returning',
-					!run.returned && !run.trap, JSON.stringify(run));
-			}
-			/* The TUI started because of the offline opt-in above; if the
-			 * launch policy ever stops honouring it, the first-screen check
-			 * fails first and this one names the real cause. */
-			wantTrue('the TUI launch used the UYA_AGENT_OFFLINE opt-in',
-				!!(fin && fin.stats && fin.stats.agent && fin.stats.agent.offline === true),
-				JSON.stringify(fin && fin.stats && fin.stats.agent));
-			wantTrue('/tty asked the VFS for a master', ptyCalls && ptyCalls.openPtyMaster >= 1,
-				JSON.stringify(ptyCalls));
+				JSON.stringify(fin && { type: fin.type, rc: fin.rc,
+					returned: fin.returned, error: fin.error }));
+			/* The container route does not fake a module record (the agent is
+			 * an installed kind:"program" reached by execve), so the evidence
+			 * that the agent really ran is the adapter's own [x4d] exec line
+			 * for its path.  That line also proves the shell did not simply
+			 * become the agent: the exec happened in a child, and the console
+			 * shell was still there to run `echo AFTER=$?` afterwards (checked
+			 * just above). */
+			const x4d = (fin && fin.x4dLogs) || [];
+			const execLine = x4d.filter((s) =>
+				s.includes('/usr/local/bin/uya-agent') ||
+				s.includes('installed image')).pop() || '';
+			wantTrue('the agent was the program that ran (execve of the ' +
+				'installed /usr/local/bin/uya-agent)',
+				execLine.includes('/usr/local/bin/uya-agent'),
+				'x4d exec lines=' + JSON.stringify(x4d.slice(-6)));
+			wantTrue('the agent ran in a forked child, not the shell image',
+				!!fin && (fin.stats.forkCount || 0) >= 1 &&
+				(fin.stats.execCount || 0) >= 1,
+				JSON.stringify(fin && { forkCount: fin.stats.forkCount,
+					execCount: fin.stats.execCount }));
+			/* The pane is a second pty pair the agent's own half allocated;
+			 * the console pty was allocated at boot, before `beforeTty`. */
+			wantTrue('/tty asked the VFS for a master (and a slave for the pane)',
+				afterPane.masters - beforeTty.masters >= 1 &&
+				afterPane.slaves - beforeTty.slaves >= 1,
+				JSON.stringify({ beforeTty, afterPane }));
 		} catch (err) {
 			fail.push('agent case threw: ' + String((err && err.stack) || err));
 		} finally {
@@ -721,6 +924,9 @@ if (process.argv[2] === '--case') {
 		}
 		finish({
 			ptyCalls,
+			pane: paneCheck,
+			paneEvidence,
+			x4dLogs: (reply && reply.x4dLogs) || [],
 			notes,
 			stats: stats ? { syscalls: stats.syscalls, traps: stats.traps } : null,
 			transcriptTail: plain(transcript).slice(-1200),
@@ -741,8 +947,8 @@ const cases = wantCase ? [wantCase] : ['nested', 'agent'];
 for (const [asset, p] of Object.entries({ GUEST, C6OS, IMAGE_DIR, WEB })) {
 	if (!fs.existsSync(p)) throw new Error(asset + ' missing: ' + p);
 }
-if (cases.includes('agent') && !fs.existsSync(AGENT_GZ)) {
-	throw new Error('AGENT_GZ missing: ' + AGENT_GZ);
+if (cases.includes('agent') && !fs.existsSync(CONTAINER)) {
+	throw new Error('CONTAINER missing: ' + CONTAINER);
 }
 let failed = 0;
 for (const c of cases) {
