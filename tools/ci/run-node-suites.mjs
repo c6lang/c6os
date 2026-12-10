@@ -588,6 +588,16 @@ const SUITES = [
 			'the outer console keeps working',
 	},
 	{
+		id: 'tty-freeze',
+		file: 'web/x64-alpine/tests/check-tty-freeze-node.mjs',
+		args: [],
+		why: 'the /tty pane inside the real uya-agent TUI takes typed input and ' +
+			'Ctrl-P (echo + frame growth), kill(0,SIGTTIN)/TIOCGPGRP stay far below ' +
+			'spin scale, and the console shell still does job control after the ' +
+			'pane round-trip (background + fg %1, read from /dev/tty, [ -t 0 ] ' +
+			'false on a redirected file)',
+	},
+	{
 		id: 'tui-frame',
 		file: 'web/x64-alpine/tests/check-tui-frame-node.mjs',
 		args: ['--dist', 'web/x64-alpine'],

@@ -204,12 +204,48 @@ export class LineDiscipline {
 	setTermios(buf) {
 		if (!buf || buf.length < 16) return;
 		const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+		/* Bytes already typed live in the queue the *current* ICANON bit
+		 * selects (line vs rawBytes, see pendingQueue()), so an ICANON
+		 * change while input is pending would strand those bytes in the
+		 * queue the next read never looks at -- e.g. a terminal that is
+		 * in raw mode for the moment the page types a line and is back in
+		 * canonical mode before the reader arrives: the read then blocks
+		 * for ever and the line is later consumed as a *command* by
+		 * whatever reader comes next.  Move the older queue in front of
+		 * the newer one on the switch, the way n_tty's single read buffer
+		 * never has to make this choice at all. */
+		const wasCanonical = this.isCanonical();
 		this.iflag = dv.getUint32(0, true);
 		this.oflag = dv.getUint32(4, true);
 		if (buf.length >= 12) this.cflag = dv.getUint32(8, true);
 		this.lflag = dv.getUint32(12, true);
 		if (buf.length >= TERMIOS_BYTES) {
 			for (let i = 0; i < 32; i += 1) this.cc[i] = buf[TERMIOS_CC_OFF + i];
+		}
+		if (wasCanonical !== this.isCanonical()) {
+			if (this.isCanonical()) {
+				if (this.rawBytes.length) {
+					/* The queue was filled under raw mode, so it never got
+					 * the canonical CR/NL mapping below (processByte applies
+					 * it after the ICANON test).  A pending CR has to become
+					 * the NL the canonical reader waits for, or `read` still
+					 * blocks on a line that arrived before the flip. */
+					const moved = [];
+					for (const b of this.rawBytes) {
+						if (b === 0x0d) {
+							if ((this.iflag & IGNCR) !== 0) continue;
+							moved.push((this.iflag & ICRNL) !== 0 ? 0x0a : b);
+							continue;
+						}
+						moved.push((b === 0x0a && (this.iflag & INLCR) !== 0) ? 0x0d : b);
+					}
+					this.line = moved.concat(this.line);
+					this.rawBytes = [];
+				}
+			} else if (this.line.length) {
+				this.rawBytes = this.line.concat(this.rawBytes);
+				this.line = [];
+			}
 		}
 	}
 

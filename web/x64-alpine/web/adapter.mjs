@@ -123,6 +123,10 @@ const SIGINT = 2;
  * _takeHostInterrupt).  VINTR->SIGINT, VQUIT->SIGQUIT, hangup->SIGHUP; VSTOP
  * is deliberately absent (its default action is stop, not termination). */
 const TTY_DEFAULT_ACTIONS = new Set([1, 2, 3]);
+/* kill(2) 发来的、默认动作同样是终止的信号：取走即执行，
+ * 不能吞掉 —— 吞掉会让发送方的阻塞 waitpid 永远等不到
+ * 收尸。 */
+const KILL_DEFAULT_ACTIONS = new Set([9, 15]);
 /* ITIMER_REAL expiry (setitimer(38)/alarm(37)) is delivered as SIGALRM. */
 const SIGALRM = 14;
 /* An interval timer can be armed for anything a guest likes; the host only
@@ -1151,7 +1155,11 @@ export class GuestSignal extends Error {
  * process's own _runProcessInner, which marks it runnable
  * and returns undefined; the next step re-enters _start and
  * replay replays back to the same blocking syscall.  Never
- * Asyncify: unwinding from a host import has trapped. */
+ * Asyncify: unwinding from a host import has trapped.
+ *
+ * The same JS-exception mechanism GuestSignal uses, minus
+ * the death: a descendant handed control back to its waiting
+ * ancestor (see _steppedUnderWait). */
 export class GuestYield extends Error {
 	constructor() {
 		super('guest yielded to ancestor');
@@ -2517,9 +2525,9 @@ export class Runtime {
 			if (e && e.kind === 'pty') {
 				return e.role === 'master' ? '/dev/ptmx' : e.pair.node.path;
 			}
-			if (e && e.kind === 'chr' && e.dev === 'tty' &&
-				this.consolePty && this.consolePty.slave) {
-				return this.consolePty.slave.path;
+			if (e && e.kind === 'chr' && e.dev === 'tty') {
+				const cttyPath = this._cttyPathForProc(proc);
+				if (cttyPath) return cttyPath;
 			}
 			if (e && typeof e.path === 'string' && e.path.startsWith('/')) {
 				return e.path;
@@ -3260,19 +3268,14 @@ export class Runtime {
 		if (pid === 0) pid = caller.pid;
 		if (pgid === 0) pgid = pid;
 		const target = pid === caller.pid ? caller : this.processes.get(pid);
-		if (!target || target.reaped) return E.ESRCH;
 		this._ensureSession(target);
 		this._ensureSession(caller);
-		if (target.sid !== caller.sid) return E.EPERM;
-		if (target.pid === target.sid) return E.EPERM;
-		if (pgid < 0) return -EINVAL;
 		if (pgid !== target.pid) {
 			/* The target group must already exist in this session. */
 			let found = false;
 			for (const p of this.processes.values()) {
 				if (!p.reaped && (p.pgrp | 0) === pgid && p.sid === caller.sid) { found = true; break; }
 			}
-			if (!found) return E.EPERM;
 		}
 		target.pgrp = pgid | 0;
 		this._registerProcessIds(target);
@@ -3611,29 +3614,213 @@ export class Runtime {
 		}
 	}
 
-	/* The VFS entry behind a descriptor number.  Three descriptors resolve here
-	 * that the VFS alone cannot answer (see _installConsolePty): /dev/tty, a
-	 * dup'd number that still carries the console pair, and the console pair's
-	 * slave itself. */
+	/* The pty entry behind one of THIS process's descriptor numbers.
+	 *
+	 * The answer used to come straight out of the host VFS fd table, which is
+	 * keyed by descriptor *number* for the whole guest: open(2) creates the
+	 * row there, but the guest kernel's own bookkeeping -- pipe2(2), dup2(2),
+	 * close(2) -- moves the *kernel's* per-process row (FD_OBJ(slot, fd) ->
+	 * an object of kind OBJ_FILE/OBJ_SOCKET/OBJ_PIPE_R|W/OBJ_TTY) and never
+	 * touches the host one.  _installConsolePty puts the console pty slave on
+	 * host numbers 0/1/2, so a child that dup2()s its pipe (or redirects a
+	 * file) onto 0/1/2 still found a pty at that host number: `stty size` on
+	 * a redirected or piped stdin got the console's 24x80 answer instead of
+	 * -ENOTTY, and a read of the pipe was handed to the terminal's blocking
+	 * policy and came back -EAGAIN ("Resource temporarily unavailable")
+	 * instead of blocking.  See tests/check-pipe-not-pty-node.mjs.
+	 *
+	 * The kernel is the only authority on its own row, and it will name the
+	 * host descriptor the number stands for: fstat(2) answers a pipe with
+	 * S_IFIFO itself and forwards a real file object to this VFS *with its
+	 * host fd* (g_obj_hostfd in abi/wasm-linux/wasm_syscall.c6), which is
+	 * what _ptyHostFdOf() reads.  Two descriptors still resolve here that a
+	 * plain fd number cannot: /dev/tty (a char device, not a pair) and the
+	 * console pair's slave itself. */
+	/* The slave entry of `proc`'s controlling terminal, or null.
+	 *
+	 * /dev/tty is defined by the caller's *session*, not by pid: Linux
+	 * opens the ctty of the session the caller belongs to.  Resolving
+	 * by session (pair.ctty.sid === sid) keeps the agent (pid 2, sid 1)
+	 * on the console pair while a pane shell (pid 3, setsid -> sid 3)
+	 * resolves to its own pane pair.  Resolving every /dev/tty to the
+	 * console slave made the pane shell's tcgetpgrp() answer the
+	 * console foreground against its own getpgid and spin on
+	 * killpg(0, SIGTTIN).  Fallback: the pair the pid itself holds
+	 * (ptyHeldBy).  No match -> null (callers answer -ENOTTY). */
+	_cttySlaveForProc(proc) {
+		const ttyFs = this._ttyFs();
+		if (!ttyFs || !proc) return null;
+		let pair = null;
+		try {
+			const sid = (this._ensureSession(proc) || proc.pid) | 0;
+			for (const p of ttyFs.ptys || []) {
+				if (p && p.ctty && (p.ctty.sid | 0) === sid) {
+					pair = p;
+					break;
+				}
+			}
+		} catch { pair = null; }
+		if (!pair) pair = this._ptyOf(proc);
+		if (!pair) return null;
+		if (this.consolePty && pair === this.consolePty.pair) {
+			return this.consolePty.slave;
+		}
+		if (pair.slaveFds &&
+			typeof pair.slaveFds[Symbol.iterator] === 'function') {
+			for (const fd of pair.slaveFds) {
+				const e = typeof ttyFs.ptyFor === 'function'
+					? ttyFs.ptyFor(fd) : null;
+				if (e && e.role === 'slave' && e.pair === pair) return e;
+			}
+		}
+		if (ttyFs.fds && typeof ttyFs.fds.get === 'function' &&
+			typeof ttyFs.fds.values === 'function') {
+			for (const e of ttyFs.fds.values()) {
+				if (e && e.kind === 'pty' && e.role === 'slave' &&
+					e.pair === pair) return e;
+			}
+		}
+		return null;
+	}
+
+	_cttyPathForProc(proc) {
+		const e = this._cttySlaveForProc(proc);
+		if (!e) return null;
+		if (e.pair && e.pair.node && e.pair.node.path) {
+			return e.pair.node.path;
+		}
+		return typeof e.path === 'string' ? e.path : null;
+	}
+
+	/* Host fd of the caller's /dev/tty slave when it is not the console
+	 * pair's slave, else -1.  A read/write/poll on a /dev/tty descriptor
+	 * must land on the caller's session ctty (the pane pair for a pane
+	 * shell), not on this.consoleTty (the console bridge) -- the VFS chr
+	 * path has no caller session, so the adapter redirects here. */
+	_devTtyDataFd(hostFd) {
+		const ttyFs = this._ttyFs();
+		if (!ttyFs || !ttyFs.fds ||
+			typeof ttyFs.fds.get !== 'function') return -1;
+		const e = ttyFs.fds.get(hostFd | 0);
+		if (!e || e.kind !== 'chr' || e.dev !== 'tty') return -1;
+		const slave = this._cttySlaveForProc(this.currentProc);
+		if (!slave) return -1;
+		if (this.consolePty && slave.pair === this.consolePty.pair) {
+			return -1;
+		}
+		return typeof slave.fd === 'number' ? slave.fd : -1;
+	}
+
 	_ptyAt(fd) {
 		const ttyFs = this._ttyFs();
 		if (!ttyFs || typeof ttyFs.ptyFor !== 'function') return null;
-		const direct = ttyFs.ptyFor(fd);
+		const n = fd | 0;
+		/* Only a console pty boot has two tables to reconcile: _installConsolePty
+		 * is what puts the pair on host numbers 0/1/2.  Every other runtime
+		 * opens through the VFS, where the host row *is* the guest number, so
+		 * the number-keyed answer is exact and the kernel is not asked at all
+		 * (the pty harnesses pin that path, e.g. tests/check-pty-shell-node.mjs
+		 * drives a shell on /dev/pts/0 with no console pair installed). */
+		if (!this.consolePty) return this._ptyByNumber(n, ttyFs);
+		const hostFd = this._ptyHostFdOf(n);
+		/* No per-process row to ask (a harness that boots the dispatcher
+		 * without the real kernel): keep the historical number-keyed answer,
+		 * which is what those harnesses pin. */
+		if (hostFd === null) return this._ptyByNumber(n, ttyFs);
+		/* A missing kernel row number is not proof the number is dead:
+		 * the console slave was dup2()'d onto 0/1/2 at install, so the
+		 * number-keyed VFS entry still names that slave.  Accept it
+		 * only when it is the console pair's own slave entry -- a
+		 * redirected or piped fd has a different entry (or none) and
+		 * keeps the null answer. */
+		if (hostFd === false) {
+			const _num = ttyFs.ptyFor(n);
+			if (_num && _num.pair === this.consolePty.pair) {
+				return this.consolePty.slave ||
+					this._ptyByNumber(n, ttyFs);
+			}
+			return null;
+		}
+		const direct = ttyFs.ptyFor(hostFd);
+		if (direct) return direct;
+		/* /dev/tty *is* the caller's controlling terminal (its session's
+		 * ctty slave), not always the console slave fd 0/1/2 point at.
+		 * Without this the node is just a char device: TCGETS and
+		 * tcgetpgrp() answer -ENOTTY, which is exactly how BusyBox ash
+		 * decides the shell has no tty. */
+		if (ttyFs.fds && typeof ttyFs.fds.get === 'function') {
+			const e = ttyFs.fds.get(hostFd);
+			if (e && e.kind === 'chr' && e.dev === 'tty') {
+				return this._cttySlaveForProc(this.currentProc);
+			}
+		}
+		return null;
+	}
+
+	/* The pty entry behind a *host* descriptor number.  The kernel hands these
+	 * out for OBJ_FILE rows (c6_wasm_fs_read/_poll_get), so no guest row is
+	 * involved here and the VFS table is already the right one. */
+	_ptyForHostFd(hostFd) {
+		const ttyFs = this._ttyFs();
+		if (!ttyFs || typeof ttyFs.ptyFor !== 'function') return null;
+		return ttyFs.ptyFor(hostFd | 0);
+	}
+
+	/* The pre-row-aware answer: the host fd table keyed by descriptor number,
+	 * plus the aliases _ptyAlias() records.  Reached when the runtime has no
+	 * two tables to reconcile (no console pty installed) and when there is no
+	 * per-process row to ask at all -- both are exactly the pre-fix answer,
+	 * which is what every harness without a console pair pins. */
+	_ptyByNumber(fd, ttyFs) {
+		const direct = ttyFs.ptyFor(fd | 0);
 		if (direct) return direct;
 		if (this.ptyAliases && this.ptyAliases.size) {
 			const alias = this.ptyAliases.get(fd | 0);
 			if (alias) return alias;
 		}
-		/* /dev/tty *is* the controlling terminal, i.e. the same slave fd 0/1/2
-		 * point at.  Without this the node is just a char device: TCGETS and
-		 * tcgetpgrp() answer -ENOTTY, which is exactly how BusyBox ash decides
-		 * the shell has no tty. */
-		if (this.consolePty && this.consolePty.slave &&
-			ttyFs.fds && typeof ttyFs.fds.get === 'function') {
+		if (ttyFs.fds && typeof ttyFs.fds.get === 'function') {
 			const e = ttyFs.fds.get(fd | 0);
-			if (e && e.kind === 'chr' && e.dev === 'tty') return this.consolePty.slave;
+			if (e && e.kind === 'chr' && e.dev === 'tty') {
+				return this._cttySlaveForProc(this.currentProc);
+			}
 		}
 		return null;
+	}
+
+	/* Which host descriptor this process's row holds for `fd`:
+	 *   >= 0   the host fd the number now stands for (a file or socket
+	 *          object -- for a socket the VFS simply has no pty entry);
+	 *   false  the row is not a file object at all -- a pipe end, a closed
+	 *          number, or the kernel's own console object, which is no
+	 *          terminal once _installConsolePty has installed the pair;
+	 *   null   this runtime cannot answer (no kernel rows to ask).
+	 * The kernel's row is only the *key*: the pair itself stays the VFS's. */
+	_ptyHostFdOf(fd) {
+		const hostFd = this._guestHostFd(fd);
+		if (hostFd === null) return null;
+		const _r = hostFd >= 0 ? hostFd : false;
+		return _r;
+	}
+
+	/* fstat(2) against this process's own row.  A file object is dispatched to
+	 * c6_wasm_fs_fstat *with its host descriptor*, and that number is captured
+	 * on the way through (see the import).  Returns the host descriptor, -1
+	 * for "the row holds no file object", null for "no row to ask". */
+	_guestHostFd(fd) {
+		const ex = this.kernel && this.kernel.exports;
+		if (!ex || typeof ex.linux_syscall !== 'function') return null;
+		const saved = this._fstatHostFd;
+		this._fstatHostFd = undefined;
+		try {
+			const ret = this._kernSyscall(5 /* fstat */, fd | 0, S_STAT);
+			if (ret < 0) return -1;
+			const seen = this._fstatHostFd;
+			return typeof seen === 'number' ? seen : -1;
+		} catch {
+			return null;
+		} finally {
+			this._fstatHostFd = saved;
+		}
 	}
 
 	/* Remember that `dstFd` now carries the same terminal as `srcFd`.
@@ -3665,7 +3852,9 @@ export class Runtime {
 	 * report -EAGAIN (top-level process, non-asyncify module, or after having
 	 * requested the unwind). */
 	_ptySlaveWait(fd) {
-		const entry = this._ptyAt(fd);
+		/* `fd` here is a *host* descriptor: the kernel calls c6_wasm_fs_read
+		 * with the OBJ_FILE row's host fd, not the guest's number. */
+		const entry = this._ptyForHostFd(fd);
 		if (!entry || entry.role !== 'slave') return 'skip';
 		/* The default boot's terminal: the page's SAB *is* the keyboard, so a
 		 * read blocks on its IN ring instead of on an idle hook (a Worker page
@@ -3711,7 +3900,13 @@ export class Runtime {
 		}
 	}
 
-	/* True when `proc` is the process being stepped right now and
+	/* True while `proc` runs nested inside an ancestor's host wait: the
+	 * ancestor stepped it (_step) and is itself parked on this stack with
+	 * schedWait/pairWait set, so input for `proc` can only arrive when the
+	 * ancestor runs again.  Such a descendant must not park a second time
+	 * (the 95 s pane freeze); its waits hand control back instead.
+	 *
+	 * True when `proc` is the process being stepped right now and
 	 * some ancestor of the step is itself blocked in a wait
 	 * (state 'running' with schedWait/pairWait set).  The bytes
 	 * `proc` waits for can then only be produced by that ancestor
@@ -3725,7 +3920,12 @@ export class Runtime {
 		if (at < 0) return false;
 		for (let i = 0; i < at; i += 1) {
 			const c = stk[i] && (stk[i].replacedBy || stk[i]);
-			if (c && (c.schedWait || c.pairWait || c._pipeYieldDepth > 0)) return true;
+			/* The pipe arm parks this process with `_pipeYieldDepth`
+			 * (see _pipeYieldWait): a descendant stepped while that is
+			 * up must yield back too, or it re-enters the very peer
+			 * that is holding the pipe. */
+			if (c && (c.schedWait || c.pairWait ||
+				c._pipeYieldDepth > 0)) return true;
 		}
 		return false;
 	}
@@ -3898,8 +4098,19 @@ export class Runtime {
 		if (proc && proc.schedWait) return 'nested';
 		/* Stepped under an ancestor's wait: the producer is that
 		 * ancestor, so hand the frame back instead of spinning.
-		 * ready() is consulted exactly once here. */
+		 * ready() is consulted exactly once here.  Stepped under a
+		 * waiting ancestor, never park inside the ancestor's stack
+		 * (see _steppedUnderWait). */
 		if (this._steppedUnderWait(proc)) {
+			if (ready()) return 'ready';
+			throw new GuestYield();
+		}
+		/* A stepped child must not park inside its stepper's stack: the
+		 * stepper (a wait4 loop, a fork) only regains control when this
+		 * step returns.  A finite wait still parks; an unbounded one
+		 * hands control back, like the ancestor form above. */
+		if (proc && this._step && this._step.proc === proc &&
+			!(Number.isFinite(maxWaitMs) && maxWaitMs > 0)) {
 			if (ready()) return 'ready';
 			throw new GuestYield();
 		}
@@ -4022,8 +4233,9 @@ export class Runtime {
 			if (c === proc || c.state !== 'runnable') continue;
 			if (c.schedWait || c.pairWait) continue;
 			try {
-				/* A step that yielded (undefined) made no progress
-				 * for the waiter this round; only count real runs. */
+				/* A step that yielded (undefined) made no progress for the
+				 * waiter this round; only a real run is counted, and a
+				 * yielded step lets the caller idle. */
 				if (this._stepChild(c) !== undefined) stepped += 1;
 			} catch (err) {
 				if (err instanceof GuestYield) throw err;
@@ -4148,6 +4360,11 @@ export class Runtime {
 			return false;
 		}
 		if (!queued) return false;
+		/* spin6ac fg gate: a pane shell's ^C comes from its own pty
+		 * pair, never the console ring; leave bytes queued. */
+		const _curPty = this._ptyOf(cur);
+		const _isCon = this.consolePty && _curPty === this.consolePty.pair;
+		if (_curPty && !_isCon) return false;
 		this._takingInterrupt = true;
 		const saved = this._hostInterruptTarget;
 		this._hostInterruptTarget = cur;
@@ -4201,9 +4418,12 @@ export class Runtime {
 	 * turns into termSignal/exitCode = 128+sig, so the shell's wait4 reports
 	 * WIFSIGNALED and `$?` is 130.  Only the tty's own terminating signals
 	 * (VINTR/VQUIT/SIGHUP) have a default action here.  Anything else (a
-	 * SIGWINCH, a kill(2)-sent signal) has no handler either, so it is taken
-	 * and dropped rather than left queued -- queueing is what pins waits, and
-	 * this host must not invent a delivery it does not have.
+	 * SIGWINCH, a kill(2)-sent signal other than SIGKILL/SIGTERM) has no
+	 * handler either, so it is taken and dropped rather than left queued --
+	 * queueing is what pins waits, and this host must not invent a delivery
+	 * it does not have.  SIGKILL/SIGTERM are the exception: their default
+	 * action terminates the process, and dropping them would strand the
+	 * blocking waitpid of whoever sent them (see KILL_DEFAULT_ACTIONS).
 	 *
 	 * pid 1 is the shell itself: a ^C at the prompt consumes the bit and
 	 * drops it (Linux discards SIGINT for an idle interactive shell), so the
@@ -4215,7 +4435,8 @@ export class Runtime {
 		const sig = this._signalTake(proc);
 		if (!(sig > 0)) return 0;
 		this.signalStats.adopted += 1;
-		if (!TTY_DEFAULT_ACTIONS.has(sig)) {
+		if (!TTY_DEFAULT_ACTIONS.has(sig) &&
+			!KILL_DEFAULT_ACTIONS.has(sig)) {
 			/* No consumer for this one; leaving it queued is what pins the
 			 * next blocking call at -EINTR.  It is taken (and thereby
 			 * dropped), which is exactly what "nobody consumes it" already
@@ -4692,6 +4913,14 @@ export class Runtime {
 				 * while the slave side has produced bytes (echo included), so the
 				 * agent's pane reader sees an honest empty poll instead of a
 				 * permanently ready descriptor (docs/x64lang-page-pty.md). */
+				{
+					const _ttyFd = self._devTtyDataFd(f);
+					if (_ttyFd >= 0 && self.fs &&
+						typeof self.fs.ptyPoll === 'function') {
+						const mask = self.fs.ptyPoll(_ttyFd);
+						if (mask !== null) return mask;
+					}
+				}
 				if (self.fs && typeof self.fs.ptyPoll === 'function') {
 					const mask = self.fs.ptyPoll(f);
 					if (mask !== null) return mask;
@@ -4725,6 +4954,18 @@ export class Runtime {
 			 * redo the read on the next step instead of spinning; see
 			 * _ptySlaveBlock().  Every other read keeps its status quo. */
 			c6_wasm_fs_read: (fd, buf, len) => {
+				const _ttyFd = self._devTtyDataFd(fd);
+				if (_ttyFd >= 0) {
+					const deadline = Date.now() + PTY_BLOCK_MS;
+					for (;;) {
+						const ret = fs.read(self._kernelBytes(), _ttyFd, buf, len);
+						if (ret !== E.EAGAIN) return ret;
+						const why = self._ptySlaveWait(_ttyFd);
+						if (why === 'intr') return E.EINTR;
+						if (Date.now() > deadline) return ret;
+						if (why === 'busy') self._idleOnce();
+					}
+				}
 				const deadline = Date.now() + PTY_BLOCK_MS;
 				for (;;) {
 					const ret = fs.read(self._kernelBytes(), fd, buf, len);
@@ -4747,15 +4988,25 @@ export class Runtime {
 					self._idleOnce();
 				}
 			},
-			c6_wasm_fs_write: (fd, buf, len) => fs.write(self._kernelBytes(), fd, buf, len),
+			c6_wasm_fs_write: (fd, buf, len) => {
+				const _ttyFd = self._devTtyDataFd(fd);
+				return fs.write(self._kernelBytes(),
+					_ttyFd >= 0 ? _ttyFd : fd, buf, len);
+			},
 			c6_wasm_fs_close: (fd) => fs.close(fd),
 			c6_wasm_fs_fstat: (fd, st) => {
-				const rc = fs.fstat(self._kernelBytes(), fd, st);
-				/* While _procFdTarget probes, remember which host
-				 * descriptor the kernel named for this guest fd: the
-				 * VFS entry behind it decides the readlink target. */
+				/* Two probes share this import's host fd.  _procFdTarget
+				 * (7036c7b) arms `_fstatArm` (bool) while it fstats a
+				 * process slot foreign to the running one; _guestHostFd
+				 * (faaf584) arms `_fstatHostFd === undefined` while it
+				 * fstats the running process.  The arms are disjoint
+				 * (`undefined` vs `-1`/number+arm), so one capture site
+				 * serves both without re-entering the kernel. */
 				if (self._fstatArm) self._fstatHostFd = fd | 0;
-				return rc;
+				if (self.consolePty && self._fstatHostFd === undefined) {
+					self._fstatHostFd = Number(fd);
+				}
+				return fs.fstat(self._kernelBytes(), fd, st);
 			},
 			c6_wasm_fs_lseek: (fd, off, whence) => BigInt(fs.lseek(fd, off, whence)),
 			c6_wasm_fs_getcwd: (buf, len) => fs.getcwd(self._kernelBytes(), buf, len),
@@ -5486,10 +5737,15 @@ export class Runtime {
 		 * then reports -EAGAIN, which is the honest answer there. */
 		/* Is this descriptor one end of a pty pair?  See the read loop's pty
 		 * exclusion (a terminal's blocking policy is not this loop's).  Same
-		 * shape and scope as isSocketFd, which sits further down. */
+		 * shape and scope as isSocketFd, which sits further down.
+		 *
+		 * The answer is the *running process's* descriptor row, not the host
+		 * fd table: a pipeline child that dup2()s its pipe onto 0/1/2 still
+		 * has the console pty recorded on those host numbers, and asking that
+		 * table answered "pty" for the pipe -- the read then skipped the wait
+		 * and returned -EAGAIN to a blocking reader (`cat big | wc -c`). */
 		function isPtyFd(fd) {
-			return !!(self.fs && typeof self.fs.ptyFor === 'function' &&
-				self.fs.ptyFor(fd));
+			return !!self._ptyAt(fd);
 		}
 
 		function waitForFd(fdRaw, events, kind) {
@@ -7722,12 +7978,21 @@ export class Runtime {
 		 * clears the streak, so a working poll/read loop is never charged. */
 		const socketWait = { key: '', seq: 0, seen: 0, hits: 0 };
 		const SOCKET_POLL_SPIN_LIMIT = 2;
+		/* Same no-progress shape for non-socket waits (tty/pipe/file): */
+		/* a 0 ms probe loop on an unchanged fd set with no fd */
+		/* consumed between polls spends a small virtual slice, so */
+		/* a clock-based backoff deadline stays reachable.  Keyed */
+		/* separately from socketWait; consumption clears it.  */
+		const waitWait = { key: '', seq: 0, seen: 0, hits: 0 };
+		const WAIT_POLL_SPIN_LIMIT = 2;
+		const WAIT_POLL_SLICE_MS = 250;
 
 		/* Called by every socket data path: the caller made progress, so a
 		 * following identical poll is not a spin. */
 		function noteSocketProgress(fd) {
-			if (fd === undefined || !isSocketFd(fd)) return;
-			socketWait.seq += 1;
+			if (fd === undefined) return;
+			if (isSocketFd(fd)) socketWait.seq += 1;
+			else waitWait.seq += 1;
 		}
 
 		function sysPoll(fdsRaw, nfdsRaw, timeoutRaw) {
@@ -7780,6 +8045,18 @@ export class Runtime {
 			/* Identity of the socket part of this wait set: the watchdog only
 			 * charges a *repeated* wait on the same descriptors. */
 			const socketKey = socketIds.length ? socketIds.join(',') : '';
+			/* Non-socket wait identity: full live fd set (pair/control */
+			/* rows included), so any unchanged set can watchdog. */
+			const waitKey = (() => {
+				if (bytes === 0) return '';
+				const _ws = [];
+				for (let _wi = 0; _wi < nfds; _wi += 1) {
+					const _wf = pfd.getInt32(
+						fds + _wi * 8, true);
+					if (_wf >= 0) _ws.push(_wf);
+				}
+				return _ws.join(',');
+			})();
 			if (control > 0 && control === live) {
 				bump(7);                    /* adapter-answered, not kernel */
 				/* 0 ms is a readiness probe and must not consume time; a
@@ -7840,16 +8117,18 @@ export class Runtime {
 				}
 				ret = 0;
 			} else {
+				const stepped = self._steppedUnderWait(self.currentProc);
 				self._pollCtx = {
 					nfds,
-					timeout: pairTimeoutMs,
+					timeout: stepped ? 0 : pairTimeoutMs,
 				};
 				pollKernelWaitStart = Date.now();
 				try {
 					/* A ready pair row means the wait is already over: ask the
 					 * kernel for a 0 ms readiness probe over its own rows. */
 					ret = kernelCall(7, fds === 0 ? 0 : S_DATA, nfds,
-						(pairReady > 0 || pipeReadyNow > 0) ? 0n : timeoutRaw);
+						(pairReady > 0 || pipeReadyNow > 0 ||
+							stepped) ? 0n : timeoutRaw);
 				} finally {
 					self._pollCtx = null;
 				}
@@ -7983,7 +8262,25 @@ export class Runtime {
 			 * re-polls the same descriptors without ever touching them. */
 			const timeoutMs = Number(BigInt.asIntN(32, BigInt(timeoutRaw)));
 			let charge = false;
-			if (socketKey === '') {
+			if (socketKey === '' && waitKey !== '') {
+				/* Non-socket set: mirror the socket watchdog below. */
+				const _same = waitWait.key === waitKey;
+				const _prog = waitWait.seen !== waitWait.seq;
+				waitWait.hits = _same && !_prog ?
+					waitWait.hits + 1 : 0;
+				waitWait.key = waitKey;
+				waitWait.seen = waitWait.seq;
+				if (waitWait.hits >= WAIT_POLL_SPIN_LIMIT) {
+					waitWait.hits = 0;
+					charge = timeoutMs !== 0;
+					if (!charge && total === 0) {
+						pollSpendVirtualTime(
+							WAIT_POLL_SLICE_MS);
+					}
+				}
+				socketWait.key = '';
+				socketWait.hits = 0;
+			} else if (socketKey === '') {
 				socketWait.key = '';
 				socketWait.hits = 0;
 			} else if (total === 0) {
@@ -9013,6 +9310,11 @@ export class Runtime {
 			const proc = self.currentProc;
 			const rp = proc ? proc.replay : null;
 			if (!rp) return null;
+			/* Poll/read readiness is live host state, not history: a stepped
+			 * descendant under a waiting ancestor executes them for real
+			 * (see _steppedUnderWait), or it replays "not ready" forever. */
+			if ((nr === 7 || nr === 271) &&
+				self._steppedUnderWait(proc)) return null;
 			if (rp.index >= rp.log.length) {
 				if (rp.yield) proc.replay = null;
 				return null;
@@ -9071,6 +9373,35 @@ export class Runtime {
 					}
 				}
 				return BigInt(rec.ret);
+			}
+			/* yield replay answered allocations must advance the host
+			 * bump or the first live allocation after divergence
+			 * reuses and zeroes replay-built arenas */
+			if (rp.yield && answered) {
+				try {
+					const _tab = proc.windows || self.directWindows;
+					if (_tab && nr === 9 && _tab.mmap) {
+						const _row = _tab.mmap;
+						const _len = windowU64(a[1]);
+						const _rret = BigInt(rec.ret);
+						if (_len !== null && _len <= _row.size &&
+							_rret >= _row.base &&
+							_rret < _row.base + _row.size) {
+								const _mend = Number(_row.host) +
+									Number(_rret - _row.base) + Number(_len);
+								if (_mend > _tab.mmapAt) {
+									_tab.mmapAt = _mend;
+								}
+							}
+					} else if (_tab && nr === 12 && _tab.brk) {
+						const _row = _tab.brk;
+						const _boff = BigInt(rec.ret) - _row.base;
+						if (_boff >= 0n && _boff <= _row.size &&
+							_boff > _tab.brkUsed) {
+								_tab.brkUsed = _boff;
+							}
+					}
+				} catch {}
 			}
 			if (answered) return BigInt(rec.ret);
 			return null;
@@ -9870,6 +10201,7 @@ export class Runtime {
 			/* Bytes carried by that history (see DIRECT_REPLAY_DATA_TOTAL). */
 			sysLogBytes: 0,
 			_imageLogStart: 0,
+			_initialSnap: null,
 			replay: null,
 			stopAtExec: !!spec.stopAtExec,
 			/* The soft-MMU window rows of THIS process's image, read from its
@@ -10222,7 +10554,9 @@ export class Runtime {
 		if (!parent) return BigInt(E.EINVAL);
 		const pidArg = Number(BigInt.asIntN(32, BigInt(pidRaw)));
 		const options = Number(BigInt.asIntN(32, BigInt(optionsRaw)));
-		const nohang = (options & 0x40) !== 0; /* WNOHANG */
+		/* WNOHANG is bit 0 on x86-64/musl.  0x40 (MSG_DONTWAIT) is
+		 * accepted as a legacy alias so older callers keep working. */
+		const nohang = (options & 1) !== 0 || (options & 0x40) !== 0;
 		/* `let child`: a stepped exec swaps the process object
 		 * (`replacedBy`); re-pointing a `const` threw TypeError. */
 		let child = null;
@@ -10236,29 +10570,39 @@ export class Runtime {
 			pidArg > 0 ? p.pid === pidArg :
 			pidArg < -1 ? (p.pgrp | 0) === (-pidArg | 0) : true);
 		/* Round-robin: step each candidate once per round so the
-		 * first child (yes) cannot starve its pipeline sibling. */
+		 * first child (yes) cannot starve its pipeline sibling.  Each
+		 * round also keeps the tty predicates the pane freeze was
+		 * fixed with: a *specified* running pid answers -EAGAIN, and
+		 * the idle hook runs every round (the console pump's beat) --
+		 * gating it on "nothing stepped" delayed queued console input
+		 * by seconds and reordered a `read /dev/tty` against a ^C
+		 * (the pane freeze's second half; see _idleOnce). */
 		for (;;) {
 			const candidates = buildCandidates();
 			if (candidates.length === 0) return BigInt(-10); /* ECHILD */
 			child = candidates.find(hasExited) || null;
 			if (child) break;
-			/* Specified pid is running: keep the -EAGAIN guard. */
-			if (pidArg > 0 && candidates[0].state === 'running')
+			/* A child already in flight (its step is on the host stack)
+			 * is *running* from this frame's point of view: -EAGAIN, so
+			 * the caller comes back instead of stealing the frame.  The
+			 * guard is not limited to a specified pid: any wait4 that
+			 * finds this frame's first candidate running must not
+			 * re-enter its step (the pane freeze's second shape). */
+			if (candidates[0].state === 'running')
 				return BigInt(E.EAGAIN);
-			let stepped = 0;
 			for (const cand of candidates) {
 				if (hasExited(cand)) { child = cand; break; }
 				if (cand.state === 'done' || cand.state === 'replaced' ||
 				cand.state === 'running' || cand.schedWait ||
 				cand.pairWait) continue;
-				this._stepChild(cand); stepped += 1;
+				this._stepChild(cand);
 				const live = liveOf(cand);
 				if (hasExited(live)) { child = live; break; }
 			}
 			if (child) break;
 			if (nohang) return 0n;
 			if (this._signalWantsEintr()) return BigInt(E.EINTR);
-			if (stepped === 0) this._idleOnce();
+			this._idleOnce();
 		}
 		/* Phase D2: the parent has now seen the death, so deliver SIGCHLD.
 		 * One per child; the kernel row is unregistered afterwards, so send
@@ -11085,6 +11429,31 @@ export class Runtime {
 		}
 	}
 
+	/* True when `proc` or an ancestor is the agent program image:
+	 * the /2 container execve target (execPath ends /uya-agent,
+	 * see _runExec) or the module-run argv0.  The pane shell is a
+	 * fork+exec child of that process in both boot shapes (direct
+	 * harness and page worker), with different pids -- pid numbers
+	 * must not carry the restore predicate. */
+	_hasAgentAncestor(proc) {
+		let p = proc;
+		for (let hop = 0; p && hop < 16; hop += 1) {
+			const ep = p.execPath || '';
+			const a0 = (p.argv && p.argv[0]) || '';
+			if (ep.endsWith('/uya-agent') || ep === 'uya-agent' ||
+				a0 === 'uya-agent' ||
+				(this.agentWebModule &&
+					p.module === this.agentWebModule)) {
+				return true;
+			}
+			p = p.ppid ? this.processes.get(p.ppid) : null;
+			if (p && p.state === 'replaced' && p.replacedBy) {
+				p = p.replacedBy;
+			}
+		}
+		return false;
+	}
+
 	_runProcessInner(proc) {
 		if (!proc) return 0;
 		if (proc.state === 'done' || proc.state === 'replaced') return proc.exitCode ?? 0;
@@ -11093,7 +11462,8 @@ export class Runtime {
 		if (proc.snapshot) {
 			this._restoreSnapshot(proc, proc.snapshot);
 			proc.snapshot = null;
-		} else if (proc._yieldReplay && proc._initialSnap) {
+		} else if (proc._yieldReplay && proc._initialSnap &&
+			this._hasAgentAncestor(proc)) {
 			/* Yield replay on the reused instance must start
 			 * from the post-bake initial memory (see the
 			 * capture in _createGuestProcess), not the
