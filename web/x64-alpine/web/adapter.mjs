@@ -1145,6 +1145,20 @@ export class GuestSignal extends Error {
 	}
 }
 
+/* A synchronous yield: this process is being stepped from
+ * inside a wait of an ancestor, and the worker it needs is
+ * that ancestor's host frame.  Throwing unwinds to this
+ * process's own _runProcessInner, which marks it runnable
+ * and returns undefined; the next step re-enters _start and
+ * replay replays back to the same blocking syscall.  Never
+ * Asyncify: unwinding from a host import has trapped. */
+export class GuestYield extends Error {
+	constructor() {
+		super('guest yielded to ancestor');
+		this.name = 'GuestYield';
+	}
+}
+
 export class GuestExec extends Error {
 	constructor(req) {
 		super(`guest execve(${req && req.path ? req.path : ''})`);
@@ -2050,6 +2064,9 @@ export class Runtime {
 		 * in instantiateGuest(). */
 		this.sockPairs = new Map();
 		this.nextPairId = 1;
+		/* Host pipe queues (see sysPipe2): pipe id -> queue object. */
+		this.pipeQueues = new Map();
+		this.nextPipeQueueId = 1;
 		/* /proc/<pid>/fd synthesis state (see _procFdTarget): while a
 		 * probe fstat(2) runs, the c6_wasm_fs_fstat import records the
 		 * host descriptor the kernel named, or -1 when the kernel
@@ -2073,6 +2090,14 @@ export class Runtime {
 			interrupted: 0, /* waits that reported -EINTR for a signal */
 			bytes: 0,       /* bytes copied through pair ends */
 			peakQueued: 0,  /* high-water mark of one direction's queue */
+		};
+		this.pipeStats = {
+			created: 0, ends: 0, closed: 0,
+			bytesRead: 0, bytesWritten: 0,
+			blocks: 0, nestedWaits: 0, noProgress: 0,
+			timeouts: 0, interrupted: 0,
+			epipes: 0, eofs: 0,
+			peakQueued: 0,
 		};
 		this.nextHostFd = 3;
 		/* X4d: argv/envp of the initial process, and later of every execve.
@@ -3680,10 +3705,29 @@ export class Runtime {
 		const saved = this._step;
 		this._step = { proc: child };
 		try {
-			this._runProcess(child);
+			return this._runProcess(child);
 		} finally {
 			this._step = saved;
 		}
+	}
+
+	/* True when `proc` is the process being stepped right now and
+	 * some ancestor of the step is itself blocked in a wait
+	 * (state 'running' with schedWait/pairWait set).  The bytes
+	 * `proc` waits for can then only be produced by that ancestor
+	 * continuing, so the only honest move is to yield back to it
+	 * (GuestYield) instead of spinning in its host frame. */
+	_steppedUnderWait(proc) {
+		if (!proc || !this._step || this._step.proc !== proc)
+			return false;
+		const stk = this._stepStack || [];
+		const at = stk.lastIndexOf(proc);
+		if (at < 0) return false;
+		for (let i = 0; i < at; i += 1) {
+			const c = stk[i] && (stk[i].replacedBy || stk[i]);
+			if (c && (c.schedWait || c.pairWait || c._pipeYieldDepth > 0)) return true;
+		}
+		return false;
 	}
 
 	/* `_stepChild` for a fork child, which nests one host frame deeper than
@@ -3768,9 +3812,9 @@ export class Runtime {
 			const c = child.replacedBy || child;
 			if (c.state !== 'runnable' || c.pairWait) continue;
 			try {
-				this._stepChild(c);
-				stepped += 1;
+				if (this._stepChild(c) !== undefined) stepped += 1;
 			} catch (err) {
+				if (err instanceof GuestYield) throw err;
 				/* The child's own failure is its own (it is recorded in
 				 * stats().traps); one failed step must not take the blocked
 				 * reader down with it. */
@@ -3852,6 +3896,13 @@ export class Runtime {
 	 * Returns 'ready' | 'intr' | 'timeout' | 'nested'. */
 	_schedWaitReady(proc, ready, kind, maxWaitMs) {
 		if (proc && proc.schedWait) return 'nested';
+		/* Stepped under an ancestor's wait: the producer is that
+		 * ancestor, so hand the frame back instead of spinning.
+		 * ready() is consulted exactly once here. */
+		if (this._steppedUnderWait(proc)) {
+			if (ready()) return 'ready';
+			throw new GuestYield();
+		}
 		if (proc) proc.schedWait = kind || 1;
 		try {
 			if (ready()) return 'ready';
@@ -3971,9 +4022,11 @@ export class Runtime {
 			if (c === proc || c.state !== 'runnable') continue;
 			if (c.schedWait || c.pairWait) continue;
 			try {
-				this._stepChild(c);
-				stepped += 1;
+				/* A step that yielded (undefined) made no progress
+				 * for the waiter this round; only count real runs. */
+				if (this._stepChild(c) !== undefined) stepped += 1;
 			} catch (err) {
+				if (err instanceof GuestYield) throw err;
 				this.log(`[sched] step pid=${c.pid} failed: ${err && err.message}`);
 			}
 		}
@@ -4011,6 +4064,30 @@ export class Runtime {
 	_releasePairFds(proc) {
 		if (!proc || !proc.pairFds || proc.pairFds.size === 0) return;
 		for (const fd of [...proc.pairFds.keys()]) this._pairDropFd(proc, fd);
+	}
+
+	/* Drop one host pipe endpoint: decrement its end reference and
+	 * forget the queue once both ends are fully closed.  The kernel
+	 * row is dropped by the caller's close(3), never here. */
+	_pipeDropFd(proc, fd) {
+		const key = fd | 0;
+		const ep = proc && proc.pipeEnds ? proc.pipeEnds.get(key) : null;
+		if (!ep) return null;
+		proc.pipeEnds.delete(key);
+		const pair = ep.pair;
+		if (pair.refs[ep.end] > 0) pair.refs[ep.end] -= 1;
+		this.pipeStats.closed += 1;
+		if (pair.refs[0] === 0 && pair.refs[1] === 0) {
+			this.pipeQueues.delete(pair.pipeId);
+		}
+		return ep;
+	}
+
+	/* Drop every host pipe endpoint the exiting process holds.  The
+	 * kernel rows are released by the kernel-row hook itself. */
+	_releasePipeEnds(proc) {
+		if (!proc || !proc.pipeEnds || proc.pipeEnds.size === 0) return;
+		for (const fd of [...proc.pipeEnds.keys()]) this._pipeDropFd(proc, fd);
 	}
 
 	/* The pair a process holds as its controlling terminal (or null). */
@@ -4094,7 +4171,8 @@ export class Runtime {
 			/* GuestSignal/GuestExit raised above are the exit path for this
 			 * process, not a failed tty read: the catch-all below swallowed
 			 * the first ^C and made the interrupt look like a no-op. */
-			if (err instanceof GuestSignal || err instanceof GuestExit) throw err;
+			if (err instanceof GuestSignal || err instanceof GuestExit ||
+				err instanceof GuestYield) throw err;
 			this.log(`[signal] takeInterrupt failed: ${err && err.message}`);
 			return false;
 		} finally {
@@ -4922,6 +5000,7 @@ export class Runtime {
 				if (self.options.trace) self.log(`[sys] ${normName(Number(nrBig))}(${a.map((v) => v.toString()).join(',')}) = ${Number(BigInt.asIntN(64, ret))}`);
 				return Number(BigInt.asIntN(64, ret));
 			} catch (err) {
+				if (err instanceof GuestYield) throw err;
 				/* Structured since the fault work: see _noteGuestStop. A
 				 * kernel-bridge trap has no guest pc, only the syscall that
 				 * crossed it, and `kind` says so. */
@@ -5007,6 +5086,45 @@ export class Runtime {
 			if (pairReadable(ep) > 0) rev |= POLLIN;
 			else if (pairPeerGone(ep)) rev |= POLLIN | POLLHUP;
 			if ((want & POLLOUT) && pairWritable(ep)) rev |= POLLOUT;
+			return rev;
+		};
+
+		/* ---- host pipe data plane (pipe(2)/pipe2(2), nr 22/293) ----
+		 * The kernel keeps only the fd numbers and the row semantics
+		 * (WASM_PIPE_SIZE ring in wasm_syscall.c6); the bytes live here
+		 * in a PAIR_CAP-bounded queue shaped like a socketpair:
+		 * pair={pipeId,refs,q}; q[0] is readable at the read end
+		 * (end 0), refs[1] counts writers.  Every dup and fork copy
+		 * shares the one queue object via the pipeEnds tables. */
+		const pipeEndAt = (fd) => {
+			const proc = self.currentProc;
+			if (!proc || !proc.pipeEnds || proc.pipeEnds.size === 0)
+				return null;
+			if (!Number.isInteger(fd) || fd < 0) return null;
+			return proc.pipeEnds.get(fd) || null;
+		};
+		const pipeInstall = (proc, fd, pair, end, nonblock) => {
+			if (!proc.pipeEnds) proc.pipeEnds = new Map();
+			proc.pipeEnds.set(fd | 0, { pair, end, nonblock: !!nonblock });
+			pair.refs[end] += 1;
+			self.pipeStats.ends += 1;
+		};
+		const pipeReadable = (ep) => (ep.end === 0 ? ep.pair.q[0].len : 0);
+		const pipeWriters = (ep) => ep.pair.refs[1];
+		const pipeReaders = (ep) => ep.pair.refs[0];
+		const pipeRevents = (ep, events) => {
+			let rev = 0;
+			const want = events | 0;
+			if (ep.end === 0) {
+				if (pipeReadable(ep) > 0) rev |= POLLIN;
+				else if (pipeWriters(ep) === 0)
+					rev |= POLLIN | POLLHUP;
+			} else if (pipeReaders(ep) === 0) {
+				rev |= POLLERR;
+			} else if ((want & POLLOUT) &&
+				ep.pair.q[0].len < PAIR_CAP) {
+				rev |= POLLOUT;
+			}
 			return rev;
 		};
 
@@ -5105,6 +5223,155 @@ export class Runtime {
 			}
 			if (why === 'intr') return BigInt(E.EINTR);
 			return BigInt(E.EAGAIN);
+		}
+
+		function pipeRead(ep, ptr, count) {
+			bump(0);
+			let n = pairTake(ep, guestBytes(), ptr, count);
+			if (n > 0) { self.pipeStats.bytesRead += n; return BigInt(n); }
+			if (pipeWriters(ep) === 0) {
+				self.pipeStats.eofs += 1;
+				return 0n;
+			}
+			if (ep.nonblock) return BigInt(E.EAGAIN);
+			/* A blocking pipe read steps every runnable sibling (the
+			 * writer is a pipeline sibling, not a child): see
+			 * _schedWaitReady.  A nested/timeout wait never reaches the
+			 * guest as EAGAIN on a blocking fd: yield and retry while any
+			 * peer can still run; only a hard no-progress bound (many
+			 * consecutive empty rounds) reports EAGAIN, counted below. */
+			self.pipeStats.blocks += 1;
+			let dry = 0;
+			for (;;) {
+				const why = self._schedWaitReady(self.currentProc,
+					() => pipeReadable(ep) > 0 || pipeWriters(ep) === 0,
+					'pipe-read');
+				if (why === 'intr') return BigInt(E.EINTR);
+				n = pairTake(ep, guestBytes(), ptr, count);
+				if (n > 0) { self.pipeStats.bytesRead += n; return BigInt(n); }
+				if (pipeWriters(ep) === 0) {
+					self.pipeStats.eofs += 1;
+					return 0n;
+				}
+				if (why === 'nested') {
+					/* Self-refusal (we are already inside our own
+					 * wait): hand the frame back instead of idle-
+					 * spinning inside the ancestor that waits on us. */
+					self.pipeStats.nestedWaits += 1;
+					throw new GuestYield();
+				}
+				if (why === 'timeout') {
+					dry += 1;
+					if (dry >= 8) {
+						self.pipeStats.noProgress += 1;
+						self.pipeStats.timeouts += 1;
+						return BigInt(E.EAGAIN);
+					}
+					continue;
+				}
+				// ready but empty (spurious): loop re-tests readiness
+			}
+		}
+
+		/* A writer that never blocks (1-byte writes into a 1 MiB
+		 * queue) would otherwise monopolise its wait4 step until
+		 * the queue fills, starving the reader for seconds.  Every
+		 * 4096 bytes written, step runnable peers once so the
+		 * reader can drain (and, for `yes | head`, exit) promptly. */
+		function pipeWriteYield(ep, n) {
+			ep.pair._sinceStep = (ep.pair._sinceStep || 0) + n;
+			if (ep.pair._sinceStep < 4096 || ep.pair.q[0].len === 0)
+				return;
+			ep.pair._sinceStep = 0;
+			for (const p of [...self.processes.values()]) {
+				const c = p.replacedBy || p;
+				const mine = [...(c.pipeEnds ? c.pipeEnds.values() : [])]
+					.some((e) => e.pair === ep.pair && e.end === 0);
+				if (!mine || c.state !== 'runnable' ||
+					c.schedWait || c.pairWait ||
+					(self._step && self._step.proc === c)) continue;
+				const w = self.currentProc;
+				if (w) w._pipeYieldDepth = (w._pipeYieldDepth || 0) + 1;
+				try {
+					self._stepChild(c);
+				} catch (err) {
+					if (err instanceof GuestYield) throw err;
+					self.log('[pipe] step pid=' + c.pid + ' failed: ' +
+						(err && err.message));
+				} finally {
+					if (w && w._pipeYieldDepth > 0) w._pipeYieldDepth -= 1;
+				}
+				break;
+			}
+		}
+
+		function pipeWrite(ep, ptr, count) {
+			bump(1);
+			const put = () => pairPut(ep, guestBytes().subarray(ptr, ptr + count));
+			if (pipeReaders(ep) === 0) {
+				self.pipeStats.epipes += 1;
+				raiseSigpipe();
+				if (self.currentProc) throw new GuestSignal(13);
+				return BigInt(E.EPIPE);
+			}
+			let n = put();
+			if (n > 0) {
+				self.pipeStats.bytesWritten += n;
+				pipeWriteYield(ep, n);
+				if (pipeReaders(ep) === 0) {
+					self.pipeStats.epipes += 1;
+					raiseSigpipe();
+					if (self.currentProc) throw new GuestSignal(13);
+					return BigInt(E.EPIPE);
+				}
+				return BigInt(n);
+			}
+			if (ep.nonblock) return BigInt(E.EAGAIN);
+			/* Same blocking discipline as pipeRead: step siblings until
+			 * room appears or the readers go away; never leak EAGAIN
+			 * on a blocking fd for a nested/timeout round. */
+			self.pipeStats.blocks += 1;
+			let dry = 0;
+			for (;;) {
+				const why = self._schedWaitReady(self.currentProc,
+					() => ep.pair.q[0].len < PAIR_CAP || pipeReaders(ep) === 0,
+					'pipe-write');
+				if (why === 'intr') return BigInt(E.EINTR);
+				if (pipeReaders(ep) === 0) {
+					self.pipeStats.epipes += 1;
+					raiseSigpipe();
+					if (self.currentProc) throw new GuestSignal(13);
+					return BigInt(E.EPIPE);
+				}
+				n = put();
+				if (n > 0) {
+					self.pipeStats.bytesWritten += n;
+					pipeWriteYield(ep, n);
+					if (pipeReaders(ep) === 0) {
+						self.pipeStats.epipes += 1;
+						raiseSigpipe();
+						if (self.currentProc) throw new GuestSignal(13);
+						return BigInt(E.EPIPE);
+					}
+					return BigInt(n);
+				}
+				if (why === 'nested') {
+					self.pipeStats.nestedWaits += 1;
+					throw new GuestYield();
+				}
+				if (why === 'timeout') {
+					dry += 1;
+					if (dry >= 8) {
+						self.pipeStats.noProgress += 1;
+						self.pipeStats.timeouts += 1;
+						return BigInt(E.EAGAIN);
+					}
+					self._idleOnce();
+					continue;
+				}
+				self._idleOnce();
+				// ready but still full (spurious): loop re-tests
+			}
 		}
 
 		/* dup(2)/dup2(2) of a pair end.  Returns null when the *source* is not a
@@ -5258,6 +5525,15 @@ export class Runtime {
 			if (!guestRangeOk(ptr, count)) return BigInt(-E.EFAULT);
 			const pairEp = pairEndAt(Number(BigInt.asIntN(32, BigInt(fd))));
 			if (pairEp) return pairWrite(pairEp, ptr, count);
+			const pipeEpW = pipeEndAt(Number(BigInt.asIntN(32, BigInt(fd))));
+			if (pipeEpW) {
+				if (pipeReaders(pipeEpW) === 0) {
+					raiseSigpipe();
+					if (self.currentProc) throw new GuestSignal(13);
+					return BigInt(E.EPIPE);
+				}
+				return pipeWrite(pipeEpW, ptr, count);
+			}
 			const src = guestBytes();
 			const fdN = Number(BigInt.asIntN(32, BigInt(fd)));
 			let done = 0;
@@ -5365,6 +5641,7 @@ export class Runtime {
 		function fdIsOpenForWrite(fd) {
 			if (!Number.isInteger(fd) || fd < 0) return false;
 			if (pairEndAt(fd)) return true;
+			if (pipeEndAt(fd)) return true;
 			if (self._isControlSocket(fd)) return true;
 			if (self.socketHost && typeof self.socketHost.has === 'function' &&
 				self.socketHost.has(fd)) return true;
@@ -5423,6 +5700,8 @@ export class Runtime {
 			const fdN = Number(BigInt.asIntN(32, BigInt(fd)));
 			const pairEp = pairEndAt(fdN);
 			if (pairEp) return pairRead(pairEp, ptr, count);
+			const pipeEpR = pipeEndAt(fdN);
+			if (pipeEpR) return pipeRead(pipeEpR, ptr, count);
 			const want = Math.min(count, S_DATA_CAP);
 			let ret = Number(kernelCall(0, fd, S_DATA, want));
 			/* The caller-supplied stdin pipe (see _installStdinPipe) holds at
@@ -5492,6 +5771,22 @@ export class Runtime {
 					const pipeId = self.nextPipeId++;
 					proc.pipeFds.set(kv.getInt32(S_PIPE, true), pipeId);
 					proc.pipeFds.set(kv.getInt32(S_PIPE + 4, true), pipeId);
+				/* Host data plane: the kernel ring is never read or
+				 * written again for these numbers (see the pipe block).
+				 * stdinFeed pipes stay kernel-only: only pipe2(2) calls
+				 * routed through here reach this registration. */
+				const pair = {
+					pipeId: self.nextPipeQueueId++,
+					q: [{ list: [], len: 0 }, { list: [], len: 0 }],
+					refs: [0, 0],
+				};
+				self.pipeQueues.set(pair.pipeId, pair);
+				const pipeFlags = Number(BigInt.asIntN(32, BigInt(flagsRaw)));
+				pipeInstall(proc, kv.getInt32(S_PIPE, true), pair, 0,
+					(pipeFlags & O_NONBLOCK) !== 0);
+				pipeInstall(proc, kv.getInt32(S_PIPE + 4, true), pair, 1,
+					(pipeFlags & O_NONBLOCK) !== 0);
+				self.pipeStats.created += 1;
 				}
 			}
 			return BigInt(ret);
@@ -5562,6 +5857,7 @@ export class Runtime {
 		 * kernel row at all, so they are checked before the kernel is asked. */
 		function fdIsFree(fd) {
 			if (pairEndAt(fd)) return false;
+			if (pipeEndAt(fd)) return false;
 			if (self._isControlSocket(fd)) return false;
 			return Number(kernelCall(5, BigInt(fd), S_DATA)) === E.EBADF;
 		}
@@ -5583,6 +5879,11 @@ export class Runtime {
 					const pipeId = proc.pipeFds.get(fd);
 					proc.pipeFds.delete(fd);
 					proc.pipeFds.set(hole, pipeId);
+				}
+				if (proc && proc.pipeEnds && proc.pipeEnds.has(fd)) {
+					const ep = proc.pipeEnds.get(fd);
+					proc.pipeEnds.delete(fd);
+					proc.pipeEnds.set(hole, ep);
 				}
 				kernelCall(3, BigInt(fd));
 				return BigInt(hole);
@@ -6000,6 +6301,18 @@ export class Runtime {
 		}
 
 		function sysPread64(fd, bufRaw, countRaw, offRaw) {
+			const pipeEpP = pipeEndAt(Number(BigInt.asIntN(32, BigInt(fd))));
+			if (pipeEpP) {
+				/* pread64 on a pipe is a stream read on Linux (the
+				 * offset is ignored); route it through pipeRead so
+				 * the queue, not the kernel ring, serves the bytes. */
+				const cntP = lenOf(countRaw);
+				if (cntP === null) return BigInt(E.EFAULT);
+				const bufP = ptrOf(bufRaw);
+				if (bufP === null || !guestRangeOk(bufP, cntP))
+					return BigInt(-E.EFAULT);
+				return pipeRead(pipeEpP, bufP, cntP);
+			}
 			const count = lenOf(countRaw);
 			if (count === null) return BigInt(-E.EFAULT);
 			if (count === 0) return BigInt(kernelCall(17, fd, 0, 0, offRaw));
@@ -6930,6 +7243,18 @@ export class Runtime {
 			const isSock = controlFd || (self.socketHost && self.socketHost.has(fd));
 			if (isSock && IF_IOCTLS.has(req)) return ifIoctl(req, argRaw);
 			if (controlFd) return BigInt(-E.ENOTTY);
+			{
+				const pipeEpI = pipeEndAt(fd);
+				if (pipeEpI && req === 0x541b) {
+					/* FIONREAD/TIOCINQ: bytes a pipe read would return. */
+					const pI = ptrOf(argRaw);
+					if (pI === null || pI === 0 || !guestRangeOk(pI, 4))
+						return BigInt(-E.EFAULT);
+					new DataView(guestMemoryRef.mem.buffer).setInt32(pI,
+						pipeReadable(pipeEpI), true);
+					return 0n;
+				}
+			}
 			/* ---- pty ioctls ------------------------------------------------
 			 * A pty end is an ordinary OBJ_FILE to the kernel (the host VFS hands
 			 * out the fd; see docs/x64lang-page-pty.md), so the kernel answers
@@ -7426,6 +7751,7 @@ export class Runtime {
 			let control = 0;
 			const socketIds = [];
 			const pairRows = [];
+			const pipeRows = [];
 			for (let i = 0; i < nfds; i += 1) {
 				const fd = pfd.getInt32(fds + i * 8, true);
 				if (fd < 0) continue;
@@ -7437,6 +7763,16 @@ export class Runtime {
 					 * this number, so it is polled here (see the socketpair
 					 * block) and removed from the copy the kernel sees. */
 					pairRows.push({ i, fd, ep, events: pfd.getInt16(fds + i * 8 + 4, true) });
+					continue;
+				}
+				const pipeEp = pipeEndAt(fd);
+				if (pipeEp) {
+					/* Host pipe end: readiness comes only from the host
+					 * queue (the kernel ring stays empty by construction).
+					 * The stdin feed pipe has no pipeEnds entry, so it keeps
+					 * the kernel poll path below. */
+					pipeRows.push({ i, fd, ep: pipeEp, events:
+						pfd.getInt16(fds + i * 8 + 4, true) });
 					continue;
 				}
 				if (isSocketFd(fd)) socketIds.push(fd);
@@ -7459,21 +7795,28 @@ export class Runtime {
 			/* Hide the pair rows from the kernel: fd -1 is poll(2)'s "ignore
 			 * this entry", so a number the kernel has no object for cannot
 			 * turn into POLLNVAL/-EBADF for the caller. */
-			if (pairRows.length > 0) {
+			if (pairRows.length > 0 || pipeRows.length > 0) {
 				const kdv = new DataView(kernelMem().buffer);
-				for (const r of pairRows) kdv.setInt32(S_DATA + r.i * 8, -1, true);
+				for (const r of pairRows)
+					kdv.setInt32(S_DATA + r.i * 8, -1, true);
+				for (const r of pipeRows)
+					kdv.setInt32(S_DATA + r.i * 8, -1, true);
 			}
 			const countPairReady = () => pairRows.reduce(
 				(n, r) => n + (pairRevents(r.ep, r.events) ? 1 : 0), 0);
+			const countPipeReady = () => pipeRows.reduce(
+				(n, r) => n + (pipeRevents(r.ep, r.events) ? 1 : 0), 0);
 			let pairReady = countPairReady();
+			let pipeReadyNow = countPipeReady();
 			const pairTimeoutMs = Number(BigInt.asIntN(32, BigInt(timeoutRaw)));
-			const kernelRows = live - pairRows.length;
+			const kernelRows = live - pairRows.length - pipeRows.length;
 			let ret;
 			/* When the kernel-side poll was entered, so the cooperative
 			 * re-probe loop below can be given only what is left of the
 			 * caller's timeout (the relay wait really consumes wall clock). */
 			let pollKernelWaitStart = 0;
-			if (kernelRows === 0 && pairRows.length > 0) {
+			if (kernelRows === 0 && (pairRows.length > 0 ||
+				pipeRows.length > 0)) {
 				/* Nothing but pair ends: this is BusyBox's TLS copier waiting
 				 * for the other side of its pipe, so run the peer and retry
 				 * instead of pretending a descriptor that will never be ready
@@ -7482,11 +7825,14 @@ export class Runtime {
 				 * (the same rule the control-socket branch follows), so its
 				 * clock-based deadline stays reachable. */
 				bump(7);
-				if (pairReady === 0 && pairTimeoutMs !== 0) {
-					const why = self._pairWaitReady(self.currentProc,
-						() => countPairReady() > 0, 'poll');
+				if (pairReady === 0 && pipeReadyNow === 0 &&
+					pairTimeoutMs !== 0) {
+					const why = self._schedWaitReady(self.currentProc,
+						() => countPairReady() > 0 || countPipeReady() > 0,
+						'poll');
 					pairReady = countPairReady();
-					if (pairReady === 0) {
+					pipeReadyNow = countPipeReady();
+					if (pairReady === 0 && pipeReadyNow === 0) {
 						if (pairTimeoutMs > 0) pollSpendVirtualTime(pairTimeoutMs);
 						else pollSpendVirtualTime(250);
 						return why === 'intr' ? BigInt(E.EINTR) : 0n;
@@ -7503,7 +7849,7 @@ export class Runtime {
 					/* A ready pair row means the wait is already over: ask the
 					 * kernel for a 0 ms readiness probe over its own rows. */
 					ret = kernelCall(7, fds === 0 ? 0 : S_DATA, nfds,
-						pairReady > 0 ? 0n : timeoutRaw);
+						(pairReady > 0 || pipeReadyNow > 0) ? 0n : timeoutRaw);
 				} finally {
 					self._pollCtx = null;
 				}
@@ -7515,7 +7861,8 @@ export class Runtime {
 			 * the peers that can make a descriptor ready (see _schedWaitReady);
 			 * a 0 ms probe spends nothing and an infinite wait is bounded by
 			 * PAIR_BLOCK_MS. */
-			if (ret === 0 && pairRows.length === 0 && live > 0) {
+			if (ret === 0 && pairRows.length === 0 &&
+				pipeReadyNow === 0 && live > 0) {
 				const tmo = Number(BigInt.asIntN(32, BigInt(timeoutRaw)));
 				if (tmo !== 0) {
 					let readyNow = false;
@@ -7539,6 +7886,7 @@ export class Runtime {
 						? Math.max(1, tmo - (Date.now() - pollKernelWaitStart))
 						: undefined;
 					const waited = self._schedWaitReady(self.currentProc, () => {
+						if (countPipeReady() > 0) { readyNow = true; return true; }
 						if (kernelCall(7, fds === 0 ? 0 : S_DATA, nfds, 0n) > 0) {
 							readyNow = true;
 							return true;
@@ -7570,6 +7918,17 @@ export class Runtime {
 					if (rev) pairMarked += 1;
 				}
 			}
+			let pipeMarked = 0;
+			if (pipeRows.length > 0) {
+				const gdv = new DataView(guestBytes().buffer);
+				for (const r of pipeRows) {
+					gdv.setInt32(fds + r.i * 8, r.fd, true);
+					gdv.setInt16(fds + r.i * 8 + 4, r.events, true);
+					const rev = pipeRevents(r.ep, r.events);
+					gdv.setInt16(fds + r.i * 8 + 6, rev, true);
+					if (rev) pipeMarked += 1;
+				}
+			}
 			let marked = 0;
 			if (control > 0 && ret >= 0) {
 				/* Mixed set: the kernel's revents are in the guest array and
@@ -7584,7 +7943,7 @@ export class Runtime {
 					marked += 1;
 				}
 			}
-			const total = ret + marked + pairMarked;
+			const total = ret + marked + pairMarked + pipeMarked;
 			/* A socket wait set that answered "timeout" has to spend that
 			 * time too, for the same reason the control-socket branch above
 			 * does: a 0 return *is* the statement "your deadline expired", and
@@ -7755,10 +8114,20 @@ export class Runtime {
 				const rev = pairRevents(pe, w.events);
 				if (rev) ready.push({ fd, revents: rev });
 			}
+			/* Host pipe ends are never ready in the kernel ring (bytes
+			 * live in the host queue), so ask the queue directly and
+			 * keep them out of the kernel poll below. */
+			for (const [fd, w] of ep.watches) {
+				const pipeEpE = pipeEndAt(fd);
+				if (!pipeEpE) continue;
+				const rev = pipeRevents(pipeEpE, w.events);
+			if (rev) ready.push({ fd, revents: rev });
+			}
 			const kv = new DataView(kernelMem().buffer);
 			const rows = [];
 			for (const [fd, w] of ep.watches) {
-				if (pairEndAt(fd) || self._isControlSocket(fd)) continue;
+				if (pairEndAt(fd) || pipeEndAt(fd) ||
+					self._isControlSocket(fd)) continue;
 				if ((rows.length + 1) * 8 > S_DATA_CAP) break;
 				const at = S_DATA + rows.length * 8;
 				kv.setInt32(at, fd, true);
@@ -7864,6 +8233,21 @@ export class Runtime {
 		 *
 		 * FD_CLOEXEC needs no bookkeeping: the adapter keeps the same kernel fd
 		 * row across execve, so there is nothing to close on exec. */
+		/* F_DUPFD on a host pipe end: kernel dup(32) allocates the
+		 * number and the kernel row, then the guest number is
+		 * registered on the same queue object. */
+		function pipeDupFd(srcFd) {
+			const proc = self.currentProc;
+			const ep = proc && proc.pipeEnds ? proc.pipeEnds.get(srcFd | 0) : null;
+			if (!ep) return BigInt(E.EBADF);
+			const out = lowestFdOf(BigInt(kernelCall(32, BigInt(srcFd))));
+			const dst = Number(BigInt.asIntN(32, out));
+			if (proc.pipeEnds.has(srcFd | 0)) {
+				pipeInstall(proc, dst, ep.pair, ep.end, ep.nonblock);
+			}
+			return out;
+		}
+
 		const F_DUPFD = 0;
 		const F_GETFD = 1;
 		const F_SETFD = 2;
@@ -7879,6 +8263,22 @@ export class Runtime {
 			 * descriptor the guest can actually hold: duplicate it, report the
 			 * (per-end, shared by dup) file status flags, and set O_NONBLOCK.
 			 * Everything else keeps the kernel's honest failure. */
+			const pipeEpF = pipeEndAt(Number(BigInt.asIntN(32, BigInt(fd))));
+			if (pipeEpF) {
+				if (cmd === F_DUPFD || cmd === F_DUPFD_CLOEXEC)
+					return pipeDupFd(Number(BigInt.asIntN(32, BigInt(fd))));
+				if (cmd === F_GETFD || cmd === F_SETFD) return 0n;
+				if (cmd === F_GETFL) {
+					const flF = pipeEpF.end === 0 ? 0 : 1;
+					return BigInt(flF | (pipeEpF.nonblock ? O_NONBLOCK : 0));
+				}
+				if (cmd === F_SETFL) {
+					const argF = Number(BigInt.asIntN(32, BigInt(argRaw)));
+					pipeEpF.nonblock = (argF & O_NONBLOCK) !== 0;
+					return 0n;
+				}
+				return BigInt(E.EBADF);
+			}
 			const pairEp = pairEndAt(Number(BigInt.asIntN(32, BigInt(fd))));
 			if (pairEp) {
 				if (cmd === F_DUPFD || cmd === F_DUPFD_CLOEXEC) {
@@ -8613,7 +9013,10 @@ export class Runtime {
 			const proc = self.currentProc;
 			const rp = proc ? proc.replay : null;
 			if (!rp) return null;
-			if (rp.index >= rp.log.length) return null;   /* the fork itself */
+			if (rp.index >= rp.log.length) {
+				if (rp.yield) proc.replay = null;
+				return null;
+			}
 			const rec = rp.log[rp.index];
 			if (rec.nr !== nr) {
 				/* The child took a different path than its parent did.  The
@@ -8630,10 +9033,12 @@ export class Runtime {
 				self.log(`[x4d] fork replay pid=${proc.pid} diverged at ${rp.index}: ` +
 					`recorded nr ${rec.nr}, replayed nr ${nr}`);
 				proc.replay = null;
-				proc.replayLost = rp.index;
+				if (!rp.yield) proc.replayLost = rp.index;
 				return null;
 			}
 			rp.index += 1;
+			if (rp.yield && (nr === 9 || nr === 10 || nr === 11 ||
+				nr === 12 || nr === 25 || nr === 28)) return null;
 			/* A descriptor the parent allocated and then closed *before* this
 			 * fork is in the history but not in the child's cloned row, so the
 			 * guest is right and the row cannot follow it: answer the call from
@@ -8934,6 +9339,12 @@ export class Runtime {
 						self._pairDropFd(self.currentProc, fd);
 						return 0n;
 					}
+					if (pipeEndAt(fd)) {
+						bump(3);
+						self._pipeDropFd(self.currentProc, fd);
+						kernelCall(3, a[0]);
+						return 0n;
+					}
 					if (self._isControlSocket(fd)) {
 						/* Adapter-owned socket: close it and give the pool slot
 						 * back (the kernel never marked it, so there is no
@@ -8962,6 +9373,10 @@ export class Runtime {
 					if (proc && proc.pipeFds && proc.pipeFds.has(srcFd)) {
 						proc.pipeFds.set(dstFd, proc.pipeFds.get(srcFd));
 					}
+					if (proc && proc.pipeEnds && proc.pipeEnds.has(srcFd)) {
+						const ep = proc.pipeEnds.get(srcFd);
+						pipeInstall(proc, dstFd, ep.pair, ep.end, ep.nonblock);
+					}
 					return out;
 				}
 				case 33: {
@@ -8979,6 +9394,13 @@ export class Runtime {
 							proc.pipeFds.set(dst, proc.pipeFds.get(src));
 						} else {
 							proc.pipeFds.delete(dst);
+						}
+					}
+					if (proc && proc.pipeEnds && Number(out) === dst) {
+						if (proc.pipeEnds.has(dst)) self._pipeDropFd(proc, dst);
+						if (proc.pipeEnds.has(src)) {
+							const ep = proc.pipeEnds.get(src);
+							pipeInstall(proc, dst, ep.pair, ep.end, ep.nonblock);
 						}
 					}
 					return out;
@@ -8999,6 +9421,15 @@ export class Runtime {
 							proc.pipeFds.set(rc292 | 0, proc.pipeFds.get(srcFd));
 						} else {
 							proc.pipeFds.delete(rc292 | 0);
+						}
+					}
+					if (proc && proc.pipeEnds && rc292 >= 0) {
+						if (proc.pipeEnds.has(rc292 | 0))
+							self._pipeDropFd(proc, rc292 | 0);
+						if (proc.pipeEnds.has(srcFd)) {
+							const ep = proc.pipeEnds.get(srcFd);
+							pipeInstall(proc, rc292 | 0, ep.pair,
+								ep.end, ep.nonblock);
 						}
 					}
 					return BigInt(rc292);
@@ -9438,6 +9869,7 @@ export class Runtime {
 			sysLogOverflow: false,
 			/* Bytes carried by that history (see DIRECT_REPLAY_DATA_TOTAL). */
 			sysLogBytes: 0,
+			_imageLogStart: 0,
 			replay: null,
 			stopAtExec: !!spec.stopAtExec,
 			/* The soft-MMU window rows of THIS process's image, read from its
@@ -9456,6 +9888,10 @@ export class Runtime {
 			 * rows: fork copies the table, close(2) is per process, and the
 			 * shared pair object carries the reference counts. */
 			pairFds: new Map(),
+			/* Host pipe endpoints (fd -> { pair, end, nonblock }) for
+			 * pipes created via pipe2(2).  The stdin feed pipe never
+			 * enters this table (it stays kernel-only). */
+			pipeEnds: new Map(),
 			/* Adapter-owned fds this process created from the shared recycled
 			 * pool (epoll/control/sockName/ptyAlias): the exit sweep releases
 			 * what no surviving process still owns.  Fork copies, exec
@@ -9527,6 +9963,24 @@ export class Runtime {
 		 * the ones it was actually started with before `_start` runs.  No-op
 		 * for an IR or 1:1 guest (no __w_win_table). */
 		this._applyDirectProcessImage(proc);
+		/* Yield replay re-enters this same instance from _start.
+		 * A fork child gets a clean instance so its replay matches;
+		 * this process keeps .bss/.data/heap mutations from the
+		 * first _start, and musl then takes a different startup
+		 * branch early in the replay.  Capture
+		 * the post-bake initial image so the yield re-entry below
+		 * can restore it.  Independent of the fork snapshot. */
+		if (!spec.snapshot && proc.memory &&
+			proc.instance && proc.instance.exports &&
+			proc.instance.exports.__w_win_table) {
+			try {
+				proc._initialSnap =
+					this._snapshotProcess(proc);
+			} catch (e) {
+				this.log('[x4d] initial snapshot pid=' +
+					proc.pid + ' failed: ' + (e && e.message));
+			}
+		}
 		return proc;
 	}
 
@@ -9768,40 +10222,43 @@ export class Runtime {
 		if (!parent) return BigInt(E.EINVAL);
 		const pidArg = Number(BigInt.asIntN(32, BigInt(pidRaw)));
 		const options = Number(BigInt.asIntN(32, BigInt(optionsRaw)));
-		let candidates = parent.children.filter((c) => !c.reaped);
-		if (pidArg > 0) candidates = candidates.filter((c) => c.pid === pidArg);
-		if (candidates.length === 0) return BigInt(-10); /* ECHILD */
-		/* `let`, not `const`: the loop below re-points this at the process
-		 * object an execve swapped in (`child.replacedBy`).  A `const` here
-		 * threw "Assignment to constant variable." out of the wait4 syscall
-		 * for every child that exec'd *and* had to be stepped more than once
-		 * (the host turned that TypeError into SIGSEGV, so the guest died
-		 * instead of reporting the child's status -- e.g. `nohup`). */
-		let child = candidates[0];
 		const nohang = (options & 0x40) !== 0; /* WNOHANG */
-		/* ---- Phase D2: bounded stepping -----------------------------------
-		 * A child used to be run to completion *inside* this wait4, which
-		 * froze the whole page whenever the child blocked on its terminal
-		 * (the frame loop never got the slot back, so nothing the user typed
-		 * ever arrived).  The child is now stepped: it runs until it exits,
-		 * until it asks to yield (a pty slave read with no data), or -- with
-		 * WNOHANG -- for one step.  Between steps the host gets the frame
-		 * slot back through the idle hook. */
+		/* `let child`: a stepped exec swaps the process object
+		 * (`replacedBy`); re-pointing a `const` threw TypeError. */
+		let child = null;
+		const hasExited = (c) => c.exitCode !== null || c.termSignal !== null;
+		const liveOf = (c) => {
+			let p = c; while (p.replacedBy) p = p.replacedBy;
+			return p; };
+		/* Rebuilt each round: a step can exec, fork, or exit a sibling. */
+		const buildCandidates = () => [...new Set(parent.children
+			.filter((c) => !c.reaped).map(liveOf))].filter((p) =>
+			pidArg > 0 ? p.pid === pidArg :
+			pidArg < -1 ? (p.pgrp | 0) === (-pidArg | 0) : true);
+		/* Round-robin: step each candidate once per round so the
+		 * first child (yes) cannot starve its pipeline sibling. */
 		for (;;) {
-			/* execve keeps the pid but swaps the process object; keep stepping
-			 * (and later reap) the live one. */
-			if (child.replacedBy) child = child.replacedBy;
-			if (child.state === 'running') return BigInt(E.EAGAIN);
-			if (child.exitCode === null && child.termSignal === null &&
-				child.state !== 'done' && child.state !== 'replaced') {
-				this._stepChild(child);
+			const candidates = buildCandidates();
+			if (candidates.length === 0) return BigInt(-10); /* ECHILD */
+			child = candidates.find(hasExited) || null;
+			if (child) break;
+			/* Specified pid is running: keep the -EAGAIN guard. */
+			if (pidArg > 0 && candidates[0].state === 'running')
+				return BigInt(E.EAGAIN);
+			let stepped = 0;
+			for (const cand of candidates) {
+				if (hasExited(cand)) { child = cand; break; }
+				if (cand.state === 'done' || cand.state === 'replaced' ||
+				cand.state === 'running' || cand.schedWait ||
+				cand.pairWait) continue;
+				this._stepChild(cand); stepped += 1;
+				const live = liveOf(cand);
+				if (hasExited(live)) { child = live; break; }
 			}
-			if (child.exitCode !== null || child.termSignal !== null) break;
+			if (child) break;
 			if (nohang) return 0n;
-			/* A signal for the parent (^C, a reaped sibling's SIGCHLD)
-			 * interrupts a blocking wait, exactly like Linux. */
 			if (this._signalWantsEintr()) return BigInt(E.EINTR);
-			this._idleOnce();
+			if (stepped === 0) this._idleOnce();
 		}
 		/* Phase D2: the parent has now seen the death, so deliver SIGCHLD.
 		 * One per child; the kernel row is unregistered afterwards, so send
@@ -9994,12 +10451,16 @@ export class Runtime {
 		 * pair ends gain a reference so the survivor keeps its EOF semantics
 		 * (same rules as the IR bridge above). */
 		child.itimerReal = null;
+		child._imageLogStart = proc._imageLogStart | 0;
 		child.pairFds = new Map(proc.pairFds || []);
 		child.ownedEpollFds = new Set(proc.ownedEpollFds instanceof Set ? proc.ownedEpollFds : []);
 		child.ownedControlFds = new Set(proc.ownedControlFds instanceof Set ? proc.ownedControlFds : []);
 		child.ownedSockFds = new Set(proc.ownedSockFds instanceof Set ? proc.ownedSockFds : []);
 		child.ownedPtyAliasFds = new Set(proc.ownedPtyAliasFds instanceof Set ? proc.ownedPtyAliasFds : []);
 		child.pipeFds = new Map(proc.pipeFds || []);
+		child.pipeEnds = new Map(proc.pipeEnds || []);
+		for (const ep of child.pipeEnds.values())
+			ep.pair.refs[ep.end] += 1;
 		for (const ep of child.pairFds.values()) ep.pair.refs[ep.end] += 1;
 		this.socketpairStats.ends += child.pairFds.size;
 		if (this.fs && this.fs.cwdByPid instanceof Map) {
@@ -10130,6 +10591,8 @@ export class Runtime {
 		/* The replay state follows the image, so an execve *inside* a replayed
 		 * prefix keeps matching the record against the new image. */
 		next.replay = proc.replay;
+		next._imageLogStart = proc.replay ?
+			((proc.replay.base | 0) + (proc.replay.index | 0)) : 0;
 		if (installed) {
 			this.log(`[x4d] exec pid=${oldPid} -> installed image ${target} ` +
 				`(${installed.bytes} B module, sha256 ${installed.entry.moduleSha256 || installed.entry.sha256 || '?'})`);
@@ -10158,6 +10621,7 @@ export class Runtime {
 		next.ownedSockFds = proc.ownedSockFds instanceof Set ? proc.ownedSockFds : new Set();
 		next.ownedPtyAliasFds = proc.ownedPtyAliasFds instanceof Set ? proc.ownedPtyAliasFds : new Set();
 		next.pipeFds = proc.pipeFds || new Map();
+		next.pipeEnds = proc.pipeEnds || new Map();
 		proc.state = 'replaced';
 		proc.replacedBy = next;
 		/* The kernel row (fd table + signal row) now belongs to the
@@ -10406,6 +10870,7 @@ export class Runtime {
 		 * surviving end its EOF.  Do it before the kernel row is recycled so a
 		 * blocked peer sees the hang-up, not a stale reference. */
 		this._releasePairFds(proc);
+		this._releasePipeEnds(proc);
 		/* Adapter-owned fds the guest never closed die with the process
 		 * (Linux closes every descriptor at exit); without this each agent
 		 * run burned pool numbers until the recycled pool hit its ceiling. */
@@ -10610,9 +11075,12 @@ export class Runtime {
 			guest: this.guest,
 			guestMemory: this.guestMemory,
 		};
+		if (!this._stepStack) this._stepStack = [];
+		this._stepStack.push(proc);
 		try {
 			return this._runProcessInner(proc);
 		} finally {
+			this._stepStack.pop();
 			if (saved.currentProc) this._activateProcess(saved.currentProc);
 		}
 	}
@@ -10625,6 +11093,70 @@ export class Runtime {
 		if (proc.snapshot) {
 			this._restoreSnapshot(proc, proc.snapshot);
 			proc.snapshot = null;
+		} else if (proc._yieldReplay && proc._initialSnap) {
+			/* Yield replay on the reused instance must start
+			 * from the post-bake initial memory (see the
+			 * capture in _createGuestProcess), not the
+			 * mutated .bss/.data/heap the first _start left.
+			 * Zero-fill first: memory cannot shrink, and new
+			 * brk pages must read clean.  Then re-read the
+			 * window table as _finishReplayFork does. */
+			const mem = new Uint8Array(proc.memory.buffer);
+			mem.fill(0);
+			this._restoreSnapshot(proc, proc._initialSnap);
+			const table = this._readWindowTable(proc.instance);
+			if (table) {
+				proc.windows = table;
+				if (this.currentProc === proc)
+					this.directWindows = table;
+			}
+		}
+		if (proc._yieldReplay) {
+			proc.replay = proc._yieldReplay;
+			proc._yieldReplay = null;
+		}
+		/* A yielded process re-enters _start from scratch, but the
+		 * first _start already consumed its initial stack (musl
+		 * rewrote the argv NULL slot).  Re-bake once from the host
+		 * argv/envp so _start reads a pristine block again. */
+		if (proc._yieldRebake) {
+			proc._yieldRebake = false;
+			/* The guest stack row still carries the size the first
+			 * bake grew it to, and _applyDirectProcessImage derives
+			 * rsp from that size, so it lands one word late, reads a
+			 * garbage argc and refuses.  Restore the recorded size
+			 * for the re-bake; _apply grows the row again itself. */
+			const saved = proc.instance
+				? this._directImages.get(proc.instance) : null;
+			if (saved && proc.memory &&
+				proc.instance.exports.__w_win_table) {
+				try {
+					const tg = Number(
+						proc.instance.exports.__w_win_table.value);
+					const fv = new DataView(proc.memory.buffer);
+					const cnt = fv.getUint32(tg, true);
+					let bestAt = -1;
+					let bestSize = -1n;
+					for (let i = 0; i < cnt && i <= DIRECT_WINDOW_ROWS; i++) {
+						const at = tg + 8 + i * 24;
+						if (fv.getUint32(at + 20, true) !== 2) continue;
+						const sz = fv.getBigUint64(at + 8, true);
+						if (sz > bestSize) {
+							bestSize = sz;
+							bestAt = at;
+						}
+					}
+					if (bestAt >= 0)
+						fv.setBigUint64(bestAt + 8,
+							BigInt(saved.stackSize), true);
+				} catch (e) {
+					this.log('[x4d] yield rebake prep failed pid=' +
+						proc.pid + ': ' + (e && e.message));
+				}
+			}
+			const ok = this._applyDirectProcessImage(proc);
+			if (!ok) this.log('[x4d] yield rebake failed pid=' + proc.pid);
+
 		}
 		let mode = proc.startMode;
 		for (;;) {
@@ -10672,6 +11204,24 @@ export class Runtime {
 					this.log(`[x4d] pid=${proc.pid} terminated by SIG${sig}`);
 					if (proc.pid === 1) this.counters.exitCode = proc.exitCode;
 					return proc.exitCode;
+				} else if (err instanceof GuestYield) {
+					/* Stepped under an ancestor's wait: hand the frame
+					 * back.  The yield fired inside the blocking call,
+					 * before it returned or consumed any bytes, and
+					 * that call was never recorded, so nothing is
+					 * replayed: the next step re-enters _start at
+					 * this image's entry and the blocking call runs
+					 * live again.  Replaying the whole sysLog here
+					 * re-answered pre-exec calls against a fresh
+					 * _start and polluted the new image's argv with
+					 * env strings (seq|tail regression). */
+					proc.state = 'runnable';
+					proc._yieldRebake = true;
+					const ys = proc._imageLogStart | 0;
+					proc._yieldReplay = { log: proc.sysLog.slice(ys), index: 0,
+						closed: replayClosedFds(proc.sysLog.slice(ys)),
+						snapshot: null, fromPid: proc.pid, yield: true, base: ys };
+					return undefined;
 				} else if (err instanceof GuestExec) {
 					const next = this._runExec(proc, err.req);
 					if (proc.stopAtExec) {
@@ -10775,6 +11325,9 @@ export class Runtime {
 				child.ownedSockFds = new Set(proc.ownedSockFds instanceof Set ? proc.ownedSockFds : []);
 				child.ownedPtyAliasFds = new Set(proc.ownedPtyAliasFds instanceof Set ? proc.ownedPtyAliasFds : []);
 		child.pipeFds = new Map(proc.pipeFds || []);
+		child.pipeEnds = new Map(proc.pipeEnds || []);
+		for (const ep of child.pipeEnds.values())
+			ep.pair.refs[ep.end] += 1;
 				for (const ep of child.pairFds.values()) ep.pair.refs[ep.end] += 1;
 				this.socketpairStats.ends += child.pairFds.size;
 				/* fork(2) inherits the parent's cwd.  The VFS keys cwd by pid
@@ -11708,6 +12261,13 @@ export class Runtime {
 				openEnds: [...this.processes.values()].reduce(
 					(n, p) => n + (p.pairFds ? p.pairFds.size : 0), 0),
 				blockMs: PAIR_BLOCK_MS,
+				capBytes: PAIR_CAP,
+			},
+			pipe: {
+				...this.pipeStats,
+				openQueues: this.pipeQueues.size,
+				openEnds: [...this.processes.values()].reduce(
+					(n, p) => n + (p.pipeEnds ? p.pipeEnds.size : 0), 0),
 				capBytes: PAIR_CAP,
 			},
 			processes: [...this.processes.values()].map((p) => ({
