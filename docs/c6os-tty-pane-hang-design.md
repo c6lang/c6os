@@ -266,3 +266,50 @@ tty 线相对 `7036c7b` 的 72 hunk / 2513 新增行里 **1598 行是 TEMP
 另外 echo 判据**不能**单用 `split(marker).length > 2`（TUI 聊天框的
 回显会把裸计数刷绿，已实测复现）；必须**锚定在 pane 提示符已出现**
 之上。
+
+### 集成路上的第三处相互作用：墙钟 sleep 打断 console `/dev/tty` 读
+
+把 tty 净修复叠到 HEAD 基座后，`tty-freeze` 仍有**一条**恒红子句
+（`read x < /dev/tty` 超时 + 连带 `[ -t 0 ]`）：
+
+```
+FAIL: timeout waiting for read from /dev/tty; job control: read < /dev/tty failed;
+      [ -t 0 ] false on the terminal
+```
+
+四腿矩阵（每格都是亲跑）把归属钉死：
+
+| 基座 | 结果 |
+|---|---|
+| `7036c7b` + tty 净修复 | **PASS**（10.47 / 10.55 / 10.69 s，3/3） |
+| `7036c7b` pristine | FAIL 128.69 s（子句是 **pane 冻结**，不是这条） |
+| `b74d15dc` + tty（= `7036c7b` 的**直接子提交**） | **FAIL 100.39 s**（就是这条子句） |
+| HEAD `5bae980` + tty（± pipe） | FAIL 100.4–100.5 s（同一条子句） |
+
+即引入者就是 `b74d15dc`
+（`fix(web/x64-alpine): answer 127/8 locally (even with a relay) and
+make sleep take wall time`），与 pipe 补丁、与三方合并都无关。
+
+该提交在 adapter 上只改 `instantiateGuest` 与 `stats`，两类改动互不
+重叠，可干净拆分；拆分实验（亲核）：
+
+- **回退「墙钟 sleep」、保留 127/8 `LocalIcmpHost`：2/2 绿**（10.35 /
+  10.38 s）；
+- 保留两者：红。
+
+故元凶是**墙钟 sleep 那一半**（`hostSleepNs` / `hostSleepTimespec`，
+即 `sleep N` 必须在宿主真的耗掉 N 秒墙钟的那套实现）。它的循环每轮
+做四件事 —— `tty.poll(0)`、`self._checkInterrupt('sleep')`、
+`self._beat()`、`sleepBlock(slice)`/`_idleOnce()` —— 其中
+`_checkInterrupt` 会在宿主 poll 点**取走** console ring 里的字节
+（`takeInterrupt()` / `drainInputRing()`），而 console shell 的
+`read x < /dev/tty` 依赖这些字节留在环里由 `_pumpConsolePty()` 搬进
+master。修法方向是**保留墙钟 sleep，但让 sleep 期间的 poll 点不消费
+输入环**（不得删掉墙钟 sleep：`sleep N` 走墙钟是 `b74d15dc` 修的
+真实缺陷，`check-sleep-node.mjs` 覆盖它）。
+
+这条路线上已**证伪**、不要再试的：`_ptyAlias` 的
+`ownedPtyAliasFds` 登记（2/2 红）、删掉 HEAD 的 asyncify/
+`yieldToStepper` 块（1 绿 2 红）、`_hostWait4` 的 round-robin 主体
+（HEAD+tty 无 pipe 也 3/3 红）、以及把这条子句当成纯 harness 竞态的
+假设（未改产品 3/3 红，harness 修好后仍红）。
