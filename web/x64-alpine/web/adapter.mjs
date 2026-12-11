@@ -10332,6 +10332,21 @@ export class Runtime {
 		return proc;
 	}
 
+	/* Release the yield-re-entry image of a process that can never re-enter
+	 * `_start` again.  `_createGuestProcess` captures one full copy of the
+	 * guest memory per direct-module process (`proc._initialSnap`, see the
+	 * capture there) and the only reader is the rewind branch at the top of
+	 * `_runProcessInner`.  The record itself outlives that ability: a reaped
+	 * child stays reachable through its parent's `children[]`, an exec-replaced
+	 * one through the `processes` map, so a copy left behind pins a whole
+	 * guest image (~30 MB for the shipped bash, ~100 MB measured per tool
+	 * round) and V8 can never give the RSS back.  Call this from exit,
+	 * execve replacement and reap -- never for a process that can still run
+	 * and yield. */
+	_dropInitialSnapshot(proc) {
+		if (proc) proc._initialSnap = null;
+	}
+
 	/* Drop the guest image of a process that can never run again (fork+exec
 	 * churn).  The proc record itself stays: pid/exitCode/pid-slot bookkeeping
 	 * and the parent's children[] list still reference it.
@@ -10341,10 +10356,13 @@ export class Runtime {
 	 * `_childInstanceRefusal` is only a real bound if the reap actually gives
 	 * the memory back: the instance, its exports object, its snapshot, the
 	 * replay's own copy of the parent image (a child that execs before it
-	 * reaches its fork never takes it), and the live-image set itself. */
+	 * reaches its fork never takes it), the yield re-entry image (that path
+	 * could never run this record again either) and the live-image set
+	 * itself. */
 	_retireProcessMemory(proc) {
 		if (!proc) return false;
 		if (proc === this._initialProcess || proc === this.currentProc) return false;
+		this._dropInitialSnapshot(proc);
 		if (!proc.instance) {
 			this._liveInstances.delete(proc);
 			return false;
@@ -10438,6 +10456,28 @@ export class Runtime {
 			`(missing ${missing}; need x64_mmu_bootstrap and x64_mmu_translate or ` +
 			'x64_mmu_stat). Rebuild the guest with -DX64_SOFT_MMU=1 + wasm/x64_mmu.c, ' +
 			'or drop requireSoftMmu.');
+	}
+
+	/* Snapshot copies still reachable from a process record: the yield
+	 * re-entry image of a live process (see _createGuestProcess), a fork
+	 * image whose child has not reached its fork yet, and a replay image
+	 * still being walked.  `snapshotBytes` above is the cumulative count of
+	 * every copy ever taken; this is the subset the page is still paying
+	 * for, so a fork+exec+wait loop must keep it flat after the first child
+	 * instead of growing by one full guest image per round (the tool loop
+	 * leak check-agent-fork-memory-node.mjs pins). */
+	_retainedSnapshotBytes() {
+		let total = 0;
+		for (const p of this.processes.values()) {
+			if (p._initialSnap && p._initialSnap.bytes) {
+				total += p._initialSnap.bytes.length;
+			}
+			if (p.snapshot && p.snapshot.bytes) total += p.snapshot.bytes.length;
+			if (p.replay && p.replay.snapshot && p.replay.snapshot.bytes) {
+				total += p.replay.snapshot.bytes.length;
+			}
+		}
+		return total;
 	}
 
 	_snapshotProcess(proc) {
@@ -10984,6 +11024,10 @@ export class Runtime {
 		next.pipeEnds = proc.pipeEnds || new Map();
 		proc.state = 'replaced';
 		proc.replacedBy = next;
+		/* The replaced record can never re-enter `_start` (its pid now runs
+		 * `next`), so its yield re-entry image is dead weight from here on;
+		 * the replacement captured its own image in _createGuestProcess. */
+		this._dropInitialSnapshot(proc);
 		/* The kernel row (fd table + signal row) now belongs to the
 		 * replacement, so this object must never release it again -- and it
 		 * must not keep the slot marked as in use either (see
@@ -11586,6 +11630,7 @@ export class Runtime {
 					proc.exitCode = 128 + sig;
 					proc.state = 'done';
 					proc.endNs = Date.now();
+					this._dropInitialSnapshot(proc);
 					this._releaseProcessKernelFds(proc);
 					this.log(`[x4d] pid=${proc.pid} terminated by SIG${sig}`);
 					if (proc.pid === 1) this.counters.exitCode = proc.exitCode;
@@ -11643,6 +11688,7 @@ export class Runtime {
 					proc.exitCode = 128 + sig;
 					proc.state = 'done';
 					proc.endNs = Date.now();
+					this._dropInitialSnapshot(proc);
 					this._releaseProcessKernelFds(proc);
 					this._noteHostFault(proc, err, sig);
 					if (proc.pid === 1) throw err;
@@ -11762,6 +11808,7 @@ export class Runtime {
 			proc.exitCode = rc & 0xff;
 			proc.state = 'done';
 			proc.endNs = Date.now();
+			this._dropInitialSnapshot(proc);
 			this._releaseProcessKernelFds(proc);
 			this._noteGuestStop(proc, proc.exitCode);
 			this.counters.exitCode = proc.exitCode;
@@ -12532,6 +12579,11 @@ export class Runtime {
 			execCount: this.execCount,
 			processMemoryBytes: this.processMemoryBytes,
 			snapshotBytes: this.snapshotBytes,
+			/* Snapshot copies still held by a record (see
+			 * _retainedSnapshotBytes): flat after a fork/exec/wait loop's
+			 * first child is the property this field exists to make
+			 * assertable. */
+			snapshotRetainedBytes: this._retainedSnapshotBytes(),
 			/* Kernel slot recycling: `nextKernelSlot` is the high-water mark
 			 * of handed-out slot numbers, `maxKernelSlot` the largest one ever
 			 * used, and `freeKernelSlots` the recycled rows the next fork will

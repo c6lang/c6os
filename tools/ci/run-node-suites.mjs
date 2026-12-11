@@ -655,6 +655,19 @@ const SUITES = [
 			'--probe never enters the event loop',
 	},
 	{
+		id: 'agent-fork-memory',
+		file: 'web/x64-alpine/tests/check-agent-fork-memory-node.mjs',
+		args: [],
+		why: 'one agent tool round must not pin a whole guest image after its ' +
+			'fork+exec+wait child is reaped: a `uya-agent --chat --no-tui` turn ' +
+			'with a mock endpoint scripting 5 bash tool calls runs all 5 rounds ' +
+			'and LOOP-OK, while stats().snapshotRetainedBytes stays below one ' +
+			'image (pre-fix it grew 69.7 -> 100.3 -> 130.8 -> 161.4 -> 191.9 -> ' +
+			'222.5 MiB, +30.6 MB per fork) and parent RSS from the 2nd fork ' +
+			'sample to the end grows < 64 MiB; ADAPTER=<pre-fix copy> is the red ' +
+			'knob',
+	},
+	{
 		id: 'parity-applets',
 		file: 'tools/x64lang-parity-applets.test.mjs',
 		args: [],
