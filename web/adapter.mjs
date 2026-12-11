@@ -303,7 +303,7 @@ const AT_EXECFN = 31n;
  *               closed the descriptor, called close(2) where the record had
  *               getsockname(2), and the replay diverged at that index.  51/52
  *               write a sockaddr, so their bytes travel in the record like
- *               read(2)'s (see filledBuffer).
+ *               read(2)'s (see filledBuffers).
  *   78/217      getdents/getdents64 -- the record carries the entries and the
  *               directory position is shared with the parent
  *   85/213/254  creat/epoll_create/epoll_create1 -- descriptor allocation
@@ -321,6 +321,17 @@ const AT_EXECFN = 31n;
  *               inputs to guest branches, so a live replay would diverge
  * and every path mutation (mkdir/rmdir/unlink/rename/link/symlink/chmod/
  * chown/mknod/utimes/truncate): the VFS already carries the result.
+ *
+ * The receive calls (44/45/46/47) are deliberately NOT in this set: a socket
+ * that the guest still holds at fork is shared with the parent, so a replayed
+ * receive has to read the live socket, never the history.  What the history
+ * does carry for them is the payload of a receive the parent already consumed
+ * (`rec.rx`, see filledBuffers), and replaySyscall uses it only when the
+ * descriptor is gone from the clone -- a socket the parent closed before the
+ * fork.  Without those bytes a replayed resolver's `recvfrom` was answered 54
+ * with the buffer still holding the query the child had just rebuilt, so the
+ * DNS parse failed, and the replay diverged on the agent's error path (a
+ * `munmap(11)` where the record had `socket(41)`).
  *
  * Everything else runs for real -- uname, getcwd, ioctl, fcntl, sigaction,
  * lseek -- because those are pure queries: they change nothing the parent
@@ -682,6 +693,10 @@ const DIRECT_MMAP_PAGE = 4096;
  * offsets to fill), otherwise the -errno to hand the guest -- `E.ENOMEM` when
  * the window cannot satisfy the request, `E.EINVAL` for a length or hint the
  * guest cannot legally have passed.  It never throws.
+ *
+ * A no-hint request takes a run `munmap(2)` released before it bumps (the
+ * `free` index in the result names the entry for `directWindowTakeFree`);
+ * `directWindowRelease` has the reason a released list is not optional.
  */
 export function directWindowAlloc(table, options = {}) {
 	const { hintRaw = 0n, lenRaw = 0n, memBytes = 0 } = options;
@@ -710,6 +725,13 @@ export function directWindowAlloc(table, options = {}) {
 		}
 		at = hostBase + Number(hint - row.base);
 	} else {
+		/* A no-hint request takes a released run first, so the window is a
+		 * heap rather than a one-way counter (see directWindowRelease).  A
+		 * hint names an address, so it never reuses. */
+		const reuse = directWindowFit(table, want, memBytes);
+		if (reuse) {
+			return { rc: 0n, at: reuse.at, len: want, row, free: reuse.index };
+		}
 		/* mmap(2) with no hint starts a fresh mapping, and a fresh mapping
 		 * starts on a page boundary (see DIRECT_MMAP_PAGE).  Rounding the
 		 * *start* up (rather than every mapping's length up to a page) keeps
@@ -726,6 +748,110 @@ export function directWindowAlloc(table, options = {}) {
 	}
 	if (at + want > memBytes) return { rc: BigInt(E.ENOMEM) };
 	return { rc: 0n, at, len: want, row };
+}
+
+/**
+ * Record a `munmap(2)` range as reusable (the direct module's answer to
+ * free(3)).
+ *
+ * The window rows have no page tables, so the bump allocator in
+ * `directWindowAlloc` was the whole story for a long time: `mprotect(2)` and
+ * `munmap(2)` were accepted as no-ops, and every byte the guest ever mapped
+ * stayed spent.  That is invisible for a short-lived program, but the shipped
+ * uya-agent is neither: musl's mallocng hands each group back with
+ * `munmap(2)`, and Rust's allocator does the same for its large blocks, so a
+ * single HTTPS turn maps and frees several megabytes.  The 16 MiB window then
+ * runs out *at a turn boundary* -- 14.7 MiB ever mapped, 12.4 MiB of it
+ * already unmapped -- and every later `mmap(2)` answers -ENOMEM.  The agent
+ * does not abort on that: it retries the allocation that failed (open/fstat/
+ * mmap/close and the TUI's own poll loop), so the turn never reaches
+ * `connect(2)` and the guest spins forever (the observable "the 4th HTTPS
+ * request of a session is never sent").  The plain-HTTP path hits the same
+ * wall only after more turns because TLS is what makes a turn big.
+ *
+ * `addr`/`len` are the guest's own arguments.  A range outside the mmap row,
+ * or reaching past the bump pointer (memory this window never handed out), is
+ * refused exactly as the old no-op refusal was: the guest unmapping one of its
+ * other rows (`brk`, stack, static) must not publish that memory here.  The
+ * head is clipped against ranges already free, so a doubled `munmap(2)` can
+ * never hand the same bytes to two live mappings, and touching ranges are
+ * coalesced so a page returned in pieces becomes one run again.
+ *
+ * Returns true when at least one byte came back.
+ */
+export function directWindowRelease(table, addrRaw, lenRaw) {
+	const row = table && table.mmap ? table.mmap : null;
+	if (!row) return false;
+	const addr = windowU64(addrRaw);
+	const len = windowU64(lenRaw);
+	if (addr === null || len === null || len === 0n) return false;
+	if (len > row.size) return false;
+	if (addr < row.base || addr + len > row.base + row.size) return false;
+	const hostBase = Number(row.host);
+	const top = hostBase + Number(row.size);
+	/* Only what the bump pointer already covered was ever handed out. */
+	const limit = Number.isInteger(table.mmapAt) ? Math.min(table.mmapAt, top) : top;
+	const at = hostBase + Number(addr - row.base);
+	const end = Math.min(at + Number(len), limit);
+	if (end <= at) return false;
+	if (!Array.isArray(table.mmapFree)) table.mmapFree = [];
+	/* Range subtraction: never keep two free entries for one byte. */
+	let pieces = [[at, end]];
+	for (const f of table.mmapFree) {
+		const next = [];
+		for (const piece of pieces) {
+			if (piece[1] <= f[0] || piece[0] >= f[1]) { next.push(piece); continue; }
+			if (piece[0] < f[0]) next.push([piece[0], f[0]]);
+			if (piece[1] > f[1]) next.push([f[1], piece[1]]);
+		}
+		pieces = next;
+		if (pieces.length === 0) return false;
+	}
+	for (const piece of pieces) table.mmapFree.push(piece);
+	table.mmapFree.sort((x, y) => x[0] - y[0]);
+	const merged = [];
+	for (const piece of table.mmapFree) {
+		const last = merged[merged.length - 1];
+		if (last && piece[0] <= last[1]) last[1] = Math.max(last[1], piece[1]);
+		else merged.push([piece[0], piece[1]]);
+	}
+	table.mmapFree = merged;
+	return true;
+}
+
+/**
+ * First fit for `want` bytes among the ranges `directWindowRelease` returned,
+ * in ascending host order.  `{ index, at }` names the hit; the caller commits
+ * it with `directWindowTakeFree` (the allocator itself stays pure and this
+ * stays a read).  The start is page-aligned like every fresh mapping's, so a
+ * range whose leading slack ate the request cannot host it.
+ */
+export function directWindowFit(table, want, memBytes) {
+	const list = table && Array.isArray(table.mmapFree) ? table.mmapFree : null;
+	if (!list || list.length === 0 || !(want > 0)) return null;
+	for (let i = 0; i < list.length; i += 1) {
+		const f = list[i];
+		if (!f) continue;
+		const at = Math.ceil(f[0] / DIRECT_MMAP_PAGE) * DIRECT_MMAP_PAGE;
+		if (at + want > f[1]) continue;
+		if (memBytes > 0 && at + want > memBytes) continue;
+		return { index: i, at };
+	}
+	return null;
+}
+
+/**
+ * Commit one `directWindowFit` hit: the mapping takes `[at, at+len)` and the
+ * rest of the range (its tail, and at most one alignment step of slack in
+ * front) stays free.
+ */
+export function directWindowTakeFree(table, index, at, len) {
+	const list = table && table.mmapFree;
+	const f = Array.isArray(list) ? list[index] : null;
+	if (!f) return false;
+	if (at + len >= f[1]) list.splice(index, 1);
+	else f[0] = at + len;
+	return true;
 }
 
 /* x86-64 `struct ifreq` is name[16] + a 24-byte union (40 bytes) and
@@ -5227,8 +5353,19 @@ export class Runtime {
 				hintRaw, lenRaw, memBytes: mem.length,
 			});
 			if (alloc.rc !== 0n) return alloc.rc;
+			/* A mapping that came out of the released list has to leave it,
+			 * or the next request would hand the same bytes out twice. */
+			if (alloc.free !== undefined) {
+				directWindowTakeFree(table, alloc.free, alloc.at, alloc.len);
+			}
+			/* mmap(2) promises zeroed pages, and a reused range held another
+			 * mapping's bytes a moment ago. */
 			mem.fill(0, alloc.at, alloc.at + alloc.len);
-			table.mmapAt = alloc.at + alloc.len;
+			/* Never move the bump pointer backwards: a reused range sits
+			 * below it. */
+			if (alloc.at + alloc.len > table.mmapAt) {
+				table.mmapAt = alloc.at + alloc.len;
+			}
 			const row = alloc.row;
 			return row.base + BigInt(alloc.at - Number(row.host));
 		}
@@ -9255,14 +9392,21 @@ export class Runtime {
 		 *
 		 * Returns a BigInt when the call was answered from the record, null
 		 * when the caller must execute it. */
-		/* The guest buffer a syscall fills, when the replay has to reproduce it:
-		 * read/pread64 and the getdents pair fill `a[1]` with `ret` bytes, and
-		 * pipe/pipe2/socketpair write two descriptor numbers into the array at
-		 * `a[0]` (`a[3]` for socketpair) on success.  Those calls are answered
-		 * during a replay, so the bytes have to come from the record -- the
-		 * child's image is its own, and re-reading a stream the parent already
-		 * consumed is exactly what the answer rule forbids. */
-		const filledBuffer = (nr, a, ret) => {
+		/* The guest buffers a syscall fills, when the replay has to reproduce
+		 * them: read/pread64 and the getdents pair fill `a[1]` with `ret`
+		 * bytes, pipe/pipe2/socketpair write two descriptor numbers into the
+		 * array at `a[0]` (`a[3]` for socketpair) on success, and a receive
+		 * call fills its datagram buffer plus, when the guest passed one, the
+		 * source sockaddr and its length.  Those calls are answered during a
+		 * replay, so the bytes have to come from the record -- the child's
+		 * image is its own, and re-reading a stream the parent already
+		 * consumed is exactly what the answer rule forbids.
+		 *
+		 * The ranges are in the order the kernel wrote them; the record stores
+		 * them concatenated and a replay splits them the same way (both sides
+		 * call this with the same arguments).  A single-range call returns one
+		 * entry. */
+		const filledBuffers = (nr, a, ret) => {
 			/* ioctl(2): only the requests whose answer is a filled buffer, and
 			 * only the ones whose bytes can change between the parent's call
 			 * and the child's replay (see DIRECT_REPLAY_IOCTL_OUT). */
@@ -9270,18 +9414,71 @@ export class Runtime {
 				if (ret !== 0) return null;
 				const len = DIRECT_REPLAY_IOCTL_OUT.get(
 					Number(BigInt.asUintN(32, a[1])));
-				return len ? { ptrRaw: a[2], len } : null;
+				return len ? [{ ptrRaw: a[2], len }] : null;
 			}
-			if (nr === 22 || nr === 293) return ret === 0 ? { ptrRaw: a[0], len: 8 } : null;
-			if (nr === 53) return ret === 0 ? { ptrRaw: a[3], len: 8 } : null;
+			if (nr === 22 || nr === 293) {
+				return ret === 0 ? [{ ptrRaw: a[0], len: 8 }] : null;
+			}
+			if (nr === 53) return ret === 0 ? [{ ptrRaw: a[3], len: 8 }] : null;
 			/* getsockname(2)/getpeername(2) fill a `struct sockaddr_in`: the
 			 * local port is in it, and an answered call writes no bytes at all.
 			 * AF_INET's is 16 bytes and the adapter reports no longer one. */
 			if ((nr === 51 || nr === 52) && ret === 0) {
-				return { ptrRaw: a[1], len: 16 };
+				return [{ ptrRaw: a[1], len: 16 }];
 			}
 			if (ret > 0 && (nr === 0 || nr === 17 || nr === 78 || nr === 217)) {
-				return { ptrRaw: a[1], len: ret };
+				return [{ ptrRaw: a[1], len: ret }];
+			}
+			/* recvfrom(2)/recvmsg(2): the datagram is *the* answer, and it is
+			 * the one buffer a replayed receive cannot rebuild.  The resolver
+			 * builds its query in the same buffer whose answer it reads back
+			 * (musl's __res_msend passes one `ans` array): the replayed child
+			 * re-executes the query build, which overwrites the parent's
+			 * answer, and the answered receive would then hand it the query
+			 * bytes again.  A DNS reply is 54 B, the parse of an empty one
+			 * fails, and the divergence follows at the next call -- a tool
+			 * fork on a hostname endpoint logged `diverged ... recorded nr 41,
+			 * replayed nr 11` (socket where the child munmap'd) and the page
+			 * then spun in wait4.  sendto(44)/sendmsg(46) write nothing, so
+			 * they have no range here.
+			 *
+			 * recvmsg scatters into its iovecs (the same walk sysRecvmsg does)
+			 * and recvfrom writes whatever the guest's buffer list carried; a
+			 * caller that passed a source `sockaddr`/`addrlen` gets those bytes
+			 * too, because the kernel wrote them.  The DNS exchange measured
+			 * here passes neither (`a[4] = a[5] = 0`), so its case is the
+			 * datagram alone. */
+			if (ret > 0 && nr === 45) {
+				const out = [{ ptrRaw: a[1], len: ret }];
+				if (a[4] !== 0n && a[5] !== 0n) {
+					const lenp = ptrOf(a[5]);
+					if (lenp !== null && guestRangeOk(lenp, 4)) {
+						const n = new DataView(guestMemoryRef.mem.buffer)
+							.getUint32(lenp, true);
+						if (n > 0) out.push({ ptrRaw: a[4], len: Math.min(n, 128) });
+					}
+				}
+				return out;
+			}
+			if (ret > 0 && nr === 47) {
+				const h = msgReadHeader(a[1]);
+				if (!h) return null;
+				const out = [];
+				let left = ret;
+				for (let i = 0; i < h.iovlen && left > 0; i += 1) {
+					const iov = msgIovAt(h.iov, i);
+					if (!iov) return null;
+					const n = Math.min(Number(iov.len), left);
+					if (n > 0) {
+						out.push({ ptrRaw: iov.base, len: n });
+						left -= n;
+					}
+				}
+				if (left !== 0) return null;
+				if (h.name !== 0n && h.namelen > 0) {
+					out.push({ ptrRaw: h.name, len: Math.min(h.namelen, 128) });
+				}
+				return out;
 			}
 			/* stat(2)/fstat(2)/lstat(2)/newfstatat(2) fill a `struct stat`.
 			 * A replayed child can reach one through a descriptor the parent
@@ -9289,22 +9486,24 @@ export class Runtime {
 			 * without the bytes the child sees a zeroed stat, takes the "not
 			 * a regular file / no size" branch and the replay diverges. */
 			if (ret === 0 && (nr === 4 || nr === 5 || nr === 6 || nr === 262)) {
-				return { ptrRaw: nr === 262 ? a[2] : a[1], len: 144 };
+				return [{ ptrRaw: nr === 262 ? a[2] : a[1], len: 144 }];
 			}
 			/* Time and randomness are inputs to guest branches: replaying
 			 * them live gives the child a different clock/random stream than
 			 * its parent saw and sends it down a branch the record never
 			 * took.  Carry the bytes and answer from the record. */
 			if (ret === 0 && (nr === 96 || nr === 228)) {
-				return { ptrRaw: nr === 96 ? a[0] : a[1], len: 16 };
+				return [{ ptrRaw: nr === 96 ? a[0] : a[1], len: 16 }];
 			}
-			if (ret >= 0 && nr === 201 && a[0] !== 0n) return { ptrRaw: a[0], len: 8 };
-			if (ret > 0 && nr === 318) return { ptrRaw: a[0], len: ret };
+			if (ret >= 0 && nr === 201 && a[0] !== 0n) {
+				return [{ ptrRaw: a[0], len: 8 }];
+			}
+			if (ret > 0 && nr === 318) return [{ ptrRaw: a[0], len: ret }];
 			/* readlink(2)/readlinkat(2): ret bytes of a path string.  This lets
 			 * a *recorded* /proc/<pid>/fd answer (or any link answer) travel
 			 * with the record so a fork replay does not need the bytes again. */
-			if (ret > 0 && nr === 267) return { ptrRaw: a[2], len: ret };
-			if (ret > 0 && nr === 89) return { ptrRaw: a[1], len: ret };
+			if (ret > 0 && nr === 267) return [{ ptrRaw: a[2], len: ret }];
+			if (ret > 0 && nr === 89) return [{ ptrRaw: a[1], len: ret }];
 			/* poll(2)/ppoll(2): the answer is not only the count, it is the
 			 * revents word of every entry.  The child has to see the parent's
 			 * readiness, not today's: a replayed shell polls the terminal it is
@@ -9312,7 +9511,7 @@ export class Runtime {
 			 * branch its parent never took. */
 			if ((nr === 7 || nr === 271) && ret >= 0) {
 				const nfds = Number(BigInt.asIntN(32, a[1]));
-				if (nfds > 0 && nfds <= 1024) return { ptrRaw: a[0], len: nfds * 8 };
+				if (nfds > 0 && nfds <= 1024) return [{ ptrRaw: a[0], len: nfds * 8 }];
 			}
 			return null;
 		};
@@ -9363,14 +9562,29 @@ export class Runtime {
 			const fd0 = Number(BigInt.asIntN(32, a[0]));
 			const ghost = rp.closed.has(fd0);
 			const answered = ghost || nr === 61 || !!rec.data || DIRECT_REPLAY_ANSWERED.has(nr);
-			if (rec.data) {
+			/* Bytes the call wrote into the guest, carried by the record.
+			 * `data` belongs to a call that is answered by construction (a
+			 * read the parent consumed, a stat, a descriptor number); `rx` is
+			 * a receive payload and is used only when the call is answered
+			 * anyway -- a socket still open at fork is shared with the parent
+			 * and its replayed receive must read live, not from history (see
+			 * the 44/45/46/47 note in DIRECT_REPLAY_ANSWERED). */
+			const carried = rec.data || (ghost ? rec.rx : null);
+			if (carried) {
 				/* Put back the bytes the parent saw in this call's buffer
 				 * (console input, file bytes, directory entries, descriptor
-				 * numbers), then answer with the recorded result. */
-				const fb = filledBuffer(nr, a, rec.ret);
-				const ptr = fb ? ptrOf(fb.ptrRaw) : null;
-				if (ptr !== null && guestRangeOk(ptr, fb.len)) {
-					guestBytes().set(rec.data.subarray(0, fb.len), ptr);
+				 * numbers, a datagram and its source address), then answer
+				 * with the recorded result.  The ranges are recomputed from
+				 * the replay's own arguments and walked in the record's order
+				 * (see filledBuffers). */
+				const fbs = filledBuffers(nr, a, rec.ret);
+				let at = 0;
+				for (const fb of fbs || []) {
+					const ptr = ptrOf(fb.ptrRaw);
+					if (ptr !== null && guestRangeOk(ptr, fb.len)) {
+						guestBytes().set(carried.subarray(at, at + fb.len), ptr);
+					}
+					at += fb.len;
 				}
 				return BigInt(rec.ret);
 			}
@@ -9436,14 +9650,35 @@ export class Runtime {
 			}
 			const rec = { nr, ret: Number(BigInt.asIntN(64, ret)) };
 			/* An answered call is not executed again, so whatever it wrote into
-			 * the guest has to travel with the record (see filledBuffer). */
-			const fb = filledBuffer(nr, a, rec.ret);
-			if (fb && fb.len <= DIRECT_REPLAY_DATA_MAX &&
-				proc.sysLogBytes + fb.len <= DIRECT_REPLAY_DATA_TOTAL) {
-				const ptr = ptrOf(fb.ptrRaw);
-				if (ptr !== null && guestRangeOk(ptr, fb.len)) {
-					rec.data = guestBytes().slice(ptr, ptr + fb.len);
-					proc.sysLogBytes += rec.data.length;
+			 * the guest has to travel with the record (see filledBuffers). */
+			const fbs = filledBuffers(nr, a, rec.ret);
+			let want = 0;
+			for (const fb of fbs || []) want += fb.len;
+			if (fbs && want <= DIRECT_REPLAY_DATA_MAX &&
+				proc.sysLogBytes + want <= DIRECT_REPLAY_DATA_TOTAL) {
+				const parts = [];
+				for (const fb of fbs) {
+					const ptr = ptrOf(fb.ptrRaw);
+					if (ptr === null || !guestRangeOk(ptr, fb.len)) {
+						parts.length = 0;
+						break;
+					}
+					parts.push(guestBytes().slice(ptr, ptr + fb.len));
+				}
+				if (parts.length === fbs.length) {
+					const data = new Uint8Array(want);
+					let at = 0;
+					for (const part of parts) {
+						data.set(part, at);
+						at += part.length;
+					}
+					/* A receive payload does not make its call answered (the
+					 * socket may still be open at fork and shared with the
+					 * parent); it is stored apart and read back only on the
+					 * ghost path (see replaySyscall). */
+					if (nr === 45 || nr === 47) rec.rx = data;
+					else rec.data = data;
+					proc.sysLogBytes += data.length;
 				}
 			}
 			if (nr === 61 && a[1] !== 0n) {
@@ -9645,11 +9880,23 @@ export class Runtime {
 					return BigInt(kernelCall(9, a[0], a[1], a[2], a[3], a[4], a[5]));
 				case 12: if (self.directWindows) return directBrk(self.directWindows, a[0]);
 					return BigInt(kernelCall(12, a[0], a[1], a[2], a[3], a[4], a[5]));
-				/* The window table carries no permissions and the bump
-				 * allocator never reuses a run: mprotect/munmap are accepted
-				 * as no-ops for a direct module, exactly as in x64lang's host. */
-				case 10:
+				/* The window table carries no permissions, so mprotect(2) is
+				 * a no-op for a direct module.  munmap(2) is not: the range
+				 * goes back on the window's released list and the next
+				 * mmap(2) may take it (see directWindowRelease).  Without
+				 * that the bump allocator is a one-way street and a guest
+				 * that frees each request's buffers -- musl mallocng and
+				 * Rust's allocator both do -- exhausts the 16 MiB window at
+				 * a turn boundary: mmap(2) answers -ENOMEM forever, the
+				 * agent retries the allocation instead of failing, and the
+				 * turn never reaches connect(2). */
 				case 11:
+					if (self.directWindows) {
+						directWindowRelease(self.directWindows, a[0], a[1]);
+						return 0n;
+					}
+					return BigInt(kernelCall(nr, a[0], a[1], a[2], a[3], a[4], a[5]));
+				case 10:
 					if (self.directWindows) return 0n;
 					return BigInt(kernelCall(nr, a[0], a[1], a[2], a[3], a[4], a[5]));
 				case 3: {
@@ -10010,7 +10257,10 @@ export class Runtime {
 				kind: view.getUint32(row + 20, true),
 			});
 		}
-		const table = { rows, brk: null, mmap: null, brkUsed: 0n, mmapAt: 0 };
+		/* `mmapFree` is the released list `directWindowRelease` fills: a fork
+		 * child re-reads its own table from its own restored image, so the
+		 * list is per process and starts empty. */
+		const table = { rows, brk: null, mmap: null, brkUsed: 0n, mmapAt: 0, mmapFree: [] };
 		for (const row of rows) {
 			if (row.kind === 3 && !table.mmap) {
 				table.mmap = row;
@@ -10332,6 +10582,21 @@ export class Runtime {
 		return proc;
 	}
 
+	/* Release the yield-re-entry image of a process that can never re-enter
+	 * `_start` again.  `_createGuestProcess` captures one full copy of the
+	 * guest memory per direct-module process (`proc._initialSnap`, see the
+	 * capture there) and the only reader is the rewind branch at the top of
+	 * `_runProcessInner`.  The record itself outlives that ability: a reaped
+	 * child stays reachable through its parent's `children[]`, an exec-replaced
+	 * one through the `processes` map, so a copy left behind pins a whole
+	 * guest image (~30 MB for the shipped bash, ~100 MB measured per tool
+	 * round) and V8 can never give the RSS back.  Call this from exit,
+	 * execve replacement and reap -- never for a process that can still run
+	 * and yield. */
+	_dropInitialSnapshot(proc) {
+		if (proc) proc._initialSnap = null;
+	}
+
 	/* Drop the guest image of a process that can never run again (fork+exec
 	 * churn).  The proc record itself stays: pid/exitCode/pid-slot bookkeeping
 	 * and the parent's children[] list still reference it.
@@ -10341,10 +10606,13 @@ export class Runtime {
 	 * `_childInstanceRefusal` is only a real bound if the reap actually gives
 	 * the memory back: the instance, its exports object, its snapshot, the
 	 * replay's own copy of the parent image (a child that execs before it
-	 * reaches its fork never takes it), and the live-image set itself. */
+	 * reaches its fork never takes it), the yield re-entry image (that path
+	 * could never run this record again either) and the live-image set
+	 * itself. */
 	_retireProcessMemory(proc) {
 		if (!proc) return false;
 		if (proc === this._initialProcess || proc === this.currentProc) return false;
+		this._dropInitialSnapshot(proc);
 		if (!proc.instance) {
 			this._liveInstances.delete(proc);
 			return false;
@@ -10438,6 +10706,28 @@ export class Runtime {
 			`(missing ${missing}; need x64_mmu_bootstrap and x64_mmu_translate or ` +
 			'x64_mmu_stat). Rebuild the guest with -DX64_SOFT_MMU=1 + wasm/x64_mmu.c, ' +
 			'or drop requireSoftMmu.');
+	}
+
+	/* Snapshot copies still reachable from a process record: the yield
+	 * re-entry image of a live process (see _createGuestProcess), a fork
+	 * image whose child has not reached its fork yet, and a replay image
+	 * still being walked.  `snapshotBytes` above is the cumulative count of
+	 * every copy ever taken; this is the subset the page is still paying
+	 * for, so a fork+exec+wait loop must keep it flat after the first child
+	 * instead of growing by one full guest image per round (the tool loop
+	 * leak check-agent-fork-memory-node.mjs pins). */
+	_retainedSnapshotBytes() {
+		let total = 0;
+		for (const p of this.processes.values()) {
+			if (p._initialSnap && p._initialSnap.bytes) {
+				total += p._initialSnap.bytes.length;
+			}
+			if (p.snapshot && p.snapshot.bytes) total += p.snapshot.bytes.length;
+			if (p.replay && p.replay.snapshot && p.replay.snapshot.bytes) {
+				total += p.replay.snapshot.bytes.length;
+			}
+		}
+		return total;
 	}
 
 	_snapshotProcess(proc) {
@@ -10984,6 +11274,10 @@ export class Runtime {
 		next.pipeEnds = proc.pipeEnds || new Map();
 		proc.state = 'replaced';
 		proc.replacedBy = next;
+		/* The replaced record can never re-enter `_start` (its pid now runs
+		 * `next`), so its yield re-entry image is dead weight from here on;
+		 * the replacement captured its own image in _createGuestProcess. */
+		this._dropInitialSnapshot(proc);
 		/* The kernel row (fd table + signal row) now belongs to the
 		 * replacement, so this object must never release it again -- and it
 		 * must not keep the slot marked as in use either (see
@@ -11586,6 +11880,7 @@ export class Runtime {
 					proc.exitCode = 128 + sig;
 					proc.state = 'done';
 					proc.endNs = Date.now();
+					this._dropInitialSnapshot(proc);
 					this._releaseProcessKernelFds(proc);
 					this.log(`[x4d] pid=${proc.pid} terminated by SIG${sig}`);
 					if (proc.pid === 1) this.counters.exitCode = proc.exitCode;
@@ -11643,6 +11938,7 @@ export class Runtime {
 					proc.exitCode = 128 + sig;
 					proc.state = 'done';
 					proc.endNs = Date.now();
+					this._dropInitialSnapshot(proc);
 					this._releaseProcessKernelFds(proc);
 					this._noteHostFault(proc, err, sig);
 					if (proc.pid === 1) throw err;
@@ -11762,6 +12058,7 @@ export class Runtime {
 			proc.exitCode = rc & 0xff;
 			proc.state = 'done';
 			proc.endNs = Date.now();
+			this._dropInitialSnapshot(proc);
 			this._releaseProcessKernelFds(proc);
 			this._noteGuestStop(proc, proc.exitCode);
 			this.counters.exitCode = proc.exitCode;
@@ -12532,6 +12829,11 @@ export class Runtime {
 			execCount: this.execCount,
 			processMemoryBytes: this.processMemoryBytes,
 			snapshotBytes: this.snapshotBytes,
+			/* Snapshot copies still held by a record (see
+			 * _retainedSnapshotBytes): flat after a fork/exec/wait loop's
+			 * first child is the property this field exists to make
+			 * assertable. */
+			snapshotRetainedBytes: this._retainedSnapshotBytes(),
 			/* Kernel slot recycling: `nextKernelSlot` is the high-water mark
 			 * of handed-out slot numbers, `maxKernelSlot` the largest one ever
 			 * used, and `freeKernelSlots` the recycled rows the next fork will
