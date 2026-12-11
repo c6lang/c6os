@@ -35,7 +35,21 @@
  *      every usage path (`ps -h` lost its banner and `Usage:` lines that way);
  *   4. a length longer than the window and a window longer than the memory the
  *      module really has are both -ENOMEM, and zero length is -EINVAL;
- *   5. a table with no mmap row is -ENOSYS.
+ *   5. a table with no mmap row is -ENOSYS;
+ *   6. a `munmap(2)` range comes back and the next no-hint `mmap(2)` takes it.
+ *
+ * (6) is the second half of the same window story and the defect that is
+ * easiest to lose again: the window is a bump counter, so for a long time
+ * `munmap(2)` was accepted as a no-op and every byte the guest ever mapped
+ * stayed spent.  musl's mallocng hands each heap group back with `munmap(2)`
+ * and so does Rust's allocator for its large blocks, so the shipped agent map
+ * 14.7 MiB and unmap 12.4 MiB of them across three HTTPS turns -- and the
+ * 16 MiB row ran out *at a turn boundary*.  Every later `mmap(2)` was
+ * -ENOMEM, the agent retried the failed allocation instead of aborting, and
+ * the fourth request of the session never reached `connect(2)`.  A released
+ * run is reused now, and the checks below pin both directions: what may be
+ * released (only what this window handed out) and how it is taken back
+ * (page-aligned first fit, no byte given to two live mappings).
  *
  * The errnos are pinned as *negative* numbers because the import's contract is
  * `linux.syscall -> i64` with -errno on failure
@@ -66,7 +80,10 @@ function check(label, ok, detail) {
 
 const ADAPTER = path.join(PAGE, 'web', 'adapter.mjs');
 const adapter = await import(pathToFileURL(ADAPTER).href);
-const { directWindowAlloc, windowU64 } = adapter;
+const {
+	directWindowAlloc, directWindowFit, directWindowRelease,
+	directWindowTakeFree, windowU64,
+} = adapter;
 
 /* The errnos this suite is about, spelled once. */
 const ENOMEM = -12;
@@ -208,6 +225,139 @@ check('windowU64 keeps a BigInt', windowU64(7n) === 7n);
 check('windowU64 widens a Number', windowU64(7) === 7n);
 check('windowU64 masks a negative value to 64 bits',
 	windowU64(-1) === 0xffffffffffffffffn);
+
+/* ---- 6. munmap(2) returns the run, the next mmap(2) takes it ----------- */
+/* A 64 KiB row: big enough to fill to exhaustion and to fragment, and still
+ * one row of the shape `_readWindowTable` builds. */
+const ROW64 = Object.freeze({
+	base: 0x400000n, size: 0x10000n, host: 0x4000, kind: 3,
+});
+const ROW64_MEM = 0x100000;
+const row64Table = () => ({
+	rows: [ROW64], mmap: ROW64, brk: null, brkUsed: 0n, mmapAt: ROW64.host, mmapFree: [],
+});
+/* One page of the big row, by page index. */
+const rowPage = (n) => ROW64.base + BigInt(n * 4096);
+
+{
+	const t = row64Table();
+	const got = directWindowAlloc(t, { lenRaw: 4096n, memBytes: ROW64_MEM });
+	t.mmapAt = got.at + got.len;
+	check('a fresh page of the big row bumps', got.at === ROW64.host,
+		'at=' + got.at);
+	check('munmap(2) of a mapped run is reclaimed',
+		directWindowRelease(t, rowPage(0), 4096n) === true);
+	check('the reclaimed run is one free entry',
+		Array.isArray(t.mmapFree) && t.mmapFree.length === 1 &&
+		t.mmapFree[0][0] === ROW64.host && t.mmapFree[0][1] === ROW64.host + 4096,
+		JSON.stringify(t.mmapFree));
+	const again = directWindowAlloc(t, { lenRaw: 4096n, memBytes: ROW64_MEM });
+	check('the next no-hint mmap takes the freed run',
+		again.rc === 0n && again.at === ROW64.host && again.free === 0,
+		'rc=' + String(again.rc) + ' at=' + again.at + ' free=' + again.free);
+	check('taking the run empties the free list',
+		directWindowTakeFree(t, again.free, again.at, again.len) === true &&
+		t.mmapFree.length === 0);
+	check('a reused run consumes no new window bytes',
+		t.mmapAt === ROW64.host + 4096, 'mmapAt=' + t.mmapAt);
+}
+
+{
+	/* What may be published here: only what the bump pointer handed out.  A
+	 * guest unmaps its brk/stack/static rows too, and those must not turn
+	 * into mmap window bytes. */
+	const t = row64Table();
+	t.mmapAt = ROW64.host + 4096;
+	check('a run past the bump pointer is not reclaimed',
+		directWindowRelease(t, rowPage(1), 4096n) === false);
+	check('a range outside the mmap row is not reclaimed',
+		directWindowRelease(t, ROW64.base + ROW64.size, 4096n) === false);
+	check('a range below the mmap row is not reclaimed',
+		directWindowRelease(t, ROW64.base - 4096n, 4096n) === false);
+	check('a zero length is not reclaimed',
+		directWindowRelease(t, rowPage(0), 0n) === false);
+	check('a non-integer range is not reclaimed',
+		directWindowRelease(t, NaN, 4096n) === false);
+	check('a null table reclaims nothing',
+		directWindowRelease(null, rowPage(0), 4096n) === false);
+	check('a table with no mmap row reclaims nothing',
+		directWindowRelease({ rows: [] }, rowPage(0), 4096n) === false);
+}
+
+{
+	/* A doubled munmap(2) must not publish the same bytes twice: that would
+	 * be two live mappings on one range. */
+	const t = row64Table();
+	t.mmapAt = ROW64.host + 4096;
+	check('the first munmap(2) reclaims the run',
+		directWindowRelease(t, rowPage(0), 4096n) === true);
+	check('a doubled munmap(2) reclaims nothing',
+		directWindowRelease(t, rowPage(0), 4096n) === false);
+	check('the doubled munmap left one entry', t.mmapFree.length === 1,
+		JSON.stringify(t.mmapFree));
+}
+
+{
+	/* Touching runs are one run again, so a page mapped in pieces is not
+	 * lost to fragmentation. */
+	const t = row64Table();
+	t.mmapAt = ROW64.host + 3 * 4096;
+	directWindowRelease(t, rowPage(0), 4096n);
+	directWindowRelease(t, rowPage(2), 4096n);
+	directWindowRelease(t, rowPage(1), 4096n);
+	check('touching runs coalesce into one',
+		t.mmapFree.length === 1 && t.mmapFree[0][0] === ROW64.host &&
+		t.mmapFree[0][1] === ROW64.host + 3 * 4096, JSON.stringify(t.mmapFree));
+	const fit = directWindowFit(t, 3 * 4096, ROW64_MEM);
+	check('the coalesced run hosts a request the pieces could not',
+		fit !== null && fit.at === ROW64.host, JSON.stringify(fit));
+}
+
+{
+	/* First fit, ascending and page aligned: the start of a run can be
+	 * unaligned (a release is not required to be), and a leading slack that
+	 * ate the request must not hide the run behind it. */
+	const t = row64Table();
+	t.mmapAt = ROW64.host + 0x4000;
+	t.mmapFree = [[ROW64.host + 8, ROW64.host + 8 + 4096], [ROW64.host + 0x3000, ROW64.host + 0x3000 + 0x2000]];
+	const slack = directWindowFit(t, 8192, ROW64_MEM);
+	check('a run whose leading slack eats the request is skipped',
+		slack !== null && slack.index === 1 && slack.at === ROW64.host + 0x3000,
+		JSON.stringify(slack));
+	check('a request larger than every run does not fit',
+		directWindowFit(t, 0x2000 + 1, ROW64_MEM) === null);
+	const u = row64Table();
+	u.mmapAt = ROW64.host + 0x4000;
+	u.mmapFree = [[ROW64.host + 8, ROW64.host + 8 + 8192]];
+	const aligned = directWindowFit(u, 4096, ROW64_MEM);
+	check('a released run\'s first fit is page aligned',
+		aligned !== null && aligned.at === ROW64.host + 4096,
+		JSON.stringify(aligned));
+	check('a table with no released list has nothing to fit',
+		directWindowFit(freshTable(), 16, MEM) === null);
+	check('taking a stale index is refused',
+		directWindowTakeFree({ mmapFree: [] }, 0, 0, 16) === false);
+}
+
+{
+	/* The defect, end to end: fill the window to its last page, then prove a
+	 * single release makes it allocatable again.  Before the release path,
+	 * the second `alloc` below stayed -ENOMEM for the life of the process. */
+	const t = row64Table();
+	let filled = 0;
+	for (;;) {
+		const got = directWindowAlloc(t, { lenRaw: 4096n, memBytes: ROW64_MEM });
+		if (got.rc !== 0n) break;
+		t.mmapAt = Math.max(t.mmapAt, got.at + got.len);
+		filled += 1;
+	}
+	check('the window fills to its last page', filled === 16, 'pages=' + filled);
+	check('a bump-filled window is -ENOMEM',
+		Number(directWindowAlloc(t, { lenRaw: 4096n, memBytes: ROW64_MEM }).rc) === ENOMEM);
+	check('one released page makes the exhausted window allocatable again',
+		directWindowRelease(t, ROW64.base, 4096n) === true &&
+		directWindowAlloc(t, { lenRaw: 4096n, memBytes: ROW64_MEM }).at === ROW64.host);
+}
 
 console.log('');
 if (failures.length) {

@@ -640,6 +640,24 @@ const SUITES = [
 			'"网络或 TLS 校验" is never again guessed from a single page screenshot',
 	},
 	{
+		id: 'agent-continue-loop',
+		file: 'web/x64-alpine/tests/check-agent-continue-loop-node.mjs',
+		args: [],
+		env: { GUEST },
+		why: 'the uya-agent *turn loop* past a clamped answer -- the user\'s "调用 2-3 次 ' +
+			'API 就卡死": a mock HTTPS endpoint answers the first 3 turn requests with ' +
+			'response.incomplete / incomplete_details.reason = max_output_tokens (the shape ' +
+			'the agent answers by appending 继续 and asking again), and the 4th POST must ' +
+			'still reach the endpoint, carry the partial text, and put its reply on the ' +
+			'TUI screen inside 90 s. Before the fix it never did: the direct module\'s ' +
+			'16 MiB mmap window was a one-way bump (munmap(2) accepted as a no-op), musl ' +
+			'mallocng and Rust\'s allocator freed 12.4 MiB of the 14.7 MiB they mapped over ' +
+			'three TLS turns, and every later mmap(2) answered -ENOMEM -- the agent retried ' +
+			'the allocation (~20 000 syscalls, no relay call) and the turn never reached ' +
+			'connect(2). The fix puts a munmap(2) range back on the window\'s released list ' +
+			'and lets the next mmap(2) take it',
+	},
+	{
 		id: 'agent-tui-epoll',
 		file: 'web/x64-alpine/tests/check-agent-tui-epoll-node.mjs',
 		args: [],
@@ -757,6 +775,23 @@ const SUITES = [
 			'byte-identical manifest, failed[] reasons, /2 firmware round-trip, adapter module store, ' +
 			'c6os-app/1 signature verification + provenance + verify-installed ' +
 			'(hermetic stub translator; real x64lang legs are skipped without X64LANG_BIN)',
+	},
+	{
+		id: 'agent-dns-fork-replay',
+		file: 'web/x64-alpine/tests/check-agent-dns-fork-replay-node.mjs',
+		args: [],
+		env: { GUEST },
+		why: 'the fork replay carries a receive payload: an agent tool round behind a ' +
+			'*hostname* endpoint (the resolver closes its UDP socket before the tool fork) ' +
+			'must still complete — two POST /v1/responses requests, the tool child replays ' +
+			'to its fork and execs, the reply renders, and the adapter log has no ' +
+			'`fork replay ... diverged`. Pre-fix the replayed recvfrom(45) returned 54 ' +
+			'with the buffer still holding the query the child had rebuilt, the DNS parse ' +
+			'failed, the replay diverged (a munmap(11) where the record had socket(41)), ' +
+			'the child never exec\'d and the parent spun at ~100% CPU in wait4 with the ' +
+			'page frozen. The plain-HTTP-to-127.0.0.1 control in the same suite (no DNS ' +
+			'query at all) is the causality half: it passes either way, so the hostname ' +
+			'scenario is what pins the receive.',
 	},
 ];
 
