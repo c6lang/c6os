@@ -41,7 +41,10 @@
  *   8. the page-side pure helpers the DOM glue calls (keys, buttons, local
  *      coordinates, on-screen placement);
  *   9. the wiring itself, in the two browser files, and that the tty messages
- *      the terminal depends on are all still there.
+ *      the terminal depends on are all still there;
+ *  10. the endpoint lifecycle: a client that hangs up is detached ONCE (its
+ *      slot freed, its adapter half released) and then skipped, so a dead
+ *      endpoint cannot buy an attach + detach on every pump forever.
  */
 import fs from 'node:fs';
 import path from 'node:path';
@@ -906,6 +909,110 @@ function paintXrgb(mem, width, height, x0, y0, size) {
 		'gui-layout.mjs resolves to web/gui-layout.mjs (an import-map entry is ' +
 		'only cache-busting, not a 404)',
 		/src="\.\/web\/page\.js\?v=/.test(fs.readFileSync(path.join(PKG, 'index.html'), 'utf8')) && /from '\.\/gui-layout\.mjs'/.test(page));
+}
+
+/* ---- 10. a dead endpoint is retired once, not re-attached every pump --
+ * The adapter keeps a peer-gone endpoint in `rt.waylandEndpoints`: end 1 of the
+ * pair is held by the endpoint itself, so `_pairDestroy()` (the only thing that
+ * calls `_forgetWaylandEndpoint`) cannot run while the endpoint lives, and
+ * `ep.closed` stays false — only `peerOpen()` flips to false.  `discover()` is
+ * that same array in worker.js, so the pump saw the corpse again on every
+ * frame: attach a fresh server client, notice the peer is gone, detach.  Six
+ * pumps bought six attaches, six detaches and twelve generation bumps for a
+ * client that had been dead the whole time.  The counters below pin the
+ * one-shot rule, not just the end state. */
+{
+	const geom = guiGeometry({ slots: 2, frames: 2, maxWidth: 64, maxHeight: 64 });
+	const mem = new Uint8Array(64 * 64 * 4);
+	const logs = [];
+	let found = [];
+	const L = makeLayer({ geom, log: (l) => logs.push(l), discover: () => found });
+	const ctrl = (i) => Atomics.load(L.views.ctrl, i);
+	const attachLogs = () => logs.filter((l) => /-> client \d+/.test(l)).length;
+	const detachLogs = () => logs.filter((l) => /detached \(/.test(l)).length;
+	const unmaps = () => L.posts.filter((p) => p.op === 'unmap').length;
+	const ep = fakeEndpoint({ memory: mem, pid: 42, fd: 5,
+		window: { va: 0x70000000, len: mem.length, off: 0 } });
+	let closes = 0;
+	const realClose = ep.close;
+	ep.close = () => { closes += 1; return realClose(); };
+	found = [ep];
+
+	/* The live path first: discover() finds the endpoint, the pump attaches it
+	 * by itself (worker.js never calls attachEndpoint), and wl_demo's prologue
+	 * puts one toplevel on slot 0. */
+	L.layer.pump();
+	eq('10: the discover hook attaches a live endpoint', ctrl(GUI_INDEX.ENDPOINTS), 1);
+	eq('10: ... exactly once', L.layer.stats.attaches, 1);
+	const g = makeGuest(ep, L.layer);
+	demoPrologue(g, { width: 64, height: 64, memfd: 12 });
+	eq('10: the client owns one window', L.layer.windows().length, 1);
+	const win = L.layer.windows()[0];
+	eq('10: ... on a live slot', Atomics.load(L.views.slots[win.slot].ctrl,
+		SLOT_INDEX.CLOSED), 0);
+	eq('10: one attach, no detach yet', L.layer.stats.detaches, 0);
+
+	/* The guest hangs up.  Its descriptor is gone, so peerOpen() is false while
+	 * `closed` stays false and the endpoint is STILL in the discover list —
+	 * which is the whole trap. */
+	ep.peerClosed = true;
+	const PUMPS = 6;			/* >= 5: the old code grew by one per pump */
+	for (let i = 0; i < PUMPS; i += 1) L.layer.pump();
+	eq('10: a dead endpoint is detached exactly once', L.layer.stats.detaches, 1);
+	eq('10: ... and never re-attached', L.layer.stats.attaches, 1);
+	eq('10: ... one generation bump per lifecycle event',
+		ctrl(GUI_INDEX.GENERATION), 2);
+	eq('10: ... one attach and one detach, counted at the call',
+		attachLogs() + '/' + detachLogs(), '1/1');
+	eq('10: the window left the page', L.layer.windows().length, 0);
+	eq('10: ... with exactly one unmap', unmaps(), 1);
+	eq('10: ... its slot marked closed',
+		Atomics.load(L.views.slots[win.slot].ctrl, SLOT_INDEX.CLOSED), 1);
+	eq('10: ... and the SAB endpoint count back to zero',
+		ctrl(GUI_INDEX.ENDPOINTS), 0);
+	/* Releasing the adapter's half is what stops discover() handing the corpse
+	 * back at all: ep.close() drops the endpoint's reference on end 1, the pair
+	 * reaches refs [0,0] and _pairDestroy() prunes rt.waylandEndpoints. */
+	eq('10: the adapter endpoint is hung up, once', closes, 1);
+	eq('10: ... so the endpoint reports itself closed', ep.closed, true);
+	eq('10: ... and nothing is served afterwards', L.layer.pump().served, 0);
+
+	/* The steady state: the corpse is still in `found` (a fake has no adapter
+	 * to prune it) and five more pumps must cost nothing at all. */
+	const before = { ...L.layer.stats, pumps: ctrl(GUI_INDEX.PUMPS) };
+	for (let i = 0; i < 5; i += 1) L.layer.pump();
+	eq('10: five more pumps detach nothing', L.layer.stats.detaches, 1);
+	eq('10: ... attach nothing', L.layer.stats.attaches, 1);
+	eq('10: ... bump no generation', ctrl(GUI_INDEX.GENERATION), 2);
+	eq('10: ... close the endpoint no further', closes, 1);
+	eq('10: ... post no further unmap', unmaps(), 1);
+	eq('10: ... and move no other counter',
+		JSON.stringify({ ...L.layer.stats, pumps: ctrl(GUI_INDEX.PUMPS) }),
+		JSON.stringify({ ...before, pumps: before.pumps + 5 }));
+	eq('10: the pump still counts itself', ctrl(GUI_INDEX.PUMPS),
+		before.pumps + 5);
+	eq('10: the freed slot is reusable',
+		L.layer.table.add({ clientId: 99, surfaceId: 1, width: 8, height: 8 }).slot,
+		win.slot);
+
+	/* A client that connects and dies between two pumps must never be attached
+	 * at all: there is no window to free and no client to talk to. */
+	const ep2 = fakeEndpoint({ memory: mem, pid: 43, fd: 6,
+		window: { va: 0x70000000, len: mem.length, off: 0 } });
+	let closes2 = 0;
+	const realClose2 = ep2.close;
+	ep2.close = () => { closes2 += 1; return realClose2(); };
+	ep2.peerClosed = true;
+	found = [ep, ep2];
+	L.layer.pump();
+	eq('10: an endpoint already dead is never attached', L.layer.stats.attaches, 1);
+	eq('10: ... it opens no client', attachLogs(), 1);
+	eq('10: ... it frees no window', L.layer.stats.detaches, 1);
+	eq('10: ... it is released once anyway', closes2, 1);
+	L.layer.pump();
+	eq('10: ... and stays retired on the next pump', closes2, 1);
+	eq('10: the endpoint counter is still zero', ctrl(GUI_INDEX.ENDPOINTS), 0);
+	eq('10: ... with the window table empty', L.layer.table.count(), 0);
 }
 
 console.log(failures === 0

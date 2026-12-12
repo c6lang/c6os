@@ -114,7 +114,14 @@ function startGui(message) {
 			log,
 			now: () => Math.round(performance.now()),
 			/* W1's endpoint list: a client appears here the moment its
-			 * connect() lands, and disappears when either side hangs up. */
+			 * connect() lands.  A guest that hangs up only drops its own end of
+			 * the pair, so the entry survives with `peerOpen()` false and
+			 * `closed` still false (adapter.mjs _pairDestroy() is what prunes
+			 * this list, and it needs both ends released) — that is why the
+			 * pump, not this list, owns the death decision: it detaches an
+			 * endpoint once, and the ep.close() it issues is what finally takes
+			 * the entry out of here.  Reading this list every frame must stay
+			 * cheap, so a retired endpoint is skipped without a second look. */
 			discover: () => (rt && Array.isArray(rt.waylandEndpoints)
 				? rt.waylandEndpoints : []),
 		});
