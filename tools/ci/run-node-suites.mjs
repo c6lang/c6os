@@ -891,6 +891,16 @@ const KNOWN_RED = [
 		todo: 'NOT IN THE GATE: needs a staged web/dist with the /full/ arm and headless Chromium. ' +
 			'The chromium job is added once check-shell-agent.mjs is green too.',
 	},
+	{
+		id: 'chromium-gui-page',
+		file: 'web/x64-alpine/tests/check-gui-page-chromium.mjs',
+		args: [],
+		env: {},
+		todo: 'NOT IN THE GATE (milestone W4): needs a staged web/dist (node tools/wasm-browser/' +
+			'build-x64-alpine.mjs), a lifted wl-demo (web/x64-alpine/image/build-wl-demo.mjs, ' +
+			'~0.9 MiB gzipped build artifact, never a repository file) and headless Chromium. ' +
+			'Run it by hand after the stager until a chromium CI job exists.',
+	},
 ];
 
 const argv = process.argv.slice(2);

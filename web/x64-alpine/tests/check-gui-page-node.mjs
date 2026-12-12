@@ -884,17 +884,24 @@ function paintXrgb(mem, width, height, x0, y0, size) {
 	check('9: gui-layout.mjs is importable without a DOM or a Worker',
 		!/\bdocument\b/.test(src('gui-layout.mjs')));
 	/* Staging, not styling: a page module the deploy does not copy is a 404 in
-	 * the browser, and tools/wasm-browser/build-x64-alpine.mjs keeps that list
-	 * by hand.  Neither GUI module is in it yet — that file is not this
-	 * milestone's to touch, so it is reported as an open seam (a `todo` line),
-	 * not a silent pass and not a failure of code that is correct. */
+	 * the browser.  worker.js imports both GUI modules statically, so a missing
+	 * copy kills the Worker's whole module graph — the terminal with it, not
+	 * just the windows.  tools/wasm-browser/build-x64-alpine.mjs keeps that
+	 * list by hand; W4 closed the seam, so this is a hard assertion. */
 	const build = fs.readFileSync(path.join(ROOT, 'tools/wasm-browser/build-x64-alpine.mjs'),
 		'utf8');
 	const staged = (f) => build.includes("['web/" + f + "', 'web/" + f + "']");
-	todo('9: build-x64-alpine.mjs must stage the GUI page modules before a ' +
-		'deploy can run them', staged('gui-layout.mjs') &&
-		staged('wayland-server.mjs'), 'gui-layout=' + staged('gui-layout.mjs') +
+	const versioned = (f) => build.includes("'web/" + f + "',");
+	check('9: build-x64-alpine.mjs stages the GUI page modules (FILES rows, so ' +
+		'a deploy can boot the Worker at all)',
+		staged('gui-layout.mjs') && staged('wayland-server.mjs'),
+		'gui-layout=' + staged('gui-layout.mjs') +
 		' wayland-server=' + staged('wayland-server.mjs'));
+	check('9: ... and hashes them into the page build id (a stale deploy of a ' +
+		'changed GUI module would otherwise be served from the HTTP cache)',
+		versioned('gui-layout.mjs') && versioned('wayland-server.mjs'),
+		'gui-layout=' + versioned('gui-layout.mjs') +
+		' wayland-server=' + versioned('wayland-server.mjs'));
 	check('9: index.html loads page.js by URL, so a relative import of ' +
 		'gui-layout.mjs resolves to web/gui-layout.mjs (an import-map entry is ' +
 		'only cache-busting, not a 404)',

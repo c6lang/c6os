@@ -20,6 +20,7 @@ import { createRuntime, lookupCachedGzip, storeCachedGzip } from './adapter.mjs'
 import {
 	firmwareGuestModule,
 	firmwareStartBytes,
+	installExtraProgram,
 	parseFirmwareContainerAny,
 } from './image-firmware.mjs';
 import { HostFsBridge, HOSTFS, attachHostFs, takeHostCommand, replyHostCommand } from './hostdir-fs.mjs';
@@ -1102,6 +1103,51 @@ async function boot(message) {
 	const fwGuest = firmware && message.guestFromFirmware !== false
 		? firmwareGuestModule(firmware)
 		: null;
+	/* W4 distribution (docs/wasm-gui-w4-lift-findings.md §6, the "module store,
+	 * runtime install" route): a program the container does NOT carry, fetched
+	 * here and appended to the parsed firmware, so the guest shell can exec it.
+	 * The container itself stays byte-identical -- it is content-addressed and
+	 * the deploy gate pins its sha256 -- and a program still being iterated on
+	 * cannot be a row of it.  After this, `manifest.modules` has one more
+	 * kind:"program" row and `manifest.entries` a 0-byte 0755 file row, which is
+	 * exactly how the published container lists the ELF of a module it installs:
+	 * the name exists for `ls`/`stat`/ash's PATH search, and the bytes execve
+	 * runs come from the store (web/adapter.mjs `_installedProgramFor`).
+	 *
+	 * `message.extraPrograms` is absent for every boot this page has ever made,
+	 * so the tty route is untouched: no fetch, no VFS row, no store row. */
+	if (firmware && Array.isArray(message.extraPrograms)) {
+		for (const extra of message.extraPrograms) {
+			if (!extra || !extra.path || !extra.url) continue;
+			post({ type: 'stage', stage: 'fetch' });
+			let programBytes = null;
+			try {
+				const fetched = await streamFetchBytes(extra.url);
+				/* `inflateGzipBytes()` answers a measurement record
+				 * ({ bytes, total, declared, ms, rate }), not the bytes. */
+				programBytes = isGzipStream(fetched.bytes)
+					? (await inflateGzipBytes(fetched.bytes, {})).bytes
+					: fetched.bytes;
+				installExtraProgram(firmware, {
+					path: extra.path, bytes: programBytes, argv: extra.argv,
+				});
+				post({
+					type: 'log',
+					line: 'program: installed ' + extra.path + ' ('
+						+ programBytes.byteLength + ' B from ' + extra.url
+						+ (isGzipStream(fetched.bytes) ? ', gzip' : '')
+						+ '); execve resolves it from the module store',
+				});
+			} catch (err) {
+				post({
+					type: 'log',
+					line: 'program: ' + String((err && err.message) || err)
+						+ ' -- ' + extra.path + ' NOT installed; the shell will'
+						+ ' report command not found',
+				});
+			}
+		}
+	}
 	/* Set below when the container guest links no signal engine and the
 	 * legacy fallback guest does: both the boot guest and the execve
 	 * module store then see the fallback bytes. */

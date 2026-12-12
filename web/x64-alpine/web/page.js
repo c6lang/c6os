@@ -1708,8 +1708,14 @@ import {
 				renderHud();
 				return;
 			case 'gui-frame':
-				/* Pixels are already in the shared buffer: this message only says
-				 * "take one", and the rAF loop decides when. */
+				/* Pixels are already in the shared buffer: this message says
+				 * "take one".  Take it here rather than only on the next
+				 * animation frame: a client that exits right after its last
+				 * commit is unmapped in the same task queue, so a blit that
+				 * waited for the frame boundary would find no window and the
+				 * final frame would never reach the canvas.  The rAF loop
+				 * still runs afterwards for every later frame. */
+				guiBlitAll();
 				guiKick();
 				return;
 			case 'gui-status':
@@ -2114,6 +2120,14 @@ import {
 		w.ttl = ttl;
 		w.close = close;
 		w.canvas = canvas;
+		/* The blit target.  guiBlitWindow() refuses a window without a
+		 * context (that guard is what keeps a page without 2D support from
+		 * throwing on every animation frame), so the context has to exist
+		 * from the moment the canvas does: without this line every frame the
+		 * Worker publishes is taken and dropped, and a mapped window stays
+		 * blank forever.  A resize keeps the same context object; only the
+		 * backing store is reallocated. */
+		w.ctx = canvas.getContext('2d');
 		guiBindWindow(w);
 		guiTitle(w);
 		guiResizeCanvas(w, w.cw, w.ch);
@@ -2445,6 +2459,22 @@ import {
 			startMessage.guiSab = guiTransport.sab;
 			startMessage.guiWidth = guiTransport.geom.maxWidth;
 			startMessage.guiHeight = guiTransport.geom.maxHeight;
+			/* Milestone W4: the demo program.  `?wlDemo=<url>` (or
+			 * __C6OS_PAGE.wlDemo) names a same-origin .wasm/.wasm.gz the Worker
+			 * installs into THIS boot's execve module store as /usr/bin/wl-demo,
+			 * so the shell can run a GUI program without rebuilding the pinned
+			 * container (web/image-firmware.mjs installExtraProgram, the
+			 * module-store route of docs/wasm-gui-w4-lift-findings.md §6).
+			 * With the parameter absent the start message is exactly what it
+			 * was, so every tty-only boot is byte-identical. */
+			const wlDemoUrl = query.get('wlDemo') || PAGE.wlDemo || '';
+			if (wlDemoUrl) {
+				startMessage.extraPrograms = [{
+					path: '/usr/bin/wl-demo',
+					url: new URL(wlDemoUrl, location.href).href,
+					argv: ['wl-demo'],
+				}];
+			}
 		}
 		if (pendingImage) {
 			/* The DECOMPRESSED container, flagged as such: the Worker uses it
