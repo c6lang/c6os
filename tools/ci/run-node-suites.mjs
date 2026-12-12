@@ -813,6 +813,32 @@ const SUITES = [
 			'query at all) is the causality half: it passes either way, so the hostname ' +
 			'scenario is what pins the receive.',
 	},
+	{
+		id: 'check-wayland-server-node',
+		file: 'web/x64-alpine/tests/check-wayland-server-node.mjs',
+		args: [],
+		env: {},
+		why: 'the transport-free Wayland server core (web/x64-alpine/web/' +
+			'wayland-server.mjs), the JS half of the c6wl split, driven by a ' +
+			'scripted byte stream: wire encoding (header `oid,(size<<16)|opcode`, ' +
+			'string length INCLUDING the NUL — the G5 bug that made Chrome bind ' +
+			'nothing), exactly the 5 globals of wire.h with c6wl\'s versions and ' +
+			'bind under the id the CLIENT chose, shm.format ARGB8888 before ' +
+			'XRGB8888, seat capabilities+name, output geometry/mode/done at the ' +
+			'server size, the xdg-shell configure PAIR in order (toplevel.configure ' +
+			'first, xdg_surface.configure with a moving serial last) on ' +
+			'get_toplevel and again on the first commit with ack_configure ' +
+			'accepted, create_pool consuming the out-of-band fd TOKEN (no memory ' +
+			'read), attach/damage/frame silent until commit, the first real commit ' +
+			'entering pointer(+frame)+keyboard then completing the frame callback ' +
+			'with callback.done + display.delete_id, the buffer released on the ' +
+			'NEXT commit only, 16.16 pointer coordinates reaching the mapped ' +
+			'surface through postMotion/postButton/postKey, postResize ' +
+			're-configuring every toplevel, sync/destroy replying delete_id, two ' +
+			'clients keeping two id namespaces and two queues apart, and a partial ' +
+			'or unknown request ignored instead of fatal (no adapter, no socket, ' +
+			'no browser, no guest)',
+	},
 ];
 
 /* Explicit known-red list: a TODO comment, not a silent skip.  These are
