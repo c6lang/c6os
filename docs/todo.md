@@ -1594,3 +1594,41 @@ TLS 1.2/HTTPS 客户端，见 docs/wifi-plan.md §1063 起）。发布分支已�
 `port_putc` 轨迹、`port_task_ctx_check` 均改由 `C6OS_S3_DIAG` 隔离，并为新增的
 `__real_*` --wrap 目标补了普通构建的桩。此前这些断点会让 `check-host`、
 `check-all` 和 Linux ABI 的 L1/L2/M35 直接失败，与功能代码本身无关。
+
+---
+
+## wasm 页面 GUI（Wayland-per-canvas，W 线）
+
+> 设计文档：[docs/wasm-page-gui-wayland.md](wasm-page-gui-wayland.md)。施工方式：独立分支 `feat/wasm-page-gui-wayland`（从 `main` 切出），每个里程碑一个提交；先提交失败测试（RED），再提交实现（GREEN）。
+
+### 里程碑与验收
+
+| 里程碑 | 任务 | 验收命令 | 结果口径 |
+|---|---|---|---|
+| **W1** | adapter syscall 层：socket(41) AF_UNIX、connect(42) wayland path、memfd_create(319)、ftruncate(76/285)、mmap(9) MAP_SHARED+fd、SCM_RIGHTS（sysSendmsg/sysRecvmsg）、sched_yield(24) no-op | `node tools/ci/run-node-suites.mjs --only check-wayland-sys-node` | PASS：wl_demo 的 syscall 序列在 adapter 里逐条答对 |
+| **W2** | JS Wayland 服务端 `web/x64-alpine/web/wayland-server.mjs`：c6wl wire 方言（镜像 `user/c6wl/c6wl.c` 语义），registry/bind、compositor/shm/seat/xdg_wm、surface attach/damage/frame/commit、buffer release、wl_callback.done/frame、pointer/keyboard enter+events、wl_display.sync | `node tools/ci/run-node-suites.mjs --only check-wayland-server-node` | PASS：服务端回放 wl_demo 消息序列，configure/frame done 事件正确 |
+| **W3** | page 集成：`page.js` + `worker.js`，canvas per xdg_toplevel、SAB pixel ring（worker→main）、rAF blit（putImageData）、focus/drag、input event → server、idleHook 挂 waylandTick | `node tools/ci/run-node-suites.mjs --only check-gui-page-node` | PASS：canvas 像素非空，3 帧渲染序列正确 |
+| **W4** | wl-demo 分发 + E2E：lift wl-demo.c（x64lang direct backend）、分发（module store 或 PROGRAMS[]）、第二个 GUI app 多窗口演示 | E2E：page 启动 wl-demo，窗口出现，3 帧渲染 | 窗口出现 + 3 帧渲染 + 输入生效 |
+
+### 施工顺序（TDD）
+
+1. **W1 RED**：先提交失败测试 `check-wayland-sys-node.mjs`（注册进 `tools/ci/run-node-suites.mjs` SUITES[]），再提交 adapter.mjs 实现（GREEN）。
+2. **W2 RED**：先提交失败测试 `check-wayland-server-node.mjs`，再提交 `wayland-server.mjs`（GREEN）。接口契约：server attach 到 socketpair endpoint，读 bytes + fds from pair ancillary queue，写响应回；匹配 adapter.mjs 的 `pairEndAt`/`pair.q` 机制。
+3. **W3 RED**：先提交失败测试 `check-gui-page-node.mjs`，再提交 page.js/worker.js 集成（GREEN）。依赖 W1 + W2。
+4. **W4**：lift wl-demo.c + 分发 + E2E。依赖 W3。先 module store（fast），后 PROGRAMS[]（canonical）。
+
+### 边界与不承诺
+
+- **不碰**：W1 只改 adapter.mjs + 新测试；W2 只写 wayland-server.mjs + 测试（不碰 adapter.mjs）；W3 只改 page.js/worker.js + 测试；W4 只改分发机制 + E2E 测试。
+- **不承诺**：GTK/SDL/Chrome（lifter 只接受小 C 程序）；GPU 加速、WebGL、音视频硬解；跨进程共享内存（app 内存是 worker 侧 instance 导出 memory，服务端直接读）。
+- **诚实边界**：bind/listen/accept 仍 -ENOSYS（内核拒绝 43/50）；服务端语义镜像 c6wl.c，不发明可达性。
+
+### 关键文件索引（见设计文档附录 A）
+
+- `web/x64-alpine/web/adapter.mjs`：syscall dispatch、sysSocket、sysConnect、sysSendmsg/sysRecvmsg、directMmap、socketpair、idleHook。
+- `user/c6wl/wire.h` + `user/c6wl/c6wl.c`：wire 常量 + native compositor 语义 oracle。
+- `tests/linux/wl_demo.c`：目标客户端。
+- `web/x64-alpine/image/build-uya-image.mjs`：PROGRAMS[]、lift cmd。
+- `web/x64-alpine/web/image-extra.mjs`：synthetic read-only VFS nodes。
+- `web/x64-alpine/web/tty-layout.mjs`：SAB ring 布局。
+- `tools/ci/run-node-suites.mjs`：SUITES[] 注册（`{ id, file }`）。
