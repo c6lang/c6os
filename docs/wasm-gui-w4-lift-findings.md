@@ -128,7 +128,7 @@ direct 模块的 TLS 在 guest 内处理，不发这条（native/guest 的一个
 | 46 | sendmsg（SCM_RIGHTS，恰 1 个 fd） | 1 | ✅ 46 | `-EOPNOTSUPP`（cmsg 拒绝） |
 | 47 | recvmsg | **0** | ⚠️ §3.2 列了它当读侧 | 客户端从不调它 |
 | 319 | memfd_create("wl-demo", 0) | 1 | ✅ 319 | **dispatch 无 case 319** |
-| 76 | ftruncate(memfd, w*h*4) | 1 | ✅ 76/285 | 无 case；x86-64 只有 76 这一条（285 是 fchownat），wl_demo 只发 76 |
+| 77 | ftruncate(memfd, w*h*4) | 1 | ✅ 3.2 写的 76/285 **有误** | 无 case。**owner 复核**：`/usr/include/x86_64-linux-gnu/asm/unistd_64.h` → `__NR_truncate=76`、`__NR_ftruncate=77`；本仓库 `docs/c6os-linux-abi.md` L246–247 同口径（285 是 fchownat）。`ftruncate(fd,len)` 走 **77** |
 | 9 | mmap(NULL, w*h*4, RW, **MAP_SHARED**, mfd, 0) | 1 | ✅ 9 | `directMmap` 是 bump allocator，**忽略 flags/fd** |
 | 11 | munmap | **0** | ✅（诚实边界项） | wl_demo 从不 unmap |
 | 24 | sched_yield | **0** | ✅ 24 | 只在 connect 重试环命中；首连成功即 0 次（印证设计 §2.6 的判断） |
@@ -149,7 +149,7 @@ direct 模块的 TLS 在 guest 内处理，不发这条（native/guest 的一个
    25/26）：C→S 的 26 条消息里只有 `create_pool` 那一条带 fd 走 sendmsg(46)，
    其余 25 条都是 write(2)。W1 的 sendmsg-only 心智模型会把 registry/bind/
    ack_configure/attach/damage/frame/commit 全部漏掉。
-3. **319/76 的落地证据**：dispatch 目前确实没有 `case 319`、没有 ftruncate case，
+3. **319/77 的落地证据**：dispatch 目前确实没有 `case 319`、没有 ftruncate case，
    `case 9` 是忽略 flags/fd 的 bump——§3.2 的三项改法（adapter-owned memfd fd、
    `proc.shmMaps`、MAP_SHARED 判定）与实测需求一致，无遗漏项；`munmap(11)` 与
    `sched_yield(24)` 在这个客户端的成功路径上实测为 0 次，保留为诚实边界即可，
