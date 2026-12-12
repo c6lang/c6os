@@ -13,13 +13,17 @@
  *                                              container (image/image.c6img.gz)
  *     /usr/local/bin/uya-agent kind "program"  the lifted agent; the shell's
  *                                              execve() swaps it in
- *     every PROGRAMS[] entry   kind "program"  one lifted module each
+ *     every PROGRAMS[] entry   kind "program"  one lifted module each.  An
+ *                                              entry with `fromHost: true` is
+ *                                              not in the docker image: it is
+ *                                              a host build, copied in by
+ *                                              --program-elf (step 3b).
  *
  *   Because the `kind:"image"` row IS the guest, a boot downloads no separate
  *   guest wasm (web/worker.js firmwareGuestModule()), and because the program
  *   rows are in the same container, a name typed at the prompt resolves to the
  *   image's own file: `uya-agent`, `getent`, `iconv`, `getconf`, `scanelf`,
- *   `apk`.
+ *   `apk`, `wl-demo`.
  *   A module-row path therefore ships its ELF ONCE, inside that row: the
  *   rootfs table keeps the path as a `kind:"file"` row with `size:0` and an
  *   empty window (step 6), because execve() resolves the name to the module
@@ -41,6 +45,12 @@
  *      are the ELFs the base container's row already describes (the reuse in
  *      step 5 is only honest if they match), and unless
  *      /usr/local/bin/uya-agent is there.
+ *   3b. copies every --program-elf into the tree at its PROGRAMS path (mode
+ *       0755, mtime = manifest.generatedAt, so a repack of the same inputs
+ *       stays byte-identical) after proving it is a static, unstripped
+ *       x86-64 EXEC — the shape the direct backend needs.  This is how
+ *       /usr/bin/wl-demo, which alpine:3.22-uya does not ship, joins the
+ *       image: one gcc build, one flag, and a `kind:"program"` row.
  *   4. lifts the agent with the direct backend, exactly:
  *        x64lang <rootfs>/usr/local/bin/uya-agent --backend=direct --soft-mmu \
  *                --lift-all --argv uya-agent,--version -o agent.wasm --stats
@@ -86,9 +96,12 @@
  *
  * USAGE
  *   node web/x64-alpine/image/build-uya-image.mjs \
- *     --agent ~/.local/bin/uya-agent
+ *     --agent ~/.local/bin/uya-agent \
+ *     --program-elf /usr/bin/wl-demo=/tmp/c6os-fw/wl-demo.elf
  *   node web/x64-alpine/image/build-uya-image.mjs \
  *     --rootfs /tmp/rootfs --agent-wasm /tmp/uya-agent.wasm \
+ *     --program-elf /usr/bin/wl-demo=/tmp/c6os-fw/wl-demo.elf \
+ *     --program-wasm /usr/bin/wl-demo=/tmp/c6os-fw/wl-demo.wasm \
  *     --generated-at 2026-12-08T12:06:58.329666033+08:00 --verify
  *
  * OPTIONS
@@ -99,6 +112,10 @@
  *                         --agent)
  *   --program-wasm <p=f>  reuse an already-lifted module for a PROGRAMS
  *                         path (repeatable; that entry skips the lifter)
+ *   --program-elf <p=f>  install a HOST-built static ELF into the rootfs tree
+ *                         at the PROGRAMS path <p> before packing
+ *                         (repeatable; required for every PROGRAMS entry
+ *                         marked `fromHost`, which the docker image lacks)
  *   --x64lang <bin>       the lifter (default $X64LANG_BIN, then build/x64lang,
  *                         then `x64lang` on PATH)
  *   --tag <ref>           docker tag to export (default alpine:3.22-uya)
@@ -164,6 +181,15 @@ const LIBC = '/lib/libc.musl-x86_64.so.1';
  *                once, not twice.
  *   argv         the fallback argv baked into the module; a shell's execve()
  *                replaces it, exactly as it does for PROGRAM above.
+ *   fromHost     the docker image does not ship this path: --program-elf
+ *                must install it (step 3b) before the row can exist.
+ *
+ * `/usr/bin/wl-demo` is the page's Wayland demo client, `tests/linux/
+ * wl_demo.c` compiled `gcc -static -Os` WITHOUT `-s` and lifted by
+ * web/x64-alpine/image/build-wl-demo.mjs (docs/wasm-gui-w4-lift-findings.md
+ * §2: the stripped G4 recipe is a hard refusal).  It is a static ELF, so it
+ * has no PT_INTERP and no DT_NEEDED: `libs:'auto'` resolves to the EMPTY
+ * closure and the program is its own artifact — measured, not assumed.
  *
  * `/usr/bin/ssl_client` (libssl.so.3, libcrypto.so.3) is the one
  * executable this rootfs still cannot promote: the direct lifter refuses
@@ -178,6 +204,18 @@ const PROGRAMS = [
 	{ path: '/usr/bin/getconf', argv: ['getconf'], libs: 'auto' },
 	{ path: '/usr/bin/scanelf', argv: ['scanelf'], libs: 'auto' },
 	{ path: '/sbin/apk', argv: ['apk'], libs: 'auto' },
+	/* The Wayland demo client, in the firmware from now on: the page boots
+	 * this container with NO query parameter and `wl-demo` still runs,
+	 * because execve() finds this row.  The `--program-wasm` module built by
+	 * web/x64-alpine/image/build-wl-demo.mjs carries the demo argv it was
+	 * lifted with (--socket/--width/--height) INSIDE the artifact; this row
+	 * records the fallback name, which is what a shell replaces and what
+	 * page.js's `?wlDemo=` install names — so the two agree on the only part
+	 * execve() reads. */
+	{
+		path: '/usr/bin/wl-demo', argv: ['wl-demo'], libs: 'auto',
+		fromHost: true,
+	},
 ];
 /* Where a DT_NEEDED soname is looked for inside the rootfs, musl's order. */
 const LIB_DIRS = ['/lib', '/usr/lib', '/lib64', '/usr/lib64'];
@@ -217,6 +255,7 @@ function parseArgs(argv) {
 		agent: path.join(os.homedir(), '.local', 'bin', 'uya-agent'),
 		agentWasm: null,
 		programWasm: new Map(),
+		programElf: new Map(),
 		x64lang: process.env.X64LANG_BIN || null,
 		tag: DEFAULT_TAG,
 		rootfs: null,
@@ -239,14 +278,15 @@ function parseArgs(argv) {
 		switch (arg) {
 			case '--agent': opts.agent = need(i, arg); i++; break;
 			case '--agent-wasm': opts.agentWasm = path.resolve(need(i, arg)); i++; break;
-			case '--program-wasm': {
+			case '--program-wasm': case '--program-elf': {
 				const spec = need(i, arg);
 				const cut = spec.indexOf('=');
 				if (cut <= 0) {
-					throw fail('EUSAGE', '--program-wasm needs <path>=<file>');
+					throw fail('EUSAGE', arg + ' needs <path>=<file>');
 				}
-				opts.programWasm.set(spec.slice(0, cut),
-					path.resolve(spec.slice(cut + 1)));
+				const map = arg === '--program-wasm'
+					? opts.programWasm : opts.programElf;
+				map.set(spec.slice(0, cut), path.resolve(spec.slice(cut + 1)));
 				i++;
 				break;
 			}
@@ -333,12 +373,13 @@ function exportRootfs(tag, rootfsDir) {
  * runs: a rootfs whose busybox is a different ELF would ship a row that
  * lies. */
 function checkRootfs(rootfs) {
-	const file = (guestPath) => {
+	const file = (guestPath, extra = []) => {
 		const abs = path.join(rootfs, guestPath);
 		if (!fs.existsSync(abs)) {
 			throw fail('EROOTFS', 'the rootfs has no ' + guestPath, [
 				'this container ships ' + guestPath + '; a rootfs without it is '
 				+ 'the wrong image',
+				...extra,
 			]);
 		}
 		const buf = fs.readFileSync(abs);
@@ -368,12 +409,119 @@ function checkRootfs(rootfs) {
 	 * defect the table exists to remove. */
 	const programs = new Map();
 	for (const spec of PROGRAMS) {
-		const prog = file(spec.path);
+		const prog = file(spec.path, spec.fromHost
+			? ['--program-elf ' + spec.path + '=<file> is what puts it here '
+				+ '(step 3b); it is not part of the docker image']
+			: []);
 		programs.set(spec.path, prog);
 		log('rootfs  ' + spec.path + ' ' + prog.bytes + ' B sha '
 			+ prog.sha256.slice(0, 16));
 	}
 	return { agent, programs };
+}
+
+/* ------------------------------------------------- host-built programs ---- */
+
+/** Proof, not hope, that a --program-elf can join the image: x64lang lifts
+ * 64-bit x86-64 EXECs only, a PT_INTERP would make the module depend on a
+ * loader the closure did not lift, and a stripped ELF (no .symtab) is a HARD
+ * refusal from the direct backend — the G4 `-s` story that
+ * docs/wasm-gui-w4-lift-findings.md §2 records verbatim.  Every one of these
+ * is checked on the bytes that will actually be packed. */
+function assertLiftableStaticElf(file, guestPath) {
+	const head = readelf(['-hW', file]);
+	const program = readelf(['-lW', file]);
+	const sections = readelf(['-SW', file]);
+	const want = (ok, what, fix) => {
+		if (!ok) {
+			throw fail('EPROGRAMELF', guestPath + ' is not ' + what + ': '
+				+ file, Array.isArray(fix) ? fix : [fix]);
+		}
+	};
+	want(/\bClass:\s*ELF64\b/.test(head), 'an ELF64 object',
+		'x64lang lifts x86-64 ELF64 only');
+	want(/\bMachine:\s*Advanced Micro Devices X86-64\b/.test(head),
+		'an x86-64 object', 'rebuild it with gcc for linux/amd64');
+	want(/\bType:\s*EXEC\b/.test(head), 'a non-PIE EXEC',
+		'`gcc -static` gives this; `-static-pie` does not');
+	want(!/Requesting program interpreter/.test(program),
+		'a static ELF (it still asks for a PT_INTERP loader)',
+		'compile with `gcc -static -Os` so the module carries musl itself');
+	want(/\.symtab\b/.test(sections), 'an unstripped ELF (no .symtab)', [
+		'the direct backend refuses a stripped ELF: build WITHOUT `gcc -s`',
+		'web/x64-alpine/image/build-wl-demo.mjs documents the refusal',
+	]);
+}
+
+/**
+ * Put every --program-elf into the rootfs tree at its PROGRAMS path, before
+ * checkRootfs() looks: packRootfs then produces the `kind:"file"` row the
+ * image ships the path under, and stripPromotedBytes() later zeroes it
+ * because the row's bytes live in the module.  The path must be a PROGRAMS
+ * entry — a file row without a module row is exactly the "present but not
+ * runnable" defect the table exists to remove — and a `fromHost` entry
+ * without --program-elf is a hard failure, because shipping the container
+ * WITHOUT the row would silently undo the default-Wayland-demo this build
+ * exists for.  `fromHost` installs happen after a `--rootfs` reuse too, so a
+ * tree kept from an earlier build is refreshed in place.
+ *
+ * Mode is 0755 (packRootfs records the mode; the exec bit is what `ls -l`
+ * and access(2) report).  The one field that has to be deterministic is the
+ * mtime, since every rootfs row carries one: it is stamped to the same
+ * instant manifest.generatedAt records (the docker image's own Created), so
+ * the same inputs repack to the same bytes.  Directories the install has to
+ * create get the same stamp.
+ */
+function installHostPrograms(opts, rootfs, when) {
+	const listed = new Map(PROGRAMS.map((spec) => [spec.path, spec]));
+	for (const guestPath of opts.programElf.keys()) {
+		if (!listed.has(guestPath)) {
+			throw fail('EUSAGE', '--program-elf names ' + guestPath
+				+ ', which is not a PROGRAMS path in this file', [
+				'add a PROGRAMS entry for it first, then rebuild',
+			]);
+		}
+	}
+	const stamp = (target) => fs.utimesSync(target, when, when);
+	for (const spec of PROGRAMS) {
+		if (!spec.fromHost) continue;
+		const file = opts.programElf.get(spec.path);
+		if (!file) {
+			throw fail('EPROGRAMELF', spec.path + ' is a PROGRAMS entry the '
+				+ opts.tag + ' rootfs does not ship, and no --program-elf '
+				+ 'names it', [
+				'--program-elf ' + spec.path + '=<gcc -static -Os build>',
+				'web/x64-alpine/image/build-wl-demo.mjs builds and lifts it',
+			]);
+		}
+		if (!fs.existsSync(file)) {
+			throw fail('EPROGRAMELF', 'no host ELF at ' + file);
+		}
+		assertLiftableStaticElf(file, spec.path);
+		const abs = path.join(rootfs, spec.path);
+		if (fs.existsSync(abs) &&
+				!fs.lstatSync(abs).isFile()) {
+			throw fail('EPROGRAMELF', abs + ' exists in the rootfs and is '
+				+ 'not a regular file');
+		}
+		/* Directories the walk would otherwise stamp with the wall clock. */
+		const missing = [];
+		for (let dir = path.dirname(abs); dir !== rootfs;
+				dir = path.dirname(dir)) {
+			if (fs.existsSync(dir)) break;
+			missing.push(dir);
+		}
+		if (missing.length > 0) {
+			fs.mkdirSync(path.dirname(abs), { recursive: true });
+			for (const dir of missing.reverse()) stamp(dir);
+		}
+		fs.copyFileSync(file, abs);
+		fs.chmodSync(abs, 0o755);
+		stamp(abs);
+		const bytes = fs.readFileSync(abs);
+		log('install ' + spec.path + ' <- ' + file + ' ' + bytes.length
+			+ ' B sha ' + sha256(bytes).slice(0, 16) + ' (static ELF, 0755)');
+	}
 }
 
 /* ------------------------------------------------------------------ lift -- */
@@ -758,6 +906,9 @@ async function build(opts) {
 		opts.generatedAt = at.toISOString();
 	}
 	const rootfs = opts.rootfs;
+	/* --program-elf installs BEFORE the rootfs check: a `fromHost` entry is a
+	 * promise this build makes, not a file the docker image carries. */
+	installHostPrograms(opts, rootfs, new Date(opts.generatedAt));
 	const { agent: agentElf, programs } = checkRootfs(rootfs);
 	/* --agent is a CROSS-CHECK, not a source: the row must describe the file the
 	 * container ships at /usr/local/bin/uya-agent, so a host binary that is not

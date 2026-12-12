@@ -275,3 +275,16 @@ strace -f -yy -o /tmp/demo.strace \
 `worker.js`、`tools/ci/run-node-suites.mjs`、`image/build-uya-image.mjs`、
 `user/c6wl/*`、`tests/linux/wl_demo.c`（其 sha256 `03ea514b8bf6e7fe…` 未变）、
 `tests/fixtures/`（产物 9.19 MB 超门，只留在 /tmp）。
+
+## 10. 后续（wl-demo 已默认进固件）
+
+§2 的 9,189,717 B / `ca3c97dc…` 是 `--width=64 --height=64` 的 argv 产物；
+argv 是 artifact 的一部分，所以固件采用的 `--width=320 --height=200` 产物是
+**9,189,719 B，sha256 `d748398b…`**（ELF `bf80bce0…`，745,704 B）。它经
+`build-uya-image.mjs` 的新 `--program-elf` 装进 rootfs（`/usr/bin/wl-demo`，
+0755、mtime=generatedAt，模块行 `kind:"program"`、闭包为空），容器随之
+23,444,205 → 24,337,385 B gz（+893,180 B）。**页面默认路径不再需要
+`?wlDemo=`**：容器自带该行，`?wlDemo=` 降为覆盖手段；无参数的真浏览器证据见
+`web/x64-alpine/tests/check-firmware-wl-demo-chromium.mjs`（1600×1200、3 帧、
+exit 0），pin 记录见 `tools/wasm-browser/build-x64-alpine.mjs` 的
+`GZIP_ASSETS` 与 `web/x64-alpine/README.md` §"The single-file firmware"。

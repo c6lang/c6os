@@ -82,11 +82,11 @@ gets `crossOriginIsolated === true` and `SharedArrayBuffer` on the reload.
 There is no page-side command API: every byte typed in xterm travels through
 the shared-memory IN ring to the c6os tty host and the guest's `read(2)`.
 
-## The single-file firmware: ONE container, seven rows
+## The single-file firmware: ONE container, eight rows
 
 The published page boots **one** file, `image/image-uya.c6img.gz`.  It is a
 `c6os-x64-alpine-image/2` container built from the `alpine:3.22-uya` docker
-image's **own rootfs**, plus seven module rows: the guest, the agent, and every
+image's **own rootfs**, plus eight module rows: the guest, the agent, and every
 other executable the lifter can take today:
 
 <!-- 行宽豁免：GFM 表格一行就是一整行，断行会破坏表格；列宽由内容决定。 -->
@@ -137,13 +137,14 @@ Recorded facts, pinned by `web/x64-alpine/tests/check-default-image-node.mjs`,
 | `manifest.source` | `alpine:3.22-uya (COPY-only: alpine:3.22 + the prebuilt static uya-agent)` |
 | `manifest.sourceSha256` | the docker image id, `617b834ae828…` |
 | `manifest.generatedAt` | `2026-12-08T04:06:58.329Z` (the image's `Created`, UTC, ms) |
-| rootfs | 526 entries (100 dirs, 91 files, 335 symlinks), 7,296,349 B blob |
+| rootfs | 527 entries (100 dirs, 92 files, 335 symlinks), 7,296,349 B blob |
 | row 0 | `/bin/busybox`, `kind: image`, `needed: ["libc.musl-x86_64.so.1"]`, wasm sha256 `1927207c…`, lifted from `6dcd5f01…` |
 | row 1 | `/usr/local/bin/uya-agent`, `kind: program`, wasm sha256 `67d1e9b5…`, lifted from `bbff24cf…`, `argv: ["uya-agent","--version"]` |
 | rows 2-6 | `getent` `b5da84d1…`, `iconv` `dafc4f9e…`, `getconf` `6ed2d7ea…`, `scanelf` `c2570176…`, `apk` `9b10aa34…` (`kind: program`, `argv: [basename]`; apk ELF `ada6a5f4…`) |
-| modules blob | 275,920,688 B (all seven rows, the container's bulk) |
-| container | 283,275,221 B uncompressed (sha256 head `49a1cf84…` / tail `be313425…`), 23,444,205 B gzip (sha256 `38a15ddd…`) |
-| version manifest | `rootfs-version.json`, 683 B, one slot, version `alpine3.22-uya-20261209-38a15dddd4ec` |
+| row 7 | `/usr/bin/wl-demo`, `kind: program`, 9,189,719 B, wasm sha256 `d748398b…`, lifted from the static ELF `bf80bce0…` (745,704 B), `argv: ["wl-demo"]`, and an **empty** DSO closure — a static binary has no `PT_INTERP` and no `DT_NEEDED`. It is not in `alpine:3.22-uya`, so `--program-elf` installs it (step 3b); this is what lets the page open a Wayland window with **no `?wlDemo=` parameter** |
+| modules blob | 285,110,407 B (all eight rows, the container's bulk) |
+| container | 292,465,378 B uncompressed (sha256 head `edcb1cb7…` / tail `940433ba…`), 24,337,385 B gzip (sha256 `c7dfb85e…`) |
+| version manifest | `rootfs-version.json`, 683 B, one slot, version `alpine3.22-uya-20261213-c7dfb85e7dc7` |
 
 The container digest is carried as **two 32-hex keys**,
 `containerSha256Head` + `containerSha256Tail`: one 64-hex `containerSha256`
@@ -164,16 +165,26 @@ host-local static `uya-agent`) and the x64lang lifter:
 # 0. the image: alpine:3.22 + the host's uya-agent at /usr/local/bin/uya-agent
 #    docker build --platform linux/amd64 -t alpine:3.22-uya <context>
 
-# 1. the container: docker export -> pack -> lift PROGRAMS -> zero their file bytes
-#    -> gzip level 6
+# 1. the Wayland demo client the firmware ships: a static, UNSTRIPPED ELF
+#    (no -s!) lifted by the producer that documents why `-s` is a hard refusal
+X64LANG_BIN=/tmp/v6k/build/x64lang node web/x64-alpine/image/build-wl-demo.mjs \
+    --socket /run/user/0/wayland-0 --width 320 --height 200 \
+    --out /tmp/c6os-fw/wl-demo.wasm          # 9,189,719 B, gzip -6 893,204 B
+
+# 2. the container: docker export -> pack -> lift PROGRAMS -> zero their bytes
+#    -> gzip level 6.  /usr/bin/wl-demo is the one PROGRAMS entry the image
+#    does not ship, so --program-elf installs it into the tree first (step 3b);
+#    --program-wasm then reuses the module lifted above instead of re-lifting.
 node web/x64-alpine/image/build-uya-image.mjs \
     --agent ~/.local/bin/uya-agent \
-    --x64lang /tmp/v6k/build/x64lang
+    --x64lang /tmp/v6k/build/x64lang \
+    --program-elf /usr/bin/wl-demo=/tmp/c6os-fw/wl-demo.elf \
+    --program-wasm /usr/bin/wl-demo=/tmp/c6os-fw/wl-demo.wasm
 
 # 2. the version manifest, then the gate that re-checks both
 node tools/x64-rootfs-publish.mjs \
     --file web/x64-alpine/image/image-uya.c6img.gz --slot default \
-    --version alpine3.22-uya-20261209-38a15dddd4ec \
+    --version alpine3.22-uya-20261213-c7dfb85e7dc7 \
     --source alpine:3.22-uya --url ./image/image-uya.c6img.gz
 node tools/wasm-browser/build-x64-alpine.mjs --root web/dist
 
@@ -211,8 +222,8 @@ node web/x64-alpine/image/build-uya-image.mjs \
     --generated-at 2026-12-08T12:06:58.329666033+08:00 \
     --source-sha256 617b834ae828d6c5225817b48411e32987a78531ef8a5a8e17aa08559b993938 \
     --out /tmp/check/image-uya.c6img.gz --verify
-# verify  byte-identical to web/x64-alpine/image/image-uya.c6img.gz: 23444205 B
-#         sha 38a15dddd4ec0c10e2a6d91aa128472430759608510492785b2c8e7b2c52dd14
+# verify  byte-identical to web/x64-alpine/image/image-uya.c6img.gz: 24337385 B
+#         sha c7dfb85e7dc78c5dd151ec953e4afcc2600ea918ebe40fb191791068dfb86be2
 ```
 
 (`--generated-at` is normalised through `new Date(...).toISOString()`, so the
@@ -233,14 +244,14 @@ available there).
 | --- | ---: | ---: |
 | `rootfs-version.json` | 824 B | 683 B |
 | `c6os/build/wasm-load/c6os.wasm` | 556,732 B every boot | 557,467 B once, then **0 B** (OPFS, conditional 304) |
-| `image/image-uya.c6img.gz` | — | 23,444,205 B once, then 0 B (OPFS) |
+| `image/image-uya.c6img.gz` | — | 24,337,385 B once, then 0 B (OPFS) |
 | `image/image.c6img.gz` (the old default) | 6,456,775 B | 0 B (no longer booted) |
 | `build/busybox-sh-uya.wasm` | 11,346,777 B | 0 B (the `kind:"image"` row is the guest) |
 | `build/uya-agent-tui.wasm.gz` | 15,769,072 B | 0 B on the shell path (`uya-agent` is now the container's own row) |
 | **image + guest + agent** | **33.6 MB, plus a 14.9 MB opt-in** | **23.4 MB gz (283.3 MB raw), one container** |
 
-A cold boot pays exactly **24,002,355 B once** (manifest 683 B +
-kernel 557,467 B + container 23,444,205 B: 683 + 557,467 + 23,444,205).
+A cold boot pays exactly **24,895,535 B once** (manifest 683 B +
+kernel 557,467 B + container 24,337,385 B: 683 + 557,467 + 24,337,385).
 Approx. 24.0 MB; the exact sum above is the figure to quote.  Every later
 boot pays the **683 B** manifest alone: the kernel comes out of OPFS after one
 conditional request that answers `304` (zero body bytes), the container comes
@@ -326,7 +337,7 @@ row reports `cached: true, measured: false, transferBytes: 0` and the HUD says
 ```sh
 node tools/x64-rootfs-publish.mjs \
     --file web/x64-alpine/image/image-uya.c6img.gz --slot default \
-    --version alpine3.22-uya-20261209-38a15dddd4ec --source alpine:3.22-uya \
+    --version alpine3.22-uya-20261213-c7dfb85e7dc7 --source alpine:3.22-uya \
     --url ./image/image-uya.c6img.gz
 node tools/wasm-browser/build-x64-alpine.mjs --root web/dist   # re-checks it
 node tools/ci/check-rootfs-manifest.mjs --dist web/dist        # the deploy gate
@@ -397,7 +408,7 @@ not cross-browser), so the commit is this two-step copy.  The copy deliberately
 writes the bytes it already holds rather than handing the staging handle to
 `write({data: fileHandle})`: headless Chromium **accepts** that call without
 throwing and stores a ~29-byte structured-clone stub instead of the
-23,444,205-byte file, which would publish garbage on every browser.  The Node
+24,337,385-byte file, which would publish garbage on every browser.  The Node
 fake OPFS models that behaviour, so a regression fails in the suite and not
 only in a browser.
 
