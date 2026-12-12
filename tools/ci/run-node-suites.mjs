@@ -839,6 +839,36 @@ const SUITES = [
 			'or unknown request ignored instead of fatal (no adapter, no socket, ' +
 			'no browser, no guest)',
 	},
+	{
+		id: 'check-gui-page-node',
+		file: 'web/x64-alpine/tests/check-gui-page-node.mjs',
+		args: [],
+		env: {},
+		why: 'the page integration of the Wayland stack (web/x64-alpine/web/' +
+			'gui-layout.mjs), the seam between the W1 endpoint and the W2 server ' +
+			'core: a SharedArrayBuffer layout both sides derive from its header ' +
+			'alone (control words + an input ring + one double-buffered pixel ring ' +
+			'per window slot, a foreign buffer refused rather than blitted); ' +
+			'XRGB8888 read out of the CLIENT\'s own memory through readMem/shmWindow ' +
+			'and published as RGBA8888 with head/tail atomics, so a producer past a ' +
+			'hidden page counts drops instead of corrupting the frame under the ' +
+			'reader; the input ring draining FIFO with a full ring refused; the ' +
+			'window table (toplevel -> slot -> canvas) with cascade placement, slot ' +
+			'reuse after an unmap and exactly one focused window; the pump driving a ' +
+			'fake endpoint whose bytes arrive split at arbitrary boundaries, with the ' +
+			'SCM_RIGHTS record resolved to (pid, va, len, off) and a commit naming an ' +
+			'unknown token publishing nothing; then the real demo — wl_demo\'s exact ' +
+			'request stream against the real server core: one client is one window, ' +
+			'three commits are three frames in the ring with the green square at ' +
+			'x0 = 100/300/500 on the 1280x800 red background, a second client is a ' +
+			'second slot whose motion/button/key reach ITS pointer and nobody ' +
+			'else\'s, the close button producing xdg_toplevel.close, the client\'s ' +
+			'destroy producing the unmap and set_title reaching the titlebar; the ' +
+			'page-side keycode/button/local-point/clamp helpers, and the wiring of ' +
+			'worker.js and page.js including that every tty message type and the tty ' +
+			'layout itself are untouched (no adapter boot, no browser, DOM stubbed ' +
+			'out)',
+	},
 ];
 
 /* Explicit known-red list: a TODO comment, not a silent skip.  These are
