@@ -68,6 +68,22 @@ import {
 	validateMountPoint,
 } from './hostdir-fs.mjs';
 import { HostFsExecutor } from './hostdir-executor.mjs';
+/* W3 — the page side of the GUI transport: the same SharedArrayBuffer layout
+ * the Worker writes (see web/gui-layout.mjs).  Imported unconditionally, used
+ * only when this boot asked for a GUI (`?gui=1` or `__C6OS_PAGE.gui`). */
+import {
+	GUI_INPUT,
+	attachGuiViews,
+	createGuiSab,
+	encodeInput,
+	guiButton,
+	guiGeometry,
+	guiKeycode,
+	guiLocalPoint,
+	guiPlace,
+	pendingInput as guiPendingInput,
+	takeFrame,
+} from './gui-layout.mjs';
 
 (() => {
 	'use strict';
@@ -1678,6 +1694,34 @@ import { HostFsExecutor } from './hostdir-executor.mjs';
 			case 'hostdir-status':
 				hostDirPatch({ workerMounts: Array.isArray(message.mounts) ? message.mounts : [] });
 				return;
+			case 'gui-ready':
+				/* The Worker accepted the transport and started a server: the
+				 * numbers are what a reader needs to know the canvas sizes and
+				 * the configure will offer. */
+				guiInfo = message;
+				note(`gui: server ${message.width}x${message.height}, ` +
+					`${message.slots} slot(s) x ${message.frames} frame(s)`);
+				return;
+			case 'gui-window':
+				/* map / focus / title / resize / close / unmap for one toplevel. */
+				guiWindowMessage(message);
+				renderHud();
+				return;
+			case 'gui-frame':
+				/* Pixels are already in the shared buffer: this message says
+				 * "take one".  Take it here rather than only on the next
+				 * animation frame: a client that exits right after its last
+				 * commit is unmapped in the same task queue, so a blit that
+				 * waited for the frame boundary would find no window and the
+				 * final frame would never reach the canvas.  The rAF loop
+				 * still runs afterwards for every later frame. */
+				guiBlitAll();
+				guiKick();
+				return;
+			case 'gui-status':
+				guiInfo = Object.assign({}, guiInfo, message);
+				renderHud();
+				return;
 			case 'error':
 				fail(message.error || 'worker error');
 				return;
@@ -1891,6 +1935,14 @@ import { HostFsExecutor } from './hostdir-executor.mjs';
 		ctrl = null;
 		inRing = null;
 		outRing = null;
+		/* The GUI died with the old Worker: close every canvas so a stale
+		 * window never outlives the process that drew it, and drop the views so
+		 * the next boot allocates a fresh transport. */
+		guiCloseAll();
+		guiInfo = null;
+		guiViews = null;
+		guiSab = null;
+		guiGeom = null;
 		pendingInput = [];
 		hostQueue.length = 0;
 		transcript = '';
@@ -1925,8 +1977,372 @@ import { HostFsExecutor } from './hostdir-executor.mjs';
 		armCursorBlink('reset');
 	}
 
+	/* ---- page GUI: one <canvas> per xdg_toplevel (milestone W3) ---------
+	 * The Worker owns the Wayland server and writes pixels into the shared
+	 * buffer this section allocates; the page owns the windows: a title bar, a
+	 * close button, the cascade position, and the blit.  Nothing here speaks
+	 * Wayland — the messages are `{type:'gui-window', op}` + `{type:'gui-frame'}`
+	 * and input goes back as encoded ring events (`{type:'gui-input'}` is only
+	 * the wake-up; see web/gui-layout.mjs).
+	 *
+	 * Off unless asked (`?gui=1` or `__C6OS_PAGE.gui`): the transport is a
+	 * multi-megabyte SharedArrayBuffer, and a page that only runs a terminal
+	 * must not pay for it.  W4 flips the default. */
+	const GUI_ON = query.get('gui') === '1' || PAGE.gui === true;
+	const guiWins = new Map();
+	let guiGeom = null;
+	let guiSab = null;
+	let guiViews = null;
+	let guiRoot = null;
+	let guiRaf = 0;
+	let guiInfo = null;
+	const GUI_BAR_H = 22;
+
+	function guiStyle() {
+		if (document.getElementById('gui-style')) return;
+		const style = document.createElement('style');
+		style.id = 'gui-style';
+		style.textContent = [
+			'#gui-root{position:fixed;inset:0;z-index:30;pointer-events:none;overflow:hidden}',
+			'#gui-root>.c6win{position:absolute;display:flex;flex-direction:column;',
+			'pointer-events:auto;background:#10151c;border:1px solid #2c3a4d;border-radius:6px;',
+			'box-shadow:0 8px 24px rgba(0,0,0,.45);min-width:64px;min-height:24px}',
+			'#gui-root>.c6win[data-focus="1"]{border-color:#2472c8}',
+			'#gui-root .c6bar{display:flex;align-items:center;gap:6px;height:22px;padding:0 6px;',
+			'flex:none;font:12px/1.2 system-ui,sans-serif;color:#cfe3f7;background:#18222e;',
+			'border-bottom:1px solid #223040;cursor:move;user-select:none}',
+			'#gui-root .c6ttl{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
+			'#gui-root .c6close{flex:none;width:18px;height:18px;padding:0;border:0;border-radius:4px;',
+			'background:transparent;color:#8ea6bf;font:14px/1 system-ui,sans-serif;cursor:pointer}',
+			'#gui-root .c6close:hover{background:#2b3b4f;color:#fff}',
+			'#gui-root canvas{display:block;image-rendering:pixelated;outline:none}',
+		].join('');
+		document.head.appendChild(style);
+	}
+
+	/* The transport for one boot: allocate the buffer, keep the views for the
+	 * blit, and hand the SAME buffer to the Worker (never transferred: a
+	 * SharedArrayBuffer is shared, not moved). */
+	function guiCreateTransport() {
+		if (!GUI_ON) return null;
+		try {
+			const slots = Math.min(32, Math.max(1, parseInt(query.get('guiSlots'), 10) || 4));
+			const frames = Math.min(8, Math.max(2, parseInt(query.get('guiFrames'), 10) || 2));
+			const maxWidth = Math.min(4096, Math.max(64,
+				parseInt(query.get('guiMaxW'), 10) || 1280));
+			const maxHeight = Math.min(4096, Math.max(64,
+				parseInt(query.get('guiMaxH'), 10) || 800));
+			guiGeom = guiGeometry({ slots, frames, maxWidth, maxHeight });
+			guiSab = createGuiSab(guiGeom);
+			guiViews = attachGuiViews(guiSab, guiGeom);
+			return { sab: guiSab, geom: guiGeom };
+		} catch (err) {
+			note('gui: transport unavailable: ' + String((err && err.message) || err));
+			guiGeom = null;
+			guiSab = null;
+			guiViews = null;
+			return null;
+		}
+	}
+
+	function guiDestroyWindow(id) {
+		const w = guiWins.get(id | 0);
+		if (!w) return false;
+		if (w.el && w.el.parentNode) w.el.parentNode.removeChild(w.el);
+		guiWins.delete(w.id);
+		/* Catch the ring up so a recycled slot never blits a dead window's
+		 * last frame. */
+		const sv = guiViews && guiViews.slots[w.slot];
+		if (sv) {
+			const S = guiViews.slotIndex;
+			Atomics.store(sv.ctrl, S.TAIL, Atomics.load(sv.ctrl, S.HEAD));
+		}
+		return true;
+	}
+
+	function guiCloseAll() {
+		if (guiRaf) { cancelAnimationFrame(guiRaf); guiRaf = 0; }
+		for (const id of [...guiWins.keys()]) guiDestroyWindow(id);
+		if (guiRoot && guiRoot.parentNode) guiRoot.parentNode.removeChild(guiRoot);
+		guiRoot = null;
+	}
+
+	/* One window: title bar (drag + close) over a canvas that is exactly the
+	 * client's buffer size, so a pixel of the app is a pixel of the canvas. */
+	function guiCreateWindow(message) {
+		if (!guiViews) return null;
+		guiStyle();
+		if (!guiRoot) {
+			guiRoot = document.createElement('div');
+			guiRoot.id = 'gui-root';
+			document.body.appendChild(guiRoot);
+		}
+		const w = {
+			id: message.win | 0,
+			slot: message.slot | 0,
+			title: String(message.title || ''),
+			appId: String(message.appId || ''),
+			cw: Math.max(1, Math.min(message.width || guiGeom.maxWidth, guiGeom.maxWidth)),
+			ch: Math.max(1, Math.min(message.height || guiGeom.maxHeight, guiGeom.maxHeight)),
+			x: 0, y: 0, seq: 0, focused: false,
+			el: null, bar: null, ttl: null, close: null, canvas: null,
+			ctx: null, stage: null, img: null,
+		};
+		const el = document.createElement('div');
+		el.className = 'c6win';
+		el.dataset.win = String(w.id);
+		el.tabIndex = 0;
+		const bar = document.createElement('div');
+		bar.className = 'c6bar';
+		const ttl = document.createElement('span');
+		ttl.className = 'c6ttl';
+		const close = document.createElement('button');
+		close.className = 'c6close';
+		close.type = 'button';
+		close.title = 'xdg_toplevel.close';
+		close.textContent = '\u00d7';
+		bar.appendChild(ttl);
+		bar.appendChild(close);
+		const canvas = document.createElement('canvas');
+		canvas.width = w.cw;
+		canvas.height = w.ch;
+		canvas.tabIndex = 0;
+		el.appendChild(bar);
+		el.appendChild(canvas);
+		const placed = guiPlace(message.x || 0, message.y || 0, w.cw, w.ch + GUI_BAR_H,
+			window.innerWidth, window.innerHeight);
+		w.x = placed.x;
+		w.y = placed.y;
+		el.style.left = w.x + 'px';
+		el.style.top = w.y + 'px';
+		w.el = el;
+		w.bar = bar;
+		w.ttl = ttl;
+		w.close = close;
+		w.canvas = canvas;
+		/* The blit target.  guiBlitWindow() refuses a window without a
+		 * context (that guard is what keeps a page without 2D support from
+		 * throwing on every animation frame), so the context has to exist
+		 * from the moment the canvas does: without this line every frame the
+		 * Worker publishes is taken and dropped, and a mapped window stays
+		 * blank forever.  A resize keeps the same context object; only the
+		 * backing store is reallocated. */
+		w.ctx = canvas.getContext('2d');
+		guiBindWindow(w);
+		guiTitle(w);
+		guiResizeCanvas(w, w.cw, w.ch);
+		guiRoot.appendChild(el);
+		guiWins.set(w.id, w);
+		return w;
+	}
+
+	function guiTitle(w) {
+		if (w.ttl) w.ttl.textContent = w.title || w.appId || ('window ' + w.id);
+	}
+
+	/* An ImageData over the window's own staging array: putImageData reads the
+	 * live contents, so one allocation per resize covers every frame. */
+	function guiImageData(w) {
+		try {
+			return new ImageData(w.stage, w.cw, w.ch);
+		} catch (err) {
+			note('gui: ImageData refused: ' + String((err && err.message) || err));
+			return null;
+		}
+	}
+
+	function guiResizeCanvas(w, width, height) {
+		if (!(width > 0) || !(height > 0) || !guiGeom) return;
+		if (w.cw === width && w.ch === height && w.img) return;
+		w.cw = Math.max(1, Math.min(width, guiGeom.maxWidth));
+		w.ch = Math.max(1, Math.min(height, guiGeom.maxHeight));
+		if (w.canvas) {
+			w.canvas.width = w.cw;
+			w.canvas.height = w.ch;
+		}
+		if (w.el) w.el.style.width = w.cw + 'px';
+		w.stage = new Uint8ClampedArray(w.cw * w.ch * 4);
+		w.img = guiImageData(w);
+	}
+
+	/* page -> worker: encode into the ring and post the wake-up.  A full ring
+	 * sends the event itself instead (the Worker routes it directly), so a
+	 * pointer storm degrades to an extra message, never a lost click. */
+	function guiSend(win, kind, a, b, c, d) {
+		if (!guiViews || !(win >= 0)) return false;
+		const ev = { kind, win: win | 0, a: a | 0, b: b | 0, c: c | 0, d: d | 0 };
+		const pushed = encodeInput(guiViews, ev);
+		if (worker) worker.postMessage(pushed ? { type: 'gui-input' } : { type: 'gui-input', ev });
+		return true;
+	}
+
+	function guiSetFocus(w, viaClick) {
+		for (const other of guiWins.values()) {
+			const on = other === w;
+			if (other.focused !== on) {
+				other.focused = on;
+				if (other.el) other.el.dataset.focus = on ? '1' : '0';
+			}
+		}
+		if (w && viaClick) guiSend(w.id, GUI_INPUT.FOCUS, 0);
+		if (w && w.canvas && typeof w.canvas.focus === 'function') {
+			try { w.canvas.focus({ preventScroll: true }); } catch { /* older engines */ }
+		}
+	}
+
+	/* The window's DOM bindings: click focuses and presses, move reports
+	 * window-local pixels, keys map to evdev codes, the bar drags (page-side
+	 * only: the app never learns where its window sits), and the × button asks
+	 * the Worker for xdg_toplevel.close. */
+	function guiBindWindow(w) {
+		const local = (event) => guiLocalPoint(event.clientX, event.clientY,
+			w.canvas ? w.canvas.getBoundingClientRect() : null, w.cw, w.ch);
+		w.el.addEventListener('pointerdown', (event) => {
+			if (event.target === w.close) return;
+			guiSetFocus(w, true);
+			const p = local(event);
+			if (event.pointerType === 'mouse') guiSend(w.id, GUI_INPUT.MOTION, p.x, p.y);
+			guiSend(w.id, GUI_INPUT.DOWN, guiButton(event.button), p.x, p.y);
+			if (typeof w.el.setPointerCapture === 'function' && event.pointerId !== undefined) {
+				try { w.el.setPointerCapture(event.pointerId); } catch { /* no pointer */ }
+			}
+			event.preventDefault();
+		});
+		w.el.addEventListener('pointermove', (event) => {
+			if (w.dragging) return;
+			const p = local(event);
+			if (p.x < 0 || p.y < 0 || p.x >= w.cw || p.y >= w.ch) return;
+			guiSend(w.id, GUI_INPUT.MOTION, p.x, p.y);
+		});
+		w.el.addEventListener('pointerup', (event) => {
+			if (w.dragging) { w.dragging = 0; return; }
+			const p = local(event);
+			guiSend(w.id, GUI_INPUT.UP, guiButton(event.button), p.x, p.y);
+			event.preventDefault();
+		});
+		w.el.addEventListener('pointercancel', () => {
+			w.dragging = 0;
+			guiSend(w.id, GUI_INPUT.UP, guiButton(0), 0, 0);
+		});
+		w.bar.addEventListener('pointerdown', (event) => {
+			if (event.target === w.close) return;
+			w.dragging = 1;
+			w.dragDx = event.clientX - w.x;
+			w.dragDy = event.clientY - w.y;
+			if (typeof w.bar.setPointerCapture === 'function' && event.pointerId !== undefined) {
+				try { w.bar.setPointerCapture(event.pointerId); } catch { /* no pointer */ }
+			}
+			guiSetFocus(w, true);
+			event.preventDefault();
+		});
+		w.bar.addEventListener('pointermove', (event) => {
+			if (!w.dragging) return;
+			const at = guiPlace(event.clientX - (w.dragDx || 0),
+				event.clientY - (w.dragDy || 0), w.cw, w.ch + GUI_BAR_H,
+				window.innerWidth, window.innerHeight);
+			w.x = at.x;
+			w.y = at.y;
+			w.el.style.left = w.x + 'px';
+			w.el.style.top = w.y + 'px';
+		});
+		w.bar.addEventListener('pointerup', () => { w.dragging = 0; });
+		w.close.addEventListener('click', (event) => {
+			event.preventDefault();
+			event.stopPropagation();
+			guiSend(w.id, GUI_INPUT.CLOSE, 0);
+		});
+		/* Keys: the canvas is the focus target, so a keystroke goes to the app
+		 * and not to the terminal.  Unmapped codes (a lone Shift) are dropped
+		 * rather than guessed. */
+		const key = (event, state) => {
+			const code = guiKeycode(event.code);
+			event.preventDefault();
+			if (!code) return;
+			guiSend(w.id, GUI_INPUT.KEY, code, state);
+		};
+		w.canvas.addEventListener('keydown', (event) => key(event, 1));
+		w.canvas.addEventListener('keyup', (event) => key(event, 0));
+	}
+
+	/* worker -> page pixels: take the newest published frame of the slot and
+	 * blit it.  takeFrame already skips intermediates, so a rAF that ran late
+	 * still shows the current image instead of a queue of stale ones. */
+	function guiBlitWindow(w) {
+		if (!guiViews || !w || !w.ctx || !w.img) return false;
+		const fr = takeFrame(guiViews.slots[w.slot]);
+		if (!fr) return false;
+		if (fr.width !== w.cw || fr.height !== w.ch) guiResizeCanvas(w, fr.width, fr.height);
+		if (!w.img) return false;
+		const n = fr.width * fr.height * 4;
+		if (!(n > 0) || n > w.stage.length) return false;
+		w.stage.set(fr.pixels.subarray(0, n));
+		w.ctx.putImageData(w.img, 0, 0);
+		w.seq = fr.seq;
+		w.frames = (w.frames || 0) + 1;
+		return true;
+	}
+
+	function guiBlitAll() {
+		let painted = 0;
+		for (const w of guiWins.values()) {
+			if (guiBlitWindow(w)) painted += 1;
+		}
+		return painted;
+	}
+
+	/* The blit runs on animation frames, and only while windows exist: nothing
+	 * polls the shared buffer when the GUI is idle. */
+	function guiLoop() {
+		guiRaf = 0;
+		if (!guiViews || guiWins.size === 0) return;
+		guiBlitAll();
+		guiRaf = requestAnimationFrame(guiLoop);
+	}
+
+	function guiKick() {
+		if (!guiViews || guiWins.size === 0 || guiRaf) return;
+		guiRaf = requestAnimationFrame(guiLoop);
+	}
+
+	/* The window metadata messages the Worker posts: map/focus/title/resize/
+	 * close/unmap.  A message for a window the page never saw is ignored except
+	 * for `map`, which creates it. */
+	function guiWindowMessage(message) {
+		const id = message.win | 0;
+		const op = String(message.op || '');
+		const w = guiWins.get(id);
+		if (op === 'unmap') { guiDestroyWindow(id); return; }
+		if (!w) {
+			if (op !== 'map') return;
+			const made = guiCreateWindow(message);
+			if (made) guiSetFocus(made, false);
+			guiKick();
+			return;
+		}
+		if (message.title !== undefined && message.title !== w.title) {
+			w.title = String(message.title || '');
+			guiTitle(w);
+		}
+		if (message.appId !== undefined && message.appId !== w.appId) {
+			w.appId = String(message.appId || '');
+			guiTitle(w);
+		}
+		if (op === 'resize' && message.width > 0 && message.height > 0) {
+			guiResizeCanvas(w, message.width, message.height);
+		}
+		if (op === 'close') w.closeRequested = true;
+		if (op === 'focus') guiSetFocus(w, false);
+		else if (message.focused) guiSetFocus(w, false);
+		guiKick();
+	}
+
 	function startWorker() {
 		const sab = createTtySab();
+		/* The GUI transport (a second, independent SAB) is allocated per boot:
+		 * the Worker writes pixels into it and the page blits them.  A page that
+		 * did not ask for a GUI, or cannot allocate one, simply sends no
+		 * `guiSab` and the Worker keeps the terminal-only boot path. */
+		const guiTransport = guiCreateTransport();
 		/* A new boot has no prompt: close the input gate again and re-arm the
 		 * one loading-screen `^C` notice.  Without this the gate stayed open
 		 * across a restart (it is the same page, only the guest is new), so a
@@ -2036,6 +2452,30 @@ import { HostFsExecutor } from './hostdir-executor.mjs';
 			progress: PROGRESS,
 			failFirst: FAIL_FIRST,
 		};
+		if (guiTransport) {
+			/* Milestone W3: the page GUI.  The buffer is shared, not copied;
+			 * `guiWidth`/`guiHeight` are the server size the Worker configures,
+			 * i.e. what xdg_surface.configure offers an app. */
+			startMessage.guiSab = guiTransport.sab;
+			startMessage.guiWidth = guiTransport.geom.maxWidth;
+			startMessage.guiHeight = guiTransport.geom.maxHeight;
+			/* Milestone W4: the demo program.  `?wlDemo=<url>` (or
+			 * __C6OS_PAGE.wlDemo) names a same-origin .wasm/.wasm.gz the Worker
+			 * installs into THIS boot's execve module store as /usr/bin/wl-demo,
+			 * so the shell can run a GUI program without rebuilding the pinned
+			 * container (web/image-firmware.mjs installExtraProgram, the
+			 * module-store route of docs/wasm-gui-w4-lift-findings.md §6).
+			 * With the parameter absent the start message is exactly what it
+			 * was, so every tty-only boot is byte-identical. */
+			const wlDemoUrl = query.get('wlDemo') || PAGE.wlDemo || '';
+			if (wlDemoUrl) {
+				startMessage.extraPrograms = [{
+					path: '/usr/bin/wl-demo',
+					url: new URL(wlDemoUrl, location.href).href,
+					argv: ['wl-demo'],
+				}];
+			}
+		}
 		if (pendingImage) {
 			/* The DECOMPRESSED container, flagged as such: the Worker uses it
 			 * as-is (firmwareStartBytes still sniffs gzip as a safety net), so a
@@ -2992,6 +3432,39 @@ import { HostFsExecutor } from './hostdir-executor.mjs';
 		},
 		type(text) {
 			return pushBytes(enc.encode(String(text == null ? '' : text)));
+		},
+		/* Milestone W3 acceptance surface: the GUI this tab owns.  `windows` is
+		 * the page-side window table (one entry per canvas, with the frame
+		 * counter the page blitted), `stats` the Worker's counters echoed by the
+		 * `gui-status` message, `send(ev)` posts one input event through the
+		 * ring (a harness' stand-in for a mouse). */
+		gui() {
+			return {
+				enabled: !!guiViews,
+				on: GUI_ON,
+				info: guiInfo,
+				geom: guiGeom ? {
+					slots: guiGeom.slots, frames: guiGeom.frames,
+					maxWidth: guiGeom.maxWidth, maxHeight: guiGeom.maxHeight,
+					sabBytes: guiGeom.sabBytes,
+				} : null,
+				windows: [...guiWins.values()].map((w) => ({
+					win: w.id, slot: w.slot, title: w.title, appId: w.appId,
+					x: w.x, y: w.y, width: w.cw, height: w.ch,
+					frames: w.frames || 0, seq: w.seq || 0, focused: !!w.focused,
+					closeRequested: !!w.closeRequested,
+				})),
+				pendingInput: guiViews ? guiPendingInput(guiViews) : 0,
+			};
+		},
+		sendInput(ev) {
+			if (!guiViews || !ev) return false;
+			const kind = Number(ev.kind) > 0 ? Number(ev.kind) | 0
+				: (GUI_INPUT[String(ev.kind || '')] | 0);
+			if (!kind) return false;
+			const pushed = guiSend(ev.win | 0, kind, ev.a | 0, ev.b | 0, ev.c | 0, ev.d | 0);
+			if (pushed) guiKick();
+			return pushed;
 		},
 		/* Boot the guest from a local firmware file instead of the fetched
 		 * image.  Accepts a File/Blob, ArrayBuffer or Uint8Array; resolves to

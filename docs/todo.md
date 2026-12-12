@@ -1600,15 +1600,16 @@ TLS 1.2/HTTPS 客户端，见 docs/wifi-plan.md §1063 起）。发布分支已�
 ## wasm 页面 GUI（Wayland-per-canvas，W 线）
 
 > 设计文档：[docs/wasm-page-gui-wayland.md](wasm-page-gui-wayland.md)。施工方式：独立分支 `feat/wasm-page-gui-wayland`（从 `main` 切出），每个里程碑一个提交；先提交失败测试（RED），再提交实现（GREEN）。
+> **接口契约 v2（normative）**：[docs/wasm-page-gui-contract.md](wasm-page-gui-contract.md) —— 文件归属、`rt.waylandEndpoints` 的 endpoint API、传输无关服务端内核（`attachClient()/push(bytes,fdTokens)/poll()` + `postMotion/postButton/postKey/postResize`）、每 toplevel 一个 canvas 的像素/输入回路、以及上一轮遗留 RED 测试的采用口径。
 
 ### 里程碑与验收
 
-| 里程碑 | 任务 | 验收命令 | 结果口径 |
-|---|---|---|---|
-| **W1** | adapter syscall 层：socket(41) AF_UNIX、connect(42) wayland path、memfd_create(319)、ftruncate(76/285)、mmap(9) MAP_SHARED+fd、SCM_RIGHTS（sysSendmsg/sysRecvmsg）、sched_yield(24) no-op | `node tools/ci/run-node-suites.mjs --only check-wayland-sys-node` | PASS：wl_demo 的 syscall 序列在 adapter 里逐条答对 |
-| **W2** | JS Wayland 服务端 `web/x64-alpine/web/wayland-server.mjs`：c6wl wire 方言（镜像 `user/c6wl/c6wl.c` 语义），registry/bind、compositor/shm/seat/xdg_wm、surface attach/damage/frame/commit、buffer release、wl_callback.done/frame、pointer/keyboard enter+events、wl_display.sync | `node tools/ci/run-node-suites.mjs --only check-wayland-server-node` | PASS：服务端回放 wl_demo 消息序列，configure/frame done 事件正确 |
-| **W3** | page 集成：`page.js` + `worker.js`，canvas per xdg_toplevel、SAB pixel ring（worker→main）、rAF blit（putImageData）、focus/drag、input event → server、idleHook 挂 waylandTick | `node tools/ci/run-node-suites.mjs --only check-gui-page-node` | PASS：canvas 像素非空，3 帧渲染序列正确 |
-| **W4** | wl-demo 分发 + E2E：lift wl-demo.c（x64lang direct backend）、分发（module store 或 PROGRAMS[]）、第二个 GUI app 多窗口演示 | E2E：page 启动 wl-demo，窗口出现，3 帧渲染 | 窗口出现 + 3 帧渲染 + 输入生效 |
+| 里程碑 | 任务 | 验收命令 | 结果口径 | 状态 |
+|---|---|---|---|---|
+| **W1** | adapter syscall 层：socket(41) AF_UNIX、connect(42) wayland path、memfd_create(319)、ftruncate(**77**；76=truncate、285=fchownat)、mmap(9) MAP_SHARED+fd、SCM_RIGHTS（sendmsg 46 / recvfrom **45**，客户端不发 recvmsg 47）、sched_yield(24) no-op | `node tools/ci/run-node-suites.mjs --only wayland-sys` | PASS：wl_demo 的 syscall 序列在 adapter 里逐条答对 | **完成**（`819838ce`；94 checks，0.27–0.32 s；`sockopt`/`pipe2`/`wget-tls`/`shell-netfs`/`tty-freeze` 零退化） |
+| **W2** | JS Wayland 服务端 `web/x64-alpine/web/wayland-server.mjs`：c6wl wire 方言（镜像 `user/c6wl/c6wl.c` 语义），registry/bind、compositor/shm/seat/xdg_wm、surface attach/damage/frame/commit、buffer release、wl_callback.done+`display.delete_id`、pointer/keyboard enter+`pointer.frame`、16.16 定点坐标、wl_display.sync | `node tools/ci/run-node-suites.mjs --only check-wayland-server-node` | PASS：服务端回放 wl_demo 消息序列，configure/frame done 事件正确 | **完成**（`6edad52a`；771 行零依赖内核，83 checks，0.05 s） |
+| **W3** | page 集成：`page.js` + `worker.js` + 新 `gui-layout.mjs`，**每个 xdg_toplevel 一个 `<canvas>`**、SAB 双缓冲帧环（worker→main）、rAF blit（putImageData）、cascade 放置/点击聚焦/close、input event → server | `node tools/ci/run-node-suites.mjs --only check-gui-page-node` | PASS：canvas 像素非空，3 帧渲染序列正确 | **完成**（`95bb2aec`；142 checks，0.13 s；`tty-freeze`/`tty-nested`/`single-file-boot` 零退化。遗留一条标记 todo 的断言：`build-x64-alpine.mjs` 还没 stage `gui-layout.mjs`/`wayland-server.mjs` → W4 修） |
+| **W4** | wl-demo 分发 + E2E：lift wl-demo.c（x64lang direct backend，**编译不能带 `-s`**，见 [wasm-gui-w4-lift-findings.md](wasm-gui-w4-lift-findings.md)）、分发（module store 或 PROGRAMS[]）、真浏览器窗口 + 3 帧 + 输入 | `node web/x64-alpine/tests/check-gui-page-chromium.mjs`（先 `node tools/wasm-browser/build-x64-alpine.mjs` stage） | 窗口出现 + 3 帧渲染 + 输入生效 | **完成**（`268a034e`。分发走 module store：`?wlDemo=<url>` → `installExtraProgram()` 往已解析容器追加 `kind:"program"` 行，容器字节不变；chromium 实测 15 项 ok、exit 0：legA 按 W4 原命令 `wl-demo --socket=/run/user/0/wayland-0 --width=320 --height=200` 装/exec/exit 0 且映射出一个 canvas；legB 1600×1200 三帧落到 canvas，绿方块 `x0 = 100/300/500`、`y=300` 行红 1480 px / 绿 120 px、退出后窗口消失；legC pointer/key 3/3 进层队列。**诚实边界**：wl-demo 只能经 `?wlDemo=` 安装（9.19 MB 提升产物不入库、无 make 目标）；wl_demo 只 bind `wl_seat` 不建 pointer，legC 证到"页面→层队列"而非"app 读到输入"；已死 endpoint 每 pump 会重复 attach/detach） |
 
 ### 施工顺序（TDD）
 

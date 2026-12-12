@@ -800,3 +800,99 @@ export function firmwareGuestModule(parsed) {
 		tableBase: Number.isSafeInteger(row.tableBase) ? row.tableBase : 0,
 	};
 }
+
+/**
+ * Install one extra `.c6wasm` program into an ALREADY-PARSED firmware, as if
+ * the container itself carried it (milestone W4, docs/wasm-gui-w4-lift-findings.md
+ * §6: "module store, runtime install — no image rebuild").
+ *
+ * Why not a container row: a container is content-addressed and pinned (the
+ * deploy gate compares its sha256 byte for byte), so a program that is still
+ * being iterated on cannot be a row of it.  Everything the page does AFTER the
+ * parse reads the two structures this function appends to, so an install here
+ * is indistinguishable from an installed row:
+ *
+ *   - `manifest.modules` gains a `kind:"program"` row, which the adapter's
+ *     module store (createModuleStore -> resolveInstalledModule) resolves on
+ *     execve() by path and by basename;
+ *   - `manifest.entries` gains a 0-byte 0755 `kind:"file"` row, which is what
+ *     the published container already does for the ELF of every installed
+ *     module: the name exists for `ls`, `stat` and the shell's PATH search,
+ *     while the bytes execve runs come from the store;
+ *   - `modules` (the path -> bytes Map) gains the module bytes.
+ *
+ * Nothing is re-serialised, so the container stays byte-identical on the wire
+ * and its published sha256 / the rootfs version manifest keep describing it.
+ * A `/1` firmware (no modules table) gets one here.
+ *
+ * @param {{manifest:object, modules:Map<string,Uint8Array>}} fw
+ *   the object `parseFirmwareStart()` returned
+ * @param {{path:string, bytes:Uint8Array, argv?:string[], mode?:number,
+ *   sha256?:string}} spec `path` is the absolute guest path the shell execs.
+ *   `bytes` must be a wasm module: the magic is checked, because a store row
+ *   whose bytes are not a module turns "command not found" into a trap at
+ *   instance creation.
+ * @returns {object} the same firmware object, for chaining
+ */
+export function installExtraProgram(fw, spec) {
+	if (!fw || typeof fw !== 'object' || !fw.manifest
+		|| typeof fw.manifest !== 'object') {
+		fail('EBADMANIFEST', 'installExtraProgram needs a parsed firmware');
+	}
+	const path = spec && spec.path;
+	if (typeof path !== 'string' || !path.startsWith('/') || path.length < 2) {
+		fail('EBADPATH', `extra program path ${JSON.stringify(path)} is not absolute`);
+	}
+	if (path.includes('\0')) fail('EBADPATH', 'extra program path has a NUL');
+	const bytes = asBytes(spec.bytes, 'extra program bytes');
+	if (bytes.byteLength < 8) {
+		fail('EBADENTRY', `extra program ${path} is only ${bytes.byteLength} B`);
+	}
+	/* \0asm */
+	if (bytes[0] !== 0x00 || bytes[1] !== 0x61 || bytes[2] !== 0x73
+		|| bytes[3] !== 0x6d) {
+		fail('EBADMAGIC', `extra program ${path} is not a wasm module`);
+	}
+	const manifest = fw.manifest;
+	if (!Array.isArray(manifest.entries)) {
+		fail('EBADMANIFEST', 'firmware manifest has no entries to install into');
+	}
+	if (!Array.isArray(manifest.modules)) manifest.modules = [];
+	if (manifest.modules.some((m) => m && m.path === path)) {
+		fail('EBADENTRY', `extra program ${path} is already installed`);
+	}
+	/* The Map is what createModuleStore({modules}) reads; a /1 parse has
+	 * none, so make one here.  Rows are keyed by path, the key
+	 * firmwareApplicationRow() already uses. */
+	if (!(fw.modules instanceof Map)) fw.modules = new Map();
+	fw.modules.set(path, bytes);
+	manifest.modules.push({
+		path,
+		kind: 'program',
+		module: path,
+		soname: null,
+		needed: [],
+		argv: Array.isArray(spec.argv) ? spec.argv.slice() : [path.split('/').pop()],
+		sha256: typeof spec.sha256 === 'string' ? spec.sha256 : '',
+		offset: 0,
+		bytes: bytes.byteLength,
+	});
+	/* A 0-byte executable row: the name exists for the shell and `ls`, the
+	 * bytes live in the store (see the note above).  Skipped when the image
+	 * already carries the file, so an installed program never rewrites a row. */
+	if (!manifest.entries.some((e) => e && e.path === path)) {
+		manifest.entries.push({
+			path,
+			kind: 'file',
+			mode: Number.isInteger(spec.mode) ? spec.mode : 0o755,
+			offset: 0,
+			bytes: 0,
+		});
+	}
+	if (fw.meta && typeof fw.meta === 'object') {
+		fw.meta.modules = (fw.meta.modules || 0) + 1;
+		fw.meta.moduleBytes = (fw.meta.moduleBytes || 0) + bytes.byteLength;
+		if (Number.isInteger(fw.meta.moduleCount)) fw.meta.moduleCount += 1;
+	}
+	return fw;
+}

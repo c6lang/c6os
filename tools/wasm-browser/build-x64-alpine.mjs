@@ -100,6 +100,14 @@ const VERSION_SOURCES = [
    * staged AND hashed into the page build id. */
   'web/c6os-arch-contract.mjs',
   'web/c6os-arch-browser.mjs',
+  /* The page GUI (docs/wasm-page-gui-wayland.md, milestone W3).  web/worker.js
+   * imports BOTH modules statically (wayland-server.mjs for the transport-free
+   * Wayland core, gui-layout.mjs for the shared frame/input rings), and a
+   * Worker is a module graph: a missing copy is a 404 inside the Worker, which
+   * kills the guest thread entirely -- not "no GUI", but no terminal either.
+   * So they are staged AND hashed into the page build id, like the arch pair. */
+  'web/wayland-server.mjs',
+  'web/gui-layout.mjs',
 ];
 /* Files whose staged text gets the id substituted into the placeholder. */
 const VERSIONED_FILES = ['index.html'];
@@ -152,6 +160,12 @@ const FILES = [
   ['web/net-bridge.mjs', 'web/net-bridge.mjs'],
   ['web/net-worker.bundle.js', 'web/net-worker.bundle.js'],
   ['web/tty-layout.mjs', 'web/tty-layout.mjs'],
+  /* Milestone W3's page GUI modules.  worker.js imports them by relative URL
+   * (`./wayland-server.mjs` / `./gui-layout.mjs`), so they must sit next to the
+   * staged worker.js: without them the Worker's module graph 404s and the boot
+   * dies before the shell ever starts. */
+  ['web/wayland-server.mjs', 'web/wayland-server.mjs'],
+  ['web/gui-layout.mjs', 'web/gui-layout.mjs'],
   ['web/vendor/xterm/xterm.js', 'web/vendor/xterm/xterm.js'],
   ['web/vendor/xterm/xterm.css', 'web/vendor/xterm/xterm.css'],
   ['web/vendor/xterm/LICENSE', 'web/vendor/xterm/LICENSE'],
@@ -247,6 +261,11 @@ const REQUIRED = [
   'web/hostdir-executor.mjs',
   'web/hostdir-mount.mjs',
   'web/net-worker.bundle.js',
+  /* The Worker's GUI module graph (milestone W3): web/worker.js imports both
+   * of these statically, so a deploy missing either one fails the Worker's
+   * module graph -- the terminal dies with it, not just the windows. */
+  'web/wayland-server.mjs',
+  'web/gui-layout.mjs',
   'web/vendor/xterm/xterm.js',
   'build/busybox-sh-uya.wasm',
   'build/uya-agent-tui.wasm.gz',

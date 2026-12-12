@@ -222,6 +222,26 @@ const SUITES = [
 			'option list is measured inside that image and must match',
 	},
 	{
+		id: 'wayland-sys',
+		file: 'web/x64-alpine/tests/check-wayland-sys-node.mjs',
+		args: [],
+		env: { GUEST },
+		why: 'the Wayland *client* syscall layer a lifted GUI app needs before ' +
+			'it can draw one pixel (tests/linux/wl_demo.c, x64lang ' +
+			'--backend=direct): socket(AF_UNIX,SOCK_STREAM) is an adapter-owned ' +
+			'fd with no kernel row, connect(/run/user/0/wayland-0) builds the ' +
+			'pair and exports the server end as rt.waylandEndpoints (path/fd/' +
+			'end 1, readable/read/write/takeFd/sendFd/close), any other unix ' +
+			'path is -ECONNREFUSED because this page has no bind/listen/accept, ' +
+			'memfd_create(319)+ftruncate(77) own the sized shm record (76 is ' +
+			'path truncate and 285 fallocate, both still -ENOSYS), ' +
+			'mmap(MAP_SHARED,memfd) registers proc.shmMaps and munmap(11) drops ' +
+			'it, SCM_RIGHTS travels through the pair instead of the blanket ' +
+			'-EOPNOTSUPP (and works on a plain socketpair too), the real data ' +
+			'plane stays write(2)/recvfrom(45) with glued and split messages ' +
+			'reassembling, and sched_yield(24) is 0',
+	},
+	{
 		id: 'heavy-run',
 		file: 'tools/ci/check-heavy-run-node.mjs',
 		args: [],
@@ -793,6 +813,62 @@ const SUITES = [
 			'query at all) is the causality half: it passes either way, so the hostname ' +
 			'scenario is what pins the receive.',
 	},
+	{
+		id: 'check-wayland-server-node',
+		file: 'web/x64-alpine/tests/check-wayland-server-node.mjs',
+		args: [],
+		env: {},
+		why: 'the transport-free Wayland server core (web/x64-alpine/web/' +
+			'wayland-server.mjs), the JS half of the c6wl split, driven by a ' +
+			'scripted byte stream: wire encoding (header `oid,(size<<16)|opcode`, ' +
+			'string length INCLUDING the NUL — the G5 bug that made Chrome bind ' +
+			'nothing), exactly the 5 globals of wire.h with c6wl\'s versions and ' +
+			'bind under the id the CLIENT chose, shm.format ARGB8888 before ' +
+			'XRGB8888, seat capabilities+name, output geometry/mode/done at the ' +
+			'server size, the xdg-shell configure PAIR in order (toplevel.configure ' +
+			'first, xdg_surface.configure with a moving serial last) on ' +
+			'get_toplevel and again on the first commit with ack_configure ' +
+			'accepted, create_pool consuming the out-of-band fd TOKEN (no memory ' +
+			'read), attach/damage/frame silent until commit, the first real commit ' +
+			'entering pointer(+frame)+keyboard then completing the frame callback ' +
+			'with callback.done + display.delete_id, the buffer released on the ' +
+			'NEXT commit only, 16.16 pointer coordinates reaching the mapped ' +
+			'surface through postMotion/postButton/postKey, postResize ' +
+			're-configuring every toplevel, sync/destroy replying delete_id, two ' +
+			'clients keeping two id namespaces and two queues apart, and a partial ' +
+			'or unknown request ignored instead of fatal (no adapter, no socket, ' +
+			'no browser, no guest)',
+	},
+	{
+		id: 'check-gui-page-node',
+		file: 'web/x64-alpine/tests/check-gui-page-node.mjs',
+		args: [],
+		env: {},
+		why: 'the page integration of the Wayland stack (web/x64-alpine/web/' +
+			'gui-layout.mjs), the seam between the W1 endpoint and the W2 server ' +
+			'core: a SharedArrayBuffer layout both sides derive from its header ' +
+			'alone (control words + an input ring + one double-buffered pixel ring ' +
+			'per window slot, a foreign buffer refused rather than blitted); ' +
+			'XRGB8888 read out of the CLIENT\'s own memory through readMem/shmWindow ' +
+			'and published as RGBA8888 with head/tail atomics, so a producer past a ' +
+			'hidden page counts drops instead of corrupting the frame under the ' +
+			'reader; the input ring draining FIFO with a full ring refused; the ' +
+			'window table (toplevel -> slot -> canvas) with cascade placement, slot ' +
+			'reuse after an unmap and exactly one focused window; the pump driving a ' +
+			'fake endpoint whose bytes arrive split at arbitrary boundaries, with the ' +
+			'SCM_RIGHTS record resolved to (pid, va, len, off) and a commit naming an ' +
+			'unknown token publishing nothing; then the real demo — wl_demo\'s exact ' +
+			'request stream against the real server core: one client is one window, ' +
+			'three commits are three frames in the ring with the green square at ' +
+			'x0 = 100/300/500 on the 1280x800 red background, a second client is a ' +
+			'second slot whose motion/button/key reach ITS pointer and nobody ' +
+			'else\'s, the close button producing xdg_toplevel.close, the client\'s ' +
+			'destroy producing the unmap and set_title reaching the titlebar; the ' +
+			'page-side keycode/button/local-point/clamp helpers, and the wiring of ' +
+			'worker.js and page.js including that every tty message type and the tty ' +
+			'layout itself are untouched (no adapter boot, no browser, DOM stubbed ' +
+			'out)',
+	},
 ];
 
 /* Explicit known-red list: a TODO comment, not a silent skip.  These are
@@ -814,6 +890,16 @@ const KNOWN_RED = [
 		env: {},
 		todo: 'NOT IN THE GATE: needs a staged web/dist with the /full/ arm and headless Chromium. ' +
 			'The chromium job is added once check-shell-agent.mjs is green too.',
+	},
+	{
+		id: 'chromium-gui-page',
+		file: 'web/x64-alpine/tests/check-gui-page-chromium.mjs',
+		args: [],
+		env: {},
+		todo: 'NOT IN THE GATE (milestone W4): needs a staged web/dist (node tools/wasm-browser/' +
+			'build-x64-alpine.mjs), a lifted wl-demo (web/x64-alpine/image/build-wl-demo.mjs, ' +
+			'~0.9 MiB gzipped build artifact, never a repository file) and headless Chromium. ' +
+			'Run it by hand after the stager until a chromium CI job exists.',
 	},
 ];
 

@@ -1,0 +1,454 @@
+{
+ "comment": [
+  "wl-demo wire trace: native c6wl (user/c6wl/c6wl.c) <-> wl_demo",
+  "(tests/linux/wl_demo.c) captured on the host with an AF_UNIX byte",
+  "forwarder between the two (SCM_RIGHTS fds forwarded verbatim).",
+  "client[] is the byte-exact request stream wl_demo sent; server[] is",
+  "the byte-exact event stream c6wl answered, message-decoded (little",
+  "endian, header <oid u32><word u32>, word=(size<<16)|opcode,",
+  "user/c6wl/wire.h). fds = count of SCM_RIGHTS fds attached to that",
+  "message. This is the W2 oracle: the JS server",
+  "(web/x64-alpine/web/wayland-server.mjs) must answer the client[]",
+  "stream with exactly server[].",
+  "pixels: sampled from the PPM c6wl wrote after frame 3 (the last one",
+  "it composites); the JS server's present() frames are checked",
+  "against the same samples."
+ ],
+ "provenance": {
+  "captured": "host gcc -static build of the tracked sources",
+  "width": 800,
+  "height": 600,
+  "ppm": "P6 800x600, frame 3 of 3 (block x0=500)",
+  "pixels": {
+   "x100,y100": [
+    255,
+    0,
+    0
+   ],
+   "x160,y300": [
+    255,
+    0,
+    0
+   ],
+   "x360,y300": [
+    255,
+    0,
+    0
+   ],
+   "x560,y300": [
+    0,
+    255,
+    0
+   ],
+   "x620,y300": [
+    255,
+    0,
+    0
+   ],
+   "x760,y100": [
+    255,
+    0,
+    0
+   ],
+   "x500,y250": [
+    0,
+    255,
+    0
+   ],
+   "x619,y369": [
+    0,
+    255,
+    0
+   ],
+   "x620,y370": [
+    255,
+    0,
+    0
+   ]
+  },
+  "sources": {
+   "user/c6wl/c6wl.c": "6464ff91fc889cbca4732fa6348836042bfed229415e4cf7c933d63724b66324",
+   "user/c6wl/wire.h": "319db463b2728a6bada1135df2695fc74d4e2bbbcaf364d15207003a741efa56",
+   "tests/linux/wl_demo.c": "03ea514b8bf6e7fea3ce632843965f5c2375c545cc8e042ea04b0c69e43a0326"
+  },
+  "frame_ppm_sha256": "cda6f2d99fa6bdf643e26afd44e7dbca04e554bf172a7286d9a04560b0ae0c37",
+  "capture": "build/x86/c6wl.elf --socket=$W/real.sock --output=$W/frame.ppm --width=800 --height=600 ; python3 wl-trace-proxy.py --listen=$W/trace.sock --upstream=$W/real.sock --out=$W/trace.json ; build/x86/wl_demo.elf --socket=$W/trace.sock --width=800 --height=600"
+ },
+ "width": 800,
+ "height": 600,
+ "client": [
+  {
+   "oid": 1,
+   "opcode": 1,
+   "size": 12,
+   "body": "02000000",
+   "fds": 0
+  },
+  {
+   "oid": 2,
+   "opcode": 0,
+   "size": 40,
+   "body": "010000000e000000776c5f636f6d706f7369746f720000000400000003000000",
+   "fds": 0
+  },
+  {
+   "oid": 2,
+   "opcode": 0,
+   "size": 32,
+   "body": "0200000007000000776c5f73686d00000100000004000000",
+   "fds": 0
+  },
+  {
+   "oid": 2,
+   "opcode": 0,
+   "size": 32,
+   "body": "0300000008000000776c5f73656174000500000005000000",
+   "fds": 0
+  },
+  {
+   "oid": 2,
+   "opcode": 0,
+   "size": 36,
+   "body": "050000000c0000007864675f776d5f62617365000200000006000000",
+   "fds": 0
+  },
+  {
+   "oid": 3,
+   "opcode": 0,
+   "size": 12,
+   "body": "07000000",
+   "fds": 0
+  },
+  {
+   "oid": 6,
+   "opcode": 2,
+   "size": 16,
+   "body": "0800000007000000",
+   "fds": 0
+  },
+  {
+   "oid": 8,
+   "opcode": 1,
+   "size": 12,
+   "body": "09000000",
+   "fds": 0
+  },
+  {
+   "oid": 7,
+   "opcode": 6,
+   "size": 8,
+   "body": "",
+   "fds": 0
+  },
+  {
+   "oid": 8,
+   "opcode": 4,
+   "size": 12,
+   "body": "01000000",
+   "fds": 0
+  },
+  {
+   "oid": 8,
+   "opcode": 4,
+   "size": 12,
+   "body": "02000000",
+   "fds": 0
+  },
+  {
+   "oid": 4,
+   "opcode": 0,
+   "size": 16,
+   "body": "0a000000004c1d00",
+   "fds": 1
+  },
+  {
+   "oid": 10,
+   "opcode": 0,
+   "size": 32,
+   "body": "0b000000000000002003000058020000800c000001000000",
+   "fds": 0
+  },
+  {
+   "oid": 7,
+   "opcode": 1,
+   "size": 20,
+   "body": "0b0000000000000000000000",
+   "fds": 0
+  },
+  {
+   "oid": 7,
+   "opcode": 2,
+   "size": 24,
+   "body": "00000000000000002003000058020000",
+   "fds": 0
+  },
+  {
+   "oid": 7,
+   "opcode": 3,
+   "size": 12,
+   "body": "0c000000",
+   "fds": 0
+  },
+  {
+   "oid": 7,
+   "opcode": 6,
+   "size": 8,
+   "body": "",
+   "fds": 0
+  },
+  {
+   "oid": 7,
+   "opcode": 1,
+   "size": 20,
+   "body": "0b0000000000000000000000",
+   "fds": 0
+  },
+  {
+   "oid": 7,
+   "opcode": 2,
+   "size": 24,
+   "body": "00000000000000002003000058020000",
+   "fds": 0
+  },
+  {
+   "oid": 7,
+   "opcode": 3,
+   "size": 12,
+   "body": "0c000000",
+   "fds": 0
+  },
+  {
+   "oid": 7,
+   "opcode": 6,
+   "size": 8,
+   "body": "",
+   "fds": 0
+  },
+  {
+   "oid": 7,
+   "opcode": 1,
+   "size": 20,
+   "body": "0b0000000000000000000000",
+   "fds": 0
+  },
+  {
+   "oid": 7,
+   "opcode": 2,
+   "size": 24,
+   "body": "00000000000000002003000058020000",
+   "fds": 0
+  },
+  {
+   "oid": 7,
+   "opcode": 3,
+   "size": 12,
+   "body": "0c000000",
+   "fds": 0
+  },
+  {
+   "oid": 7,
+   "opcode": 6,
+   "size": 8,
+   "body": "",
+   "fds": 0
+  },
+  {
+   "oid": 1,
+   "opcode": 0,
+   "size": 8,
+   "body": "",
+   "fds": 0
+  }
+ ],
+ "server": [
+  {
+   "oid": 2,
+   "opcode": 0,
+   "size": 36,
+   "body": "010000000e000000776c5f636f6d706f7369746f7200000004000000",
+   "fds": 0
+  },
+  {
+   "oid": 2,
+   "opcode": 0,
+   "size": 28,
+   "body": "0200000007000000776c5f73686d000001000000",
+   "fds": 0
+  },
+  {
+   "oid": 2,
+   "opcode": 0,
+   "size": 28,
+   "body": "0300000008000000776c5f736561740005000000",
+   "fds": 0
+  },
+  {
+   "oid": 2,
+   "opcode": 0,
+   "size": 32,
+   "body": "040000000a000000776c5f6f757470757400000003000000",
+   "fds": 0
+  },
+  {
+   "oid": 2,
+   "opcode": 0,
+   "size": 32,
+   "body": "050000000c0000007864675f776d5f626173650002000000",
+   "fds": 0
+  },
+  {
+   "oid": 2,
+   "opcode": 0,
+   "size": 40,
+   "body": "0600000011000000776c5f737562636f6d706f7369746f720000000001000000",
+   "fds": 0
+  },
+  {
+   "oid": 2,
+   "opcode": 0,
+   "size": 44,
+   "body": "0700000017000000776c5f646174615f6465766963655f6d616e61676572000003000000",
+   "fds": 0
+  },
+  {
+   "oid": 2,
+   "opcode": 0,
+   "size": 40,
+   "body": "08000000120000007864675f61637469766174696f6e5f763100000001000000",
+   "fds": 0
+  },
+  {
+   "oid": 4,
+   "opcode": 0,
+   "size": 12,
+   "body": "00000000",
+   "fds": 0
+  },
+  {
+   "oid": 4,
+   "opcode": 0,
+   "size": 12,
+   "body": "01000000",
+   "fds": 0
+  },
+  {
+   "oid": 5,
+   "opcode": 0,
+   "size": 12,
+   "body": "03000000",
+   "fds": 0
+  },
+  {
+   "oid": 5,
+   "opcode": 1,
+   "size": 20,
+   "body": "060000007365617430000000",
+   "fds": 0
+  },
+  {
+   "oid": 9,
+   "opcode": 0,
+   "size": 24,
+   "body": "20030000580200000400000004000000",
+   "fds": 0
+  },
+  {
+   "oid": 8,
+   "opcode": 0,
+   "size": 12,
+   "body": "01000000",
+   "fds": 0
+  },
+  {
+   "oid": 9,
+   "opcode": 0,
+   "size": 24,
+   "body": "20030000580200000400000004000000",
+   "fds": 0
+  },
+  {
+   "oid": 8,
+   "opcode": 0,
+   "size": 12,
+   "body": "02000000",
+   "fds": 0
+  },
+  {
+   "oid": 11,
+   "opcode": 0,
+   "size": 8,
+   "body": "",
+   "fds": 0
+  },
+  {
+   "oid": 12,
+   "opcode": 0,
+   "size": 12,
+   "body": "03000000",
+   "fds": 0
+  },
+  {
+   "oid": 1,
+   "opcode": 1,
+   "size": 12,
+   "body": "0c000000",
+   "fds": 0
+  },
+  {
+   "oid": 11,
+   "opcode": 0,
+   "size": 8,
+   "body": "",
+   "fds": 0
+  },
+  {
+   "oid": 12,
+   "opcode": 0,
+   "size": 12,
+   "body": "04000000",
+   "fds": 0
+  },
+  {
+   "oid": 1,
+   "opcode": 1,
+   "size": 12,
+   "body": "0c000000",
+   "fds": 0
+  },
+  {
+   "oid": 11,
+   "opcode": 0,
+   "size": 8,
+   "body": "",
+   "fds": 0
+  },
+  {
+   "oid": 12,
+   "opcode": 0,
+   "size": 12,
+   "body": "05000000",
+   "fds": 0
+  },
+  {
+   "oid": 1,
+   "opcode": 1,
+   "size": 12,
+   "body": "0c000000",
+   "fds": 0
+  },
+  {
+   "oid": 0,
+   "opcode": 0,
+   "size": 12,
+   "body": "06000000",
+   "fds": 0
+  },
+  {
+   "oid": 1,
+   "opcode": 1,
+   "size": 12,
+   "body": "00000000",
+   "fds": 0
+  }
+ ]
+}
