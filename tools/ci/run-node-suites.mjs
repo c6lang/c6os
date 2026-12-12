@@ -222,6 +222,26 @@ const SUITES = [
 			'option list is measured inside that image and must match',
 	},
 	{
+		id: 'wayland-sys',
+		file: 'web/x64-alpine/tests/check-wayland-sys-node.mjs',
+		args: [],
+		env: { GUEST },
+		why: 'the Wayland *client* syscall layer a lifted GUI app needs before ' +
+			'it can draw one pixel (tests/linux/wl_demo.c, x64lang ' +
+			'--backend=direct): socket(AF_UNIX,SOCK_STREAM) is an adapter-owned ' +
+			'fd with no kernel row, connect(/run/user/0/wayland-0) builds the ' +
+			'pair and exports the server end as rt.waylandEndpoints (path/fd/' +
+			'end 1, readable/read/write/takeFd/sendFd/close), any other unix ' +
+			'path is -ECONNREFUSED because this page has no bind/listen/accept, ' +
+			'memfd_create(319)+ftruncate(77) own the sized shm record (76 is ' +
+			'path truncate and 285 fallocate, both still -ENOSYS), ' +
+			'mmap(MAP_SHARED,memfd) registers proc.shmMaps and munmap(11) drops ' +
+			'it, SCM_RIGHTS travels through the pair instead of the blanket ' +
+			'-EOPNOTSUPP (and works on a plain socketpair too), the real data ' +
+			'plane stays write(2)/recvfrom(45) with glued and split messages ' +
+			'reassembling, and sched_yield(24) is 0',
+	},
+	{
 		id: 'heavy-run',
 		file: 'tools/ci/check-heavy-run-node.mjs',
 		args: [],

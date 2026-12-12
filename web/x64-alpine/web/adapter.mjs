@@ -183,6 +183,7 @@ const E = {
 	EEXIST: -17, ENODEV: -19, ENOTDIR: -20, EISDIR: -21, EINVAL: -22,
 	ENOSYS: -38, ENOTTY: -25, EMSGSIZE: -90, ENOPROTOOPT: -92,
 	EOPNOTSUPP: -95, EAFNOSUPPORT: -97, EADDRNOTAVAIL: -99, ENOTCONN: -107,
+	ECONNREFUSED: -111,
 };
 
 const AT_FDCWD = -100;
@@ -2198,6 +2199,37 @@ export class Runtime {
 		 * in instantiateGuest(). */
 		this.sockPairs = new Map();
 		this.nextPairId = 1;
+		/* ---- Wayland client path (docs/wasm-page-gui-wayland.md 2) -----
+		 * A lifted GUI client (tests/linux/wl_demo.c) starts with
+		 * socket(AF_UNIX,SOCK_STREAM)+connect("/run/user/0/wayland-0"), and
+		 * this page has no unix domain in its kernel.  The adapter cannot
+		 * answer that alone: it needs a *place to connect to*.  So it owns
+		 * the descriptor plumbing only, and hands the far end of the pair to
+		 * the JS server through waylandEndpoints -- a plain object, no
+		 * imported module, so a page that ships no server (the shell, every
+		 * CI suite) still builds and still answers -ECONNREFUSED.
+		 * waylandPath replaces the default path; a server that listens on a
+		 * second name appends to waylandPaths.
+		 */
+		this.waylandPath = typeof options.waylandPath === 'string'
+			? options.waylandPath : null;
+		this.waylandPaths = Array.isArray(options.waylandPaths)
+			? options.waylandPaths.filter((p) => typeof p === 'string') : [];
+		this.waylandEndpoints = [];
+		/* Counters the server loop and the CI suite read; frames/peakQueued
+		 * are the server's business (W3), conns/msgs/fdsPassed are the
+		 * adapter's, so all of them live in one object the page can log. */
+		this.waylandStats = {
+			conns: 0, msgs: 0, fdsPassed: 0, frames: 0, peakQueued: 0,
+		};
+		/* AF_UNIX/SOCK_STREAM numbers with no kernel row, waiting for
+		 * connect(42) (see _openUnixSocket). */
+		this.unixSockets = new Set();
+		/* memfd_create(319) records: fd -> { pid, fd, name, size }.  No
+		 * backing store: the pixels live in the guest window the fd is
+		 * mmap'ed MAP_SHARED into, so all the descriptor has to remember is
+		 * what ftruncate(77) sized it to. */
+		this.memfds = new Map();
 		/* Host pipe queues (see sysPipe2): pipe id -> queue object. */
 		this.pipeQueues = new Map();
 		this.nextPipeQueueId = 1;
@@ -4385,13 +4417,7 @@ export class Runtime {
 		const pair = ep.pair;
 		if (pair.refs[ep.end] > 0) pair.refs[ep.end] -= 1;
 		this.socketpairStats.closed += 1;
-		if (pair.refs[0] === 0 && pair.refs[1] === 0) {
-			this.sockPairs.delete(pair.id);
-			if (pair.pooled instanceof Set) {
-				for (const num of pair.pooled) this._releaseHostFd(num);
-				pair.pooled.clear();
-			}
-		}
+		if (pair.refs[0] === 0 && pair.refs[1] === 0) this._pairDestroy(pair);
 		return ep;
 	}
 
@@ -4838,6 +4864,12 @@ export class Runtime {
 			['ownedControlFds', (fd) => this._releaseHostFd(fd)],
 			['ownedSockFds', (fd) => this._forgetSockName(fd)],
 			['ownedPtyAliasFds', (fd) => { this.ptyAliases.delete(fd | 0); }],
+			/* Wayland-path descriptors (no kernel row, so nobody else can
+			 * close them): the pool slot and the memfd record die here.  The
+			 * socketpair a connected one belongs to is refcounted and dies
+			 * through _pairDropFd/_pairDestroy instead. */
+			['ownedUnixSockFds', (fd) => this._releaseUnixSocket(fd)],
+			['ownedMemfdFds', (fd) => this._releaseMemfd(fd)],
 		];
 		for (const [field, release] of groups) {
 			const set = proc[field];
@@ -4847,6 +4879,187 @@ export class Runtime {
 			}
 			set.clear();
 		}
+	}
+
+	/* ---- Wayland client path: adapter-owned descriptors ----------------
+	 * (docs/wasm-page-gui-wayland.md 2, tests/linux/wl_demo.c)  Nothing
+	 * here imports the server: a page without one still builds, still
+	 * boots, and answers connect(42) to the Wayland name with
+	 * -ECONNREFUSED, which is what a client's retry loop expects. */
+
+	/* An AF_UNIX/SOCK_STREAM number from the recycled host-fd pool, plus
+	 * the name record socket()/bind()/getsockname() read.  No kernel row
+	 * exists for it, so close(2) and the exit sweep are the ones that must
+	 * hand the number back. */
+	_openUnixSocket(type) {
+		const fd = this._allocHostFd();
+		if (!(fd >= 0)) return fd;
+		this.unixSockets.add(fd);
+		this._ownFd('ownedUnixSockFds', fd);
+		const rec = this._sockName(fd);
+		rec.family = 1;            /* AF_UNIX */
+		rec.type = type & 0xff;
+		return fd;
+	}
+
+	_releaseUnixSocket(fd) {
+		this.unixSockets.delete(fd);
+		this._forgetSockName(fd);
+		this._releaseHostFd(fd);
+	}
+
+	/* Release a memfd_create(319) descriptor: the record, every window that
+	 * was mapped out of it (a later mmap of a recycled number must not see
+	 * the old pixels), and the pool slot.  Swept across processes because
+	 * the record map is global while shmMaps is per process. */
+	_releaseMemfd(fd) {
+		const key = fd | 0;
+		if (!this.memfds.delete(key)) return;
+		for (const proc of (this.processes ? this.processes.values() : [])) {
+			if (!proc || !Array.isArray(proc.shmMaps) || proc.shmMaps.length === 0) {
+				continue;
+			}
+			const kept = proc.shmMaps.filter((m) => m.fd !== key);
+			if (kept.length !== proc.shmMaps.length) proc.shmMaps = kept;
+		}
+		this._releaseHostFd(key);
+	}
+
+	/* connect(42) may land on these names and no others: there is no
+	 * bind/listen/accept in this page, so the only socket file that can
+	 * exist is the one the JS server owns.  Options first (a server on a
+	 * non-default display), then $XDG_RUNTIME_DIR/wayland-0 exactly as a
+	 * native client computes it, then the two paths wl_demo falls back to
+	 * when the environment has no runtime dir. */
+	_isWaylandPath(path) {
+		const paths = [];
+		if (typeof this.waylandPath === 'string') paths.push(this.waylandPath);
+		if (Array.isArray(this.waylandPaths)) paths.push(...this.waylandPaths);
+		for (const line of this.processEnvp || []) {
+			const eq = line.indexOf('=');
+			if (eq <= 0 || line.slice(0, eq) !== 'XDG_RUNTIME_DIR') continue;
+			const dir = line.slice(eq + 1);
+			if (dir) paths.push(dir.replace(/\/+$/, '') + '/wayland-0');
+		}
+		paths.push('/run/user/0/wayland-0', '/tmp/wayland-0');
+		return paths.indexOf(path) >= 0;
+	}
+
+	/* Drop an endpoint from the exported lists once either side is gone.
+	 * The arrays are diagnostics only -- the pair itself is what carries
+	 * the state -- so a stale entry would tempt the server to write into a
+	 * queue nobody can read. */
+	_forgetWaylandEndpoint(ep) {
+		const drop = (list) => {
+			const i = Array.isArray(list) ? list.indexOf(ep) : -1;
+			if (i >= 0) list.splice(i, 1);
+		};
+		drop(this.waylandEndpoints);
+		if (ep && ep.proc) drop(ep.proc.waylandEndpoints);
+	}
+
+	/* Give back one reference the *adapter* holds on a pair end (the
+	 * endpoint's server side).  Guest descriptors go through _pairDropFd;
+	 * this is the twin for a number that was never installed in a process,
+	 * and it is what makes the guest see EOF/EPIPE when the compositor
+	 * hangs up. */
+	_pairEndRelease(pair, end) {
+		if (!pair || !(pair.refs[end] > 0)) return false;
+		pair.refs[end] -= 1;
+		this.socketpairStats.closed += 1;
+		if (pair.refs[0] === 0 && pair.refs[1] === 0) this._pairDestroy(pair);
+		return true;
+	}
+
+	_pairDestroy(pair) {
+		this.sockPairs.delete(pair.id);
+		if (pair.pooled instanceof Set) {
+			for (const num of [...pair.pooled]) this._releaseHostFd(num);
+			pair.pooled.clear();
+		}
+		if (pair.link) {
+			pair.link.closed = true;
+			this._forgetWaylandEndpoint(pair.link);
+			pair.link = null;
+		}
+	}
+
+	/* ---- the client's shared memory -----------------------------------
+	 * A Wayland buffer is a memfd the client maps MAP_SHARED, so the pixels
+	 * are already in this process's exported memory: the server needs the
+	 * (fd -> va, len, off) triple, not a copy.  That is the whole shm
+	 * story in this page -- no page cache, no shared ArrayBuffer, no
+	 * cross-process mapping (there is only one guest process per worker). */
+	_procOf(pid) {
+		if (!this.processes) return null;
+		const proc = this.processes.get(Number(pid) | 0);
+		if (!proc) return null;
+		return proc.replacedBy || proc;
+	}
+
+	/* Guest VA -> linear offset, through `table` (null = an IR guest whose
+	 * addresses already are offsets, which is what _directOffset does when
+	 * there is no window table). */
+	_offsetIn(table, addr) {
+		const va = BigInt(addr);
+		if (!table) {
+			if (va > 0xffffffffn) return null;
+			return Number(va);
+		}
+		for (const row of table.rows) {
+			if (va >= row.base && va < row.base + row.size) {
+				return Number(row.host) + Number(va - row.base);
+			}
+		}
+		return null;
+	}
+
+	/* The window `fd` stands for in `pid`, or null.  Newest first: a client
+	 * that maps a second buffer must not be pinned to the first one. */
+	_shmWindow(pid, fd) {
+		const proc = this._procOf(pid);
+		if (!proc || !Array.isArray(proc.shmMaps)) return null;
+		const key = Number(fd) | 0;
+		for (let i = proc.shmMaps.length - 1; i >= 0; i -= 1) {
+			const m = proc.shmMaps[i];
+			if (m.fd === key) return { va: m.va, len: m.len, off: m.off };
+		}
+		return null;
+	}
+
+	/* A fresh view of `len` bytes at guest VA `va`.  Never cached:
+	 * wasm Memory.grow detaches the old ArrayBuffer, and a server holding a
+	 * view across the client's next mmap would read nothing (or, worse,
+	 * stale pixels) instead of failing loudly. */
+	_readGuestMem(pid, va, len) {
+		const proc = this._procOf(pid);
+		if (!proc || !proc.memory) return null;
+		const want = Number(len) | 0;
+		if (!(want > 0)) return new Uint8Array(0);
+		const table = proc.windows || this.directWindows || null;
+		const at = this._offsetIn(table, va);
+		if (at === null) return null;
+		const bytes = new Uint8Array(proc.memory.buffer);
+		if (at < 0 || at + want > bytes.length) return null;
+		return bytes.subarray(at, at + want);
+	}
+
+	/* munmap(11) drops every registration overlapping the range: Linux
+	 * unmaps whole pages, so a partial overlap is a dead mapping and the
+	 * server must stop reading pixels out of it. */
+	_dropShmMaps(addrRaw, lenRaw) {
+		const proc = this.currentProc;
+		if (!proc || !Array.isArray(proc.shmMaps) || proc.shmMaps.length === 0) {
+			return 0;
+		}
+		const at = Number(BigInt.asUintN(64, BigInt(addrRaw)));
+		const span = Number(BigInt.asUintN(64, BigInt(lenRaw)));
+		if (!Number.isFinite(at) || !Number.isFinite(span) || span <= 0) return 0;
+		const kept = proc.shmMaps.filter((m) =>
+			m.va + m.len <= at || m.va >= at + span);
+		const n = proc.shmMaps.length - kept.length;
+		if (n > 0) proc.shmMaps = kept;
+		return n;
 	}
 
 	async instantiateKernel() {
@@ -5347,6 +5560,36 @@ export class Runtime {
 			}
 			return row.base + table.brkUsed;
 		}
+		/* mmap(2) for a direct module: the address comes out of the module's
+		 * own window row (directMmap), and a MAP_SHARED mapping of a memfd
+		 * is additionally *published* -- that {fd,va,len,off} triple is how
+		 * the JS compositor finds the client's pixels without a copy.  A
+		 * MAP_PRIVATE mapping has no shared semantics and an fd that is not
+		 * a memfd has no shm object behind it, so both keep the plain
+		 * window answer untouched: what check-direct-window pins stays
+		 * byte-identical. */
+		function sysMmapDirect(addrRaw, lenRaw, protRaw, flagsRaw, fdRaw, offRaw) {
+			const va = directMmap(self.directWindows, addrRaw, lenRaw);
+			if (typeof va !== 'bigint' || va < 0n) return va;
+			const proc = self.currentProc;
+			const flags = Number(BigInt.asUintN(32, flagsRaw)) | 0;
+			const fd = Number(BigInt.asIntN(32, fdRaw));
+			if (!proc || (flags & 0x01) === 0 || !self.memfds.has(fd)) return va;
+			const len = lenOf(lenRaw);
+			if (len === null || len <= 0) return va;
+			const off = Number(BigInt.asUintN(64, offRaw));
+			if (!Array.isArray(proc.shmMaps)) proc.shmMaps = [];
+			proc.shmMaps.push({
+				fd, va: Number(va), len,
+				/* wl_demo always maps at offset 0; a pool that reuses one
+				 * fd for several buffers maps at an offset, and the server
+				 * has to know which bytes of the window are its pixels. */
+				off: Number.isFinite(off) && off >= 0 ? off : 0,
+				pid: proc.pid,
+			});
+			return va;
+		}
+
 		function directMmap(table, hintRaw, lenRaw) {
 			const mem = guestBytes();
 			const alloc = directWindowAlloc(table, {
@@ -5463,6 +5706,9 @@ export class Runtime {
 		};
 		/* Bytes readable at this end (what the peer end wrote). */
 		const pairReadable = (ep) => ep.pair.q[ep.end].len;
+		/* Descriptors waiting at this end (what the peer sendmsg'ed). */
+		const pairFdsPending = (ep) => (ep.pair.fdQ && ep.pair.fdQ[ep.end])
+			? ep.pair.fdQ[ep.end].length : 0;
 		/* True once every descriptor of the *other* end is closed: reads see
 		 * EOF and writes see EPIPE, exactly like a real socket. */
 		const pairPeerGone = (ep) => ep.pair.refs[1 - ep.end] === 0;
@@ -5471,7 +5717,7 @@ export class Runtime {
 		const pairRevents = (ep, events) => {
 			let rev = 0;
 			const want = events | 0;
-			if (pairReadable(ep) > 0) rev |= POLLIN;
+			if (pairReadable(ep) > 0 || pairFdsPending(ep) > 0) rev |= POLLIN;
 			else if (pairPeerGone(ep)) rev |= POLLIN | POLLHUP;
 			if ((want & POLLOUT) && pairWritable(ep)) rev |= POLLOUT;
 			return rev;
@@ -5827,6 +6073,14 @@ export class Runtime {
 				 * pair dies (see _pairDropFd) */
 				pooled: new Set(),
 				type: baseType,
+				/* SCM_RIGHTS: fd records queued for the end they arrive at,
+				 * oldest first.  Empty unless something passed a descriptor;
+				 * a message may carry only fds, so this queue alone is POLLIN
+				 * (see pairRevents). */
+				fdQ: [[], []],
+				/* the JS server's handle on this pair, null unless a Wayland
+				 * connect made it (see makeWaylandEndpoint) */
+				link: null,
 			};
 			self.sockPairs.set(pair.id, pair);
 			const nonblock = (flags & SOCK_NONBLOCK) !== 0;
@@ -5918,6 +6172,9 @@ export class Runtime {
 			if (!guestRangeOk(ptr, count)) return BigInt(-E.EFAULT);
 			const pairEp = pairEndAt(Number(BigInt.asIntN(32, BigInt(fd))));
 			if (pairEp) return pairWrite(pairEp, ptr, count);
+			if (self.unixSockets.has(Number(BigInt.asIntN(32, BigInt(fd))))) {
+				return BigInt(E.ENOTCONN);   /* see the read(2) branch above */
+			}
 			const pipeEpW = pipeEndAt(Number(BigInt.asIntN(32, BigInt(fd))));
 			if (pipeEpW) {
 				if (pipeReaders(pipeEpW) === 0) {
@@ -6093,6 +6350,13 @@ export class Runtime {
 			const fdN = Number(BigInt.asIntN(32, BigInt(fd)));
 			const pairEp = pairEndAt(fdN);
 			if (pairEp) return pairRead(pairEp, ptr, count);
+			if (self.unixSockets.has(fdN)) {
+				/* socket(2) without connect(2): this descriptor is real, so
+				 * the kernel's -EBADF for an unknown number would be a lie.
+				 * Linux answers a read on an unconnected unix stream with
+				 * -ENOTCONN, which is what a client's error path expects. */
+				return BigInt(E.ENOTCONN);
+			}
 			const pipeEpR = pipeEndAt(fdN);
 			if (pipeEpR) return pipeRead(pipeEpR, ptr, count);
 			const want = Math.min(count, S_DATA_CAP);
@@ -6791,6 +7055,21 @@ export class Runtime {
 			 * can even enumerate interfaces.  Allocate a truthful control fd
 			 * that answers the interface ioctls and close, and keeps
 			 * connect/send/recv at -ENOSYS. */
+			/* AF_UNIX + SOCK_STREAM belongs to the page, not to the kernel:
+			 * c6os has no unix family (its closed syscall list answers
+			 * socket(41, AF_UNIX, ...) with -ENOSYS), yet a Wayland client
+			 * needs a descriptor that connect(42) can turn into a pair.  So
+			 * this fd comes out of the recycled host-fd pool and has no
+			 * kernel row: read/write/poll/fcntl/close on it are answered by
+			 * the socketpair data plane below, the same plumbing BusyBox
+			 * wget https runs on.  SOCK_DGRAM stays with the kernel: nothing
+			 * here can deliver a datagram to an abstract unix name. */
+			if (domain === AF_UNIX && baseType === SOCK_STREAM) {
+				bump(41);
+				const ufd = self._openUnixSocket(baseType);
+				if (ufd >= 0) return BigInt(ufd);
+				return BigInt(E.EMFILE);
+			}
 			const wantControl = domain === 2 && baseType === 2;
 			let fd;
 			if (wantControl && !(self.socketHost && self.socketHost.enabled)) {
@@ -6996,6 +7275,12 @@ export class Runtime {
 
 		function sysConnect(fd, addrRaw, addrLenRaw) {
 			if (socketIsControl(fd)) return BigInt(E.ENOSYS);
+			/* An AF_UNIX descriptor never reached the kernel at socket(2),
+			 * so its connect is the adapter's too (see sysConnectUnix). */
+			const unixFd = Number(BigInt.asIntN(32, BigInt(fd)));
+			if (self.unixSockets.has(unixFd)) {
+				return sysConnectUnix(unixFd, addrRaw, addrLenRaw);
+			}
 			const addr = ptrOf(addrRaw);
 			const addrLen = lenOf(addrLenRaw);
 			if (addr === null || addrLen === null) return BigInt(E.EFAULT);
@@ -7339,14 +7624,388 @@ export class Runtime {
 			return { total };
 		}
 
-		function sysSendmsg(fdRaw, msgRaw, flagsRaw) {
-			if (!self.directWindows) {
-				return BigInt(kernelCall(46, fdRaw, msgRaw, flagsRaw));
+		/* ---- memfd_create(319) and ftruncate(77) ------------------------
+		 * wl_demo sizes its pixel pool with exactly these two, and the
+		 * kernel's closed list answers both with -ENOSYS.  A memfd here is
+		 * a *sized handle*, not storage: c6os has no tmpfs to grow, and the
+		 * bytes the client writes live in its own mmap window (see
+		 * proc.shmMaps).  That is all the Wayland server needs from it --
+		 * it is handed the record over SCM_RIGHTS and reads the pixels
+		 * through the window, so inventing a page cache would be a lie.
+		 * x86-64 numbering: 77 is ftruncate, 76 is path truncate and 285 is
+		 * fallocate; only 77 is answered, so a client that fallocate()s
+		 * still sees the kernel's -ENOSYS instead of a fake success. */
+		function sysMemfdCreate(nameRaw, flagsRaw) {
+			const proc = self.currentProc;
+			if (!proc) return BigInt(E.EBADF);
+			const fd = self._allocHostFd();
+			if (!(fd >= 0)) return BigInt(E.EMFILE);
+			/* The name is diagnostic (it shows up in the record the server
+			 * receives); nothing semantic hangs on it, so a pointer this
+			 * process cannot translate leaves it empty rather than
+			 * refusing a descriptor the caller otherwise earned. */
+			let name = '';
+			const at = ptrOf(BigInt.asUintN(64, nameRaw));
+			if (at !== null && guestRangeOk(at, 1)) {
+				const bytes = guestBytes();
+				const end = Math.min(at + 255, bytes.length);
+				let n = at;
+				while (n < end && bytes[n] !== 0) n += 1;
+				name = new TextDecoder('utf8').decode(bytes.subarray(at, n));
 			}
+			bump(319);
+			self.memfds.set(fd, {
+				pid: proc.pid, fd, name,
+				/* MFD_CLOEXEC is the only flag any client passes and exec
+				 * does not exist here; MFD_ALLOW_SEALING is ignored
+				 * because no seal is ever checked. */
+				size: 0, flags: Number(BigInt.asUintN(32, flagsRaw)) | 0,
+			});
+			self._ownFd('ownedMemfdFds', fd);
+			return BigInt(fd);
+		}
+
+		function sysFtruncate(fdRaw, lenRaw) {
+			const fd = Number(BigInt.asIntN(32, BigInt(fdRaw)));
+			const rec = self.memfds.get(fd);
+			/* Not a memfd: a real file's length is the kernel's business, so
+			 * hand the number back and let it answer (it does not know 77,
+			 * which is the truthful -ENOSYS for this page). */
+			if (!rec) return null;
+			const len = lenOf(lenRaw);
+			if (len === null || len < 0) return BigInt(E.EINVAL);
+			bump(77);
+			rec.size = len;
+			return 0n;
+		}
+
+		/* ---- the Wayland endpoint (the server's half of the pair) -------
+		 * End 1 of the pair is the compositor's side, and it is deliberately
+		 * NOT a guest descriptor: nothing is installed in proc.pairFds, so
+		 * the app cannot reach the server's own queue and the guest-side
+		 * fd table stays exactly as the ABI describes.  The JS server sees
+		 * this object instead, and every method is a thin view on the pair
+		 * the guest is already using -- no second buffer anywhere, so a
+		 * client that writes a 4 KiB handshake costs one queue copy.
+		 * The endpoint holds one reference on end 1, which is what keeps
+		 * EOF/EPIPE honest: while it lives the app's reads see data or
+		 * block, and only ep.close() (or the app's close) can end it. */
+		function makeWaylandEndpoint(pair, fd, path, proc) {
+			const server = { pair, end: 1, nonblock: true };
+			const ep = {
+				path, fd, end: 1, pid: proc.pid, pair, proc,
+				closed: false,
+				/* Bytes the client sent that nobody has read yet. */
+				readable: () => pairReadable(server),
+				/* Drain up to `max` of them into a fresh array.  A length of
+				 * 0 (or a drained queue) is a zero-byte array, never null:
+				 * a server loop should not have to branch on emptiness. */
+				read: (max) => {
+					const want = Math.max(0, Math.min(max | 0, PAIR_CAP));
+					const out = new Uint8Array(want);
+					const n = want === 0 ? 0 : pairTake(server, out, 0, want);
+					return n === want ? out : out.subarray(0, n);
+				},
+				/* Queue a message for the client; returns the bytes taken
+				 * (short only when the queue is full, i.e. a client that
+				 * never reads -- the server must then retry, not lose it). */
+				write: (bytes) => {
+					if (pairPeerGone(server)) return 0;
+					const n = pairPut(server, bytes);
+					if (n > 0) self.waylandStats.msgs += 1;
+					return n;
+				},
+				/* One SCM_RIGHTS record the client passed, or null. */
+				takeFd: () => {
+					const q = pair.fdQ[server.end];
+					return q.length > 0 ? q.shift() : null;
+				},
+				/* Hand the client a descriptor: queued here, written into the
+				 * client's control buffer by its next recvmsg(47). */
+				sendFd: (rec) => {
+					pair.fdQ[0].push(rec);
+					self.waylandStats.fdsPassed += 1;
+					if (pair.fdQ[0].length > self.waylandStats.peakQueued) {
+						self.waylandStats.peakQueued = pair.fdQ[0].length;
+					}
+					return true;
+				},
+				/* Where this process mapped the buffer `fd` stands for. */
+				shmWindow: (pid, mfd) => self._shmWindow(pid, mfd),
+				/* Live bytes of the client's memory (a fresh view each call:
+				 * the guest can grow its memory and invalidate a cached
+				 * one, which is the classic wasm footgun). */
+				readMem: (pid, va, len) => self._readGuestMem(pid, va, len),
+				peerOpen: () => pair.refs[0] > 0,
+				/* The server hanging up: the client's reads then see EOF and
+				 * its writes EPIPE, like a closed unix socket. */
+				close: () => {
+					/* The pair outlives this call when the app still holds
+					 * its end (its reads must drain what the server queued
+					 * before hanging up, then see EOF), but the endpoint
+					 * itself is done: a list the page exports for the server
+					 * and for stats must not advertise a dead link. */
+					const was = self._pairEndRelease(pair, 1);
+					ep.closed = true;
+					self._forgetWaylandEndpoint(ep);
+					return was;
+				},
+			};
+			pair.link = ep;
+			return ep;
+		}
+
+		/* sockaddr_un's sun_path is a NUL-terminated byte string, not a
+		 * C string the guest had to keep alive; compare it as text so a
+		 * server configured with a non-ASCII display name still matches. */
+		function unixPathText(bytes) {
+			if (!bytes || bytes.length === 0) return '';
+			let n = 0;
+			while (n < bytes.length && bytes[n] !== 0) n += 1;
+			if (n === 0) return '';
+			return new TextDecoder('utf8').decode(bytes.subarray(0, n));
+		}
+
+		/* ---- connect(42) to the Wayland socket -------------------------
+		 * There is no bind/listen/accept in this page: the only unix name
+		 * anyone could be talking to is the one the JS server owns, so a
+		 * different sun_path is answered the way Linux answers a socket
+		 * file that is not there (-ECONNREFUSED) instead of silently
+		 * succeeding into a queue nobody reads.  wl_demo retries connect in
+		 * a loop with sched_yield(24) between tries, so a refusal has to be
+		 * an errno, not a stall. */
+		function sysConnectUnix(fdv, addrRaw, addrLenRaw) {
+			bump(42);
+			const addr = ptrOf(addrRaw);
+			const addrLen = lenOf(addrLenRaw);
+			if (addr === null || addrLen === null) return BigInt(E.EFAULT);
+			if (addrLen < 16) return BigInt(E.EINVAL);
+			const proc = self.currentProc;
+			if (!proc) return BigInt(E.EBADF);
+			const sa = readSockaddr(addr, Math.min(addrLen, 2 + SUN_PATH_MAX));
+			const path = sa.err ? '' : unixPathText(sa.unixPath);
+			if (sa.err || !path || !self._isWaylandPath(path)) {
+				return BigInt(E.ECONNREFUSED);
+			}
+			const pair = {
+				id: self.nextPairId++,
+				q: [{ list: [], len: 0 }, { list: [], len: 0 }],
+				refs: [0, 1],
+				pooled: new Set([fdv]),
+				type: SOCK_STREAM,
+				fdQ: [[], []],
+				link: null,
+			};
+			self.sockPairs.set(pair.id, pair);
+			/* End 0 is the app's; the number already came from the pool at
+			 * socket(2), so it is claimed rather than allocated again. */
+			pairInstall(proc, fdv, pair, 0, true, false);
+			self.unixSockets.delete(fdv);
+			const rec = self._sockName(fdv);
+			rec.family = AF_UNIX;
+			rec.type = SOCK_STREAM;
+			rec.peerUnixPath = path;
+			const ep = makeWaylandEndpoint(pair, fdv, path, proc);
+			self.waylandEndpoints.push(ep);
+			if (!Array.isArray(proc.waylandEndpoints)) proc.waylandEndpoints = [];
+			proc.waylandEndpoints.push(ep);
+			self.waylandStats.conns += 1;
+			self.socketpairStats.created += 1;
+			return 0n;
+		}
+
+		/* ---- SCM_RIGHTS ------------------------------------------------ */
+		const CMSG_HDR = 16;             /* sizeof(struct cmsghdr), x86-64 */
+		const CMSG_ALIGN = (n) => (n + 7) & ~7;
+		const SCM_RIGHTS = 1;
+		const MSG_CTRUNC = 0x08;         /* control buffer too small */
+
+		const cmsgDataLen = (controllen) => Number(BigInt.asUintN(64, controllen));
+
+		/* Walk the guest's control buffer.  Returns { err } on a bad pointer,
+		 * { rights: null } when the ancillary data is something else (an
+		 * SCM_CREDENTIALS or an SO_* cmsg cannot be honoured here, and
+		 * pretending otherwise would let a client believe its credentials
+		 * reached the compositor), or { rights: [numbers] }. */
+		function msgReadRights(h) {
+			const at = ptrOf(h.control);
+			if (at === null) return { err: -E.EFAULT };
+			const cap = cmsgDataLen(h.controllen);
+			if (cap < CMSG_HDR) return { rights: [], extra: false };
+			if (!guestRangeOk(at, Math.min(cap, 4096))) return { err: -E.EFAULT };
+			const dv = new DataView(guestBytes().buffer);
+			const fds = [];
+			let off = 0;
+			let rights = false;
+			while (off + CMSG_HDR <= cap) {
+				/* cmsg_len is a size_t on x86-64, but the kernel only ever
+				 * writes the low 32 bits of a 4-byte-fd record. */
+				const len = Number(dv.getBigUint64(at + off, true));
+				if (!(len >= CMSG_HDR) || off + len > cap) return { rights: [] };
+				if (dv.getInt32(at + off + 8, true) !== SOL_SOCKET ||
+					dv.getInt32(at + off + 12, true) !== SCM_RIGHTS) {
+					return { rights: null };
+				}
+				rights = true;
+				const count = Math.floor((len - CMSG_HDR) / 4);
+				for (let i = 0; i < count; i += 1) {
+					fds.push(dv.getInt32(at + off + CMSG_HDR + i * 4, true));
+				}
+				off += CMSG_ALIGN(len);
+			}
+			return { rights: rights ? fds : [] };
+		}
+
+		/* Write one SCM_RIGHTS cmsg holding every queued record, oldest
+		 * first, and report the length the caller may scan.  Linux reports
+		 * the *aligned* CMSG_SPACE here; this host writes CMSG_LEN because
+		 * the only receiver in-tree (user/c6wl/c6wl.c L1332's
+		 * CMSG_FIRSTHDR/CMSG_NXTHDR loop) tests msg_controllen against
+		 * sizeof(struct cmsghdr) and then reads cmsg_len itself, and the
+		 * unaligned length is the one that cannot over-run the buffer.
+		 * Too small a buffer loses the descriptors and sets MSG_CTRUNC --
+		 * silently keeping them would let a server believe it was granted. */
+		function msgWriteRights(h, recs) {
+			const need = CMSG_HDR + 4 * recs.length;
+			const cap = cmsgDataLen(h.controllen);
+			const at = ptrOf(h.control);
+			const dv = new DataView(guestBytes().buffer);
+			if (at === null || cap < need) return 0;
+			dv.setBigUint64(at, BigInt(need), true);
+			dv.setInt32(at + 8, SOL_SOCKET, true);
+			dv.setInt32(at + 12, SCM_RIGHTS, true);
+			for (let i = 0; i < recs.length; i += 1) {
+				dv.setInt32(at + CMSG_HDR + i * 4, recs[i].fd | 0, true);
+			}
+			return need;
+		}
+
+		/* sendmsg(2) on a pair end: the iovecs go into the same queue
+		 * read/write already use, and the descriptors travel with them.  No
+		 * bounce buffer is needed (the relay path above needs one because
+		 * the kernel wants a single contiguous datagram), which is also why
+		 * this works for an IR guest that has no window table at all. */
+		function sysSendmsgPair(h, ep) {
+			const parsed = msgReadRights(h);
+			if (parsed.err) return BigInt(parsed.err);
+			if (parsed.rights === null) return BigInt(-E.EOPNOTSUPP);
+			const fds = parsed.rights;
+			const proc = self.currentProc;
+			/* Resolve every number before sending a byte: a record this
+			 * page cannot describe (a file fd, a relay socket) would be a
+			 * number meaning nothing on the far side, so the whole call is
+			 * refused the way Linux refuses an un-sendable message. */
+			const recs = [];
+			for (const num of fds) {
+				const m = self.memfds.get(num);
+				if (!m) return BigInt(-E.EOPNOTSUPP);
+				recs.push({ pid: m.pid, fd: m.fd, name: m.name, size: m.size });
+			}
+			if (pairPeerGone(ep)) {
+				self.socketpairStats.epipes += 1;
+				return BigInt(E.EPIPE);
+			}
+			const dst = ep.pair.fdQ[1 - ep.end];
+			let total = 0;
+			for (let i = 0; i < h.iovlen; i += 1) {
+				const iov = msgIovAt(h.iov, i);
+				if (!iov) return BigInt(total > 0 ? total : -E.EFAULT);
+				const n = lenOf(iov.len);
+				if (n === null) return BigInt(total > 0 ? total : -E.EFAULT);
+				if (n === 0) continue;
+				const base = ptrOf(iov.base);
+				if (base === null || !guestRangeOk(base, n)) {
+					return BigInt(total > 0 ? total : -E.EFAULT);
+				}
+				const put = pairPut(ep, guestBytes().subarray(base, base + n));
+				total += put;
+				if (put < n) break;
+			}
+			if (recs.length > 0) {
+				dst.push(...recs);
+				self.waylandStats.fdsPassed += recs.length;
+				if (dst.length > self.waylandStats.peakQueued) {
+					self.waylandStats.peakQueued = dst.length;
+				}
+			}
+			bump(1);
+			return BigInt(total);
+		}
+
+		/* recvmsg(2) on a pair end: scatter the body straight into the
+		 * iovecs and drain *all* queued descriptors into one cmsg -- one
+		 * batch per message, because a client that passed two fds must not
+		 * see the second one attached to an unrelated later reply. */
+		function sysRecvmsgPair(h, ep, flagsRaw) {
+			const shape = msgIovTotal(h);
+			if (shape.err) return BigInt(shape.err);
+			const want = shape.total;
+			const queue = ep.pair.fdQ[ep.end];
+			const body = new Uint8Array(want > 0 ? Math.min(want, PAIR_CAP) : 0);
+			let got = body.length === 0 ? 0 : pairTake(ep, body, 0, body.length);
+			const nonblock = ep.nonblock ||
+				(Number(BigInt.asUintN(32, flagsRaw)) & MSG_DONTWAIT) !== 0;
+			if (got === 0 && queue.length === 0 && !pairPeerGone(ep)) {
+				/* An empty message with no descriptors is not a reason to
+				 * return 0 (that would read as EOF to a client pumping a
+				 * stream), so wait for the peer the way read(2) does. */
+				if (nonblock) return BigInt(E.EAGAIN);
+				const why = self._pairWaitReady(self.currentProc,
+					() => pairReadable(ep) > 0 || pairFdsPending(ep) > 0 ||
+						pairPeerGone(ep), 'read');
+				if (why === 'intr') return BigInt(E.EINTR);
+				if (why !== 'ready') return BigInt(E.EAGAIN);
+				got = body.length === 0 ? 0 : pairTake(ep, body, 0, body.length);
+			}
+			let done = 0;
+			for (let i = 0; i < h.iovlen && done < got; i += 1) {
+				const iov = msgIovAt(h.iov, i);
+				if (!iov) return BigInt(done > 0 ? done : -E.EFAULT);
+				const n = Math.min(lenOf(iov.len) || 0, got - done);
+				if (n > 0) {
+					const base = ptrOf(iov.base);
+					if (base === null || !guestRangeOk(base, n)) {
+						return BigInt(done > 0 ? done : -E.EFAULT);
+					}
+					guestBytes().set(body.subarray(done, done + n), base);
+				}
+				done += n;
+			}
+			const dv = new DataView(guestBytes().buffer);
+			let flags = 0;
+			let ctl = 0;
+			if (h.control !== 0n && h.controllen > 0n && queue.length > 0) {
+				const recs = queue.splice(0, queue.length);
+				ctl = msgWriteRights(h, recs);
+				if (ctl === 0) flags |= MSG_CTRUNC;
+			}
+			/* Both output fields are always written: a stale controllen from
+			 * the caller's previous message would make a client scan bytes
+			 * that were never sent. */
+			dv.setBigUint64(h.at + 40, BigInt(ctl), true);
+			dv.setInt32(h.at + 48, flags, true);
+			bump(0);
+			return BigInt(done);
+		}
+
+		function sysSendmsg(fdRaw, msgRaw, flagsRaw) {
 			const fd = Number(BigInt.asIntN(32, BigInt(fdRaw)));
 			if (socketIsControl(fd)) return BigInt(E.ENOSYS);
 			const h = msgReadHeader(msgRaw);
 			if (!h) return BigInt(-E.EFAULT);
+			/* A pair end carries its iovecs and its SCM_RIGHTS batch with no
+			 * bounce buffer, so this does not need the window table. */
+			const epSend = pairEndAt(fd);
+			if (epSend) {
+				/* The bounce-buffer path below reached this through
+				 * sysSendto(), which notes progress so a poll(2) waiting on
+				 * the peer cannot starve; keep doing that here. */
+				noteSocketProgress(fd);
+				return sysSendmsgPair(h, epSend);
+			}
+			if (!self.directWindows) {
+				return BigInt(kernelCall(46, fdRaw, msgRaw, flagsRaw));
+			}
 			if (h.control !== 0n && h.controllen > 0n) {
 				return BigInt(-E.EOPNOTSUPP);
 			}
@@ -7375,13 +8034,18 @@ export class Runtime {
 		}
 
 		function sysRecvmsg(fdRaw, msgRaw, flagsRaw) {
-			if (!self.directWindows) {
-				return BigInt(kernelCall(47, fdRaw, msgRaw, flagsRaw));
-			}
 			const fd = Number(BigInt.asIntN(32, BigInt(fdRaw)));
 			if (socketIsControl(fd)) return BigInt(E.ENOSYS);
 			const h = msgReadHeader(msgRaw);
 			if (!h) return BigInt(-E.EFAULT);
+			const epRcv = pairEndAt(fd);
+			if (epRcv) {
+				noteSocketProgress(fd);
+				return sysRecvmsgPair(h, epRcv, flagsRaw);
+			}
+			if (!self.directWindows) {
+				return BigInt(kernelCall(47, fdRaw, msgRaw, flagsRaw));
+			}
 			const shape = msgIovTotal(h);
 			if (shape.err) return BigInt(shape.err);
 			const scratch = msgScratchVA(shape.total || 1);
@@ -9861,6 +10525,23 @@ export class Runtime {
 				case 38: return sysSetitimer(a[0], a[1], a[2]);
 				case 230: return sysClockNanosleep(a[0], a[1], a[2], a[3]);
 				case 318: return sysGetrandom(a[0], a[1], a[2]);
+				/* Wayland client prologue (wl_demo.c): memfd_create + the
+				 * ftruncate that sizes it + the sched_yield between
+				 * connect() retries.  All three are absent from the
+				 * kernel's closed list, so the adapter answers them --
+				 * anything it does not own still falls through to -ENOSYS
+				 * below, which is the honest answer for this page. */
+				case 319: return sysMemfdCreate(a[0], a[1]);
+				case 77: {
+					const sized = sysFtruncate(a[0], a[1]);
+					if (sized !== null) return sized;
+					return BigInt(kernelCall(nr, a[0], a[1], a[2], a[3], a[4], a[5]));
+				}
+				/* sched_yield(2): the guest is cooperative here -- yielding
+				 * already gave the peer process its turn in _idleOnce(), so
+				 * the honest answer is "you yielded, nothing blocked".  A
+				 * spin flag would only make wl_demo's connect loop hot. */
+				case 24: bump(24); return 0n;
 				case 63: return sysUname(a[0]);
 				case 204: return sysSchedGetaffinity(a[0], a[1], a[2]);
 				case 28: return sysMadvise(a[0], a[1], a[2]);
@@ -9876,7 +10557,8 @@ export class Runtime {
 				 * space, so brk/mmap come out of its own window rows.  An IR
 				 * guest answers both in x64_runtime.c and never reaches these,
 				 * so the kernel round trip below is unchanged for it. */
-				case 9: if (self.directWindows) return directMmap(self.directWindows, a[0], a[1]);
+				case 9: if (self.directWindows) return sysMmapDirect(
+					a[0], a[1], a[2], a[3], a[4], a[5]);
 					return BigInt(kernelCall(9, a[0], a[1], a[2], a[3], a[4], a[5]));
 				case 12: if (self.directWindows) return directBrk(self.directWindows, a[0]);
 					return BigInt(kernelCall(12, a[0], a[1], a[2], a[3], a[4], a[5]));
@@ -9893,6 +10575,7 @@ export class Runtime {
 				case 11:
 					if (self.directWindows) {
 						directWindowRelease(self.directWindows, a[0], a[1]);
+						self._dropShmMaps(a[0], a[1]);
 						return 0n;
 					}
 					return BigInt(kernelCall(nr, a[0], a[1], a[2], a[3], a[4], a[5]));
@@ -9923,6 +10606,26 @@ export class Runtime {
 					 * object's reference count is what decides EOF/EPIPE for
 					 * the surviving end, and the descriptor number itself goes
 					 * back to the pool only when the whole pair dies. */
+					if (self.memfds.has(fd)) {
+						if (closer) {
+							self._detachOwnedFd(closer, 'ownedMemfdFds', fd);
+						}
+						/* A memfd is only a sized record, but closing it must
+						 * still drop that record (and any window registered
+						 * through it) or the number a later mmap inherits
+						 * would point at somebody else's pixels. */
+						bump(3);
+						self._releaseMemfd(fd);
+						return 0n;
+					}
+					if (self.unixSockets.has(fd)) {
+						if (closer) {
+							self._detachOwnedFd(closer, 'ownedUnixSockFds', fd);
+						}
+						bump(3);
+						self._releaseUnixSocket(fd);
+						return 0n;
+					}
 					if (pairEndAt(fd)) {
 						bump(3);
 						self._pairDropFd(self.currentProc, fd);
@@ -12636,6 +13339,8 @@ export class Runtime {
 		const snapSock = new Set(this.sockNames.keys());
 		const snapPty = new Set(this.ptyAliases.keys());
 		const snapRelay = (this.socketHost && this.socketHost.fds instanceof Set) ? new Set(this.socketHost.fds) : null;
+		const snapUnix = new Set(this.unixSockets);
+		const snapMemfd = new Set(this.memfds.keys());
 		const moduleCaller = this.currentProc;
 		const kernelMem = this._kernelBytes();
 		const TCGETS = 0x5401n;
@@ -12717,6 +13422,10 @@ export class Runtime {
 				sweep('control', [...this.controlSockets], snapControl, 'ownedControlFds', (fd) => this._releaseHostFd(fd));
 				sweep('sockName', [...this.sockNames.keys()], snapSock, 'ownedSockFds', (fd) => this._forgetSockName(fd));
 				sweep('ptyAlias', [...this.ptyAliases.keys()], snapPty, 'ownedPtyAliasFds', (fd) => this.ptyAliases.delete(fd | 0));
+				sweep('unixSock', [...this.unixSockets], snapUnix,
+					'ownedUnixSockFds', (fd) => this._releaseUnixSocket(fd));
+				sweep('memfd', [...this.memfds.keys()], snapMemfd,
+					'ownedMemfdFds', (fd) => this._releaseMemfd(fd));
 				if (snapRelay && this.socketHost) {
 					let n = 0;
 					for (const fd of [...this.socketHost.fds]) {
