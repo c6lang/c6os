@@ -812,7 +812,7 @@ async function main() {
 		 * (`git -C / worktree list --porcelain`, forked into
 		 * `[x4d] direct execve ... path="/usr/bin/git"`).  That probe was free
 		 * while the container had no git; since the firmware grew its 10th row,
-		 * /usr/bin/git as an installed 115,207,267 B module, the probe loads
+		 * /usr/bin/git as an installed 110,870,549 B module, the probe loads
 		 * that module before the first API round ever happens, and this suite
 		 * never reaches its 5 sampled fork rounds: measured,
 		 * `timeout 900 node web/x64-alpine/tests/check-agent-fork-memory-node.mjs`
