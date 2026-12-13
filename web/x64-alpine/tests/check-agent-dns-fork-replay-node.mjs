@@ -894,7 +894,20 @@ async function scenarioMain(name, statePath) {
 			.find((r) => r && r.path === '/usr/local/bin/uya-agent');
 		if (!agentRow) throw new Error('the container has no agent program row');
 
-		const command = '/usr/local/bin/uya-agent --no-save --api-key sk-dummy ' +
+		/* --no-worktree: without it the agent probes git worktrees at startup
+		 * (`git -C / worktree list --porcelain`, forked into
+		 * `[x4d] direct execve pid=3 path="/usr/bin/git"`).  That probe was
+		 * free while the container had no git; since the firmware grew its
+		 * 10th row, /usr/bin/git as an installed 115,207,267 B module, the
+		 * probe loads that module and the guest never returns from rt.run():
+		 * both scenarios below died with "the scenario process produced no
+		 * verdict (SIGKILL after 90 s ... the parent spinning in wait4)".
+		 * With --no-worktree there is no /usr/bin/git execve and both
+		 * scenarios pass.  The page passes --no-worktree too (adapter.mjs
+		 * AGENT_LAUNCH_ARGS), so this is the production argv, not a test-only
+		 * switch. */
+		const command = '/usr/local/bin/uya-agent --no-worktree ' +
+			'--no-save --api-key sk-dummy ' +
 			'--tls-verify=tofu --timeout-ms 15000 --base-url ' + base;
 		const fsObj = new vfs.ImageFs(parsed.manifest, parsed.blob);
 		fsObj.cwd = '/';
