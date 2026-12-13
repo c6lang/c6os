@@ -21,37 +21,63 @@
  *   Check 6 proves no runtime install was involved, so a pass cannot be the
  *   ?wlDemo=-style override route in disguise.
  *
- * WHAT IT DOES NOT CLAIM — the pinned KNOWN GAP
- *   `git init` fails in the guest, and this suite pins that failure verbatim
- *   rather than hiding it:
+ * THE DEFECT THIS SUITE USED TO PIN, NOW FIXED — read this before "fixing" it
+ *   `git init` used to die in the guest:
  *
  *     $ git init /tmp/gap
  *     fatal: bad config line 1 in file /tmp/gap/.git/config      (exit 128)
  *
- *   The file git leaves on disk is 54 B: 36 NULs, then "\tfilemode = true".
- *   The syscall trace (trace:true) shows git's own rewrite of the config
- *   (open → write(36) → write(1) → write(17) → rename) with EVERY call
- *   returning success and the full byte count, and no -ENOSYS anywhere on
- *   that path.  So this is not a missing-syscall problem: it is the write
- *   path of the promoted program rows (web/x64-alpine/web/adapter.mjs), out
- *   of scope for the lane that packaged the row.  The neighbouring real
- *   missing syscall is x86-64 syscall 19 (readv, unnamed in the adapter's
- *   table), which already kills the /usr/bin/iconv row (row 3):
- *   "iconv: /etc/alpine-release: Function not implemented".
+ *   The file git left on disk was 54 B: 36 NULs, then "\tfilemode = true".
+ *   It was never a missing syscall and never the file backend: the trace shows
+ *   open → write(36) → write(1) → write(17) → rename, every call returning its
+ *   full byte count, and web/x64-alpine/web/vfs.mjs stores exactly the bytes
+ *   bytes it is handed.  What happened is that git rewrites a config file by
+ *   mmap(MAP_PRIVATE)-ing the old one and copying the kept lines OUT OF THE
+ *   MAPPING, and a direct module's mmap(2) only carved zeroed memory out of
+ *   its window row (sysMmapDirect → directMmap) — nothing ever read the
+ *   descriptor.  So git copied NULs, wrote them back over its own config, and
+ *   then could not parse the result.  adapter.mjs now fills a file-backed
+ *   mapping from the descriptor (directFillFileMapping).
  *
- *   Check 8 therefore asserts the FAILURE text and turns red if it ever
- *   disappears, telling whoever fixed the write path to promote the
- *   init/add/commit/log checks this gap currently blocks.  A green run means
- *   "git ships and runs in the browser"; it does NOT mean "git init works",
- *   and the PASS line says so out loud.
+ *   Check 5 grades the chain that gap used to block, verbatim, for real:
+ *   `git init`, the config file's own first lines, and `git config --file ...`
+ *   reading that rewritten file back (check 5's tail).  `status --short` with
+ *   the untracked scan off (check 5's last step) and `/usr/bin/iconv`
+ *   (check 6, the readv(2) sibling row) also have to work.
+ *
+ * WHAT IS PINNED AS A REMAINING DEFECT (asserted, not hidden)
+ *   `git add a.txt` dies inside the lifted row in the browser: the guest
+ *   reports `[x4d] wait4 parent=1 child=N status=11 exit=139 sig=11` and the
+ *   shell sees `$?=139`.  It dies before publishing the index (`wc -c <
+ *   .git/index` answers "sh: can't open .git/index: no such file"), so `git
+ *   commit` and `git log` then fail with exit 128 on the `.git/index.lock` the
+ *   crash left behind ("a git process may have crashed in this repository
+ *   earlier: remove the file manually to continue").  Those four are graded as
+ *   pins: if the crash is fixed, the pins go red and this file has to be
+ *   rewritten.  Node-side the same chain is rc=0 with a 104-byte index, so it
+ *   is not the file backend, the mmap fill or readv.  Two attribution probes
+ *   run in the same boot (`update-index --add`, `-c core.preloadIndex=0 add`);
+ *   they are reported, never graded.
+ *
+ * WHAT STILL DOES NOT WORK (graded as gaps, not hidden)
+ *   `git status` with the untracked-file scan ON (i.e. plain `git status`,
+ *   `--porcelain`, `-uall`) dies with `guest trap … reason 4` and exit 132:
+ *   x64lang's direct backend has no lifted target for a control-flow edge in
+ *   git's untracked path.  That is a lifting gap in the module, not the write
+ *   path, so the graded step runs `git -c status.showUntrackedFiles=no
+ *   --no-pager status --short`, which does work, and check 8 says out loud
+ *   that the plain form is still red.  https (clone/fetch/push) cannot work by
+ *   construction: the row was built with NO_CURL=1 NO_OPENSSL=1
+ *   (docs/PROVENANCE.md).
  *
  * Usage:
  *   node tools/wasm-browser/build-x64-alpine.mjs   # stage web/dist
  *   node web/x64-alpine/tests/check-firmware-git-chromium.mjs
  *
  * Success ends with exactly one line (wrapped here, printed as one line):
- * PASS: firmware git — git version 2.49.1 from the container's own row;
- *   git init pinned as a KNOWN GAP (bad config line 1, exit 128)
+ * PASS: firmware git — git version 2.49.1 from the container's own row; init,
+ *   the config it rewrote, status --short and iconv/readv work; the `git add`
+ *   SIGSEGV is pinned as a gap
  */
 import { spawn } from 'node:child_process';
 import { promises as fsp } from 'node:fs';
@@ -90,15 +116,86 @@ const PLUMBING_MIN = 100;
 
 const VERSION_CMD = 'git --version';
 const VERSION_TEXT = 'git version 2.49.1';
-const GAP_DIR = '/tmp/gap';
-const GAP_CMD = 'git init ' + GAP_DIR;
-const GAP_FATAL = 'fatal: bad config line 1 in file ' + GAP_DIR
-	+ '/.git/config';
-const GAP_EXIT = 128;
+/* The repository chain the pinned gap used to block.  Each line is typed at
+ * the guest shell followed by `; echo c6os-<name>=$?`: the marker proves the
+ * command ran to completion (a terminal gives nothing else) and carries the
+ * shell's own exit code, and `wants` are the verbatim fragments the command
+ * has to have printed.  `dir` prefixes `cd REPO_DIR`, `argv` is the shell's own
+ * argv as the [x4d] log records it. */
+const REPO_DIR = '/tmp/gitchain';
+/* What has to WORK, graded for real: exit 0 in the shell, exit 0 in the guest,
+ * and the verbatim fragment in the terminal. */
+const CHAIN = [
+	{ name: 'init', cmd: 'git init ' + REPO_DIR,
+		argv: ['git', 'init', REPO_DIR],
+		wants: ['Initialized empty Git repository in ' + REPO_DIR + '/.git/'] },
+	/* What git actually left in the file it rewrote through a private mapping:
+	 * the victim of the bug directFillFileMapping() fixed. */
+	{ name: 'config', cmd: 'sed -n 1,3p ' + REPO_DIR + '/.git/config',
+		wants: ['[core]', 'repositoryformatversion = 0', 'filemode = true'] },
+];
+/* What is a KNOWN, PINNED defect: `git add` takes a SIGSEGV inside the lifted
+ * row in the browser, and everything downstream dies on the `.git/index.lock`
+ * it leaves behind.  `rc`/`exit` are the numbers that must appear, and `sig`
+ * pins the wait4 line's `sig=11`.  Node-side the SAME chain is rc=0 with a
+ * 104-byte index, so this is not the file backend, the mmap fill or readv -- it
+ * is a separate remaining defect, and it is asserted here so nobody can
+ * mistake it for an accidental red or quietly forget it. */
+const PINS = [
+	{ name: 'add', dir: true, pin: true, rc: 139, exit: 139, sig: 11,
+		cmd: 'echo hello > a.txt; git add a.txt',
+		argv: ['git', 'add', 'a.txt'],
+		wants: ['git add a.txt'] },
+	/* The proof that it died before publishing the index: no .git/index at all.
+	 * (This busybox has no `test`/`[` applet, hence `wc -c` and its rc=1.) */
+	{ name: 'index', dir: true, pin: true, rc: 1,
+		cmd: 'wc -c < .git/index',
+		wants: ["can't open .git/index: no such file"] },
+	{ name: 'commit', dir: true, pin: true, rc: 128, exit: 128,
+		cmd: 'git -c user.email=a@b -c user.name=a commit -m first',
+		argv: ['git', '-c', 'user.email=a@b', '-c', 'user.name=a', 'commit',
+			'-m', 'first'],
+		wants: ["an editor opened by 'git commit'",
+			'remove the file manually to continue'] },
+	{ name: 'log', dir: true, pin: true, rc: 128, exit: 128,
+		cmd: 'git --no-pager log --oneline',
+		argv: ['git', '--no-pager', 'log', '--oneline'],
+		wants: ["fatal: your current branch 'master' does not have any"
+			+ ' commits yet'] },
+];
+/* Attribution probes for the pinned crash, recorded and reported but never
+ * graded: `update-index` is the plumbing half of `add` (no builtin/add, no
+ * its own preload of the work tree), and `core.preloadIndex=0` turns off the
+ * threaded index preload that `add` runs before it reads the index. */
+const PROBES = [
+	{ name: 'uidx', dir: true, probe: true,
+		cmd: 'rm -f .git/index.lock; git update-index --add a.txt',
+		argv: ['git', 'update-index', '--add', 'a.txt'] },
+	{ name: 'nopreload', dir: true, probe: true,
+		cmd: 'rm -f .git/index.lock; git -c core.preloadIndex=0 add a.txt',
+		argv: ['git', '-c', 'core.preloadIndex=0', 'add', 'a.txt'] },
+];
+/* Graded last, because the probes above decide what the index holds: if one of
+ * them managed to stage a.txt, `status --short` has to print it; if none did,
+ * the correct answer for an empty index with the untracked scan off is silence.
+ * Either way the row must EXEC and exit 0 -- it must not trap. */
+const STATUS_STEP = { name: 'status', dir: true,
+	cmd: 'echo more >> a.txt; git -c status.showUntrackedFiles=no --no-pager'
+		+ ' status --short',
+	argv: ['git', '-c', 'status.showUntrackedFiles=no', '--no-pager',
+		'status', '--short'],
+	wants: [] };
+/* Pinned so the report says it out loud: with the untracked-file scan ON,
+ * `git status` dies on a guest trap (x64lang has no lifted control-flow target
+ * in that path) instead of printing.  The graded step runs it switched off. */
+const STATUS_GAP_CMD = 'git status --porcelain';
+/* The sibling row: /usr/bin/iconv (module row 3 of the same container), whose
+ * only missing piece was readv(2). */
+const ICONV_CMD = 'iconv -f utf-8 -t utf-8 /etc/alpine-release';
 
 const PASS_LINE = 'PASS: firmware git — ' + VERSION_TEXT + ' from the'
-	+ ' container\'s own row; git init pinned as a KNOWN GAP (bad config'
-	+ ' line 1, exit ' + GAP_EXIT + ')';
+	+ ' container\'s own row; init, the config it rewrote, status --short'
+	+ ' and iconv/readv work; the `git add` SIGSEGV is pinned as a gap';
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const log = (...a) => console.log('[check-fw-git]', ...a);
@@ -309,9 +406,12 @@ function execFor(lines, wantPath, argvText) {
 	return { line, pid, argvLine: argvLine || null };
 }
 
+/** The wait4 line for a pid.  `fork parent=1 child=N` carries the same
+ * ` child=N ` shape, and a fork line has no exit code at all, so this filters
+ * on wait4 first -- grading a chain step against a fork line reports NaN. */
 function exitForPid(lines, pid) {
 	if (!pid) return null;
-	const hits = lines.filter((l) => (' ' + l)
+	const hits = lines.filter((l) => l.includes('wait4') && (' ' + l)
 		.indexOf(' child=' + pid + ' ') > 0);
 	if (!hits.length) return null;
 	const line = hits[hits.length - 1];
@@ -511,58 +611,204 @@ async function main() {
 			typeof verOut === 'string' && verOut.includes(VERSION_TEXT),
 			JSON.stringify(String(verOut || '').slice(-260)));
 		record('version: the guest exited 0', !!verExit && verExit.exit === 0,
-			verExit ? verExit.line : 'no wait4 line for pid ' + verPid);
+			verExit ? verExit.line : 'no wait4 line for pid '
+				+ (verExec && verExec.pid));
 		record('shell: it did not answer "not found" (PATH resolved the row)',
 			!/git: not found|applet not found/i.test(await transcript()),
 			JSON.stringify((await transcript()).trim().split('\n').slice(-3)));
 
-		/* ---- 5. the KNOWN GAP, pinned verbatim -------------------------- *
-		 * `git init` writes .git/config twice: template, then the
-		 * read-modify-write that adds core.filemode.  The rewrite lands on
-		 * disk as 36 NULs + "\tfilemode = true", so git's own parse dies.
-		 * The trace shows no failed syscall on that path — every write
-		 * returned its full count — which is why this is graded as a write
-		 * -path defect of the program rows and NOT as a missing syscall.
-		 * The suite asserts the failure text: when the adapter is fixed the
-		 * text stops appearing, this record fails, and the maintainer is
-		 * told to promote the init/add/commit/log checks. */
-		await evalInPage(cdp, 'window.__C6OS.type('
-			+ JSON.stringify(GAP_CMD + '\r') + ')');
-		const gapOut = await waitFor(cdp, TRANSCRIPT_EXPR,
-			(t) => /bad config line|Initialized empty Git/.test(String(t)),
-			RUN_TIMEOUT_MS, 'the git init verdict in the transcript')
-			.catch(() => null);
-		const gapLog = (await evalInPage(cdp, X4D_EXPR).catch(() => [])) || [];
-		const gapExec = execFor(gapLog, GIT_PATH,
-			'argv=["git","init","' + GAP_DIR + '"]');
-		const gapExit = exitForPid(gapLog, gapExec && gapExec.pid);
-		const gapText = String(gapOut || '');
-		const broken = gapText.includes(GAP_FATAL);
-		const fixed = gapText.includes('Initialized empty Git repository');
-		if (broken) {
-			noteGap('git init ships broken in the guest', GAP_FATAL + ', exit '
-				+ (gapExit ? gapExit.exit : '?') + ' — the promoted program'
-				+ ' rows\' write path (web/x64-alpine/web/adapter.mjs) stores'
-				+ ' the rewrite as NULs; no syscall on that path failed, so'
-				+ ' this is NOT an unmapped-syscall problem');
-			record('gap: git init died with the pinned message',
-				!!gapExit && gapExit.exit === GAP_EXIT,
-				gapExit ? gapExit.line : 'no wait4 line; transcript tail '
-					+ JSON.stringify(gapText.slice(-260)));
-			record('gap: add/commit/log are blocked behind it (not run here)',
-				true, 'git add/commit/log need a repository; `git init` is the'
-					+ ' blocker, so this suite does not pretend to grade them');
-		} else if (fixed) {
-			record('KNOWN GAP CLOSED: git init now works — promote the'
-				+ ' init/add/commit/log checks in this suite', false,
-				'transcript says "' + (gapText.match(/Initialized empty Git[^\n]*/)
-					|| [''])[0] + '"; see the header of this file');
-		} else {
-			record('gap: git init produced neither the pinned failure nor a'
-				+ ' repository', false, 'transcript tail '
-				+ JSON.stringify(gapText.slice(-400)) + '; log tail '
-				+ JSON.stringify(gapLog.slice(-4)));
+		/* ---- 5. the chain: graded green, plus the pinned red ------------- *
+		 * What the "bad config line 1" gap used to block is now asserted for
+		 * real: the mmap fix (directFillFileMapping in web/adapter.mjs) made
+		 * `git init` and the config git rewrote through a private mapping work.
+		 * Each step is typed, waited for on its own marker, then graded three
+		 * ways -- verbatim fragment in the terminal, the shell's `$?`, and the
+		 * guest's wait4 exit for the exec'd row.  PINS grade against the
+		 * numbers they must fail with, so the remaining `git add` SIGSEGV
+		 * cannot be mistaken for an accident in either direction. */
+		const steps = [];
+		const probes = [];
+		const expectedFatal = [];
+		let prevTag = null;
+		for (const step of [...CHAIN, ...PINS, ...PROBES, STATUS_STEP]) {
+			const tag = 'c6os-' + step.name + '=';
+			/* The pty echoes the typed line back, and that echo contains the
+			 * literal `c6os-init=$?`.  Only the shell's own answer has a digit
+			 * after the `=`, so the wait is on `tag + \d`, not on the tag. */
+			const done = new RegExp(tag + '(\\d+)');
+			const line = (step.dir ? 'cd ' + REPO_DIR + '; ' : '') + step.cmd
+				+ '; echo ' + tag + '$?';
+			await evalInPage(cdp, 'window.__C6OS.type('
+				+ JSON.stringify(line + '\r') + ')');
+			const out = await waitFor(cdp, TRANSCRIPT_EXPR,
+				(t) => done.test(String(t)), RUN_TIMEOUT_MS,
+				'`' + step.name + '` to finish')
+				.catch(() => null);
+			const text = String(out === null ? await transcript() : out);
+			/* Grade only this command's window: from the previous step's answer
+			 * to this one's.  A length-based slice of a growing buffer breaks
+			 * when xterm scrolls old lines off the screen; the tags are unique
+			 * strings, so anchoring on them survives scrolling, and the echoed
+			 * `echo c6os-init=$?` line always sits before the answer. */
+			const endIdx = text.lastIndexOf(tag) + tag.length;
+			const startIdx = prevTag ? text.lastIndexOf(prevTag) : -1;
+			const tail = startIdx >= 0 && startIdx < endIdx
+				? text.slice(startIdx + prevTag.length, endIdx)
+				: text.slice(Math.max(0, endIdx - 6000), endIdx);
+			prevTag = tag;
+			const rows = (await evalInPage(cdp, X4D_EXPR).catch(() => []))
+				|| [];
+			const exec = step.argv ? execFor(rows, GIT_PATH,
+				'argv=' + JSON.stringify(step.argv)) : null;
+			const exit = step.argv ? exitForPid(rows, exec && exec.pid) : null;
+			const rc = Number((done.exec(text) || [])[1]);
+			const row = { name: step.name, pin: !!step.pin,
+				rc: Number.isFinite(rc) ? rc : null,
+				exec: exec ? exec.pid : null,
+				exit: exit ? exit.exit : null,
+				line: exit ? exit.line : '' };
+			if (step.probe) {
+				/* Measured for attribution, never graded.  Both probes take the
+				 * same sig=11 as `add` in this boot, and that IS the finding, so
+				 * their pids join the expected-fatal set below.  If a probe
+				 * stages a.txt, `status --short` has to report it: the index
+				 * reaching status through the file backend, proven in a boot. */
+				probes.push(row);
+				if (exec) expectedFatal.push(String(exec.pid));
+				if (rc === 0 && STATUS_STEP.wants.length === 0) {
+					STATUS_STEP.wants = ['a.txt'];
+				}
+				continue;
+			}
+			const wantRc = step.rc === undefined ? 0 : step.rc;
+			const wantExit = step.exit === undefined ? 0 : step.exit;
+			const missing = step.wants.filter((w) => !tail.includes(w));
+			const kind = step.pin ? 'pin' : 'chain';
+			steps.push(row);
+			record(kind + '/' + step.name + ': the terminal shows '
+				+ JSON.stringify(step.wants), missing.length === 0,
+				missing.length ? 'missing ' + JSON.stringify(missing)
+					+ ' from ' + JSON.stringify(tail.slice(-260))
+					: 'all present');
+			record(kind + '/' + step.name + ': the shell saw exit ' + wantRc,
+				rc === wantRc, '$?=' + rc);
+			if (step.argv) {
+				record(kind + '/' + step.name + ': ' + JSON.stringify(step.argv)
+					+ ' ran as its own exec of the firmware row', !!exec,
+					exec ? exec.line : 'no exec line for that argv; log tail '
+						+ JSON.stringify(rows.slice(-4)));
+				const sigOk = !step.sig
+					|| new RegExp('sig=' + step.sig).test(row.line);
+				record(kind + '/' + step.name + ': the guest exited ' + wantExit
+					+ (step.sig ? ' on sig=' + step.sig : ''),
+					!!exit && exit.exit === wantExit && sigOk,
+					exit ? exit.line : 'no wait4 line for pid ' + row.exec);
+				if (step.pin && exec) expectedFatal.push(String(exec.pid));
+			}
 		}
+		/* And the config rewrite left no NUL hole: git has to parse its own
+		 * file back, which is exactly what `bad config line 1` said it could
+		 * not do before directFillFileMapping(). */
+		await evalInPage(cdp, 'window.__C6OS.type('
+			+ JSON.stringify('git config --file ' + REPO_DIR
+				+ '/.git/config core.filemode; echo c6os-parse=$?\r') + ')');
+		const parseOut = await waitFor(cdp, TRANSCRIPT_EXPR,
+			(t) => /c6os-parse=\d/.test(String(t)), RUN_TIMEOUT_MS,
+			'git to re-parse its own config').catch(() => null);
+		record('config: git reads its rewritten config back ("true")',
+			/true[\s\S]{0,24}c6os-parse=0/.test(String(parseOut || '')),
+			JSON.stringify(String(parseOut || '').slice(-200)));
+		const goneRe = /(bad config line[^\n]*|unable to unpack[^\n]*|Function)/;
+		record('config: the pinned gap text is gone for good',
+			!/(bad config line|unable to unpack|Function not implemented)/
+				.test(await transcript()),
+			JSON.stringify(((await transcript()).match(goneRe) || [''])[0]));
+
+		/* ---- 6. the sibling row: readv(2) and /usr/bin/iconv ------------- *
+		 * The other half of the family.  x86-64 syscall 19 (readv) had no row
+		 * in the adapter at all, so it answered -ENOSYS, and readv(2) is what
+		 * musl's buffered stdio uses: `/usr/bin/iconv -f utf-8 -t utf-8
+		 * /etc/alpine-release` died with "Function not implemented" (rc 1)
+		 * while the row itself exec'd fine.  Now that sysReadv() exists it
+		 * converts, and the transcript proves it in the same boot. */
+		await evalInPage(cdp, 'window.__C6OS.type('
+			+ JSON.stringify(ICONV_CMD + '; echo c6os-iconv=$?\r') + ')');
+		const icoOut = await waitFor(cdp, TRANSCRIPT_EXPR,
+			(t) => /c6os-iconv=\d/.test(String(t)), RUN_TIMEOUT_MS,
+			'`/usr/bin/iconv` to finish').catch(() => null);
+		const icoText = String(icoOut || '');
+		record('readv: iconv converts /etc/alpine-release (no ENOSYS)',
+			/c6os-iconv=0/.test(icoText)
+			&& !/Function not implemented/.test(icoText)
+			&& /\d\.\d/.test(icoText), JSON.stringify(icoText.slice(-200)));
+		const icoExec = execFor((await evalInPage(cdp, X4D_EXPR)
+			.catch(() => [])) || [], '/usr/bin/iconv', null);
+		record('readv: it was the container\'s own /usr/bin/iconv row',
+			!!icoExec, (icoExec && icoExec.line) || 'no exec line for iconv');
+
+		/* ---- 7. no regression: nothing UNPINNED may die ------------------ *
+		 * The graded steps have to exit 0.  The pinned ones die with the codes
+		 * recorded above (sig=11 for add, 128 for the commit/log that inherit
+		 * its stale .git/index.lock), and the attribution probes crash with the
+		 * same sig=11 -- that is the finding, said out loud in check 8 -- so the
+		 * filter works on pids: a fatal exit from any pid outside that set, or
+		 * any `guest trap` / `bad guest address` line, is a regression.
+		 * `Function not implemented` would mean a syscall went missing again. */
+		const allLog = (await evalInPage(cdp, X4D_EXPR).catch(() => [])) || [];
+		const isExpected = (l) => expectedFatal.some((p) => l.includes(
+			' child=' + p + ' '));
+		const bad = /exit=(128|132|134|135|139)\b|guest trap|bad guest address/;
+		const hard = allLog.filter((l) => bad.test(l) && !isExpected(l));
+		record('no-regression: no unpinned exec trapped, fatalled or segfaulted',
+			hard.length === 0, JSON.stringify(hard.slice(-3)));
+		const tr = await transcript();
+		const ugly = new RegExp('applet not found|command not found'
+			+ '|Function not implemented|Illegal instruction|Bus error', 'i');
+		record('no-regression: no missing syscall, applet or illegal instr',
+			!ugly.test(tr), JSON.stringify((tr.match(ugly) || [''])[0]));
+
+		/* ---- 8. the gaps, said out loud ---------------------------------- */
+		/* The attribution probes above are the only way this suite can say what
+		 * `git add`'s SIGSEGV is NOT: node-side the same chain is rc=0 with a
+		 * 104-byte index, and if plumbing/`preloadIndex=0` gets the file staged
+		 * in this very boot then the fault is inside builtin/add's own path. */
+		const uidx = probes.find((p) => p.name === 'uidx');
+		const npl = probes.find((p) => p.name === 'nopreload');
+		let why = 'not attributed: neither probe returned in time';
+		if (npl && npl.rc === 0) {
+			why = '`git -c core.preloadIndex=0 add` exits 0 in the same boot, so'
+				+ ' the fault is in the threaded index preload add runs before it'
+				+ ' reads the index (update-index rc=' + (uidx && uidx.rc) + ')';
+		} else if (uidx && uidx.rc === 0) {
+			why = '`git update-index --add` exits 0 while `git add` dies, so the'
+				+ ' fault is in builtin/add itself, not in the index write path,'
+				+ ' the file backend or readv; preload off did not help (rc '
+				+ (npl && npl.rc) + ')';
+		} else if (uidx || npl) {
+			why = 'neither probe staged the file (update-index rc='
+				+ (uidx && uidx.rc) + ', preloadIndex=0 rc=' + (npl && npl.rc)
+				+ '): every command that publishes an index dies with sig=11 in'
+				+ ' this browser while the reader (`git status --short`) exits 0'
+				+ ' in the same boot, so it is neither builtin/add nor the'
+				+ ' threaded preload -- look at the index-publish path'
+				+ ' (hold_locked_index/write_locked_index: O_EXCL create, pwrite,'
+				+ ' fsync, rename) against the async file backend of the Worker';
+		}
+		const addRow = steps.find((s) => s.name === 'add') || {};
+		noteGap('git add SIGSEGVs inside the lifted row (pinned as pin/add)',
+			'`git add a.txt` -> ' + (addRow.line || '[x4d] wait4 status=11'
+				+ ' exit=139 sig=11') + ' and the shell sees $?='
+				+ addRow.rc + '; it dies before publishing .git/index'
+				+ ' (pin/index: "sh: can\'t open .git/index: no such file"), so'
+				+ ' commit/log inherit a stale .git/index.lock and exit 128'
+				+ ' (pin/commit, pin/log). Node-side the same chain is rc=0 with'
+				+ ' a 104-byte index -> not the file backend, the mmap fill or'
+				+ ' readv. ' + why + '.');
+		noteGap('git status with the untracked-file scan ON still traps',
+			'`' + STATUS_GAP_CMD + '` dies with a guest trap (x64lang has no'
+			+ ' lifted control-flow target for that path), exit 132; the graded'
+			+ ' step runs `git -c status.showUntrackedFiles=no status --short`,'
+			+ ' which works. Not a write-path or syscall problem.');
 
 		record('page: no uncaught exceptions', pageErrors.length === 0,
 			pageErrors.slice(0, 3).join(' | '));
@@ -583,10 +829,13 @@ async function main() {
 					mode: '0' + (pre.entry.mode & 0o7777).toString(8) } : null },
 			url: probe && probe.href,
 			version: { exec: verExec || null, exit: verExit && verExit.exit },
-			gap: { cmd: GAP_CMD, pinned: GAP_FATAL,
-				exec: (gapExec && gapExec.line || '').slice(0, 200) || null,
-				argv: (gapExec && gapExec.argvLine || '').slice(0, 200) || null,
-				exit: gapExit && gapExit.exit },
+			chain: steps.filter((s) => !s.pin),
+			pinned: steps.filter((s) => s.pin),
+			addProbes: probes,
+			attribution: why,
+			statusGap: 'with the untracked-file scan ON, `' + STATUS_GAP_CMD
+				+ '` still dies on a guest trap (exit 132) — an x64lang'
+				+ ' control-flow gap, not a write-path or syscall one',
 			https: 'NO_CURL=1 NO_OPENSSL=1: clone/fetch/push over https cannot'
 				+ ' work by construction (docs/PROVENANCE.md)',
 		}, null, 2));
@@ -609,8 +858,13 @@ async function main() {
 					+ String(pre.row.sha256).slice(0, 16) : 'MISSING'),
 			'command=' + VERSION_CMD + ' -> ' + VERSION_TEXT
 				+ ' exit=' + (verExit && verExit.exit),
-			'command=' + GAP_CMD + ' -> pinned ' + GAP_FATAL
-				+ ' exit=' + (gapExit && gapExit.exit),
+			...steps.map((s) => (s.pin ? 'pinned/' : 'chain/') + s.name
+				+ ' rc=' + s.rc + ' guest=' + (s.exit === null ? '-' : s.exit)
+				+ (s.line ? ' ' + s.line : '')),
+			...probes.map((p) => 'probe/' + p.name + ' rc=' + p.rc
+				+ ' guest=' + (p.exit === null ? '-' : p.exit)),
+			'command=' + ICONV_CMD + ' -> c6os-iconv='
+				+ (String(icoText).match(/c6os-iconv=(\d+)/) || [])[1],
 			'known gaps:',
 			...gaps.map((g) => '  - ' + g),
 			'--- transcript ---',
@@ -621,7 +875,8 @@ async function main() {
 		console.log(PASS_LINE);
 	} catch (err) {
 		console.error('FAIL: firmware git — ' + VERSION_TEXT + ' from the'
-			+ ' container\'s own row, git init pinned as a KNOWN GAP');
+			+ ' container\'s own row; init/config/status/iconv expected to work'
+			+ ' and the `git add` SIGSEGV expected to be pinned as recorded');
 		console.error(String(err && err.stack ? err.stack : err));
 		try {
 			const diag = await evalInPage(cdp,
