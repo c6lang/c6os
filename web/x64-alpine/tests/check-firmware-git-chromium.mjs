@@ -1,0 +1,652 @@
+#!/usr/bin/env node
+/*
+ * check-firmware-git-chromium.mjs — /usr/bin/git, from the published
+ * container, inside a real browser.
+ *
+ * WHY THIS FILE EXISTS
+ *   image/image-uya.c6img.gz carries ten module rows.  The tenth is
+ *   /usr/bin/git: 115,207,267 B of x64lang output lifted from a 4,097,368 B
+ *   stripped git-2.49.1 (recipe web/x64-alpine/image/git/build.sh — an
+ *   upstream SOURCE build, because Alpine's own git cannot be lifted: its
+ *   libpcre2-8 trips "unsupported two-byte opcode 0x0f c5" in
+ *   pcre2_compile_8).  Nothing else in the repo proves that row is USABLE:
+ *   check-default-image-node.mjs grades the manifest,
+ *   check-single-file-boot-node.mjs grades a node boot.
+ *
+ *   This suite boots the staged deploy (node
+ *   tools/wasm-browser/build-x64-alpine.mjs -> web/dist) from a URL that
+ *   carries NO git parameter of any kind, and types `git --version` at the
+ *   guest shell.  ash finds the name on PATH, execve() resolves it to the
+ *   container's own row, the adapter swaps the module in, git answers.
+ *   Check 6 proves no runtime install was involved, so a pass cannot be the
+ *   ?wlDemo=-style override route in disguise.
+ *
+ * WHAT IT DOES NOT CLAIM — the pinned KNOWN GAP
+ *   `git init` fails in the guest, and this suite pins that failure verbatim
+ *   rather than hiding it:
+ *
+ *     $ git init /tmp/gap
+ *     fatal: bad config line 1 in file /tmp/gap/.git/config      (exit 128)
+ *
+ *   The file git leaves on disk is 54 B: 36 NULs, then "\tfilemode = true".
+ *   The syscall trace (trace:true) shows git's own rewrite of the config
+ *   (open → write(36) → write(1) → write(17) → rename) with EVERY call
+ *   returning success and the full byte count, and no -ENOSYS anywhere on
+ *   that path.  So this is not a missing-syscall problem: it is the write
+ *   path of the promoted program rows (web/x64-alpine/web/adapter.mjs), out
+ *   of scope for the lane that packaged the row.  The neighbouring real
+ *   missing syscall is x86-64 syscall 19 (readv, unnamed in the adapter's
+ *   table), which already kills the /usr/bin/iconv row (row 3):
+ *   "iconv: /etc/alpine-release: Function not implemented".
+ *
+ *   Check 8 therefore asserts the FAILURE text and turns red if it ever
+ *   disappears, telling whoever fixed the write path to promote the
+ *   init/add/commit/log checks this gap currently blocks.  A green run means
+ *   "git ships and runs in the browser"; it does NOT mean "git init works",
+ *   and the PASS line says so out loud.
+ *
+ * Usage:
+ *   node tools/wasm-browser/build-x64-alpine.mjs   # stage web/dist
+ *   node web/x64-alpine/tests/check-firmware-git-chromium.mjs
+ *
+ * Success ends with exactly one line (wrapped here, printed as one line):
+ * PASS: firmware git — git version 2.49.1 from the container's own row;
+ *   git init pinned as a KNOWN GAP (bad config line 1, exit 128)
+ */
+import { spawn } from 'node:child_process';
+import { promises as fsp } from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { startPagesServer } from '../../../tools/wasm-browser/serve-pages.mjs';
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const REPO = path.resolve(HERE, '..', '..', '..');
+const DIST = process.env.C6OS_DIST
+	? path.resolve(process.env.C6OS_DIST)
+	: path.join(REPO, 'web', 'dist');
+const LOG_DIR = process.env.C6OS_LOG_DIR
+	|| path.join(REPO, 'build', 'x64-alpine-tests');
+const CHROMIUM = process.env.CHROMIUM || '/usr/bin/chromium';
+/* 417 MB of container, then a 115 MB module instantiated at execve(): both
+ * timeouts are larger than the wl-demo suite's on purpose. */
+const BOOT_TIMEOUT_MS = Number(process.env.C6OS_BOOT_TIMEOUT_MS || 420000);
+const RUN_TIMEOUT_MS = Number(process.env.C6OS_RUN_TIMEOUT_MS || 240000);
+const CONTAINER_REL = 'image/image-uya.c6img.gz';
+
+/* The tenth row, measured (web/x64-alpine/image/build-uya-image.mjs).  A
+ * container without THIS row cannot pass, and neither can one that swapped it
+ * for a different build: argv is baked into the module. */
+const GIT_PATH = '/usr/bin/git';
+const GIT_MODULE_BYTES = 115207267;
+const GIT_MODULE_SHA256
+	= '32b3dacbb71caee3a479235ca8fb8ea2209d5d6147eb1bff'
+	+ 'f6fa74a5daf62124';
+const GIT_ELF_SHA256
+	= '55b835046cbb3b0762bb9287a036bcab4166e5cbd66c3c97'
+	+ 'baaf239e5fd4e12b';
+const GIT_TABLE_INDEX = 9;
+const PLUMBING_MIN = 100;
+
+const VERSION_CMD = 'git --version';
+const VERSION_TEXT = 'git version 2.49.1';
+const GAP_DIR = '/tmp/gap';
+const GAP_CMD = 'git init ' + GAP_DIR;
+const GAP_FATAL = 'fatal: bad config line 1 in file ' + GAP_DIR
+	+ '/.git/config';
+const GAP_EXIT = 128;
+
+const PASS_LINE = 'PASS: firmware git — ' + VERSION_TEXT + ' from the'
+	+ ' container\'s own row; git init pinned as a KNOWN GAP (bad config'
+	+ ' line 1, exit ' + GAP_EXIT + ')';
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const log = (...a) => console.log('[check-fw-git]', ...a);
+
+/* ------------------------------------------------------------- CDP plumbing */
+
+function connectCdp(wsUrl) {
+	return new Promise((resolve, reject) => {
+		const ws = new WebSocket(wsUrl);
+		const pending = new Map();
+		const listeners = new Map();
+		let nextId = 1;
+		let opened = false;
+		let closed = false;
+		const api = {
+			send(method, params = {}) {
+				if (closed) {
+					return Promise.reject(new Error('CDP closed before '
+						+ method));
+				}
+				const id = nextId++;
+				return new Promise((res, rej) => {
+					const timer = setTimeout(() => {
+						pending.delete(id);
+						rej(new Error('CDP timeout: ' + method));
+					}, 30000);
+					pending.set(id, {
+						resolve: (v) => { clearTimeout(timer); res(v); },
+						reject: (e) => { clearTimeout(timer); rej(e); },
+					});
+					ws.send(JSON.stringify({ id, method, params }));
+				});
+			},
+			on(method, fn) {
+				if (!listeners.has(method)) listeners.set(method, []);
+				listeners.get(method).push(fn);
+			},
+			close() {
+				try { ws.close(); } catch { /* ignore */ }
+			},
+		};
+		ws.addEventListener('open', () => { opened = true; resolve(api); });
+		ws.addEventListener('error', () => {
+			if (!opened) reject(new Error('DevTools websocket error'));
+		});
+		ws.addEventListener('close', () => {
+			closed = true;
+			for (const p of pending.values()) p.reject(new Error('CDP closed'));
+			pending.clear();
+		});
+		ws.addEventListener('message', (event) => {
+			let msg;
+			try { msg = JSON.parse(event.data); } catch { return; }
+			if (msg.id) {
+				const p = pending.get(msg.id);
+				if (p) {
+					pending.delete(msg.id);
+					if (msg.error) {
+						p.reject(new Error(msg.error.message
+							|| JSON.stringify(msg.error)));
+					} else p.resolve(msg.result);
+				}
+			} else if (msg.method) {
+				for (const fn of listeners.get(msg.method) || []) {
+					try { fn(msg.params || {}); } catch { /* ignore */ }
+				}
+			}
+		});
+	});
+}
+
+async function waitDevToolsPort(profileDir, timeoutMs) {
+	const file = path.join(profileDir, 'DevToolsActivePort');
+	const deadline = Date.now() + timeoutMs;
+	while (Date.now() < deadline) {
+		try {
+			const text = await fsp.readFile(file, 'utf8');
+			const port = parseInt(text.split(/\r?\n/)[0], 10);
+			if (Number.isInteger(port) && port > 0) return port;
+		} catch { /* not written yet */ }
+		await sleep(50);
+	}
+	throw new Error('chromium did not write DevToolsActivePort');
+}
+
+async function waitPageTarget(port, timeoutMs) {
+	const deadline = Date.now() + timeoutMs;
+	while (Date.now() < deadline) {
+		try {
+			const res = await fetch('http://127.0.0.1:' + port + '/json/list');
+			if (res.ok) {
+				const list = await res.json();
+				const page = list.find((t) => t.type === 'page'
+					&& t.webSocketDebuggerUrl);
+				if (page) return page;
+			}
+		} catch { /* retry */ }
+		await sleep(100);
+	}
+	throw new Error('no page target');
+}
+
+async function evalInPage(cdp, expression, opts = {}) {
+	const result = await cdp.send('Runtime.evaluate', {
+		expression, returnByValue: true, awaitPromise: !!opts.awaitPromise,
+		userGesture: false,
+	});
+	if (result && result.exceptionDetails) {
+		throw new Error('page exception: '
+			+ (result.exceptionDetails.exception?.description
+				|| result.exceptionDetails.text));
+	}
+	return result && result.result ? result.result.value : undefined;
+}
+
+async function waitFor(cdp, expression, predicate, timeoutMs, label) {
+	const deadline = Date.now() + timeoutMs;
+	let last;
+	while (Date.now() < deadline) {
+		try {
+			last = await evalInPage(cdp, expression);
+			if (predicate(last)) return last;
+		} catch { /* the COI reload replaces the execution context */ }
+		await sleep(150);
+	}
+	const err = new Error('timeout waiting for ' + label + '; last='
+		+ JSON.stringify(last).slice(0, 800));
+	err.last = last;
+	throw err;
+}
+
+function stripAnsi(text) {
+	return String(text || '')
+		.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '')
+		.replace(/\x1b\][^\x07]*(?:\x07|\x1b\\)/g, '');
+}
+
+/* ----------------------------------------------------- the staged container */
+
+/** Read the container web/dist ACTUALLY SERVES, with the page's own parser.
+ * A row in the repo copy the deploy forgot to stage would boot a firmware with
+ * no /usr/bin/git, and ash would answer "not found" — so the bytes this test
+ * downloads are the bytes it verifies. */
+async function preflightContainer() {
+	const zlib = await import('node:zlib');
+	const { createHash } = await import('node:crypto');
+	const firmware = await import(pathToFileURL(path.join(REPO, 'web',
+		'x64-alpine', 'web', 'image-firmware.mjs')).href);
+	const gz = await fsp.readFile(path.join(DIST, CONTAINER_REL));
+	const parsed = firmware.parseFirmwareContainerAny(zlib.gunzipSync(gz));
+	const rows = parsed.manifest.modules || [];
+	const entries = parsed.manifest.entries || [];
+	const row = rows.find((r) => r.path === GIT_PATH) || null;
+	const entry = entries.find((r) => r.path === GIT_PATH) || null;
+	const bytes = row ? parsed.modules.get(row.path) : null;
+	/* /usr/libexec/git-core is what `git add`/`git commit` actually exec:
+	 * NO_INSTALL_HARDLINKS made them SYMLINKS to the binary we ship, so the
+	 * row count here is the plumbing that has to exist before any repository
+	 * command can run, and git-add has to be a link (not a missing file). */
+	const plumbing = entries.filter((e) => e.path
+		.startsWith('/usr/libexec/git-core/'));
+	const add = entries.find((e) => e.path === '/usr/libexec/git-core/git-add');
+	const desc = entries.find((e) => e.path
+		=== '/usr/share/git-core/templates/description');
+	return {
+		gzBytes: gz.length,
+		rows: rows.length,
+		entries: entries.length,
+		row,
+		entry,
+		moduleBytes: bytes ? bytes.length : 0,
+		moduleSha: bytes
+			? createHash('sha256').update(bytes).digest('hex') : '',
+		tableBase: row ? row.tableBase : null,
+		plumbing: plumbing.length,
+		addKind: add ? add.kind : null,
+		descSize: desc ? desc.size : null,
+	};
+}
+
+/* -------------------------------------------------------------- the browser */
+
+/** Every [x4d] line the Worker kept.  NOT filtered to the git path, and that
+ * matters: the execve line names the path, the wait4 line names only the pid
+ * (`wait4 parent=1 child=2 status=0 exit=0`), so a path filter silently loses
+ * the exit codes the suite grades.  Public surface only: the Worker log the
+ * page already exposes through __C6OS.status().workerLog. */
+const X4D_EXPR = `(() => (window.__C6OS.status().workerLog || [])
+	.filter((l) => /\\[x4d\\]/.test(l)).slice(-200))()`;
+
+const TRANSCRIPT_EXPR = 'window.__C6OS.termText()';
+
+/** The last "exec pid=N -> installed image <path>" line, plus its pid and the
+ * matching execve line (which is where the shell's OWN argv is visible). */
+function execFor(lines, wantPath, argvText) {
+	const re = new RegExp('exec pid=\\d+ -> installed image '
+		+ wantPath.replace(/\//g, '\\/'));
+	const execs = lines.filter((l) => re.test(l));
+	if (!execs.length) return null;
+	const line = execs[execs.length - 1];
+	const pid = (/exec pid=(\d+)/.exec(line) || [])[1];
+	if (!pid) return null;
+	const candRe = new RegExp('execve pid=' + pid + '\\b');
+	const cands = lines.filter((l) => candRe.test(l));
+	const argvLine = argvText
+		? cands.filter((l) => l.includes(argvText)).slice(-1)[0]
+		: cands.slice(-1)[0];
+	return { line, pid, argvLine: argvLine || null };
+}
+
+function exitForPid(lines, pid) {
+	if (!pid) return null;
+	const hits = lines.filter((l) => (' ' + l)
+		.indexOf(' child=' + pid + ' ') > 0);
+	if (!hits.length) return null;
+	const line = hits[hits.length - 1];
+	return { line, exit: Number((/exit=(\d+)/.exec(line) || [])[1]) };
+}
+
+async function main() {
+	let server = null;
+	let child = null;
+	let cdp = null;
+	let profileDir = null;
+	const consoleLines = [];
+	const pageErrors = [];
+	const failures = [];
+	const gaps = [];
+	const record = (name, ok, detail) => {
+		if (ok) {
+			log('ok   - ' + name + (detail ? ' (' + detail + ')' : ''));
+			return true;
+		}
+		log('FAIL - ' + name + (detail ? ' (' + detail + ')' : ''));
+		failures.push(name + (detail ? ': ' + detail : ''));
+		return false;
+	};
+	const noteGap = (name, detail) => {
+		log('GAP  - ' + name + (detail ? ' (' + detail + ')' : ''));
+		gaps.push(name + (detail ? ': ' + detail : ''));
+	};
+	const cleanup = async () => {
+		if (cdp) cdp.close();
+		if (child) {
+			try { child.kill('SIGKILL'); } catch { /* ignore */ }
+			if (child.exitCode === null) {
+				await new Promise((resolve) => {
+					const timer = setTimeout(resolve, 2000);
+					child.once('exit', () => { clearTimeout(timer); resolve(); });
+				});
+			}
+		}
+		if (server) {
+			try { await server.close(); } catch { /* ignore */ }
+		}
+		if (profileDir) {
+			try {
+				await fsp.rm(profileDir, { recursive: true, force: true });
+			} catch { /* ignore */ }
+		}
+	};
+	const workerLog = async () => {
+		try {
+			return await evalInPage(cdp, 'window.__C6OS.status().workerLog');
+		} catch { return []; }
+	};
+	const transcript = async () => stripAnsi(await evalInPage(cdp,
+		TRANSCRIPT_EXPR).catch(() => ''));
+
+	try {
+		/* ---- 1. the firmware the browser is about to download ----------- */
+		await fsp.access(CHROMIUM, 0o1).catch(() => {
+			throw new Error('chromium not executable: ' + CHROMIUM);
+		});
+		for (const rel of ['index.html', 'web/page.js', 'web/worker.js',
+			CONTAINER_REL]) {
+			const st = await fsp.stat(path.join(DIST, rel)).catch(() => null);
+			if (!st) {
+				throw new Error('the staged deploy has no ' + rel + ' under '
+					+ DIST + ' — run: node'
+					+ ' tools/wasm-browser/build-x64-alpine.mjs');
+			}
+		}
+		const pre = await preflightContainer();
+		record('container: ' + GIT_PATH + ' is a kind:"program" row',
+			!!pre.row && pre.row.kind === 'program',
+			pre.row ? pre.row.kind + ' argv=' + JSON.stringify(pre.row.argv)
+				: 'no row in ' + pre.rows + ' rows');
+		record('container: its module is the lifted git ('
+			+ GIT_MODULE_BYTES + ' B)',
+			pre.moduleBytes === GIT_MODULE_BYTES
+			&& pre.moduleSha === GIT_MODULE_SHA256,
+			pre.moduleBytes + ' B sha ' + pre.moduleSha.slice(0, 16));
+		record('container: the row names the stripped ELF it was lifted from',
+			!!pre.row && pre.row.elfSha256 === GIT_ELF_SHA256,
+			pre.row ? String(pre.row.elfSha256).slice(0, 16) : 'no row');
+		record('container: it is row ' + GIT_TABLE_INDEX + ' of the table',
+			!!pre.row && pre.row.tableBase === 4096 * (GIT_TABLE_INDEX + 1),
+			'tableBase ' + pre.tableBase);
+		record('container: the rootfs keeps a 0-byte 0755 file row',
+			!!pre.entry && pre.entry.kind === 'file' && pre.entry.size === 0
+			&& ((pre.entry.mode & 0o111) === 0o111),
+			pre.entry ? pre.entry.kind + ' size=' + pre.entry.size
+				+ ' mode=0' + (pre.entry.mode & 0o7777).toString(8)
+				: 'no entry in ' + pre.entries + ' entries');
+		record('container: the git plumbing is in (>' + PLUMBING_MIN
+			+ ' /usr/libexec/git-core rows)',
+			pre.plumbing > PLUMBING_MIN,
+			pre.plumbing + ' rows, git-add kind ' + pre.addKind);
+		record('container: the init template git copies is there',
+			pre.descSize === 73, 'templates/description ' + pre.descSize + ' B');
+
+		/* ---- 2. boot the DEFAULT page: no git parameter at all ---------- */
+		server = await startPagesServer({ port: 0, root: DIST,
+			prefix: '/c6os', quiet: false });
+		const pageUrl = new URL('index.html?debug=1', server.url).href;
+		log('server: ' + server.url + ' -> ' + DIST);
+		profileDir = await fsp.mkdtemp(path.join(os.tmpdir(),
+			'c6os-fw-git-chromium-'));
+		child = spawn(CHROMIUM, [
+			'--headless=new', '--no-sandbox', '--disable-gpu',
+			'--disable-dev-shm-usage', '--no-first-run',
+			'--no-default-browser-check', '--disable-background-networking',
+			'--disable-component-update', '--disable-sync',
+			'--disable-extensions', '--mute-audio', '--no-proxy-server',
+			'--disable-background-timer-throttling',
+			'--disable-backgrounding-occluded-windows',
+			'--disable-renderer-backgrounding', '--window-size=1400,900',
+			'--remote-allow-origins=*', '--remote-debugging-port=0',
+			'--user-data-dir=' + profileDir, 'about:blank',
+		], { stdio: ['ignore', 'pipe', 'pipe'] });
+		child.stderr.on('data', (buf) => {
+			const line = String(buf).trim();
+			if (line) consoleLines.push('[chromium] ' + line.slice(0, 400));
+		});
+		const devtoolsPort = await waitDevToolsPort(profileDir, 20000);
+		const target = await waitPageTarget(devtoolsPort, 10000);
+		cdp = await connectCdp(target.webSocketDebuggerUrl);
+		cdp.on('Runtime.consoleAPICalled', (params) => {
+			const line = '[page:' + (params.type || 'log') + '] '
+				+ (params.args || []).map((a) => a.value !== undefined
+					? a.value : a.description || a.type).join(' ');
+			consoleLines.push(line);
+		});
+		cdp.on('Runtime.exceptionThrown', (params) => {
+			const d = params.exceptionDetails || {};
+			const line = '[page:exception] '
+				+ (d.exception?.description || d.text || 'uncaught exception');
+			consoleLines.push(line);
+			pageErrors.push(line);
+		});
+		await cdp.send('Runtime.enable');
+		await cdp.send('Page.enable');
+		await cdp.send('Page.navigate', { url: pageUrl });
+
+		/* coi-serviceworker reloads once for COOP/COEP, so the first execution
+		 * context dies; waitFor tolerates that. */
+		const boot = await waitFor(cdp,
+			'(() => { try { const a = window.__C6OS; if (!a) return null;'
+			+ ' const s = a.status(); const c = a.cursor ? a.cursor() : null;'
+			+ ' return { worker: s.worker, coi: s.crossOriginIsolated,'
+			+ ' state: s.state, stage: s.stage, boot: c ? c.bootDone : null,'
+			+ ' text: String(a.termText()).slice(-160) };'
+			+ ' } catch (e) { return { err: String((e && e.message) || e) };'
+			+ ' } })()',
+			(v) => v && v.worker === true && v.coi === true
+				&& (v.boot === true || /[#$] $/.test(String(v.text || ''))),
+			BOOT_TIMEOUT_MS, 'isolated Worker + guest shell prompt');
+		log('boot: ' + JSON.stringify({ worker: boot.worker, coi: boot.coi,
+			state: boot.state, stage: boot.stage, bootDone: boot.boot }));
+		record('boot: the guest came up from the container alone',
+			boot.worker === true && boot.coi === true, JSON.stringify(boot));
+
+		/* ---- 3. nothing was installed at runtime ------------------------ */
+		const probe = await evalInPage(cdp,
+			'({ href: location.href, keys: Array.from(new URLSearchParams('
+			+ 'location.search).keys()) })');
+		record('url: this boot carries NO git parameter of any kind',
+			probe && !(probe.keys || []).some((k) => /git/i.test(k))
+			&& !/git[A-Za-z]*=/.test(String(probe.href)),
+			'params ' + JSON.stringify(probe && probe.keys) + ' href '
+			+ JSON.stringify(probe && probe.href));
+		const bootLog = await workerLog();
+		record('install: the page installed no extra program (the row is the'
+			+ ' firmware\'s own)',
+			!bootLog.some((l) => /program: installed/.test(l)),
+			JSON.stringify(bootLog.filter((l) => /program:/.test(l)).slice(0, 2)));
+
+		/* ---- 4. `git --version` at the shell prompt --------------------- */
+		await evalInPage(cdp, 'window.__C6OS.type('
+			+ JSON.stringify(VERSION_CMD + '\r') + ')');
+		const verOut = await waitFor(cdp, TRANSCRIPT_EXPR,
+			(t) => String(t).includes(VERSION_TEXT), RUN_TIMEOUT_MS,
+			'`' + VERSION_TEXT + '` in the transcript')
+			.catch(() => null);
+		const verLog = (await evalInPage(cdp, X4D_EXPR).catch(() => [])) || [];
+		const verExec = execFor(verLog, GIT_PATH,
+			'argv=["git","--version"]');
+		const verExit = exitForPid(verLog, verExec && verExec.pid);
+		record('exec: ash resolved `git` to the firmware module row',
+			!!verExec && String(verExec && verExec.line).includes(GIT_PATH),
+			(verExec && verExec.line) || ('no exec line; tail '
+				+ JSON.stringify(verLog.slice(-4))));
+		record('argv: the guest got the shell\'s own argv ["git","--version"]',
+			!!(verExec && verExec.argvLine),
+			(verExec && verExec.argvLine) || ('execve line for pid '
+				+ (verExec && verExec.pid) + ' with that argv is missing; tail '
+				+ JSON.stringify(verLog.slice(-6))));
+		record('version: the terminal shows ' + VERSION_TEXT,
+			typeof verOut === 'string' && verOut.includes(VERSION_TEXT),
+			JSON.stringify(String(verOut || '').slice(-260)));
+		record('version: the guest exited 0', !!verExit && verExit.exit === 0,
+			verExit ? verExit.line : 'no wait4 line for pid ' + verPid);
+		record('shell: it did not answer "not found" (PATH resolved the row)',
+			!/git: not found|applet not found/i.test(await transcript()),
+			JSON.stringify((await transcript()).trim().split('\n').slice(-3)));
+
+		/* ---- 5. the KNOWN GAP, pinned verbatim -------------------------- *
+		 * `git init` writes .git/config twice: template, then the
+		 * read-modify-write that adds core.filemode.  The rewrite lands on
+		 * disk as 36 NULs + "\tfilemode = true", so git's own parse dies.
+		 * The trace shows no failed syscall on that path — every write
+		 * returned its full count — which is why this is graded as a write
+		 * -path defect of the program rows and NOT as a missing syscall.
+		 * The suite asserts the failure text: when the adapter is fixed the
+		 * text stops appearing, this record fails, and the maintainer is
+		 * told to promote the init/add/commit/log checks. */
+		await evalInPage(cdp, 'window.__C6OS.type('
+			+ JSON.stringify(GAP_CMD + '\r') + ')');
+		const gapOut = await waitFor(cdp, TRANSCRIPT_EXPR,
+			(t) => /bad config line|Initialized empty Git/.test(String(t)),
+			RUN_TIMEOUT_MS, 'the git init verdict in the transcript')
+			.catch(() => null);
+		const gapLog = (await evalInPage(cdp, X4D_EXPR).catch(() => [])) || [];
+		const gapExec = execFor(gapLog, GIT_PATH,
+			'argv=["git","init","' + GAP_DIR + '"]');
+		const gapExit = exitForPid(gapLog, gapExec && gapExec.pid);
+		const gapText = String(gapOut || '');
+		const broken = gapText.includes(GAP_FATAL);
+		const fixed = gapText.includes('Initialized empty Git repository');
+		if (broken) {
+			noteGap('git init ships broken in the guest', GAP_FATAL + ', exit '
+				+ (gapExit ? gapExit.exit : '?') + ' — the promoted program'
+				+ ' rows\' write path (web/x64-alpine/web/adapter.mjs) stores'
+				+ ' the rewrite as NULs; no syscall on that path failed, so'
+				+ ' this is NOT an unmapped-syscall problem');
+			record('gap: git init died with the pinned message',
+				!!gapExit && gapExit.exit === GAP_EXIT,
+				gapExit ? gapExit.line : 'no wait4 line; transcript tail '
+					+ JSON.stringify(gapText.slice(-260)));
+			record('gap: add/commit/log are blocked behind it (not run here)',
+				true, 'git add/commit/log need a repository; `git init` is the'
+					+ ' blocker, so this suite does not pretend to grade them');
+		} else if (fixed) {
+			record('KNOWN GAP CLOSED: git init now works — promote the'
+				+ ' init/add/commit/log checks in this suite', false,
+				'transcript says "' + (gapText.match(/Initialized empty Git[^\n]*/)
+					|| [''])[0] + '"; see the header of this file');
+		} else {
+			record('gap: git init produced neither the pinned failure nor a'
+				+ ' repository', false, 'transcript tail '
+				+ JSON.stringify(gapText.slice(-400)) + '; log tail '
+				+ JSON.stringify(gapLog.slice(-4)));
+		}
+
+		record('page: no uncaught exceptions', pageErrors.length === 0,
+			pageErrors.slice(0, 3).join(' | '));
+
+		/* ---- report ----------------------------------------------------- */
+		console.log('--- firmware git ---');
+		console.log(JSON.stringify({
+			container: { gzBytes: pre.gzBytes, rows: pre.rows,
+				entries: pre.entries, plumbing: pre.plumbing,
+				row: pre.row ? { path: pre.row.path, kind: pre.row.kind,
+					bytes: pre.row.bytes, argv: pre.row.argv,
+					needed: pre.row.needed,
+					sha256: String(pre.row.sha256).slice(0, 16) + '…',
+					elfSha256: String(pre.row.elfSha256).slice(0, 16) + '…' }
+					: null,
+				entry: pre.entry ? { path: pre.entry.path, kind: pre.entry.kind,
+					size: pre.entry.size,
+					mode: '0' + (pre.entry.mode & 0o7777).toString(8) } : null },
+			url: probe && probe.href,
+			version: { exec: verExec || null, exit: verExit && verExit.exit },
+			gap: { cmd: GAP_CMD, pinned: GAP_FATAL,
+				exec: (gapExec && gapExec.line || '').slice(0, 200) || null,
+				argv: (gapExec && gapExec.argvLine || '').slice(0, 200) || null,
+				exit: gapExit && gapExit.exit },
+			https: 'NO_CURL=1 NO_OPENSSL=1: clone/fetch/push over https cannot'
+				+ ' work by construction (docs/PROVENANCE.md)',
+		}, null, 2));
+		console.log('--- guest transcript tail ---');
+		console.log((await transcript()).trim().split('\n').slice(-14).join('\n'));
+		if (failures.length) {
+			throw new Error(failures.length + ' graded assertion(s) failed:\n  - '
+				+ failures.join('\n  - '));
+		}
+		await fsp.mkdir(LOG_DIR, { recursive: true });
+		await fsp.writeFile(path.join(LOG_DIR,
+			'check-firmware-git-chromium.log'), [
+			'dist=' + DIST,
+			'url=' + pageUrl,
+			'container=' + CONTAINER_REL + ' ' + pre.gzBytes + ' B gz, '
+				+ pre.rows + ' rows, ' + pre.entries + ' entries, '
+				+ pre.plumbing + ' git-core rows',
+			'git row=' + (pre.row
+				? pre.row.path + ' ' + pre.row.bytes + ' B sha '
+					+ String(pre.row.sha256).slice(0, 16) : 'MISSING'),
+			'command=' + VERSION_CMD + ' -> ' + VERSION_TEXT
+				+ ' exit=' + (verExit && verExit.exit),
+			'command=' + GAP_CMD + ' -> pinned ' + GAP_FATAL
+				+ ' exit=' + (gapExit && gapExit.exit),
+			'known gaps:',
+			...gaps.map((g) => '  - ' + g),
+			'--- transcript ---',
+			await transcript(),
+			PASS_LINE,
+		].join('\n') + '\n');
+		for (const g of gaps) console.log('KNOWN GAP: ' + g);
+		console.log(PASS_LINE);
+	} catch (err) {
+		console.error('FAIL: firmware git — ' + VERSION_TEXT + ' from the'
+			+ ' container\'s own row, git init pinned as a KNOWN GAP');
+		console.error(String(err && err.stack ? err.stack : err));
+		try {
+			const diag = await evalInPage(cdp,
+				'(() => { try { const s = window.__C6OS.status(); return {'
+				+ ' state: s.state, stage: s.stage, error: s.error,'
+				+ ' exit: s.exit, log: (s.workerLog || []).slice(-16),'
+				+ ' text: String(window.__C6OS.termText()).slice(-600) };'
+				+ ' } catch (e) { return { err: String((e && e.message) || e) };'
+				+ ' } })()');
+			console.error('page diagnostics: '
+				+ JSON.stringify(diag, null, 2).slice(0, 4000));
+		} catch { /* the page may be gone */ }
+		console.error('page console tail:');
+		for (const line of consoleLines.slice(-30)) console.error('  ' + line);
+		try {
+			await fsp.mkdir(LOG_DIR, { recursive: true });
+			await fsp.writeFile(path.join(LOG_DIR,
+				'check-firmware-git-chromium.log'),
+			'FAIL: ' + String(err && err.stack ? err.stack : err) + '\n'
+				+ consoleLines.slice(-80).join('\n') + '\n');
+		} catch { /* ignore */ }
+		process.exitCode = 1;
+	} finally {
+		await cleanup();
+	}
+}
+
+main();

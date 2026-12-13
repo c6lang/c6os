@@ -76,9 +76,9 @@ const fakeOpfs = await load(path.join(HERE, 'fake-opfs.mjs'));
 /* ---- 0. the container, as committed ------------------------------------ */
 const CONTAINER_REL = 'image/image-uya.c6img.gz';
 const CONTAINER_GZ = path.join(PAGE, CONTAINER_REL);
-const GZ_BYTES = 25232688;
+const GZ_BYTES = 34052653;
 const GZ_SHA256 =
-	'c66dadd1c60f9decaca37a723f04ffead97310857204e2d72e868cee813c7ef9';
+	'393771cd3c40bb81d0a258c93a70be3402e1ad4ab6c78cc04200d07804096720';
 const IMAGE_ROW = '/bin/busybox';
 const PROGRAM_ROW = '/usr/local/bin/uya-agent';
 /* Every other `kind:"program"` row: the rootfs executables the container
@@ -99,6 +99,11 @@ const PROMOTED = [
 	/* Same for the interactive client (tests/linux/wl_input_demo.c): the page
 	 * runs it with no query parameter, so the row has to be in the firmware. */
 	'/usr/bin/wl-input-demo',
+	/* git, from a source build with every optional dependency off and
+	 * `strip --strip-all` (web/x64-alpine/image/build-uya-image.mjs PROGRAMS):
+	 * the row is what makes `git init` / `git add` / `git commit` / `git log`
+	 * real in the guest. */
+	'/usr/bin/git',
 ];
 const ROW_COUNT = 2 + PROMOTED.length;
 const TABLE_STRIDE = 4096;

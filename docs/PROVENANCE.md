@@ -603,23 +603,24 @@ committed.
 
 | 项 | 值 |
 |---|---:|
-| `image-uya.c6img.gz` | 25,232,688 B，sha256 `c66dadd1…7ef9`（全值见下） |
-| 容器（gunzip 后） | 301,663,909 B，sha256 `85b314d7…ce17` |
-| `entries` | 528 行（100 dir + 93 file + 335 symlink），rootfs blob 7,296,349 B |
-| `modules` | 9 行，合计 294,308,476 B |
+| `image-uya.c6img.gz` | 34,052,653 B，sha256 `393771cd…6720`（全值见下） |
+| 容器（gunzip 后） | 417,035,917 B，sha256 `8fcc6e65…ecab0` |
+| `entries` | 736 行（107 dir + 155 file + 474 symlink），rootfs blob 7,435,424 B |
+| `modules` | 10 行，合计 409,515,743 B |
 | `/bin/busybox`（`kind:"image"`） | 33,377,673 B，sha256 `1927207c…`；`carries` = `/bin/busybox` + `/lib/c6os/libc.musl-x86_64.so.1.c6wasm` |
 | `/usr/local/bin/uya-agent`（`kind:"program"`） | 100,203,406 B，sha256 `67d1e9b5…`，`argv` = `["uya-agent","--version"]` |
 | `/sbin/apk`（`kind:"program"`） | 105,085,157 B，sha256 `9b10aa34…`，ELF `ada6a5f4…`（69,648 B），`argv` = `["apk"]`，闭包 `libcrypto.so.3`/`libz.so.1`/`libapk.so.2.14.10`+musl，已 lift 入模块 (unsupported_insns=0) |
 | `/usr/bin/wl-demo`（`kind:"program"`） | 9,189,719 B，sha256 `d748398b…`，ELF `bf80bce0…`（745,704 B，`gcc -static -Os`，**无 `-s`**、无 PT_INTERP），`argv` = `["wl-demo"]`，闭包为空（静态）；`tests/linux/wl_demo.c` 的产物，由 `--program-elf` 装进 rootfs 树，所以页面无需 `?wlDemo=` 就能开窗口 |
 | `/usr/bin/wl-input-demo`（`kind:"program"`） | 9,198,069 B，sha256 `786fffaf…`，ELF `4a9e2bcb…`（746,104 B，`gcc -static -Os`，无 `-s`、无 PT_INTERP、无 `.dynamic`），`argv` = `["wl-input-demo"]`，闭包为空（静态）；`tests/linux/wl_input_demo.c` 的产物，同样由 `--program-elf` 装进 rootfs 树，所以页面无需 `?wlInputDemo=` 就能跑交互式客户端 |
+| `/usr/bin/git`（`kind:"program"`） | 115,207,267 B，sha256 `32b3dacb…2124`，ELF `55b83504…e12b`（4,097,368 B：git 2.49.1 源码构建 + `strip --strip-all`），`argv` = `["git"]`，闭包 `ld-musl-x86_64.so.1` + `libz.so.1`（`libs: 'auto'` 解析 PT_INTERP/DT_NEEDED，按 dev:ino 折叠），已 lift 入模块（unsupported_insns=0）；来历见下 |
 | `manifest.generatedAt` | `2026-12-08T04:06:58.329Z`（镜像的 `Created`） |
 | `manifest.sourceSha256` | `617b834a…`（镜像 id，不是 tar 的 sha） |
 
 <!-- 行宽豁免：下面块里的 sha256 全值与对齐的模块行都是不可断的字面量。 -->
 
 ```
-image-uya.c6img.gz  c66dadd1c60f9decaca37a723f04ffead97310857204e2d72e868cee813c7ef9
-container (raw)     85b314d7cd8066c14d51c412b8b4dde18bcf0a9e2cfd37a83c1251fd704bce17
+image-uya.c6img.gz  393771cd3c40bb81d0a258c93a70be3402e1ad4ab6c78cc04200d07804096720
+container (raw)     8fcc6e65d16d6d41a554fb3882e4218fe86d3618f3615be669b73174300ecab0
 module /bin/busybox               1927207c9b3da1996faf4744f304dc983a914a4f06b9626a736d8a88aebe8abd
   elf (pre-lift)                  6dcd5f0190e8f4b055c2823b3d97660704b97d70c60cd3d3cf9805922fde1302
 module /usr/local/bin/uya-agent   67d1e9b558fd61c1263da35616c44e7d8a0493f4b5f246c05ce1824fa92464a6
@@ -631,8 +632,46 @@ module /usr/bin/wl-demo            d748398b3b17b04664a8dc57e955396e493d8d4a892a7
 module /usr/bin/wl-input-demo      786fffaf09791d7b2e0a59183aa6d4bc275874b2dfe7863f93dccc72f3b86f36
   elf (static, unstripped, 746,104 B)
                                   4a9e2bcb63f2a1bd0f1427bdba0a89f912cf9a168b47ba4be94964186b6e0023
+module /usr/bin/git                32b3dacbb71caee3a479235ca8fb8ea2209d5d6147eb1bfff6fa74a5daf62124
+  elf (stripped, 4,097,368 B)     55b835046cbb3b0762bb9287a036bcab4166e5cbd66c3c97baaf239e5fd4e12b
 image id (sourceSha256)           617b834ae828d6c5225817b48411e32987a78531ef8a5a8e17aa08559b993938
 ```
+
+**`/usr/bin/git` 的身世：源码构建，不是发行版包。** 上游
+`git-2.49.1.tar.xz`（kernel.org）在 `alpine:3.22-uya` 容器里 `apk add
+build-base linux-headers zlib-dev perl` 之后构建，配方脚本
+`web/x64-alpine/image/git/build.sh`（`make git` 的注释里也抄了一份）：
+
+```
+make -j$(nproc) NO_CURL=1 NO_OPENSSL=1 NO_EXPAT=1 NO_GETTEXT=1 NO_TCLTK=1 \
+  NO_PERL=1 NO_PYTHON=1 NO_INSTALL_HARDLINKS=1 NO_REGEX=1 \
+  CFLAGS="-Os -fno-strict-aliasing" prefix=/usr
+make …同开关 prefix=/usr install DESTDIR=/tmp/gitsrc-install
+strip --strip-all /tmp/gitsrc-install/usr/bin/git    # 19,301,936 -> 4,097,368 B
+```
+
+- **发行版那份 git 抬不动**：Alpine 的 git 链 `libpcre2-8.so.0`，lifter 在
+  `pcre2_compile_8` 里撞到 `unsupported two-byte opcode 0x0f c5` 直接拒绝，所以
+  这一份把可选依赖全关掉重编。
+- **`strip --strip-all` 是必需的，方向和 wl-demo 相反**：未 strip 的 git 里
+  `_start` 是 `NOTYPE`/size 0，lifter 报 `entry point is not the start of a
+  sized function`。wl-demo 要 `.symtab` 是为了发现函数边界；git 是动态 PIE，
+  符号表反而挡路，而且它不走 `--program-elf` 的静态 ELF 检查（`PROGRAMS` 里
+  没有 `fromHost`）。
+- **没有 HTTPS**：`NO_CURL=1 NO_OPENSSL=1`，`git clone https://…`、`fetch`、
+  `push` 都不可能工作。这一行的目标是本地仓库操作。
+- **rootfs 只带能跑的部分**：`/usr/libexec/git-core` 是 139 条符号链接 + 21 个
+  小 helper（大 ELF 靠 argv[0] 分派回 `/usr/bin/git`），`/usr/share/git-core`
+  是 16 个 init 模板；`scalar`、`git-daemon`、`git-http-backend`、`git-shell`
+  等 7 个大 ELF（约 87 MB）**没有打包**：没有 module 行它们本来也无法 exec。
+- **诚实边界**：容器与 module 行都对（guest 里 `git --version` 回答
+  `git version 2.49.1`），但 `git init` 目前在 guest 里失败：git 写出的
+  `.git/config` 前 36 字节是 NUL，于是 `fatal: bad config line 1`。
+  这不是缺 syscall（那条通路上每个 syscall 都返回成功且写满请求的字节数），
+  而是 program 行写通路的数据完整性缺陷，属 `web/x64-alpine/web/adapter.mjs`
+  的范围。`web/x64-alpine/tests/check-firmware-git-chromium.mjs` 把这个症状
+  逐字钉住（KNOWN GAP 段），修好后那条断言会反过来报警。
+
 
 `/bin/busybox` 行是从 `/1` 容器 `image/image.c6img.gz` **逐字节复用**的
 （脚本先比对 rootfs 里 `/bin/busybox` 与 `/lib/libc.musl-x86_64.so.1` 的
@@ -693,8 +732,8 @@ node web/x64-alpine/image/build-uya-image.mjs \
   重新 `docker export` + 解包会重新盖 11 条导出时才产生的目录/文件的
   mtime（`/`、`/dev`、`/dev/console`、`/dev/pts`、`/dev/shm`、`/.dockerenv`
   …），gzip 会随之差十几个字节。上表这组数字就是这样来的：从另一次
-  导出的树重打，与提交的 `c66dadd1…` 的差别**只有那 11 条 mtime**（raw 大小、
-  manifest 长度、blob 与九个 module 行都逐字节相同）。`--verify` 把这种差别
+  导出的树重打，与提交的 `393771cd…` 的差别**只有那 11 条 mtime**（raw 大小、
+  manifest 长度、blob 与十个 module 行都逐字节相同）。`--verify` 把这种差别
   变成硬失败，而不是悄悄换掉发布文件。
 - **历史（保留，但不再代表当前发布物）**：本文件 `guest-x64-alpine-agent-gz`
   那条记录的 `uya-agent-tui.wasm.gz`（15,769,072 B，膨胀后 **172,940,902 B**）

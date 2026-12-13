@@ -34,11 +34,11 @@ Pages root page and is served under the repository project prefix:
                                         (tools/x64-rootfs-publish.mjs writes it; Pages ships both)
     web/rootfs-cache.mjs                manifest parse + version compare + atomic OPFS rootfs cache
     image/image-uya.c6img.gz            THE SINGLE-FILE FIRMWARE: one c6os-x64-alpine-image/2 container,
-                                        the alpine:3.22-uya rootfs + NINE module rows — /bin/busybox
+                                        the alpine:3.22-uya rootfs + TEN module rows — /bin/busybox
                                         kind:"image" (that row IS the guest), /usr/local/bin/uya-agent
-                                        kind:"program" (what execve() swaps in), and seven more
+                                        kind:"program" (what execve() swaps in), and eight more
                                         program rows (getent/iconv/getconf/scanelf/apk/wl-demo/
-                                        wl-input-demo).  Staged and deployed; producer:
+                                        wl-input-demo/git).  Staged and deployed; producer:
                                         image/build-uya-image.mjs
     image/image.c6img.gz                the base /2 container: the byte-identical busybox row source
                                         and the rootfs-only build input.  Source file only, NOT staged
@@ -84,12 +84,12 @@ gets `crossOriginIsolated === true` and `SharedArrayBuffer` on the reload.
 There is no page-side command API: every byte typed in xterm travels through
 the shared-memory IN ring to the c6os tty host and the guest's `read(2)`.
 
-## The single-file firmware: ONE container, nine rows
+## The single-file firmware: ONE container, ten rows
 
 The published page boots **one** file, `image/image-uya.c6img.gz`.  It is a
 `c6os-x64-alpine-image/2` container built from the `alpine:3.22-uya` docker
-image's **own rootfs**, plus nine module rows: the guest, the agent, and every
-other executable the lifter can take today:
+image's **own rootfs**, plus ten module rows: the guest, the agent, every other
+executable the lifter can take today, and git:
 
 <!-- 行宽豁免：GFM 表格一行就是一整行，断行会破坏表格；列宽由内容决定。 -->
 
@@ -104,6 +104,7 @@ other executable the lifter can take today:
 | 6 | `program` | `/sbin/apk` | 105,085,157 | `apk` (apk-tools 2.14.13) lifted direct with its `libcrypto.so.3`/`libz.so.1`/`libapk.so.2.14.10` closure, argv `["apk"]`, sha256 `9b10aa34…` |
 | 7 | `program` | `/usr/bin/wl-demo` | 9,189,719 | the Wayland demo client (`tests/linux/wl_demo.c`), a HOST build (`--program-elf`): it is not in the docker image. Empty DSO closure (static, no `PT_INTERP`); in the firmware so a plain page load opens a window with **no `?wlDemo=`** |
 | 8 | `program` | `/usr/bin/wl-input-demo` | 9,198,069 | the interactive Wayland client (`tests/linux/wl_input_demo.c`), same host-build route, empty DSO closure. Binds `wl_seat`, repaints at every `wl_pointer.motion`, exits 0 after three motions + a `wl_display.sync`; runs with **no `?wlInputDemo=`** |
+| 9 | `program` | `/usr/bin/git` | 115,207,267 | git 2.49.1 built FROM SOURCE (`build-git.sh`: `NO_CURL/NO_OPENSSL/NO_EXPAT/NO_GETTEXT/NO_TCLTK/NO_PERL/NO_PYTHON/NO_REGEX`, then `strip --strip-all` -> 4,097,368 B ELF — the lifter refuses an unsized `_start`, the opposite of the wl-demo rule) and lifted with its musl + libz closure folded in, `argv: ["git"]`. Ships so a guest shell can run `git` with nothing downloaded; the plumbing arrives as `/usr/libexec/git-core` symlinks and the templates as `/usr/share/git-core` files |
 
 Row 0 is the image's own `/bin/busybox` with `libc.musl-x86_64.so.1` linked into
 the *same* wasm module (lifted by `tools/x64-docker-guest.mjs`, direct backend,
@@ -117,10 +118,10 @@ they are what the shell's `execve()` resolves to.
 `packRootfs()`: `path`, `mode` and `mtimeMs` stay, `size` becomes 0.
 `execve()` resolves a path to its module row without ever reading the file
 (`_installedProgramFor()`; `/proc/self/exe` is mapped back to `execPath`),
-so the rootfs copy was 10,700,240 B of dead weight (the nine ELFs summed:
+so the rootfs copy was 14,797,608 B of dead weight (the ten ELFs summed:
 808,712 + 8,207,592 + 18,480 + 14,152 + 22,344 + 67,504 + 69,648 + 745,704
-+ 746,104).
-`ls -l` therefore shows `0` for `/bin/busybox` and the eight programs — by
++ 746,104 + 4,097,368).
+`ls -l` therefore shows `0` for `/bin/busybox` and the nine programs — by
 design, and pinned by §2b of `check-single-file-boot-node.mjs`.
 
 Programs the lifter cannot take yet keep their bytes: only
@@ -142,15 +143,15 @@ Recorded facts, pinned by `web/x64-alpine/tests/check-default-image-node.mjs`,
 | `manifest.source` | `alpine:3.22-uya (COPY-only: alpine:3.22 + the prebuilt static uya-agent)` |
 | `manifest.sourceSha256` | the docker image id, `617b834ae828…` |
 | `manifest.generatedAt` | `2026-12-08T04:06:58.329Z` (the image's `Created`, UTC, ms) |
-| rootfs | 528 entries (100 dirs, 93 files, 335 symlinks), 7,296,349 B blob |
+| rootfs | 736 entries (107 dirs, 155 files, 474 symlinks), 7,435,424 B blob |
 | row 0 | `/bin/busybox`, `kind: image`, `needed: ["libc.musl-x86_64.so.1"]`, wasm sha256 `1927207c…`, lifted from `6dcd5f01…` |
 | row 1 | `/usr/local/bin/uya-agent`, `kind: program`, wasm sha256 `67d1e9b5…`, lifted from `bbff24cf…`, `argv: ["uya-agent","--version"]` |
 | rows 2-6 | `getent` `b5da84d1…`, `iconv` `dafc4f9e…`, `getconf` `6ed2d7ea…`, `scanelf` `c2570176…`, `apk` `9b10aa34…` (`kind: program`, `argv: [basename]`; apk ELF `ada6a5f4…`) |
 | row 7 | `/usr/bin/wl-demo`, `kind: program`, 9,189,719 B, wasm sha256 `d748398b…`, lifted from the static ELF `bf80bce0…` (745,704 B), `argv: ["wl-demo"]`, and an **empty** DSO closure — a static binary has no `PT_INTERP` and no `DT_NEEDED`. It is not in `alpine:3.22-uya`, so `--program-elf` installs it (step 3b); this is what lets the page open a Wayland window with **no `?wlDemo=` parameter** |
 | row 8 | `/usr/bin/wl-input-demo`, `kind: program`, 9,198,069 B, wasm sha256 `786fffaf…`, lifted from the static ELF `4a9e2bcb…` (746,104 B, no `PT_INTERP`, no `.dynamic`), `argv: ["wl-input-demo"]`, **empty** DSO closure. Same route (row 7): `--program-elf` installs `tests/linux/wl_input_demo.c`'s build, so `wl-input-demo --socket=/run/user/0/wayland-0 --width=160 --height=160` runs with **no `?wlInputDemo=` parameter** |
-| modules blob | 294,308,476 B (all nine rows, the container's bulk) |
-| container | 301,663,909 B uncompressed (sha256 head `85b314d7…` / tail `704bce17…`), 25,232,688 B gzip (sha256 `c66dadd1…`) |
-| version manifest | `rootfs-version.json`, 684 B, one slot, version `alpine3.22-uya-20261213-c66dadd1c60f9` |
+| modules blob | 409,515,743 B (all ten rows, the container's bulk) |
+| container | 417,035,917 B uncompressed (sha256 head `8fcc6e65…` / tail `300ecab0…`), 34,052,653 B gzip (sha256 `393771cd…`) |
+| version manifest | `rootfs-version.json`, 684 B, one slot, version `alpine3.22-uya-20261213-393771cd3c40b` |
 
 The container digest is carried as **two 32-hex keys**,
 `containerSha256Head` + `containerSha256Tail`: one 64-hex `containerSha256`
@@ -180,23 +181,40 @@ X64LANG_BIN=/tmp/v6k/build/x64lang node web/x64-alpine/image/build-wl-demo.mjs \
 X64LANG_BIN=/tmp/v6k/build/x64lang make wl-input-demo
 #    build/wl-input-demo.elf 746,104 B -> build/wl-input-demo.wasm 9,198,069 B
 
+# 1b. the tenth row, /usr/bin/git.  NOT our C: an upstream source build, so the
+#     recipe needs docker + network and lives in a script instead of a make rule
+#     (NO_CURL/NO_OPENSSL = no HTTPS; `strip --strip-all` is REQUIRED here and
+#     forbidden for wl-demo — the unstripped `_start` is NOTYPE/size 0 and the
+#     direct backend refuses it).
+web/x64-alpine/image/git/build.sh build/git.elf    # -> 4,097,368 B ELF
+X64LANG_BIN=/tmp/v6k/build/x64lang make git
+#    lifts it TWICE with --argv git plus the musl + libz closure, requires the
+#    two modules to agree, and asserts the container's row: 115,207,267 B,
+#    sha256 32b3dacb…. Without build/git.elf the same target extracts the row
+#    out of the committed container and asserts the same pin, so `make git`
+#    needs no network in CI and still cannot drift.
+
 # 2. the container: docker export -> pack -> lift PROGRAMS -> zero their bytes
 #    -> gzip level 6.  /usr/bin/wl-demo and /usr/bin/wl-input-demo are the two
 #    PROGRAMS entries the image does not ship, so --program-elf installs them
 #    into the tree first (step 3b); --program-wasm then reuses the modules
-#    lifted above instead of re-lifting.
+#    lifted above instead of re-lifting.  /usr/bin/git is the tenth PROGRAMS
+#    entry (build-uya-image.mjs), and it behaves the same way: the ELF is
+#    dropped into the tree, its lift is passed back as a program-wasm.
 node web/x64-alpine/image/build-uya-image.mjs \
     --agent ~/.local/bin/uya-agent \
     --x64lang /tmp/v6k/build/x64lang \
     --program-elf /usr/bin/wl-demo=/tmp/c6os-fw/wl-demo.elf \
     --program-elf /usr/bin/wl-input-demo=build/wl-input-demo.elf \
+    --program-elf /usr/bin/git=build/git.elf \
     --program-wasm /usr/bin/wl-demo=/tmp/c6os-fw/wl-demo.wasm \
-    --program-wasm /usr/bin/wl-input-demo=build/wl-input-demo.wasm
+    --program-wasm /usr/bin/wl-input-demo=build/wl-input-demo.wasm \
+    --program-wasm /usr/bin/git=build/git.wasm
 
 # 2. the version manifest, then the gate that re-checks both
 node tools/x64-rootfs-publish.mjs \
     --file web/x64-alpine/image/image-uya.c6img.gz --slot default \
-    --version alpine3.22-uya-20261213-c66dadd1c60f9 \
+    --version alpine3.22-uya-20261213-393771cd3c40b \
     --source alpine:3.22-uya --url ./image/image-uya.c6img.gz
 node tools/wasm-browser/build-x64-alpine.mjs --root web/dist
 
@@ -244,8 +262,8 @@ node web/x64-alpine/image/build-uya-image.mjs \
     --program-wasm /usr/bin/scanelf=/tmp/c6os-fw/scanelf.wasm \
     --program-wasm /sbin/apk=/tmp/c6os-fw/apk.wasm \
     --out /tmp/check/image-uya.c6img.gz --verify
-# verify  byte-identical to web/x64-alpine/image/image-uya.c6img.gz: 25232688 B
-#         sha c66dadd1c60f9decaca37a723f04ffead97310857204e2d72e868cee813c7ef9
+# verify  byte-identical to web/x64-alpine/image/image-uya.c6img.gz: 34052653 B
+#         sha 393771cd3c40bb81d0a258c93a70be3402e1ad4ab6c78cc04200d07804096720
 ```
 
 (`--generated-at` is normalised through `new Date(...).toISOString()`, so the
@@ -266,14 +284,14 @@ available there).
 | --- | ---: | ---: |
 | `rootfs-version.json` | 824 B | 684 B |
 | `c6os/build/wasm-load/c6os.wasm` | 556,732 B every boot | 557,467 B once, then **0 B** (OPFS, conditional 304) |
-| `image/image-uya.c6img.gz` | — | 25,232,688 B once, then 0 B (OPFS) |
+| `image/image-uya.c6img.gz` | — | 34,052,653 B once, then 0 B (OPFS) |
 | `image/image.c6img.gz` (the old default) | 6,456,775 B | 0 B (no longer booted) |
 | `build/busybox-sh-uya.wasm` | 11,346,777 B | 0 B (the `kind:"image"` row is the guest) |
 | `build/uya-agent-tui.wasm.gz` | 15,769,072 B | 0 B on the shell path (`uya-agent` is now the container's own row) |
 | **image + guest + agent** | **33.6 MB, plus a 14.9 MB opt-in** | **24.1 MB gz (287.7 MB raw), one container** |
 
 A cold boot pays exactly **25,790,839 B once** (manifest 684 B +
-kernel 557,467 B + container 25,232,688 B: 684 + 557,467 + 25,232,688).
+kernel 557,467 B + container 34,052,653 B: 684 + 557,467 + 34,052,653).
 Approx. 24.6 MB; the exact sum above is the figure to quote.  Every later
 boot pays the **684 B** manifest alone: the kernel comes out of OPFS after one
 conditional request that answers `304` (zero body bytes), the container comes
@@ -359,7 +377,7 @@ row reports `cached: true, measured: false, transferBytes: 0` and the HUD says
 ```sh
 node tools/x64-rootfs-publish.mjs \
     --file web/x64-alpine/image/image-uya.c6img.gz --slot default \
-    --version alpine3.22-uya-20261213-c66dadd1c60f9 --source alpine:3.22-uya \
+    --version alpine3.22-uya-20261213-393771cd3c40b --source alpine:3.22-uya \
     --url ./image/image-uya.c6img.gz
 node tools/wasm-browser/build-x64-alpine.mjs --root web/dist   # re-checks it
 node tools/ci/check-rootfs-manifest.mjs --dist web/dist        # the deploy gate
@@ -430,7 +448,7 @@ not cross-browser), so the commit is this two-step copy.  The copy deliberately
 writes the bytes it already holds rather than handing the staging handle to
 `write({data: fileHandle})`: headless Chromium **accepts** that call without
 throwing and stores a ~29-byte structured-clone stub instead of the
-25,232,688-byte file, which would publish garbage on every browser.  The Node
+34,052,653-byte file, which would publish garbage on every browser.  The Node
 fake OPFS models that behaviour, so a regression fails in the suite and not
 only in a browser.
 
@@ -1053,6 +1071,20 @@ node web/x64-alpine/tests/check-default-image-node.mjs
 # 内存预算.
 node tools/ci/heavy-run.mjs --max 12G -- \
     node web/x64-alpine/tests/check-single-file-boot-node.mjs
+
+# Real-browser check for the tenth row: boots the staged deploy with NO git
+# parameter and types `git --version` at the shell — 115,207,267 B of module
+# instantiates in the browser and answers `git version 2.49.1` (exit 0).
+# KNOWN GAP, pinned verbatim on purpose: `git init /tmp/gap` fails with
+# `fatal: bad config line 1 in file /tmp/gap/.git/config` (exit 128), because
+# the promoted program rows' write path stores the config rewrite as NULs —
+# no syscall on that path failed, so it is NOT an unmapped-syscall problem and
+# `git add/commit/log` are blocked behind it.  When the write path is fixed
+# this suite turns RED and says to promote those checks (see the file header).
+# HTTPS is absent by construction: NO_CURL=1 NO_OPENSSL=1, so clone/fetch/push
+# cannot work and are not graded.
+node tools/wasm-browser/build-x64-alpine.mjs
+node web/x64-alpine/tests/check-firmware-git-chromium.mjs
 
 # The deploy gate on a staged tree: exactly one slot, a same-origin ./ URL, and
 # a staged file whose length + sha256 match the manifest.

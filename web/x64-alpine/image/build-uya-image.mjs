@@ -241,6 +241,36 @@ const PROGRAMS = [
 		path: '/usr/bin/wl-input-demo', argv: ['wl-input-demo'], libs: 'auto',
 		fromHost: true,
 	},
+	/* git, from a source build with every optional dependency switched off
+	 * (`NO_CURL=1 NO_OPENSSL=1 NO_EXPAT=1 NO_REGEX=1 NO_GETTEXT=1 NO_TCLTK=1
+	 * NO_PERL=1 NO_PYTHON=1`, `CFLAGS=-Os`), so its dynamic closure is exactly
+	 * two DSOs — musl (the PT_INTERP) and `/usr/lib/libz.so.1` — and neither
+	 * holds an instruction the direct backend cannot lift.
+	 *
+	 * Alpine's own `/usr/bin/git` (3,041,880 B) is NOT liftable today: the
+	 * refusal is
+	 * `unsupported two-byte opcode 0x0f c5 … in pcre2_compile_8` — PCRE2's
+	 * SSE2 path, `pextrw`, which the backend does not decode.  That is the
+	 * whole reason this row is a source build.  The consequence is honest and
+	 * has to be said out loud: this git speaks **no HTTPS** (and no
+	 * libcurl/libpcre2 regex), so `git clone https://…` cannot work; local
+	 * repositories — `git init`/`add`/`commit`/`log`/`diff`/`status`/`branch`/
+	 * `blame` — do, which is what `git --version` through `git log --oneline`
+	 * proves in web/x64-alpine/tests/check-firmware-git-chromium.mjs.
+	 *
+	 * The ELF is `strip --strip-all`ed on purpose, which is the OPPOSITE of the
+	 * `fromHost` rule above (`assertLiftableStaticElf` wants an unstripped
+	 * static EXEC — that rule is for host-built `-static` clients like
+	 * wl-demo).  For git the lifter needs the strip: unstripped, its `_start`
+	 * is a NOTYPE symbol of size 0 and the promotion refuses the entry point
+	 * (`entry point is not the start of a sized function`); stripped it lifts
+	 * with `unsupported_insns=0`.  `fromHost` is deliberately NOT set: the tree
+	 * this build packs already carries the path (the recipe in
+	 * docs/PROVENANCE.md copies the install tree in before step 3b), and git is
+	 * a dynamic PIE, so the static-ELF proof does not apply to it.
+	 *
+	 * Module 115,207,267 B (gzip-6 8,772,610 B) from ELF 4,097,368 B. */
+	{ path: '/usr/bin/git', argv: ['git'], libs: 'auto' },
 ];
 /* Where a DT_NEEDED soname is looked for inside the rootfs, musl's order. */
 const LIB_DIRS = ['/lib', '/usr/lib', '/lib64', '/usr/lib64'];

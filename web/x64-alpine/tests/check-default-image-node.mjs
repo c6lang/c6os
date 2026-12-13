@@ -27,7 +27,9 @@
  *      for `/usr/bin/wl-input-demo` (tests/linux/wl_input_demo.c, module
  *      9,198,069 B, empty DSO closure), each over a 0-byte 0755 rootfs file
  *      row.  The page's `?wlDemo=` / `?wlInputDemo=` installs stay overrides;
- *      the DEFAULT — no parameter at all — is these bytes;
+ *      the DEFAULT — no parameter at all — is these bytes;  and a row for
+ *      `/usr/bin/git` (module 115,207,267 B), so a guest shell can init a repo,
+ *      commit and read the log with nothing downloaded at runtime;
  *   2. that the default boot really works: the exact call worker.js makes —
  *      `ImageFs` + `createRuntime({guestWasm: module, modules, fs, tty})` with
  *      NO upload and NO /1 pair — runs `busybox --list` byte-identically to
@@ -128,13 +130,14 @@ check('container records the docker image reference as its source',
 check('container source names the alpine:3.22-uya image',
 	manifest.source.startsWith('alpine:3.22-uya'),
 	JSON.stringify(manifest.source));
-eq('container rootfs entry count (528 files/symlinks: the docker tree'
-	+ ' plus the installed /usr/bin/wl-demo and /usr/bin/wl-input-demo)',
-	manifest.entries.length, 528);
+eq('container rootfs entry count (736 rows: the docker tree, the installed'
+	+ ' /usr/bin/wl-demo and /usr/bin/wl-input-demo, and the git tree — 208 more'
+	+ ' rows for /usr/bin/git, /usr/libexec/git-core and /usr/share/git-core)',
+	manifest.entries.length, 736);
 check('the blob is exactly manifest.blobBytes', parsed.blob.length === manifest.blobBytes,
 	parsed.blob.length + ' B');
 eq('container is /2 with one image row + one row per promoted executable',
-	Array.isArray(manifest.modules) && manifest.modules.length, 9);
+	Array.isArray(manifest.modules) && manifest.modules.length, 10);
 const row = (manifest.modules || [])[0] || {};
 const agentRow = (manifest.modules || [])[1] || {};
 const AGENT_WASM_SHA256 =
@@ -272,6 +275,79 @@ eq('wl-input-demo rootfs row is 0 bytes (no second copy of the ELF)',
 check('wl-input-demo rootfs row keeps the exec bit (mode 0755)',
 	!!wliEntry && (wliEntry.mode & 0o7777) === 0o755,
 	wliEntry ? '0' + (wliEntry.mode & 0o7777).toString(8) : 'no entry');
+/* GIT, IN THE FIRMWARE.  A shell in the guest has to be able to run `git` with
+ * nothing downloaded at runtime, so build-uya-image.mjs carries /usr/bin/git in
+ * PROGRAMS (argv ["git"], libs 'auto') and installs a SOURCE build of git
+ * 2.49.1 (NO_CURL/NO_OPENSSL/NO_EXPAT/NO_GETTEXT/NO_TCLTK/NO_PERL/NO_PYTHON/
+ * NO_REGEX, `strip --strip-all` because the lifter refuses an unsized `_start`)
+ * with --program-elf: 4,097,368 B ELF -> x64lang direct lift with the musl +
+ * libz closure folded in -> 115,207,267 B module, the largest row here.  This
+ * ELF is a DYNAMIC PIE, unlike the two static Wayland demos: the closure is
+ * linked INTO the module, so the row still needs no separate DSO.  A rebuild
+ * that drops the PROGRAMS entry, drops `--program-elf /usr/bin/git=...`, or
+ * ships the binary as a plain rootfs file with no row (present but NOT
+ * runnable) fails HERE. */
+const GIT_PATH = '/usr/bin/git';
+const GIT_MODULE_SHA256 =
+	'32b3dacbb71caee3a479235ca8fb8ea2209d5d6147eb1bfff6fa74a5daf62124';
+const GIT_ELF_SHA256 =
+	'55b835046cbb3b0762bb9287a036bcab4166e5cbd66c3c97baaf239e5fd4e12b';
+const gitRow = (manifest.modules || []).find((m) => m.path === GIT_PATH);
+check('the firmware carries a ' + GIT_PATH + ' module row', !!gitRow,
+	gitRow ? gitRow.kind : 'none of ' + manifest.modules.length + ' rows');
+eq('git row kind is "program" (execve swaps it in)', gitRow && gitRow.kind,
+	'program');
+eq('git row table index is 9 (the last PROGRAMS row)', manifest.modules
+	.findIndex((m) => m.path === GIT_PATH), 9);
+eq('git row tableBase is 40960 = 4096 * (9 + 1)', gitRow && gitRow.tableBase,
+	40960);
+eq('git row bytes are the lifted module', gitRow && gitRow.bytes, 115207267);
+check('git row sha256 is the lifted module digest',
+	gitRow && gitRow.sha256 === GIT_MODULE_SHA256, gitRow && gitRow.sha256);
+check('git row elfSha256 is the stripped git 2.49.1 source build',
+	gitRow && gitRow.elfSha256 === GIT_ELF_SHA256, gitRow && gitRow.elfSha256);
+eq('git row argv is the fallback name the shell replaces',
+	gitRow && JSON.stringify(gitRow.argv), JSON.stringify(['git']));
+eq('git row declares no soname', gitRow && gitRow.soname, null);
+eq('git row needs no separate DSO (musl + libz are inside the module)',
+	gitRow && Array.isArray(gitRow.needed) && gitRow.needed.length, 0);
+const gitBytes = gitRow ? parsed.modules.get(GIT_PATH) : null;
+check('the git module bytes are in the container and match the row',
+	!!gitBytes && gitBytes.length === gitRow.bytes
+	&& sha256(gitBytes) === gitRow.sha256,
+	gitBytes ? gitBytes.length + ' B' : 'missing');
+check('the git module is a wasm module',
+	!!gitBytes && gitBytes.subarray(0, 4).toString('hex') === '0061736d',
+	gitBytes ? gitBytes.subarray(0, 4).toString('hex') : 'no bytes');
+/* The ELF ships ONCE: a 0-byte 0755 file row so `which git` and access(2)
+ * resolve the path, and only the module row can run it. */
+const gitEntry = manifest.entries.find((e) => e.path === GIT_PATH);
+check('the rootfs has a ' + GIT_PATH + ' file row (the path must resolve)',
+	!!gitEntry && gitEntry.kind === 'file',
+	gitEntry ? gitEntry.kind : 'no entry');
+eq('git rootfs row is 0 bytes (no second copy of the ELF)',
+	gitEntry && gitEntry.size, 0);
+eq('git rootfs row carries 0 blob bytes', gitEntry && gitEntry.bytes, 0);
+check('git rootfs row keeps the exec bit (mode 0755)',
+	!!gitEntry && (gitEntry.mode & 0o7777) === 0o755,
+	gitEntry ? '0' + (gitEntry.mode & 0o7777).toString(8) : 'no entry');
+/* git is not one binary: it execs /usr/libexec/git-core/git-<cmd> (argv[0]
+ * dispatch) and copies /usr/share/git-core/templates on `git init`.  The
+ * plumbing and templates are rootfs FILES here; the seven big standalone ELFs
+ * (scalar, git-daemon, git-http-backend, git-shell, ...) are deliberately not
+ * shipped at all — without a module row they could not run, and 87 MB of
+ * unrunnable bytes is not a fair trade for the container. */
+const gitPlumbing = manifest.entries.filter((e) =>
+	e.path.startsWith('/usr/libexec/git-core/'));
+check('the rootfs carries the git-core plumbing', gitPlumbing.length > 100,
+	gitPlumbing.length + ' rows');
+check('git-add is a symlink into the promoted binary', (gitPlumbing
+	.find((e) => e.path === '/usr/libexec/git-core/git-add') || {}).kind,
+	'symlink');
+check('the rootfs carries the git init templates with their bytes',
+	manifest.entries.some((e) =>
+		e.path === '/usr/share/git-core/templates/description'
+		&& e.kind === 'file' && e.size === 73), 'no such row');
 const guest = firmware.firmwareGuestModule(parsed);
 check('firmwareGuestModule() finds the container guest', !!guest, guest ? guest.path : 'none');
 if (!guest) {
@@ -666,9 +742,9 @@ check('the build REQUIRED list requires the single container and the manifest',
 	/'image\/image-uya\.c6img\.gz',\n\s*\/\*/.test(buildJs)
 	&& /'rootfs-version\.json',\n\]/.test(buildJs));
 const GZ_SHA_RE =
-	/c66dadd1c60f9decaca37a723f04ffead97310857204e2d72e868cee813c7ef9/;
+	/393771cd3c40bb81d0a258c93a70be3402e1ad4ab6c78cc04200d07804096720/;
 check('the build pins the container by gz size + sha256',
-	/gzBytes:\s*25232688/.test(buildJs) && GZ_SHA_RE.test(buildJs));
+	/gzBytes:\s*34052653/.test(buildJs) && GZ_SHA_RE.test(buildJs));
 check('pages.yml requires the single container in both gates',
 	pagesYml.split('\n')
 		.filter((line) => /^\s+image\/image-uya\.c6img\.gz\s*\\?$/.test(line))
@@ -708,6 +784,7 @@ console.log('\ncontainer: ' + containerRel + ' ' + gz.length + ' B gz -> ' +
 	row.bytes + ' B + ' + agentRow.path + ' ' + agentRow.bytes + ' B + '
 	+ (wlRow ? wlRow.path + ' ' + wlRow.bytes + ' B' : 'NO wl-demo row') + ' + '
 	+ (wliRow ? wliRow.path + ' ' + wliRow.bytes + ' B' : 'NO wl-input-demo row')
+	+ ' + ' + (gitRow ? gitRow.path + ' ' + gitRow.bytes + ' B' : 'NO git row')
 	+ ')');
 console.log('guest:     /bin/busybox ' + guest.bytes.length + ' B, module sha256 ' +
 	row.sha256.slice(0, 16) + '…, ELF sha256 ' + row.elfSha256.slice(0, 16) +

@@ -342,15 +342,15 @@ const PROGRAM_ROW_ARGV = ['uya-agent', '--version'];
  * expanded bytes match the expected size + sha256.  The uya-agent module is
  * gz-only: its 172.9 MB raw form exceeds GitHub's 100 MB per-file limit, so no
  * raw sibling exists (or is allowed) to compare against.  The container is
- * gz-only for the same reason: it inflates to 301,663,909 B (288 MiB). */
+ * gz-only for the same reason: it inflates to 417,035,917 B (398 MiB). */
 const GZIP_ASSETS = {
   'build/uya-agent-tui.wasm.gz': {
     minBytes: 1000000,
     expandedBytes: 172940902,
     expandedSha256: '5857692cb7732d476d92128a896abdd66f66bacbe10a04bd0619442ce5bf0067',
   },
-  /* THE SINGLE-FILE CONTAINER, pinned byte-for-byte: 25,232,688 B gz inflating
-   * to 301,663,909 B (nine rows: the apk row lifted 6x more).
+  /* THE SINGLE-FILE CONTAINER, pinned byte-for-byte: 34,052,653 B gz inflating
+   * to 417,035,917 B (ten rows: the apk row lifted 6x more).
    *  This is what the page downloads on a cold boot, so a
    * re-packed rootfs, a re-lifted module row or a truncated upload must fail
    * HERE instead of shipping bytes the manifest vouches for.  Re-baselining
@@ -362,17 +362,24 @@ const GZIP_ASSETS = {
    * libcrypto/libz/libapk closure into a 105,085,157 B module.  +893,180 B over
    * 23,444,205 B is the /usr/bin/wl-demo program row: the Wayland demo client,
    * tests/linux/wl_demo.c built `gcc -static -Os` (745,704 B, no PT_INTERP,
-   * .symtab kept) and lifted to 9,189,719 B.  The last +895,303 B over
-   * 24,337,385 B is the same treatment for /usr/bin/wl-input-demo
-   * (tests/linux/wl_input_demo.c, 746,104 B ELF -> 9,198,069 B module), so the
-   * page runs either client with no query parameter.) */
+   * .symtab kept) and lifted to 9,189,719 B.  +895,303 B over 24,337,385 B is
+   * the same treatment for /usr/bin/wl-input-demo (746,104 B ELF -> 9,198,069 B
+   * module), so the page runs either client with no query parameter.  The last
+   * +8,819,965 B over 25,232,688 B is /usr/bin/git: git 2.49.1 built from
+   * source with NO_CURL/NO_OPENSSL/NO_EXPAT/NO_REGEX/NO_GETTEXT/NO_TCLTK/
+   * NO_PERL/NO_PYTHON and `strip --strip-all` (4,097,368 B ELF) lifted with
+   * its musl+libz closure to 115,207,267 B -- so `git init/add/commit/log`
+   * works in the guest, and `git clone https://…` does not.  The other nine
+   * rows are byte-identical to the c66dadd1 container's: same offsets, same
+   * tableBase, same module digests, and 0 changed rootfs rows (208 added,
+   * 20 re-cut for their blob offset only). */
   'image/image-uya.c6img.gz': {
     minBytes: 1000000,
     /* 行宽豁免：sha256/字节数常量是单个不可断的字面量。 */
-    gzBytes: 25232688,
-    gzSha256: 'c66dadd1c60f9decaca37a723f04ffead97310857204e2d72e868cee813c7ef9',
-    expandedBytes: 301663909,
-    expandedSha256: '85b314d7cd8066c14d51c412b8b4dde18bcf0a9e2cfd37a83c1251fd704bce17',
+    gzBytes: 34052653,
+    gzSha256: '393771cd3c40bb81d0a258c93a70be3402e1ad4ab6c78cc04200d07804096720',
+    expandedBytes: 417035917,
+    expandedSha256: '8fcc6e65d16d6d41a554fb3882e4218fe86d3618f3615be669b73174300ecab0',
   },
 };
 

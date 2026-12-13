@@ -677,12 +677,12 @@ manifest 71,879）降到 **8,983,878 B**，少 ~10.73 MB，请求数从 3 个降
 `build/uya-agent-tui.wasm.gz` 仍是 15,769,072 B / sha256 `413d1823…38762`，**没有重编、没有变**，
 仍然只由用户敲 `uya-agent` 时加载。
 
-**测试**：`web/x64-alpine/tests/check-default-image-node.mjs`（49 checks，注册为
+**测试**：`web/x64-alpine/tests/check-default-image-node.mjs`（含 git 行护栏，注册为
 `tools/ci/run-node-suites.mjs --only default-image`）：容器事实（格式/来源/entries/模块行/
 `elfSha256`/模块 sha）、默认路径真启动（上面两行命令）、坏容器被 typed 码拒（`EBADMAGIC`/
 `EBADBLOBLEN`/`EBADTYPE`）、`/1` 容器 `firmwareGuestModule() === null`、优先级三条、
 以及 `index.html`/`worker.js`/`build-x64-alpine.mjs`/`pages.yml` 的接线。部署侧
 `tools/wasm-browser/build-x64-alpine.mjs` 会展开并解析这个容器（格式必须是 `/2`、`source`
 非空且不是本地路径、入口行存在、wasm magic、`GZIP_ASSETS` 的展开 sha 对得上），
-`GZIP_ASSETS` 钉住 301,663,909 B / `85b314d7…`（九行容器，含 `/sbin/apk`、`/usr/bin/wl-demo`
-与 `/usr/bin/wl-input-demo` 行）。§12.6.6 列出的那些测试仍然全绿。
+`GZIP_ASSETS` 钉住 417,035,917 B / `8fcc6e65…`（十行容器，含 `/sbin/apk`、`/usr/bin/wl-demo`、
+`/usr/bin/wl-input-demo` 与 `/usr/bin/git` 行）。§12.6.6 列出的那些测试仍然全绿。

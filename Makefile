@@ -1803,6 +1803,55 @@ wl-input-demo: $(WL_INPUT_ELF) $(WL_INPUT_WASM) $(WL_INPUT_GZ)
 
 gui-demo: wl-demo wl-input-demo
 
+# ---- 固件第 10 行：/usr/bin/git -------------------------------------------
+# 形状照 wl-demo，来源**不一样**，这一点就是这个目标的主要内容：wl-demo 的 ELF
+# 我们能离线编（自己的 118 行 C），git 是上游源码构建（docker + apk + 网络，
+# 配方记在 web/x64-alpine/image/git/build.sh）。所以 make 不去编 git，而是让
+# 两条路收敛到同一个断言：
+#   build/git.elf 在 → 用同一 argv/闭包抬两遍（两遍必须逐字节相同）再比 PIN；
+#   build/git.elf 不在 → 从 image/image-uya.c6img.gz 里取出那一行比 PIN，
+#                       同时印出配方路径。
+# 两条路都以"等于固件里那条行"结尾，所以 `make git` 既不会造出第二份 git 模块，
+# 也不需要在 CI 里联网。
+GIT_NAME      := git
+GIT_ELF       := $(WL_PROG_DIR)/$(GIT_NAME).elf
+GIT_WASM      := $(WL_PROG_DIR)/$(GIT_NAME).wasm
+GIT_GZ        := $(WL_PROG_DIR)/$(GIT_NAME).wasm.gz
+GIT_LIFT      := web/x64-alpine/image/build-git.mjs
+GIT_RECIPE    := web/x64-alpine/image/git/build.sh
+# 基准 = 容器第 10 行（kind:"program"，index 9，tableBase 40960）：
+# 115 207 267 B，sha256 32b3dacb…；ELF 侧 4 097 368 B / 55b83504…（strip 后）。
+# --argv 也是配方的一部分（容器行 argv = ["git"]，写死在 build-git.mjs 里）。
+# gzip 的字节数依赖 host zlib，所以只记 8 772 610 B（gzip -6）不记它的 sha。
+GIT_PIN_SHA   := 32b3dacbb71caee3a479235ca8fb8ea2209d5d6147eb1bfff6fa74a5daf62124
+GIT_PIN_BYTES := 115207267
+
+$(GIT_WASM): $(GIT_LIFT) $(GIT_RECIPE) web/x64-alpine/image/image-uya.c6img.gz
+	node $(GIT_LIFT) --out $@
+
+# 同 wl-demo：先写临时文件再 mv，中断不留半个 .gz 给下一次 make 当成品。
+$(GIT_GZ): $(GIT_WASM)
+	gzip -6 -c $< > $@.tmp
+	mv $@.tmp $@
+
+git: $(GIT_WASM) $(GIT_GZ)
+	@for f in $(GIT_WASM) $(GIT_GZ) $(GIT_ELF); do \
+		[ -f "$$f" ] || continue; \
+		printf '%-28s %10s B  sha256 %s\n' "$$f" "$$(wc -c < $$f)" \
+			"$$(sha256sum $$f | cut -d' ' -f1)"; \
+	done
+	@sha=$$(sha256sum $(GIT_WASM) | cut -d' ' -f1); \
+	bytes=$$(wc -c < $(GIT_WASM)); \
+	if [ "$$sha" != "$(GIT_PIN_SHA)" ] || \
+	   [ "$$bytes" != "$(GIT_PIN_BYTES)" ]; then \
+		echo "git: $(GIT_WASM) does NOT reproduce the firmware row" >&2; \
+		echo "  want $(GIT_PIN_BYTES) B  sha256 $(GIT_PIN_SHA)" >&2; \
+		echo "  got  $$bytes B  sha256 $$sha" >&2; \
+		echo "  firmware recipe: --argv git, ELF from $(GIT_RECIPE)" >&2; \
+		exit 1; \
+	fi; \
+	echo "git: reproduces the firmware row byte for byte ($$bytes B, sha256 $$sha)"
+
 C6G4_SRC := user/c6g4demo.c
 C6G4_ELF := $(X86)/c6g4demo.elf
 G4_ROOT := $(X86)/g4root
