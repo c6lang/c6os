@@ -1820,11 +1820,11 @@ GIT_GZ        := $(WL_PROG_DIR)/$(GIT_NAME).wasm.gz
 GIT_LIFT      := web/x64-alpine/image/build-git.mjs
 GIT_RECIPE    := web/x64-alpine/image/git/build.sh
 # 基准 = 容器第 10 行（kind:"program"，index 9，tableBase 40960）：
-# 115 207 267 B，sha256 32b3dacb…；ELF 侧 4 097 368 B / 55b83504…（strip 后）。
+# 110 870 549 B，sha256 de1c9a2c…；ELF 侧 4 097 368 B / 55b83504…（strip 后）。
 # --argv 也是配方的一部分（容器行 argv = ["git"]，写死在 build-git.mjs 里）。
 # gzip 的字节数依赖 host zlib，所以只记 8 772 610 B（gzip -6）不记它的 sha。
-GIT_PIN_SHA   := 32b3dacbb71caee3a479235ca8fb8ea2209d5d6147eb1bfff6fa74a5daf62124
-GIT_PIN_BYTES := 115207267
+GIT_PIN_SHA   := de1c9a2c46bf5ecea3d701d1aa7dbb0d69b84c4b3d61f1dc5c200937a49889f8
+GIT_PIN_BYTES := 110870549
 
 $(GIT_WASM): $(GIT_LIFT) $(GIT_RECIPE) web/x64-alpine/image/image-uya.c6img.gz
 	node $(GIT_LIFT) --out $@

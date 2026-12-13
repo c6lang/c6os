@@ -23,7 +23,7 @@
  *
  * THE ROW, measured (docs/PROVENANCE.md, §image-uya.c6img.gz)
  *   ELF  4,097,368 B  sha256 55b83504…e12b  (git 2.49.1, stripped)
- *   wasm 115,207,267 B sha256 32b3dacb…2124 (gzip -6: 8,772,610 B)
+ *   wasm 110,870,549 B sha256 de1c9a2c…89f8 (re-lifted from the same ELF)
  *   argv ["git"], closure ld-musl-x86_64.so.1 + libz.so.1, libs folded in.
  *
  * RECIPE for the ELF (docker + network; web/x64-alpine/image/git/build.sh)
@@ -68,9 +68,9 @@ const ROW_PATH = '/usr/bin/git';
 const PIN = {
 	elfBytes: 4097368,
 	elfSha256: '55b835046cbb3b0762bb9287a036bcab4166e5cbd66c3c97baaf239e5fd4e12b',
-	moduleBytes: 115207267,
-	moduleSha256: '32b3dacbb71caee3a479235ca8fb8ea2209d5d6147eb1bff'
-		+ 'f6fa74a5daf62124',
+	moduleBytes: 110870549,
+	moduleSha256: 'de1c9a2c46bf5ecea3d701d1aa7dbb0d69b84c4b3d61f1dc'
+		+ '5c200937a49889f8',
 	argv: ['git'],
 };
 /* The row's gzip form is recorded in docs/PROVENANCE.md as 8,772,610 B, but no

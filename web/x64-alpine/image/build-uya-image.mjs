@@ -269,7 +269,8 @@ const PROGRAMS = [
 	 * docs/PROVENANCE.md copies the install tree in before step 3b), and git is
 	 * a dynamic PIE, so the static-ELF proof does not apply to it.
 	 *
-	 * Module 115,207,267 B (gzip-6 8,772,610 B) from ELF 4,097,368 B. */
+	 * Module 110,870,549 B from ELF 4,097,368 B (re-lifted with the cold
+	 * jump-table + direct-backend multi-module fixes; was 115,207,267 B). */
 	{ path: '/usr/bin/git', argv: ['git'], libs: 'auto' },
 ];
 /* Where a DT_NEEDED soname is looked for inside the rootfs, musl's order. */

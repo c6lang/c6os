@@ -603,24 +603,24 @@ committed.
 
 | 项 | 值 |
 |---|---:|
-| `image-uya.c6img.gz` | 34,052,653 B，sha256 `393771cd…6720`（全值见下） |
-| 容器（gunzip 后） | 417,035,917 B，sha256 `8fcc6e65…ecab0` |
+| `image-uya.c6img.gz` | 33,822,260 B，sha256 `eb6c3a2f…3ebb`（全值见下） |
+| 容器（gunzip 后） | 412,699,199 B，sha256 `ce9a560b…821f9` |
 | `entries` | 736 行（107 dir + 155 file + 474 symlink），rootfs blob 7,435,424 B |
-| `modules` | 10 行，合计 409,515,743 B |
+| `modules` | 10 行，合计 405,179,025 B |
 | `/bin/busybox`（`kind:"image"`） | 33,377,673 B，sha256 `1927207c…`；`carries` = `/bin/busybox` + `/lib/c6os/libc.musl-x86_64.so.1.c6wasm` |
 | `/usr/local/bin/uya-agent`（`kind:"program"`） | 100,203,406 B，sha256 `67d1e9b5…`，`argv` = `["uya-agent","--version"]` |
 | `/sbin/apk`（`kind:"program"`） | 105,085,157 B，sha256 `9b10aa34…`，ELF `ada6a5f4…`（69,648 B），`argv` = `["apk"]`，闭包 `libcrypto.so.3`/`libz.so.1`/`libapk.so.2.14.10`+musl，已 lift 入模块 (unsupported_insns=0) |
 | `/usr/bin/wl-demo`（`kind:"program"`） | 9,189,719 B，sha256 `d748398b…`，ELF `bf80bce0…`（745,704 B，`gcc -static -Os`，**无 `-s`**、无 PT_INTERP），`argv` = `["wl-demo"]`，闭包为空（静态）；`tests/linux/wl_demo.c` 的产物，由 `--program-elf` 装进 rootfs 树，所以页面无需 `?wlDemo=` 就能开窗口 |
 | `/usr/bin/wl-input-demo`（`kind:"program"`） | 9,198,069 B，sha256 `786fffaf…`，ELF `4a9e2bcb…`（746,104 B，`gcc -static -Os`，无 `-s`、无 PT_INTERP、无 `.dynamic`），`argv` = `["wl-input-demo"]`，闭包为空（静态）；`tests/linux/wl_input_demo.c` 的产物，同样由 `--program-elf` 装进 rootfs 树，所以页面无需 `?wlInputDemo=` 就能跑交互式客户端 |
-| `/usr/bin/git`（`kind:"program"`） | 115,207,267 B，sha256 `32b3dacb…2124`，ELF `55b83504…e12b`（4,097,368 B：git 2.49.1 源码构建 + `strip --strip-all`），`argv` = `["git"]`，闭包 `ld-musl-x86_64.so.1` + `libz.so.1`（`libs: 'auto'` 解析 PT_INTERP/DT_NEEDED，按 dev:ino 折叠），已 lift 入模块（unsupported_insns=0）；来历见下 |
+| `/usr/bin/git`（`kind:"program"`） | 110,870,549 B，sha256 `de1c9a2c…89f8`，ELF `55b83504…e12b`（4,097,368 B：git 2.49.1 源码构建 + `strip --strip-all`），`argv` = `["git"]`，闭包 `ld-musl-x86_64.so.1` + `libz.so.1`（`libs: 'auto'` 解析 PT_INTERP/DT_NEEDED，按 dev:ino 折叠），已 lift 入模块（unsupported_insns=0）；来历见下 |
 | `manifest.generatedAt` | `2026-12-08T04:06:58.329Z`（镜像的 `Created`） |
 | `manifest.sourceSha256` | `617b834a…`（镜像 id，不是 tar 的 sha） |
 
 <!-- 行宽豁免：下面块里的 sha256 全值与对齐的模块行都是不可断的字面量。 -->
 
 ```
-image-uya.c6img.gz  393771cd3c40bb81d0a258c93a70be3402e1ad4ab6c78cc04200d07804096720
-container (raw)     8fcc6e65d16d6d41a554fb3882e4218fe86d3618f3615be669b73174300ecab0
+image-uya.c6img.gz  eb6c3a2fc114f5d2eec8f69cc04264dd75acdeccba3b6da7dc798cae67763ebb
+container (raw)     ce9a560b3afacf9b1f9ef0c29a5f44169cf3caacc778be53ae5e8fa515c821f9
 module /bin/busybox               1927207c9b3da1996faf4744f304dc983a914a4f06b9626a736d8a88aebe8abd
   elf (pre-lift)                  6dcd5f0190e8f4b055c2823b3d97660704b97d70c60cd3d3cf9805922fde1302
 module /usr/local/bin/uya-agent   67d1e9b558fd61c1263da35616c44e7d8a0493f4b5f246c05ce1824fa92464a6
@@ -632,7 +632,7 @@ module /usr/bin/wl-demo            d748398b3b17b04664a8dc57e955396e493d8d4a892a7
 module /usr/bin/wl-input-demo      786fffaf09791d7b2e0a59183aa6d4bc275874b2dfe7863f93dccc72f3b86f36
   elf (static, unstripped, 746,104 B)
                                   4a9e2bcb63f2a1bd0f1427bdba0a89f912cf9a168b47ba4be94964186b6e0023
-module /usr/bin/git                32b3dacbb71caee3a479235ca8fb8ea2209d5d6147eb1bfff6fa74a5daf62124
+module /usr/bin/git                de1c9a2c46bf5ecea3d701d1aa7dbb0d69b84c4b3d61f1dc5c200937a49889f8
   elf (stripped, 4,097,368 B)     55b835046cbb3b0762bb9287a036bcab4166e5cbd66c3c97baaf239e5fd4e12b
 image id (sourceSha256)           617b834ae828d6c5225817b48411e32987a78531ef8a5a8e17aa08559b993938
 ```
@@ -658,6 +658,12 @@ strip --strip-all /tmp/gitsrc-install/usr/bin/git    # 19,301,936 -> 4,097,368 B
   sized function`。wl-demo 要 `.symtab` 是为了发现函数边界；git 是动态 PIE，
   符号表反而挡路，而且它不走 `--program-elf` 的静态 ELF 检查（`PROGRAMS` 里
   没有 `fromHost`）。
+- **这一行在 2026-12-13 用修好的 lifter 重新 lift 过**：同一份 4,097,368 B
+  ELF、同一组 `--argv`/闭包，模块从 115,207,267 B（sha256 `32b3dacb…`）变成
+  110,870,549 B（sha256 `de1c9a2c…`），改动是 lifter 的冷跳转表发现 + direct
+  后端多模块支持。容器是外科式替换：只换这一行的 blob、重算 `modulesBytes`
+  与外部 pin，其余九个 module 行和 736 条 rootfs entry 逐字节未动（rootfs
+  blob 的 sha256 `33375648…` 不变，`manifest.generatedAt`/`source` 也不变）。
 - **没有 HTTPS**：`NO_CURL=1 NO_OPENSSL=1`，`git clone https://…`、`fetch`、
   `push` 都不可能工作。这一行的目标是本地仓库操作。
 - **rootfs 只带能跑的部分**：`/usr/libexec/git-core` 是 139 条符号链接 + 21 个
@@ -732,7 +738,7 @@ node web/x64-alpine/image/build-uya-image.mjs \
   重新 `docker export` + 解包会重新盖 11 条导出时才产生的目录/文件的
   mtime（`/`、`/dev`、`/dev/console`、`/dev/pts`、`/dev/shm`、`/.dockerenv`
   …），gzip 会随之差十几个字节。上表这组数字就是这样来的：从另一次
-  导出的树重打，与提交的 `393771cd…` 的差别**只有那 11 条 mtime**（raw 大小、
+  导出的树重打，与当时提交的 `393771cd…` 的差别**只有那 11 条 mtime**（raw 大小、
   manifest 长度、blob 与十个 module 行都逐字节相同）。`--verify` 把这种差别
   变成硬失败，而不是悄悄换掉发布文件。
 - **历史（保留，但不再代表当前发布物）**：本文件 `guest-x64-alpine-agent-gz`

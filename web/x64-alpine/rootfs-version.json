@@ -5,18 +5,18 @@
 	"assets": [
 		{
 			"slot": "default",
-			"version": "alpine3.22-uya-20261213-393771cd3c40b",
-			"sha256": "393771cd3c40bb81d0a258c93a70be3402e1ad4ab6c78cc04200d07804096720",
-			"bytes": 34052653,
+			"version": "alpine3.22-uya-20261213-eb6c3a2fc114",
+			"sha256": "eb6c3a2fc114f5d2eec8f69cc04264dd75acdeccba3b6da7dc798cae67763ebb",
+			"bytes": 33822260,
 			"encoding": "gzip",
 			"urls": [
 				"./image/image-uya.c6img.gz"
 			],
 			"format": "c6os-x64-alpine-image/2",
 			"source": "alpine:3.22-uya (COPY-only: alpine:3.22 + the prebuilt static uya-agent)",
-			"containerSha256Head": "8fcc6e65d16d6d41a554fb3882e4218f",
-			"containerSha256Tail": "e86d3618f3615be669b73174300ecab0",
-			"containerBytes": 417035917
+			"containerSha256Head": "ce9a560b3afacf9b1f9ef0c29a5f4416",
+			"containerSha256Tail": "9cf3caacc778be53ae5e8fa515c821f9",
+			"containerBytes": 412699199
 		}
 	]
 }

@@ -349,7 +349,7 @@ if (isMainThread) {
 		 * ([x4d] direct execve pid=3 path="/usr/bin/git" argv=["git","-C",
 		 * "/","worktree","list","--porcelain"]); it was free while the
 		 * container had no git, but once /usr/bin/git became an installed
-		 * 115,207,267 B module (firmware row 10) the probe loads that module
+		 * 110,870,549 B module (firmware row 10) the probe loads that module
 		 * and the /tty pane that follows never answers -- the same regression
 		 * check-tty-nested-node.mjs documents at its launch line.  With
 		 * --no-worktree there is no /usr/bin/git execve at all and /tty opens

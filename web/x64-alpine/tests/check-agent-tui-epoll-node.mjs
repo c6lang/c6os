@@ -846,7 +846,7 @@ async function main() {
 		 * worktrees at startup (`git -C / worktree list --porcelain`, forked
 		 * into [x4d] direct execve pid=3 path="/usr/bin/git" ...).  While the
 		 * container had no git that probe failed instantly; since the firmware
-		 * grew its 10th row, /usr/bin/git as an installed 115,207,267 B module,
+		 * grew its 10th row, /usr/bin/git as an installed 110,870,549 B module,
 		 * the probe loads that module and the TUI never reaches its first
 		 * socket: this suite then hangs past the runner's 300 s limit, the
 		 * runner SIGKILLs it, and the --serve child keeps the log pipe open so
