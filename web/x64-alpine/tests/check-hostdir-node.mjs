@@ -373,6 +373,18 @@ if (process.argv[2] === '--case') {
 		chmod: (p, mode) => mountedFs.chmod(mem, -100, 0, putPath(p), mode),
 		utimensat: (p) => mountedFs.utimensat(mem, -100, 0, putPath(p), 8192, 0),
 		fsyncDummy: () => 0,
+		/* The four methods the facade used to be missing (see the
+		 * "facade contract" checks below): called exactly the way
+		 * web/adapter.mjs sysLink/sysMknod/sysChown/sysFsync call them. */
+		link: (from, to, flags = 0) => {
+			const fromLen = putPath(from, 0);
+			const toLen = putBytes(encoder.encode(to + '\0'), 4096);
+			return mountedFs.link(mem, -100, 0, fromLen, -100, 4096, toLen, flags);
+		},
+		mknod: (p, mode) => mountedFs.mknod(mem, -100, 0, putPath(p), mode, 0),
+		chown: (p, uid, gid) => mountedFs.chown(mem, -100, 0, putPath(p), uid, gid, 0),
+		fchown: (fd, uid, gid) => mountedFs.fchown(fd, uid, gid),
+		fsync: (fd) => mountedFs.fsync(fd),
 	};
 	const listDir = (p) => {
 		const fd = FS.open(p, 0x10000);
@@ -534,6 +546,37 @@ if (process.argv[2] === '--case') {
 	vfs.symlink = FS.symlink('/etc/passwd', '/host/sl');
 	vfs.chmod = FS.chmod('/host/a.txt', 0o700);
 	vfs.utimensat = FS.utimensat('/host/seed.txt');
+	/* The facade contract, method by method: every call the adapter makes
+	 * through withFs() has to exist on MountedFs.  A method the image VFS has
+	 * and the facade lacks is NOT an errno -- it is a TypeError raised inside
+	 * the adapter, which reports an adapter-side throw as a guest SIGSEGV
+	 * (adapter.mjs _noteHostFault).  `git add` died exactly that way: it
+	 * hard-links each object into .git/objects (finalize_object_file), and
+	 * `v.link` did not exist here, so the browser saw "Segmentation fault"
+	 * while node (handed the bare ImageFs) was rc=0. */
+	vfs.linkImage = FS.link('/etc/hostname', '/tmp/hl');          // image: real
+	vfs.linkAgain = FS.link('/etc/hostname', '/tmp/hl');          // EEXIST
+	vfs.linkHost = FS.link('/host/a.txt', '/host/hl');            // host: EOPNOTSUPP
+	vfs.linkXdev = FS.link('/host/a.txt', '/tmp/xl');             // across: EXDEV
+	vfs.linkXdev2 = FS.link('/etc/hostname', '/host/xl');         // across: EXDEV
+	vfs.mknodHost = FS.mknod('/host/fifo', 0o010644);             // EOPNOTSUPP
+	vfs.chownHost = FS.chown('/host/a.txt', 0, 0);                // EOPNOTSUPP
+	vfs.chownImage = FS.chown('/tmp/hl', 0, 0);                   // delegated
+	vfs.fsyncHost = (() => {
+		const fd = FS.open('/host/a.txt', 0);
+		if (fd < 0) return fd;
+		vfs.fchownHost = FS.fchown(fd, 0, 0);
+		vfs.fsyncHostFd = FS.fsync(fd);
+		FS.close(fd);
+		return vfs.fsyncHostFd;
+	})();
+	vfs.fsyncImage = (() => {
+		const fd = FS.open('/etc/hostname', 0);
+		if (fd < 0) return fd;
+		vfs.fsyncImageFd = FS.fsync(fd);
+		FS.close(fd);
+		return vfs.fsyncImageFd;
+	})();
 	/* Cross-mount rename is EXDEV in both directions. */
 	vfs.xdevImageToHost = FS.rename('/bin/sh', '/host/sh');
 	vfs.xdevHostToImage = FS.rename('/host/a.txt', '/bin/zz');
@@ -1032,6 +1075,29 @@ if (one(basic, 'basic')) {
 	check(v.chmod === -95, 'basic: chmod in the mount returned ' + v.chmod + ' (expected -95 EOPNOTSUPP)');
 	check(v.utimensat === 0, 'basic: utimensat on a host file returned ' + v.utimensat +
 		' (expected 0: timestamps are a documented no-op)');
+	/* the facade contract (see the probes above) */
+	check(v.linkImage === 0, 'basic: link inside the image returned ' + v.linkImage +
+		' (expected 0: the facade must delegate link(2) to ImageFs)');
+	check(v.linkAgain === -17, 'basic: linking a second time returned ' + v.linkAgain +
+		' (expected -17 EEXIST)');
+	check(v.linkHost === -95, 'basic: link inside the mount returned ' + v.linkHost +
+		' (expected -95 EOPNOTSUPP)');
+	check(v.linkXdev === -18, 'basic: link host→image returned ' + v.linkXdev +
+		' (expected -18 EXDEV)');
+	check(v.linkXdev2 === -18, 'basic: link image→host returned ' + v.linkXdev2 +
+		' (expected -18 EXDEV)');
+	check(v.mknodHost === -95, 'basic: mknod in the mount returned ' + v.mknodHost +
+		' (expected -95 EOPNOTSUPP)');
+	check(v.chownHost === -95, 'basic: chown in the mount returned ' + v.chownHost +
+		' (expected -95 EOPNOTSUPP)');
+	check(v.fchownHost === -95, 'basic: fchown of a host fd returned ' + v.fchownHost +
+		' (expected -95 EOPNOTSUPP)');
+	check(v.chownImage === 0, 'basic: chown inside the image returned ' + v.chownImage +
+		' (expected 0: delegated to ImageFs)');
+	check(v.fsyncHost === 0, 'basic: fsync of a host fd returned ' + v.fsyncHost +
+		' (expected 0: the bytes are already in the page\'s file)');
+	check(v.fsyncImage === 0, 'basic: fsync of an image fd returned ' + v.fsyncImage +
+		' (expected 0: delegated to ImageFs)');
 	check(v.xdevImageToHost === -18, 'basic: rename image→host returned ' + v.xdevImageToHost + ' (expected -18 EXDEV)');
 	check(v.xdevHostToImage === -18, 'basic: rename host→image returned ' + v.xdevHostToImage + ' (expected -18 EXDEV)');
 	/* escape */

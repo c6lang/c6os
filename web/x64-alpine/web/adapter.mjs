@@ -11209,7 +11209,12 @@ export class Runtime {
 			message: text,
 			exitCode,
 		});
-		this.log(`[x4d] ${text} -> exit ${exitCode}`);
+		/* The pid is part of the line on purpose: this diagnostic is the one a
+		 * fatal direct-module stop leaves in the Worker log, and the pid is
+		 * what ties it to the `wait4 parent=… child=N` record next to it (and
+		 * to the `fork replay pid=N diverged` line that usually explains it).
+		 * Without it a reader cannot tell which process died. */
+		this.log(`[x4d] pid=${proc ? proc.pid : '?'} ${text} -> exit ${exitCode}`);
 		throw new GuestExit(exitCode);
 	}
 

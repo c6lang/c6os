@@ -58,7 +58,7 @@ Worker 建好 VFS 后先 `pumpHostControl()` 一次再启动客机。
 
 * 最长前缀匹配的挂载表；`mount({point, bridge, name})` 把挂载点（缺失的父路径逐级建目录）
   作为目录节点注入 `inner.nodes`，所以 `ls /` 里能看到 `mnt`、`stat /mnt/usb` 正常；
-* 其它所有 syscall 原样下放给 `ImageFs`（`vfs.mjs` 一行没改）；
+* 其它所有 syscall 原样下放给 `ImageFs`（`vfs.mjs` 一行没改）。下放列表就是适配器 `withFs()` 的导入面（`web/x64-alpine/web/adapter.mjs` 的 `sysLink/sysMknod/sysChown/sysFchown/sysFsync` 等），**门面缺一个方法不是 errno，而是一个 TypeError**：适配器把它当成 host fault 报成客机 SIGSEGV（`_noteHostFault`），`git add` 在浏览器里 exit 139 就是这么来的。加方法时务必两边对齐；
 * `unmount(point)` 摘掉注入节点，并保留“这里曾经是挂载点”的信息：之后该挂载点及其子路径
   一律 `-ENOENT`（不会悄悄穿透到镜像或 tmpfs）；
 * 挂载点由页面/Worker 校验（下表），`/proc/mounts` 与 `statfs` 都跟着挂载表走。
@@ -143,6 +143,10 @@ whole session); pick an empty directory such as /mnt/usb
 | `utimensat`/`futimens` | **成功但不改任何东西**（API 没有时间戳写入；硬报错会让 `touch`、`tar -x` 无缘无故失败；`stat` 读到的始终是主机真实 mtime）。路径不存在仍如实 `-ENOENT`，所以 `touch` 能建文件 |
 | `chmod`/`fchmod` | `-EOPNOTSUPP`（浏览器 API 没有权限位；`stat` 报上面那个默认 mode） |
 | `symlink` | `-EOPNOTSUPP`（没有符号链接概念；不会伪造） |
+| `link`/`linkat` | 镜像内**下放给 `ImageFs`**（真的建硬链接）；两端不在同一个后端 → `-EXDEV`；同一挂载内 → `-EOPNOTSUPP`（API 没有硬链接）。这一条曾经是门面的**缺口**：门面没有 `link()` 而适配器的 `sysLink()` 直接调它，于是 `TypeError` 被当成 host fault 报成客机 SIGSEGV——`git add` 每个对象都要 `finalize_object_file()` 硬链接，所以在浏览器里必崩（node 侧拿到的是裸 `ImageFs`，有 `link()`，所以 rc=0）。 |
+| `mknod`/`mknodat` | 镜像内下放；挂载内 `-EOPNOTSUPP`（没有设备节点/FIFO） |
+| `chown`/`fchown` | 镜像内下放；挂载内 `-EOPNOTSUPP`（浏览器不暴露属主） |
+| `fsync`/`fdatasync` | 镜像内下放（`ImageFs` 说“已在表里，durable”）；挂载内 `0`——写已经在 `write()` 的桥接调用里落到主机文件上，`close()` 的 swap 提交只是把已经落盘的字节改名 |
 | `statfs`/`fstatfs` | 挂载点上报**这个挂载自己的**容量：`navigator.storage.estimate()`，不可用时给一组固定的非零块数（不是镜像的） |
 | `st_dev` | 挂载内的路径有自己的 `st_dev`（每个挂载一个），`df <path>`/`find -xdev` 因此能看到挂载边界 |
 | 大文件 | 单次写最多 `MAX_WRITE_CHUNK`（256 KiB）一段；读按 `READAHEAD_BYTES`（256 KiB）预读；1 MiB 文件就是按需切片 |

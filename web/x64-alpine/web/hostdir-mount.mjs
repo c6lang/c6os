@@ -5,8 +5,8 @@
  * The image VFS (`vfs.mjs`, class ImageFs) stays the single source of truth for
  * the Alpine rootfs and its tmpfs; this class wraps it as a *facade* with the
  * exact same method contracts (`open/read/write/close/fstat/lseek/stat/access/
- * mkdir/getdents64/readlinkat/unlink/rename/symlink/chmod/chdir/umask/
- * pread64/statfs/statx/utimensat/...`) and adds:
+ * mkdir/getdents64/readlinkat/unlink/rename/symlink/link/mknod/chmod/chown/
+ * fchown/fsync/chdir/umask/pread64/statfs/statx/utimensat/...`) and adds:
  *
  *   - a mount table with longest-prefix match.  Every path is resolved against
  *     the VFS cwd/dirfd by the image layer (`inner.resolvePath`), then, if it
@@ -923,6 +923,99 @@ export class MountedFs {
 		/* The File System Access API has no symlinks: say so honestly instead of
 		 * creating a regular file with the target as text. */
 		return E.EOPNOTSUPP;
+	}
+
+	/* ---- hard links, nodes, ownership, durability ------------------------
+	 * The adapter reaches these through `withFs()` (web/adapter.mjs:
+	 * sysLink/sysLinkat/sysMknod/sysChown/sysFchown/sysFsync), which calls the
+	 * method straight off the object the Worker handed it as `fs` -- i.e. off
+	 * THIS facade, not off the ImageFs underneath it.  A method the image VFS
+	 * has but the facade does not is not an errno: `v.link is not a function`
+	 * is a TypeError raised inside the adapter, and the adapter reports an
+	 * adapter-side throw as a host fault, which it turns into a guest
+	 * SIGSEGV (adapter.mjs _noteHostFault).  That is precisely how `git add`
+	 * died in the browser: it hard-links every new object into
+	 * .git/objects (`finalize_object_file`), so the first object it wrote took
+	 * a fake SIGSEGV, exit 139, and .git/index was never published -- while
+	 * the same chain was rc=0 under node, whose runtime is handed the bare
+	 * ImageFs (which does have link).  So the fix is delegation: the image
+	 * side keeps exactly the behaviour it always had, and the host side keeps
+	 * the honest errno this file documents for what the File System Access
+	 * API cannot do.  fsync is in the list for the same reason -- it is the
+	 * next missing method a writer (git's index publish) would have hit.
+	 *
+	 * The pty ioctls hit this exact wall earlier and the adapter worked around
+	 * it by reaching the inner VFS directly (adapter.mjs _ttyFs: "the page's
+	 * `fs` is the MountedFs facade, which does not carry ptyCtty/
+	 * ptyForeground/... -- a facade call took the whole guest down with a
+	 * TypeError").  A path-taking call cannot use that workaround: it has to
+	 * resolve its path against the mount table first, so the method belongs
+	 * HERE, delegating to the image only once the path is known to be the
+	 * image's. */
+
+	link(mem, olddirfd, oldPathPtr, oldPathLen, newdirfd, newPathPtr,
+		newPathLen, flags) {
+		const o = this._resolve(mem, olddirfd, oldPathPtr);
+		if (o.err) return o.err;
+		const n = this._resolve(mem, newdirfd, newPathPtr);
+		if (n.err) return n.err;
+		const om = this.mountFor(o.path);
+		const nm = this.mountFor(n.path);
+		if (!om && !nm) {
+			if (this.isFormerMountPath(o.path) || this.isFormerMountPath(n.path)) {
+				return E.ENOENT;
+			}
+			return this.inner.link(mem, olddirfd, oldPathPtr, oldPathLen,
+				newdirfd, newPathPtr, newPathLen, flags);
+		}
+		/* A hard link cannot cross a mount: the image table and the page's
+		 * directory handle are two file systems, so a real kernel answers
+		 * EXDEV here (the same answer rename() above gives). */
+		if (!om || !nm || om !== nm) return E.EXDEV;
+		/* ...and inside one host mount the API still has no hard links: say
+		 * so instead of copying bytes into a second name. */
+		return E.EOPNOTSUPP;
+	}
+
+	mknod(mem, dirfd, pathPtr, pathLen, mode, dev) {
+		const t = this._target(mem, dirfd, pathPtr);
+		if (t.err) return t.err;
+		if (!t.host) {
+			if (this.isFormerMountPath(t.path)) return E.ENOENT;
+			return this.inner.mknod(mem, dirfd, pathPtr, pathLen, mode, dev);
+		}
+		/* No device nodes or FIFOs in a granted directory (the image VFS
+		 * itself answers ENXIO on a FIFO it did create; see vfs.mjs mknod). */
+		return E.EOPNOTSUPP;
+	}
+
+	chown(mem, dirfd, pathPtr, pathLen, uid, gid, flags) {
+		const t = this._target(mem, dirfd, pathPtr);
+		if (t.err) return t.err;
+		if (!t.host) {
+			if (this.isFormerMountPath(t.path)) return E.ENOENT;
+			return this.inner.chown(mem, dirfd, pathPtr, pathLen, uid, gid, flags);
+		}
+		/* The browser exposes no owner; same answer as chmod above. */
+		return E.EOPNOTSUPP;
+	}
+
+	fchown(fd, uid, gid) {
+		if (this._hostEntry(fd)) return E.EOPNOTSUPP;
+		return this.inner.fchown(fd, uid, gid);
+	}
+
+	fsync(fd) {
+		/* A host file is written through the bridge call itself -- every
+		 * write(2) above has already handed its bytes to the page and waited
+		 * for it -- so there is no page cache here to flush; the swap-file
+		 * commit that close() performs is a rename of bytes that are on disk
+		 * already.  "The data is durable" is therefore the true answer for a
+		 * host regular file, exactly as vfs.mjs argues it is for the image
+		 * table.  Anything else keeps the image answer (EINVAL for a
+		 * pipe/socket/device, EBADF for a dead descriptor). */
+		if (this._hostEntry(fd)) return 0;
+		return this.inner.fsync(fd);
 	}
 
 	chmod(mem, dirfd, pathPtr, pathLen, mode) {
