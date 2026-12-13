@@ -808,7 +808,22 @@ async function main() {
 		const fsObj = new vfs.ImageFs(parsed.manifest, parsed.blob);
 
 		const baseUrl = 'http://127.0.0.1:' + server.port + '/v1';
-		const command = '/usr/local/bin/uya-agent --no-tui --no-dsh-config ' +
+		/* --no-worktree: without it the agent probes git worktrees at startup
+		 * (`git -C / worktree list --porcelain`, forked into
+		 * `[x4d] direct execve ... path="/usr/bin/git"`).  That probe was free
+		 * while the container had no git; since the firmware grew its 10th row,
+		 * /usr/bin/git as an installed 115,207,267 B module, the probe loads
+		 * that module before the first API round ever happens, and this suite
+		 * never reaches its 5 sampled fork rounds: measured,
+		 * `timeout 900 node web/x64-alpine/tests/check-agent-fork-memory-node.mjs`
+		 * died with exit=124 (15 min SIGKILL) and the full-suite runner hung on
+		 * it too.  With --no-worktree there is no /usr/bin/git execve and the
+		 * case passes.  The page passes --no-worktree too (adapter.mjs
+		 * AGENT_LAUNCH_ARGS), so this is the production argv, not a test-only
+		 * switch; the --no-tui --chat semantics and every snapshot assertion
+		 * below are untouched. */
+		const command = '/usr/local/bin/uya-agent --no-worktree ' +
+			'--no-tui --no-dsh-config ' +
 			'--no-save --chat --api-key sk-dummy --tls-verify=tofu ' +
 			'--timeout-ms 20000 --base-url ' + baseUrl +
 			' "run the scripted loop until the end"';
