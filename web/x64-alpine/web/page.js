@@ -1989,6 +1989,42 @@ import {
 	 * multi-megabyte SharedArrayBuffer, and a page that only runs a terminal
 	 * must not pay for it.  W4 flips the default. */
 	const GUI_ON = query.get('gui') === '1' || PAGE.gui === true;
+	/* Programs the page can install into the Worker's execve module store on
+	 * request (`?<param>=<url>`, see startWorker).  A table, not two copies of
+	 * the same block: the path and argv are what `execve` matches, the param is
+	 * the only thing a URL can be attached to. */
+	/* Extra programs the page installs into the module store before boot.
+	 *
+	 * `param` carries the URL (?wlDemo=./build/wl-demo.wasm.gz).  `pathParam`
+	 * carries an OPTIONAL guest path (?wlDemoPath=/usr/local/bin/wl-demo):
+	 * the firmware container already ships /usr/bin/wl-demo as a
+	 * kind:"program" row and the module store refuses a second install of a
+	 * path that exists (image-firmware.mjs: "already installed"), so a caller
+	 * that wants to run its own build has to name a path of its own instead of
+	 * shadowing the firmware one.  Only an absolute path under /usr/ is
+	 * accepted; anything else is logged and the default path is kept. */
+	const DEMO_PROGRAMS = [
+		{ param: 'wlDemo', pathParam: 'wlDemoPath', path: '/usr/bin/wl-demo',
+			argv: ['wl-demo'] },
+		{ param: 'wlInputDemo', pathParam: 'wlInputDemoPath',
+			path: '/usr/bin/wl-input-demo', argv: ['wl-input-demo'] },
+	];
+	const DEMO_PATH_RE = /^\/usr\/(?:[A-Za-z0-9._+-]+\/)*[A-Za-z0-9._+-]+$/;
+
+	/* The guest path for one program: the ?<pathParam>= override when it is a
+	 * plain absolute /usr/ path, the default otherwise.  argv[0] follows the
+	 * basename so `execve` and the shell agree on the name. */
+	function demoGuestPath(prog) {
+		const want = (prog.pathParam && (query.get(prog.pathParam)
+			|| PAGE[prog.pathParam])) || '';
+		if (!want) return prog.path;
+		if (!DEMO_PATH_RE.test(want) || want.indexOf('..') >= 0) {
+			log('program: ignoring ' + prog.pathParam + '=' + want
+				+ ' (want an absolute path under /usr/), keeping ' + prog.path);
+			return prog.path;
+		}
+		return want;
+	}
 	const guiWins = new Map();
 	let guiGeom = null;
 	let guiSab = null;
@@ -2459,22 +2495,35 @@ import {
 			startMessage.guiSab = guiTransport.sab;
 			startMessage.guiWidth = guiTransport.geom.maxWidth;
 			startMessage.guiHeight = guiTransport.geom.maxHeight;
-			/* Milestone W4: the demo program.  `?wlDemo=<url>` (or
+			/* Milestone W4: the demo programs.  `?wlDemo=<url>` (or
 			 * __C6OS_PAGE.wlDemo) names a same-origin .wasm/.wasm.gz the Worker
 			 * installs into THIS boot's execve module store as /usr/bin/wl-demo,
 			 * so the shell can run a GUI program without rebuilding the pinned
 			 * container (web/image-firmware.mjs installExtraProgram, the
 			 * module-store route of docs/wasm-gui-w4-lift-findings.md §6).
 			 * With the parameter absent the start message is exactly what it
-			 * was, so every tty-only boot is byte-identical. */
-			const wlDemoUrl = query.get('wlDemo') || PAGE.wlDemo || '';
-			if (wlDemoUrl) {
-				startMessage.extraPrograms = [{
-					path: '/usr/bin/wl-demo',
-					url: new URL(wlDemoUrl, location.href).href,
-					argv: ['wl-demo'],
-				}];
+			 * was, so every tty-only boot is byte-identical.
+			 *
+			 * `wl-demo` also ships INSIDE the container now (a kind:"program"
+			 * row of image-uya.c6img.gz), so `?wlDemo=` is the override route.
+			 * `?wlInputDemo=` is the same route for the interactive client
+			 * (tests/linux/wl_input_demo.c, `make wl-input-demo`), which is NOT
+			 * in the container: the chromium suite installs it here so it can
+			 * prove an app actually consumes pointer events.  Nothing is probed
+			 * and nothing is defaulted — a URL comes from the query (or
+			 * __C6OS_PAGE) or the program is simply not installed. */
+			const extraPrograms = [];
+			for (const prog of DEMO_PROGRAMS) {
+				const url = query.get(prog.param) || PAGE[prog.param] || '';
+				if (!url) continue;
+				const guestPath = demoGuestPath(prog);
+				extraPrograms.push({
+					path: guestPath,
+					url: new URL(url, location.href).href,
+					argv: [guestPath.slice(guestPath.lastIndexOf('/') + 1)],
+				});
 			}
+			if (extraPrograms.length) startMessage.extraPrograms = extraPrograms;
 		}
 		if (pendingImage) {
 			/* The DECOMPRESSED container, flagged as such: the Worker uses it

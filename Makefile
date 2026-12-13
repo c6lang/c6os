@@ -1699,6 +1699,95 @@ $(WL_DEMO_ELF): $(WL_DEMO_SRC) user/c6wl/wire.h
 	@mkdir -p $(dir $@)
 	gcc -static -Os -s -o $@ $<
 
+# ---- W4：GUI demo 程序的分发产物（页面 module store 装的那个 wasm）------
+# 与上面的 G4 规则**不是**同一条：G4 要 `-s`（ISO 体积），而 lifter 对 stripped
+# ELF 是硬拒绝（缺 .symtab -> 函数边界发现不了 -> "is not an instruction
+# boundary"，原文见 docs/wasm-gui-w4-lift-findings.md §1）。所以这里三步：
+#   gcc -static -Os（**绝不带 -s**）-> build/<name>.elf
+#   web/x64-alpine/image/build-wl-demo.mjs 提升（direct + soft-mmu + lift-all）
+#   gzip -6 -> build/<name>.wasm.gz
+# 三件都在 build/ 里（已 gitignore，不入库）；make 目标本身幂等：产物比源文件新
+# 就不重跑，重跑也得到同样的字节（脚本每次提升两遍并比对 sha256）。
+# `make wl-demo` 只做 wl-demo；`make gui-demo` 把交互式客户端一起做出来。
+WL_PROG_DIR   := build
+WL_DEMO_NAME  := wl-demo
+WL_INPUT_NAME := wl-input-demo
+WL_DEMO_ELF   := $(WL_PROG_DIR)/$(WL_DEMO_NAME).elf
+WL_DEMO_WASM  := $(WL_PROG_DIR)/$(WL_DEMO_NAME).wasm
+WL_DEMO_GZ    := $(WL_PROG_DIR)/$(WL_DEMO_NAME).wasm.gz
+WL_INPUT_ELF  := $(WL_PROG_DIR)/$(WL_INPUT_NAME).elf
+WL_INPUT_WASM := $(WL_PROG_DIR)/$(WL_INPUT_NAME).wasm
+WL_INPUT_GZ   := $(WL_PROG_DIR)/$(WL_INPUT_NAME).wasm.gz
+WL_LIFT       := web/x64-alpine/image/build-wl-demo.mjs
+# 基准字节 = 固件容器里那条 kind:"program" /usr/bin/wl-demo 行（9 189 719 B,
+# sha256 d748398b…，记录于提交 42ea3fba）：`make wl-demo` 必须逐字节复现它，
+# 否则"make 出来的模块"和"固件里的模块"就是两份，以后没人知道该信哪个。
+# 注意本机 web/x64-alpine/image/image-uya.c6img.gz 只有七行 module 行、没有
+# wl-demo 行，所以基准是记录下来的常量（下面两个 PIN_*），不是当场从容器里读。
+# 提升参数（尤其 --argv）也是配方的一部分：argv 烧进模块，换一串就换字节。
+# 容器里那串 argv 是 fallback——shell execve 时用自己的 argv——所以对齐它不改变
+# 运行行为，只保证字节一致。
+WL_DEMO_ARGV  := wl-demo,--socket=/run/user/0/wayland-0,--width=320,--height=200
+WL_DEMO_PIN_SHA   := d748398b3b17b04664a8dc57e955396e493d8d4a892a717b645daca87ea0dfd2
+WL_DEMO_PIN_BYTES := 9189719
+WL_INPUT_ARGV := wl-input-demo,--socket=/run/user/0/wayland-0,--width=160,--height=160
+
+.PHONY: wl-demo wl-input-demo gui-demo
+# 提升一律经 build-wl-demo.mjs，参数口径只有一处；--name 决定烧进模块的 argv[0]。
+$(WL_DEMO_ELF): tests/linux/wl_demo.c user/c6wl/wire.h
+	@mkdir -p $(dir $@)
+	gcc -static -Os -o $@ $<
+
+$(WL_INPUT_ELF): tests/linux/wl_input_demo.c user/c6wl/wire.h
+	@mkdir -p $(dir $@)
+	gcc -static -Os -o $@ $<
+
+$(WL_DEMO_WASM): $(WL_DEMO_ELF) $(WL_LIFT)
+	node $(WL_LIFT) --elf $< --src tests/linux/wl_demo.c --name $(WL_DEMO_NAME) \
+		--argv $(WL_DEMO_ARGV) --out $@ --manifest $@.json
+
+$(WL_INPUT_WASM): $(WL_INPUT_ELF) $(WL_LIFT)
+	node $(WL_LIFT) --elf $< --src tests/linux/wl_input_demo.c \
+		--name $(WL_INPUT_NAME) --argv $(WL_INPUT_ARGV) \
+		--out $@ --manifest $@.json
+
+# gzip -6 写临时文件再 mv：中断不会留下半个 .gz 让下一次 make 当成品用。
+$(WL_DEMO_GZ): $(WL_DEMO_WASM)
+	gzip -6 -c $< > $@.tmp
+	mv $@.tmp $@
+
+$(WL_INPUT_GZ): $(WL_INPUT_WASM)
+	gzip -6 -c $< > $@.tmp
+	mv $@.tmp $@
+
+# 目标永远打印三件的字节数与 sha256（sub-23 的容器行要按这些数字核对），
+# 即使这次没有重编也打印——数字就是这条目标的产出。
+define wl_report
+	@for f in $(1) $(2) $(3); do \
+		printf '%-28s %10s B  sha256 %s\n' "$$f" "$$(wc -c < $$f)" \
+			"$$(sha256sum $$f | cut -d' ' -f1)"; \
+	done
+endef
+
+wl-demo: $(WL_DEMO_ELF) $(WL_DEMO_WASM) $(WL_DEMO_GZ)
+	$(call wl_report,$(WL_DEMO_ELF),$(WL_DEMO_WASM),$(WL_DEMO_GZ))
+	@sha=$$(sha256sum $(WL_DEMO_WASM) | cut -d' ' -f1); \
+	bytes=$$(wc -c < $(WL_DEMO_WASM)); \
+	if [ "$$sha" != "$(WL_DEMO_PIN_SHA)" ] || \
+	   [ "$$bytes" != "$(WL_DEMO_PIN_BYTES)" ]; then \
+		echo "wl-demo: $(WL_DEMO_WASM) does NOT reproduce the firmware row" >&2; \
+		echo "  want $(WL_DEMO_PIN_BYTES) B  sha256 $(WL_DEMO_PIN_SHA)" >&2; \
+		echo "  got  $$bytes B  sha256 $$sha" >&2; \
+		echo "  firmware recipe: --argv $(WL_DEMO_ARGV)" >&2; \
+		exit 1; \
+	fi; \
+	echo "wl-demo: reproduces the firmware row byte for byte ($$bytes B, sha256 $$sha)"
+
+wl-input-demo: $(WL_INPUT_ELF) $(WL_INPUT_WASM) $(WL_INPUT_GZ)
+	$(call wl_report,$(WL_INPUT_ELF),$(WL_INPUT_WASM),$(WL_INPUT_GZ))
+
+gui-demo: wl-demo wl-input-demo
+
 C6G4_SRC := user/c6g4demo.c
 C6G4_ELF := $(X86)/c6g4demo.elf
 G4_ROOT := $(X86)/g4root

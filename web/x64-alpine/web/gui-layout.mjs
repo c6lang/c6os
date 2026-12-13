@@ -695,6 +695,13 @@ export function createGuiLayer(opts = {}) {
 	const S = SLOT_INDEX;
 	const post = typeof opts.post === 'function' ? opts.post : () => {};
 	const log = typeof opts.log === 'function' ? opts.log : () => {};
+	/* `timeline` lines say who was attached, mapped, resized, unmapped or retired.
+	 * They are a diagnostic for a test that needs the ordering, not page chatter:
+	 * syncWindows runs on every pump, so an unmapped-forever client or a window
+	 * whose size alternates would print one line per frame and push the Worker log
+	 * ring full of duplicates.  Off unless createGuiLayer({ trace: true }). */
+	const trace = opts.trace === true;
+	const tlog = trace ? log : () => {};
 	const chunkMax = Math.max(1024, opts.chunkBytes || 65536);
 	let server = opts.server || null;	/* bindServer() when the Worker has one */
 	const discover = typeof opts.discover === 'function' ? opts.discover : () => [];
@@ -746,7 +753,9 @@ export function createGuiLayer(opts = {}) {
 		stats.attaches += 1;
 		Atomics.store(views.ctrl, G.ENDPOINTS, links.size);
 		Atomics.add(views.ctrl, G.GENERATION, 1);
-		log(`gui: endpoint ${ep.path} -> client ${client.id}`);
+		tlog(`gui: timeline attach client=${client.id} ep=${ep.path}`
+			+ ` pid=${ep.proc && ep.proc.pid !== undefined ? ep.proc.pid : '?'}`
+			+ ` refs=${typeof ep.peerOpen === 'function' ? ep.peerOpen() : '?'}`);
 		return link;
 	}
 
@@ -777,6 +786,18 @@ export function createGuiLayer(opts = {}) {
 			Atomics.add(views.ctrl, G.GENERATION, 1);
 			stats.detaches += 1;
 		}
+		/* The timeline line is evidence about the decision, so it is written
+		 * before the release below flips `ep.closed`.  A never-attached corpse
+		 * still gets one (main's "never attached" branch): the pump found it and
+		 * retired it without ever opening a client. */
+		tlog(link
+			? `gui: timeline detach client=${link.client.id} ep=${ep.path}`
+				+ ` pid=${ep.proc && ep.proc.pid !== undefined ? ep.proc.pid : '?'}`
+				+ ` why=${why || 'gone'} closed=${!!ep.closed}`
+				+ ` peerOpen=${typeof ep.peerOpen === 'function' ? ep.peerOpen() : '?'}`
+				+ ` links=${links.size}`
+			: `gui: timeline never-attached ep=${ep.path} why=${why || 'gone'}`
+				+ ` closed=${!!ep.closed} links=${links.size}`);
 		/* Release end 1.  For a peer that hung up this changes nothing it could
 		 * observe (it is gone); it is the only way the pair, its endpoint
 		 * record and the host fd numbers ever come back.  An endpoint the
@@ -788,9 +809,6 @@ export function createGuiLayer(opts = {}) {
 				log(`gui: endpoint ${ep.path} close failed: ${(err && err.message) || err}`);
 			}
 		}
-		log(link
-			? `gui: endpoint ${ep.path} detached (${why || 'gone'})`
-			: `gui: endpoint ${ep.path} never attached (${why || 'gone'})`);
 		return !!link;
 	}
 
@@ -841,6 +859,9 @@ export function createGuiLayer(opts = {}) {
 			Atomics.store(sv.ctrl, S.WRITES, 0);
 			setTitle(sv, w.title);
 		}
+		tlog(`gui: timeline map win=${w.win} slot=${w.slot}`
+			+ ` client=${w.clientId} surface=${w.surfaceId}`
+			+ ` ${w.w}x${w.h} title=${JSON.stringify(w.title || '')}`);
 		/* The page must know the window before it hears about its focus, so
 		 * `map` always precedes `focus` for a given win id. */
 		postWindow('map', w);
@@ -850,6 +871,9 @@ export function createGuiLayer(opts = {}) {
 
 	function freeWindow(w, why) {
 		const sv = views.slots[w.slot];
+		tlog(`gui: timeline unmap win=${w.win} slot=${w.slot}`
+			+ ` client=${w.clientId} surface=${w.surfaceId} ${w.w}x${w.h}`
+			+ ` why=${why || 'destroyed'}`);
 		if (sv) Atomics.store(sv.ctrl, S.CLOSED, 1);
 		table.remove(w);
 		postWindow('unmap', w, { reason: why || 'destroyed' });
@@ -911,6 +935,15 @@ export function createGuiLayer(opts = {}) {
 			width: info.width, height: info.height, stride, format: info.format,
 		}, src);
 		if (!seq) return false;
+		/* The published buffer *is* the window geometry from here on: record it so
+		 * syncWindows stops dragging the row back to the configured size.  A
+		 * client that lets the compositor choose its size (xdg_toplevel.configure
+		 * with the screen dimensions, which is what wl-input-demo does with its
+		 * 160x160 buffer) otherwise alternates 160x160 <-> 1600x1200 once per
+		 * pump, and every one of those resizes clears the page's canvas — the
+		 * frame is erased as fast as it is blitted. */
+		w.pubW = info.width;
+		w.pubH = info.height;
 		table.size(w, info.width, info.height);
 		w.mapped = true;
 		stats.frames += 1;
@@ -996,8 +1029,16 @@ export function createGuiLayer(opts = {}) {
 				setTitle(views.slots[w.slot], w.title);
 				postWindow('title', w);
 			}
-			if (w.w !== s.width || w.h !== s.height) {
-				table.size(w, s.width, s.height);
+			/* Prefer the size of the last published buffer; the server's own
+			 * width/height is the configured size, and switching the canvas
+			 * between the two on alternate pumps is what erased the frame. */
+			const wantW = w.pubW > 0 ? w.pubW : s.width;
+			const wantH = w.pubH > 0 ? w.pubH : s.height;
+			if (w.w !== wantW || w.h !== wantH) {
+				tlog(`gui: timeline resize win=${w.win} slot=${w.slot}`
+					+ ` client=${w.clientId} ${w.w}x${w.h} ->`
+					+ ` ${wantW}x${wantH} (configured ${s.width}x${s.height})`);
+				table.size(w, wantW, wantH);
 				postWindow('resize', w);
 			}
 			if (s.mapped && !w.mapped) postWindow('map', w, { mapped: true });

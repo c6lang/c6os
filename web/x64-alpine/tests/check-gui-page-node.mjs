@@ -381,6 +381,7 @@ function makeLayer(opts = {}) {
 		views,
 		post: (m) => posts.push(m),
 		log: opts.log || (() => {}),
+		trace: opts.trace === true,
 		discover: opts.discover,
 	});
 	layer.bindServer(server);
@@ -926,10 +927,18 @@ function paintXrgb(mem, width, height, x0, y0, size) {
 	const mem = new Uint8Array(64 * 64 * 4);
 	const logs = [];
 	let found = [];
-	const L = makeLayer({ geom, log: (l) => logs.push(l), discover: () => found });
+	/* trace: true — the two counters below count the layer's `gui: timeline`
+	 * lines, which are a diagnostic and off by default (syncWindows runs on
+	 * every pump, so an unmapped-forever client would flood the Worker log
+	 * ring).  Turning them on here is what keeps "counted at the call" an
+	 * assertion about the layer's own events rather than about the counters. */
+	const L = makeLayer({ geom, log: (l) => logs.push(l), discover: () => found,
+		trace: true });
 	const ctrl = (i) => Atomics.load(L.views.ctrl, i);
-	const attachLogs = () => logs.filter((l) => /-> client \d+/.test(l)).length;
-	const detachLogs = () => logs.filter((l) => /detached \(/.test(l)).length;
+	const attachLogs = () =>
+		logs.filter((l) => /timeline attach client=\d+/.test(l)).length;
+	const detachLogs = () =>
+		logs.filter((l) => /timeline detach client=\d+/.test(l)).length;
 	const unmaps = () => L.posts.filter((p) => p.op === 'unmap').length;
 	const ep = fakeEndpoint({ memory: mem, pid: 42, fd: 5,
 		window: { va: 0x70000000, len: mem.length, off: 0 } });
@@ -1013,6 +1022,164 @@ function paintXrgb(mem, width, height, x0, y0, size) {
 	eq('10: ... and stays retired on the next pump', closes2, 1);
 	eq('10: the endpoint counter is still zero', ctrl(GUI_INDEX.ENDPOINTS), 0);
 	eq('10: ... with the window table empty', L.layer.table.count(), 0);
+}
+
+/* ---- 11. the lifted client, really running: it consumes the pointer ----
+ *
+ * Sections 4-6 script the client (fakeEndpoint + a hand-written request
+ * sequence).  This section runs the REAL thing: `make wl-input-demo` lifts
+ * tests/linux/wl_input_demo.c into build/wl-input-demo.wasm, and the adapter
+ * boots that module in Node the same way the page boots it in its Worker.  So
+ * the pixels asserted below come out of compiled C that called socket(2),
+ * connect(2), memfd_create(2), mmap(2), sendmsg(2) with SCM_RIGHTS, decoded
+ * 16.16 fixed-point coordinates and repainted its own buffer.
+ *
+ * Why this is the strongest form of the claim: nothing here reads a browser
+ * canvas.  The guest blocks, the idle hook is the only thing that can drive the
+ * JS server (see the adapter's _idleOnce), each round the layer pumps the
+ * endpoint, and once the window is mapped the test injects three motions
+ * through the layer's own input path.  The block inside the published frame can
+ * then only be where the pointer was put.  The guest exiting 0 is the client's
+ * own contract: it does that after three motions AND its wl_display.sync
+ * callback came back.
+ *
+ * Without the build artifacts this is a todo line, not a failure: the lifted
+ * module is ~9 MB and lives in build/, which is git-ignored. */
+{
+	const KERNEL = path.join(PKG, 'c6os', 'build', 'wasm-load', 'c6os.wasm');
+	const GUEST_RAW = path.join(ROOT, 'build', 'wl-input-demo.wasm');
+	const GUEST_GZ = path.join(ROOT, 'web', 'dist', 'build', 'wl-input-demo.wasm.gz');
+	const haveKernel = fs.existsSync(KERNEL);
+	const guestPath = fs.existsSync(GUEST_RAW) ? GUEST_RAW
+		: (fs.existsSync(GUEST_GZ) ? GUEST_GZ : null);
+	if (!haveKernel || !guestPath) {
+		todo('11: the lifted wl-input-demo runs in Node and moves its block to ' +
+			'three injected pointer positions', false,
+			'needs ' + KERNEL + ' and build/wl-input-demo.wasm (make wl-input-demo)');
+	} else {
+		const zlib = await import('node:zlib');
+		const { createRuntime } = await import(path.join(WEB, 'adapter.mjs'));
+		const { ImageFs } = await import(path.join(WEB, 'vfs.mjs'));
+		const { SabTty } = await import(path.join(WEB, 'tty-host.mjs'));
+		const { createTtySab } = await import(path.join(WEB, 'tty-layout.mjs'));
+		const manifest = JSON.parse(fs.readFileSync(
+			path.join(PKG, 'image', 'manifest.json'), 'utf8'));
+		const blob = fs.readFileSync(path.join(PKG, 'image',
+			manifest.blob || 'image.bin'));
+		const image = { manifest, blob, fs: new ImageFs(manifest, blob) };
+		const guestWasm = guestPath.endsWith('.gz')
+			? zlib.gunzipSync(fs.readFileSync(guestPath))
+			: fs.readFileSync(guestPath);
+		const sha256 = (await import('node:crypto')).createHash('sha256')
+			.update(guestWasm).digest('hex');
+		console.log('     [11] guest=' + guestPath + ' (' + guestWasm.length
+			+ ' B wasm, sha256 ' + sha256 + ')');
+
+		/* The same layer + server the Worker builds, with a real geometry. */
+		const geom = guiGeometry({ maxWidth: 1600, maxHeight: 1200, slots: 2,
+			frames: 2 });
+		const views = attachGuiViews(createGuiSab(geom), geom);
+		const posts = [];
+		const layerLogs = [];
+		let layer;
+		const server = createWaylandServer({
+			width: geom.maxWidth, height: geom.maxHeight, now: () => 0,
+			onCommit: (info) => layer.onCommit(info),
+		});
+		layer = createGuiLayer({
+			views, post: (m) => posts.push(m), log: (l) => layerLogs.push(String(l)),
+			trace: true,	/* the timeline lines below are the evidence */
+			discover: () => (rt && Array.isArray(rt.waylandEndpoints)
+				? rt.waylandEndpoints : []),
+		});
+		layer.bindServer(server);
+
+		const POINTS = [[20, 20], [60, 40], [100, 80]];
+		/* Green block on the client's own background: the block is 20x20 and the
+		 * only green thing in the frame, so its bounding box IS the pointer. */
+		const blockBox = (fr) => {
+			const w = fr.width, h = fr.height, d = fr.pixels;
+			let x0 = -1, y0 = -1, x1 = -1, y1 = -1, n = 0;
+			for (let yy = 0; yy < h; yy += 1) {
+				for (let xx = 0; xx < w; xx += 1) {
+					const j = (yy * w + xx) * 4;
+					if (d[j + 1] > 200 && d[j] < 60 && d[j + 2] < 60) {
+						n += 1;
+						if (x0 < 0) { x0 = xx; y0 = yy; }
+						x1 = xx; y1 = yy;
+					}
+				}
+			}
+			return { green: n, x0: x0, y0: y0, x1: x1, y1: y1, w: w, h: h };
+		};
+		let rounds = 0, injected = 0, maxWindows = 0, lastSeq = 0;
+		const frames = [];
+		const tty = new SabTty(createTtySab(), { log: () => {} });
+		const rt = await createRuntime({
+			c6osWasm: fs.readFileSync(KERNEL),
+			guestWasm, image, fs: image.fs, tty,
+			argv: ['wl-input-demo', '--socket=/run/user/0/wayland-0',
+				'--width=160', '--height=160'],
+			log: () => {},
+			/* The one thing the page also does: while the guest blocks, pump the
+			 * layer, which is the only way the JS server is ever driven. */
+			idle: () => {
+				rounds += 1;
+				layer.pump();
+				const ws = layer.windows();
+				if (ws.length > maxWindows) maxWindows = ws.length;
+				if (!ws.length) return;
+				const w = ws[0];
+				const fr = takeFrame(views.slots[w.slot]);
+				if (fr && fr.seq !== lastSeq) {
+					lastSeq = fr.seq;
+					frames.push({ seq: fr.seq, at: rounds, box: blockBox(fr) });
+				}
+				/* One motion per ~60 rounds, so each repaint is published and
+				 * read back before the next pointer event arrives. */
+				if (injected < POINTS.length && rounds > 40 + injected * 60) {
+					layer.input({ kind: GUI_INPUT.MOTION, win: w.win,
+						a: POINTS[injected][0], b: POINTS[injected][1] });
+					injected += 1;
+				}
+			},
+		});
+		const result = rt.run();
+		const moved = POINTS.map((pt) => frames.find((f) => f.box.x0 === pt[0]
+			&& f.box.y0 === pt[1] && f.box.x1 - f.box.x0 === 19
+			&& f.box.y1 - f.box.y0 === 19));
+		check('11: the adapter handed the lifted client a Wayland endpoint',
+			Array.isArray(rt.waylandEndpoints) && rt.waylandEndpoints.length === 1,
+			'endpoints ' + JSON.stringify((rt.waylandEndpoints || [])
+				.map((e) => e.path)));
+		check('11: the client mapped a window of its own (it got a configure, ' +
+			'acked it and committed a 160x160 buffer)', maxWindows === 1 &&
+			frames.length > 0, 'windows ' + maxWindows + ', frames '
+			+ frames.length + ' at rounds ' + JSON.stringify(frames.map((f) => f.at)));
+		eq('11: the layer published exactly the three injected motions to the app',
+			layer.stats.inputs, 3);
+		check('11: after each injected pointer position the repainted block sits ' +
+			'at that position (block read out of the published frame)',
+			moved.every(Boolean),
+			'want ' + JSON.stringify(POINTS) + ', frames seen '
+			+ JSON.stringify(frames.map((f) => [f.box.x0, f.box.y0, f.box.x1,
+				f.box.y1, f.box.green])));
+		check('11: the published buffer stayed 160x160, the size of the client own' +
+			' buffer, not the 1600x1200 it was configured with',
+			frames.every((f) => f.box.w === 160 && f.box.h === 160),
+			JSON.stringify(frames.map((f) => f.box.w + 'x' + f.box.h)));
+		eq('11: the lifted client exited 0 (3 motions consumed + sync done)',
+			result.exitCode, 0);
+		check('11: nothing trapped and no endpoint was retired under it',
+			(result.traps || []).length === 0 && layer.stats.detaches === 0,
+			'traps ' + JSON.stringify((result.traps || []).slice(0, 2))
+			+ ' detaches ' + layer.stats.detaches);
+		console.log('     [11] rounds=' + rounds + ' guestMs='
+			+ ' exit=' + result.exitCode + ' frames=' + frames.length
+			+ ' -> ' + JSON.stringify(frames.map((f) => f.box.x0 + ',' + f.box.y0))
+			+ ' timeline=' + JSON.stringify(layerLogs.filter((l) => /timeline/.test(l))
+				.map((l) => l.replace('gui: timeline ', ''))));
+	}
 }
 
 console.log(failures === 0
