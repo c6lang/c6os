@@ -18,6 +18,16 @@
  * A suite may also carry `timeoutMs` to raise the per-suite limit for work
  * that is legitimately slow (a headless browser); the default is --timeout-ms.
  *
+ * How a suite is killed.  Each suite runs as the leader of its OWN process
+ * group (`detached`) and its stdout/stderr go straight to a file descriptor,
+ * never through a pipe.  Both halves matter, and one of them used to hang the
+ * gate: a suite that forked a server (`--serve`) and then died left that
+ * orphan holding the inherited write end of the runner's stdout pipe open, the
+ * pipe never reached EOF, and the runner waited on it forever instead of
+ * reporting a TIMEOUT and moving on.  Now the log is an fd the runner does not
+ * read, so nothing can hold the runner open, and `kill(-pid)` removes the whole
+ * group so no orphan survives its suite.
+ *
  * A suite in SUITES may carry a `precheck`: it returns null to run, or one
  * line saying what is missing.  That is how a suite whose prerequisites are
  * external (a headless browser, a staged deploy, a lifted build artifact)
@@ -43,6 +53,9 @@ const REPO = path.resolve(HERE, '..', '..');
 const GUEST_REL = 'web/x64-alpine/build/busybox-sh-uya.wasm';
 const GUEST = path.join(REPO, GUEST_REL);
 const LOG_DIR = path.join(REPO, 'build', 'ci-suites');
+/* Ceiling on the kill itself: a suite's exit event must arrive within this
+ * window after the group SIGKILL, otherwise the runner reports and moves on. */
+const KILL_GRACE_MS = 5000;
 
 /* The required gate.  `args` are appended to the script path; `env` is merged
  * over the parent environment.  Keep the order cheap-to-expensive so a broken
@@ -1050,44 +1063,142 @@ if (!fs.existsSync(GUEST)) {
 
 fs.mkdirSync(LOG_DIR, { recursive: true });
 
+/* Process groups of the suites that are alive right now.  The runner sweeps
+ * them before exiting (and on SIGINT/SIGTERM) so no orphaned `--serve` child
+ * can outlive the gate. */
+const liveGroups = new Set();
+
+/* How many LIVE processes the group holds besides its leader (the suite
+ * itself), or null on a platform without /proc.  Counted BEFORE the kill so the
+ * report says honestly how many processes the group kill swept up.  Zombies are
+ * skipped: they are already dead, and the leader is excluded because it is the
+ * suite process, not a leftover. */
+function groupOrphans(pgid) {
+	if (typeof pgid !== 'number' || !fs.existsSync('/proc')) return null;
+	let n = 0;
+	for (const name of fs.readdirSync('/proc')) {
+		if (!/^\d+$/.test(name)) continue;
+		const pid = Number(name);
+		if (pid === pgid) continue;
+		let stat;
+		try {
+			stat = fs.readFileSync('/proc/' + name + '/stat', 'latin1');
+		} catch {
+			continue; /* process vanished between readdir and read */
+		}
+		/* "pid (comm) state ppid pgrp session ..." — comm may hold spaces and
+		 * ')' characters, so parse from the last ')' instead of split(' ')[3]. */
+		const fields = stat.slice(stat.lastIndexOf(')') + 2).split(' ');
+		if (fields[0] === 'Z') continue;
+		if (Number(fields[2]) === pgid) n += 1;
+	}
+	return n;
+}
+
+/* SIGKILL the whole process group.  `kill(-pgid)` is what turns a per-suite
+ * timeout into a real end: killing only the direct child used to leave the
+ * suite's own children alive.  ESRCH simply means the group is already gone —
+ * the normal case when a suite exited before the timer fired.  Returns how many
+ * leftover processes were in the group (null = not countable here). */
+function killGroup(pgid) {
+	if (typeof pgid !== 'number') return 0;
+	const size = groupOrphans(pgid);
+	try {
+		process.kill(-pgid, 'SIGKILL');
+	} catch (err) {
+		if (err && err.code !== 'ESRCH') {
+			process.stderr.write('[suites] kill -' + pgid + ' failed: ' +
+				(err.message || err) + '\n');
+		}
+		liveGroups.delete(pgid);
+		return 0;
+	}
+	liveGroups.delete(pgid);
+	return size;
+}
+
+function formatKilled(n) {
+	return n === null ? 'unknown' : String(n);
+}
+
 function runOne(suite) {
 	return new Promise((resolve) => {
 		const started = process.hrtime.bigint();
 		const logPath = path.join(LOG_DIR, suite.id + '.log');
-		const out = fs.createWriteStream(logPath);
+		const fd = fs.openSync(logPath, 'w');
 		const child = spawn(process.execPath, [suite.file, ...(suite.args || [])], {
 			cwd: REPO,
 			env: { ...process.env, ...(suite.env || {}) },
-			stdio: ['ignore', 'pipe', 'pipe'],
+			/* Own process group, so the timeout can take the suite's whole tree
+			 * down with one `kill(-pid)`. */
+			detached: true,
+			/* Log straight to the fd.  A pipe would keep the runner waiting for
+			 * EOF as long as ANY process that inherited the write end lives —
+			 * that is what hung the gate on an orphaned --serve child.  With an
+			 * fd there is no pipe and no EOF to wait for; resolution below keys
+			 * on the child's exit event, never on stdio draining. */
+			stdio: ['ignore', fd, fd],
 		});
+		/* The child holds its own copy of the write end; the runner does not
+		 * need this one and must not leak it. */
+		fs.closeSync(fd);
+		if (typeof child.pid === 'number') liveGroups.add(child.pid);
 		let timedOut = false;
 		let spawnError = null;
+		let killed = null;
+		let settled = false;
 		/* A suite may raise its own limit (`timeoutMs`): a browser suite that
 		 * boots a Worker, lifts two 9 MB modules and drives a headless
 		 * Chromium does not fit the 300 s the deterministic suites get, and a
 		 * TIMEOUT there reports nothing about the code under test. */
 		const limit = Number.isFinite(suite.timeoutMs) ? suite.timeoutMs : timeoutMs;
+		const finish = (code, signal) => {
+			if (settled) return;
+			settled = true;
+			clearTimeout(timer);
+			clearTimeout(watchdog);
+			liveGroups.delete(child.pid);
+			const seconds = Number(process.hrtime.bigint() - started) / 1e9;
+			resolve({
+				suite,
+				code,
+				signal,
+				timedOut,
+				spawnError,
+				killed,
+				group: child.pid,
+				seconds,
+				logPath,
+			});
+		};
 		const timer = setTimeout(() => {
 			timedOut = true;
-			child.kill('SIGKILL');
+			killed = killGroup(child.pid);
 		}, limit);
-		child.stdout.pipe(out, { end: false });
-		child.stderr.pipe(out, { end: false });
+		/* Hard ceiling on the resolution itself: the timeout kill is issued
+		 * synchronously, but if the child's exit event were lost anyway the
+		 * runner must still report and move on instead of hanging the gate
+		 * forever.  Cleared by finish() on any earlier exit. */
+		const watchdog = setTimeout(() => {
+			if (settled) return;
+			timedOut = true;
+			killed = killGroup(child.pid);
+			spawnError = spawnError || new Error('no exit event within ' +
+				KILL_GRACE_MS + ' ms of the timeout kill');
+			finish(null, 'SIGKILL');
+		}, limit + KILL_GRACE_MS);
 		child.on('error', (err) => { spawnError = err; });
+		/* A suite that exits while its own children are still alive in the group
+		 * is a leak the next run must not inherit: kill the rest of the group
+		 * with it and report how many there were. */
+		child.on('exit', (code, signal) => {
+			if (!timedOut) killed = killGroup(child.pid);
+			if (!settled) finish(code, signal);
+		});
+		/* Belt and braces: with fd stdio 'close' follows 'exit', but a spawn
+		 * error (no 'exit' event) still arrives here. */
 		child.on('close', (code, signal) => {
-			clearTimeout(timer);
-			out.end(() => {
-				const seconds = Number(process.hrtime.bigint() - started) / 1e9;
-				resolve({
-					suite,
-					code,
-					signal,
-					timedOut,
-					spawnError,
-					seconds,
-					logPath,
-				});
-			});
+			if (!settled) finish(code, signal);
 		});
 	});
 }
@@ -1101,6 +1212,19 @@ function tail(file, lines) {
 }
 
 const results = [];
+/* Registered BEFORE the first spawn: suites now live in their own process
+ * groups, so a Ctrl-C that used to reach them through the shared group no
+ * longer does — the runner has to forward it as a group kill, or every run
+ * interrupted by hand leaves a --serve orphan behind. */
+for (const sig of ['SIGINT', 'SIGTERM']) {
+	process.on(sig, () => {
+		const groups = [...liveGroups];
+		for (const pgid of groups) killGroup(pgid);
+		process.stderr.write('[suites] ' + sig + ': killed ' + groups.length +
+			' suite process group(s)\n');
+		process.exit(130);
+	});
+}
 process.stdout.write('[suites] repo: ' + REPO + '\n');
 process.stdout.write('[suites] ' + SUITES.length + ' required, ' + KNOWN_RED.length +
 	' known-red (TODO, not in the gate)' +
@@ -1136,9 +1260,21 @@ for (const suite of runnable) {
 	const r = await runOne(suite);
 	results.push(r);
 	const state = r.spawnError ? 'ERROR' : r.timedOut ? 'TIMEOUT' : r.code === 0 ? 'ok' : 'FAIL';
-	process.stdout.write('[suites] ' + state.padEnd(7) + ' ' + suite.id.padEnd(14) +
-		r.seconds.toFixed(2).padStart(8) + ' s' + (state === 'ok' ? '' : '  (log: ' +
-		path.relative(REPO, r.logPath) + ')') + '\n');
+	let line = '[suites] ' + state.padEnd(7) + ' ' + suite.id.padEnd(14) +
+		r.seconds.toFixed(2).padStart(8) + ' s';
+	if (r.timedOut) {
+		/* An honest TIMEOUT: name, elapsed time, and what the group kill took
+		 * down — then move on to the next suite. */
+		line += '  (suite exceeded its ' +
+			(Number.isFinite(suite.timeoutMs) ? suite.timeoutMs : timeoutMs) +
+			' ms limit: process group ' + r.group + ' SIGKILLed, suite main plus ' +
+			formatKilled(r.killed) + ' leftover process(es))';
+	} else if (r.killed > 0) {
+		line += '  (reaped ' + formatKilled(r.killed) +
+			' process(es) the suite left behind in its group)';
+	}
+	if (state !== 'ok') line += '  (log: ' + path.relative(REPO, r.logPath) + ')';
+	process.stdout.write(line + '\n');
 	if (state !== 'ok') {
 		process.stdout.write('----- tail ' + path.relative(REPO, r.logPath) + ' -----\n' +
 			tail(r.logPath, 40) + '\n----- end tail -----\n');
@@ -1173,4 +1309,17 @@ if (!failed.length) process.stdout.write('[suites] PASS: ' + results.length +
 	' deterministic Node suite(s)' + (skipped.length ? ' (' + skipped.length +
 	' skipped, prerequisites absent)' : '') + '\n');
 else process.stdout.write('[suites] FAIL: ' + failed.length + ' suite(s) need attention\n');
-process.exit(failed.length ? 1 : 0);
+/* Nothing of ours may outlive the runner: sweep any group still tracked (a
+ * suite whose exit event somehow never arrived). */
+const swept = [...liveGroups];
+for (const pgid of swept) killGroup(pgid);
+if (swept.length) {
+	process.stdout.write('[suites] swept ' + swept.length +
+		' suite process group(s) that were still alive at exit\n');
+}
+/* Set the code and let the event loop drain (process.exit() can truncate the
+ * summary when stdout is a redirected pipe).  The timer is unref'd: it never
+ * delays a clean run, but it is the ceiling that stops a wedged handle from
+ * turning into the hang this file used to have. */
+process.exitCode = failed.length ? 1 : 0;
+setTimeout(() => process.exit(failed.length ? 1 : 0), 5000).unref();
