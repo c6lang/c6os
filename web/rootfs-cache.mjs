@@ -731,7 +731,7 @@ export function createRootfsCache(options = {}) {
 			 * `write({type:'write', data: <FileSystemFileHandle>})` without
 			 * throwing but stores a ~29-byte structured-clone stub instead of the
 			 * file (measured in headless Chromium against the 24,337,385 B container
-			 * the page shipped at the time; the current one is 25,232,688 B), so it
+			 * the page shipped at the time; the current one is 33,822,260 B), so it
 			 * would silently publish garbage.  The re-verify
 			 * below is what makes that class of host bug a typed failure instead
 			 * of a corrupt cache. */

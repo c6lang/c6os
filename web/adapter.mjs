@@ -267,6 +267,10 @@ export const DIRECT_PRETRANSLATED = new Set([
 ]);
 const AT_RANDOM = 25n;
 const AT_EXECFN = 31n;
+/* Cap for materialising a file-backed mapping into a direct module's window
+ * (see directFillFileMapping).  The row itself is 16 MiB, so this only ever
+ * clips a mapping whose request was larger than the window could hold. */
+const DIRECT_MAP_FILL_MAX = 16 * 1024 * 1024;
 
 /* ---- direct-module fork: the replay rules -------------------------------
  *
@@ -351,6 +355,15 @@ export const DIRECT_REPLAY_ANSWERED = new Set([
 	115, 121, 124, 133, 160, 186, 199, 201, 213, 217, 228, 230, 235, 254, 257, 267,
 	258, 259, 260, 261, 263, 264, 265, 266, 268, 280, 288, 292, 293, 302, 316,
 	318,
+	/* getcwd(2): like the tty ioctls, its answer is host state a fork moves --
+	 * not the fork itself but the parent's own chdir(2) between the call and
+	 * it.  A shell that `cd`s after its startup getcwd prints a prompt of a
+	 * different length on replay (the record answered the parent's 7 bytes,
+	 * the live call filled today's 16), the stdio retry issues an extra
+	 * writev, and the replay diverges on the very next entry.  The record
+	 * carries the string (see filledBuffers), so the child sees exactly what
+	 * its parent saw. */
+	79,
 ]);
 /**
  * Descriptor numbers a recorded history closes at some point.
@@ -1487,7 +1500,8 @@ function normName(nr) {
 		0: 'read', 1: 'write', 2: 'open', 3: 'close', 4: 'stat', 5: 'fstat',
 		6: 'lstat', 7: 'poll', 8: 'lseek', 9: 'mmap', 10: 'mprotect',
 		11: 'munmap', 12: 'brk', 13: 'rt_sigaction', 14: 'rt_sigprocmask',
-		16: 'ioctl', 20: 'writev', 21: 'access', 22: 'pipe', 28: 'madvise', 32: 'dup',
+		16: 'ioctl', 19: 'readv', 20: 'writev', 21: 'access', 22: 'pipe',
+		28: 'madvise', 32: 'dup',
 		33: 'dup2', 35: 'nanosleep', 36: 'getitimer', 37: 'alarm',
 		38: 'setitimer', 39: 'getpid', 41: 'socket', 42: 'connect',
 		43: 'accept', 44: 'sendto', 45: 'recvfrom', 49: 'bind', 50: 'listen',
@@ -5563,17 +5577,56 @@ export class Runtime {
 		/* mmap(2) for a direct module: the address comes out of the module's
 		 * own window row (directMmap), and a MAP_SHARED mapping of a memfd
 		 * is additionally *published* -- that {fd,va,len,off} triple is how
-		 * the JS compositor finds the client's pixels without a copy.  A
-		 * MAP_PRIVATE mapping has no shared semantics and an fd that is not
-		 * a memfd has no shm object behind it, so both keep the plain
-		 * window answer untouched: what check-direct-window pins stays
-		 * byte-identical. */
+		 * the JS compositor finds the client's pixels without a copy.  What
+		 * is not a memfd gets one more thing, a *file* mapping's contents
+		 * (see directFillFileMapping); the pure window arithmetic
+		 * check-direct-window pins is untouched by it. */
+		/* A file-backed mapping has to show the file's bytes, not an empty
+		 * window.  `directMmap` can only carve zeroed memory out of the
+		 * module's mmap row -- nothing reads the descriptor -- so a guest that
+		 * maps a file and copies from the mapping copies NULs.  git(1) does
+		 * exactly that when it rewrites a config file: it mmaps the old file
+		 * (MAP_PRIVATE, its exact size) and writes the kept lines out of the
+		 * mapping, so every `git config` edit turned the old content into a NUL
+		 * hole and the next read died on `fatal: bad config line 1` (exit 128).
+		 *
+		 * Fill the mapping with pread64(2) through sysPread64(), the same
+		 * S_DATA staging read(2) uses, so the bytes arrive by the path already
+		 * proven for this descriptor.  pread (not read) because mmap(2) must
+		 * not move the file position the caller still uses afterwards.  Only a
+		 * regular file has bytes to materialise: a device, a fifo or a socket
+		 * keeps the plain zero-window answer.  Write-back for MAP_SHARED is not
+		 * modelled -- a memfd keeps its publish path below, and no program in
+		 * this image relies on msync-ing a file mapping. */
+		function directFillFileMapping(fd, flags, va, lenRaw, offRaw) {
+			if (fd < 0 || (flags & 0x20) !== 0) return;	/* MAP_ANONYMOUS */
+			const len = lenOf(lenRaw);
+			if (len === null || len <= 0) return;
+			/* struct stat on x86-64 carries st_mode at +24 (see writeStat). */
+			if (kernelProbe(5, BigInt(fd), BigInt(S_DATA)) < 0) return;
+			const dv = new DataView(kernelMem().buffer);
+			if ((dv.getUint32(S_DATA + 24, true) & 0xf000) !== 0x8000) return;
+			let off = Number(BigInt.asUintN(64, offRaw));
+			if (!Number.isFinite(off) || off < 0) off = 0;
+			const cap = len < DIRECT_MAP_FILL_MAX ? len : DIRECT_MAP_FILL_MAX;
+			let done = 0;
+			while (done < cap) {
+				const want = Math.min(cap - done, S_DATA_CAP);
+				const n = Number(BigInt.asIntN(64, sysPread64(BigInt(fd),
+					va + BigInt(done), BigInt(want), BigInt(off + done))));
+				if (n <= 0) break;
+				done += n;
+			}
+		}
 		function sysMmapDirect(addrRaw, lenRaw, protRaw, flagsRaw, fdRaw, offRaw) {
 			const va = directMmap(self.directWindows, addrRaw, lenRaw);
 			if (typeof va !== 'bigint' || va < 0n) return va;
 			const proc = self.currentProc;
 			const flags = Number(BigInt.asUintN(32, flagsRaw)) | 0;
 			const fd = Number(BigInt.asIntN(32, fdRaw));
+			if (!self.memfds.has(fd)) {
+				directFillFileMapping(fd, flags, va, lenRaw, offRaw);
+			}
 			if (!proc || (flags & 0x01) === 0 || !self.memfds.has(fd)) return va;
 			const len = lenOf(lenRaw);
 			if (len === null || len <= 0) return va;
@@ -6334,6 +6387,67 @@ export class Runtime {
 				const ret = Number(BigInt.asIntN(64, sysWrite(BigInt(fd), base, want)));
 				if (ret < 0) return BigInt(total > 0 ? total : ret);
 				total += ret;
+				if (ret < len) break;
+			}
+			return BigInt(total);
+		}
+
+		/* ---- readv(2) (nr 19): the gather read ------------------------------
+		 * THE BUG THIS FIXES.  Nothing answered 19: neither the kernel's wasm
+		 * ABI nor this adapter had a row for it, so the call came back -ENOSYS
+		 * (`syscall_19(4, 0x7ffc..., 2, ...) = -38`) and `iconv -f utf-8 -t
+		 * utf-8 /etc/alpine-release` died with "Function not implemented".
+		 * musl has no fallback: its __freadahead/fread path calls readv(2)
+		 * directly for a buffered read, so every stdio reader that asks for
+		 * more than one segment loses the input.
+		 *
+		 * SEMANTICS (Linux fs/read_write.c: do_readv() -> vfs_readv() ->
+		 * import_iovec()/do_iter_read()): the descriptor and the vector are
+		 * validated before anything moves, `iovcnt > IOV_MAX` is -EINVAL,
+		 * `iovcnt == 0` is a successful 0-byte read, segments fill in order,
+		 * a zero-length segment is skipped, and the call stops at the first
+		 * error or short read and answers the bytes already transferred.
+		 *
+		 * Like sysWritev, every segment goes through sysRead() rather than a
+		 * second implementation: that keeps the pipe/socketpair/pty paths, the
+		 * S_DATA staging and the EAGAIN handling identical to the equivalent
+		 * sequence of read(2) calls.  19 is not in x64lang's WM_SYS_PTR table,
+		 * so both the array pointer and each iov_base arrive as guest
+		 * addresses, and ptrOf() inside sysRead() translates them -- the same
+		 * single path read(2) uses.
+		 *
+		 * ABI: syscall 19, args (unsigned int fd, const struct iovec *iov,
+		 * int iovcnt), returns the number of bytes read or -errno. */
+		function sysReadv(fdRaw, iovRaw, iovcntRaw) {
+			bump(19);
+			const fd = Number(BigInt.asIntN(32, BigInt(fdRaw)));
+			/* 64-bit compare: `int iovcnt` arrives sign-extended, and a value
+			 * such as 2^32 must be -EINVAL rather than wrap to 0. */
+			const iovcntBig = BigInt.asIntN(64, BigInt(iovcntRaw));
+			if (iovcntBig < 0n || iovcntBig > BigInt(IOV_MAX)) return BigInt(E.EINVAL);
+			if (iovcntBig === 0n) return 0n;
+			const iovcnt = Number(iovcntBig);
+			const vec = ptrOf(iovRaw);
+			if (vec === null) return BigInt(E.EFAULT);
+			if (!guestRangeOk(vec, iovcnt * IOVEC_BYTES)) return BigInt(E.EFAULT);
+			const dv = new DataView(guestMemoryRef.mem.buffer);
+			let total = 0;
+			for (let i = 0; i < iovcnt; i += 1) {
+				const base = dv.getBigUint64(vec + i * IOVEC_BYTES, true);
+				const want = dv.getBigUint64(vec + i * IOVEC_BYTES + 8, true);
+				if (want === 0n) continue;
+				/* A faulting entry leaves what the earlier segments already
+				 * read in place and reports it, which is Linux's answer. */
+				const at = ptrOf(base);
+				const len = at === null ? null : lenOf(want);
+				if (len === null || !guestRangeOk(at, len)) {
+					return BigInt(total > 0 ? total : E.EFAULT);
+				}
+				const ret = Number(BigInt.asIntN(64, sysRead(BigInt(fd), base, want)));
+				if (ret < 0) return BigInt(total > 0 ? total : ret);
+				total += ret;
+				/* Short read: EOF on a file, or a pipe with less than the
+				 * segment ready.  Either way Linux stops here. */
 				if (ret < len) break;
 			}
 			return BigInt(total);
@@ -10093,6 +10207,12 @@ export class Runtime {
 			if (ret > 0 && (nr === 0 || nr === 17 || nr === 78 || nr === 217)) {
 				return [{ ptrRaw: a[1], len: ret }];
 			}
+			/* getcwd(2): the cwd is host state the parent moves with chdir(2),
+			 * and the string it filled is an input to a guest branch -- BusyBox
+			 * ash formats its prompt from it.  A replayed child that runs it
+			 * live gets the cwd of *today*, prints a prompt the parent never
+			 * printed, and diverges (see DIRECT_REPLAY_ANSWERED's 79). */
+			if (ret > 0 && nr === 79) return [{ ptrRaw: a[0], len: ret }];
 			/* recvfrom(2)/recvmsg(2): the datagram is *the* answer, and it is
 			 * the one buffer a replayed receive cannot rebuild.  The resolver
 			 * builds its query in the same buffer whose answer it reads back
@@ -10466,6 +10586,10 @@ export class Runtime {
 				 * memory and executed through sysWrite() -- see the block
 				 * above sysRead() for the ABI and the Linux semantics. */
 				case 20: return sysWritev(a[0], a[1], a[2]);
+				/* readv(2): the gather half of the same story -- iconv's buffered
+				 * read path, and anything else that reaches for readv(2).
+				 * See the block above sysRead() for the ABI. */
+				case 19: return sysReadv(a[0], a[1], a[2]);
 				case 137: return sysStatfs(a[0], a[1]);
 				case 138: return sysFstatfs(a[0], a[1]);
 				case 332: return sysStatx(a[0], a[1], a[2], a[3], a[4]);
@@ -11100,7 +11224,12 @@ export class Runtime {
 			message: text,
 			exitCode,
 		});
-		this.log(`[x4d] ${text} -> exit ${exitCode}`);
+		/* The pid is part of the line on purpose: this diagnostic is the one a
+		 * fatal direct-module stop leaves in the Worker log, and the pid is
+		 * what ties it to the `wait4 parent=… child=N` record next to it (and
+		 * to the `fork replay pid=N diverged` line that usually explains it).
+		 * Without it a reader cannot tell which process died. */
+		this.log(`[x4d] pid=${proc ? proc.pid : '?'} ${text} -> exit ${exitCode}`);
 		throw new GuestExit(exitCode);
 	}
 
