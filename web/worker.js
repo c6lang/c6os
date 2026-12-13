@@ -20,6 +20,7 @@ import { createRuntime, lookupCachedGzip, storeCachedGzip } from './adapter.mjs'
 import {
 	firmwareGuestModule,
 	firmwareStartBytes,
+	installExtraProgram,
 	parseFirmwareContainerAny,
 } from './image-firmware.mjs';
 import { HostFsBridge, HOSTFS, attachHostFs, takeHostCommand, replyHostCommand } from './hostdir-fs.mjs';
@@ -30,6 +31,13 @@ import { HostFsBridge, HOSTFS, attachHostFs, takeHostCommand, replyHostCommand }
  * factory returns exactly the objects the code below used to `new` itself. */
 import { createBrowserArch } from './c6os-arch-browser.mjs';
 import { TTY_INDEX as I } from './tty-layout.mjs';
+/* W3 — the page GUI layer (docs/wasm-page-gui-wayland.md): W1 turned a guest
+ * `connect(/run/user/0/wayland-0)` into an endpoint on `rt.waylandEndpoints`,
+ * W2 is the transport-free Wayland core.  This is the seam between them plus
+ * the pixel ring the page blits.  Nothing here is reachable unless the start
+ * message carries `guiSab`, so the tty-only boot path stays byte-identical. */
+import { createWaylandServer } from './wayland-server.mjs';
+import { attachGuiViews, createGuiLayer } from './gui-layout.mjs';
 import {
 	inflateGzipBytes,
 	isGzipStream,
@@ -61,6 +69,151 @@ let bridge = null;
  * start message's SAB and this Worker's log hook, then used for the tty, the
  * net bridge and the image VFS. */
 let arch = null;
+
+/* ---- page GUI (milestone W3) -----------------------------------------
+ * `gui` is the layer (window table + pump + pixel ring), `guiServer` the
+ * Wayland core it drives.  Both stay null unless the page allocated the GUI
+ * SharedArrayBuffer, and every entry point below tolerates null: the terminal
+ * is never affected by a GUI that was not asked for.
+ *
+ * The pump runs from two places, and both matter: the adapter's idle hook
+ * (`options.idle`, reached when a GUI client blocks in recvfrom) and
+ * `tty.onIdle` (reached when the *shell* waits for the page).  A Worker inside
+ * rt.run() never drains its message queue, so the ring in the SAB is the input
+ * transport and `gui-input` is only the wake-up. */
+let gui = null;
+let guiServer = null;
+
+const pumpGui = () => {
+	if (!gui) return 0;
+	try {
+		const r = gui.pump();
+		return r && r.served ? r.served : 0;
+	} catch (err) {
+		log(`gui pump: ${(err && err.message) || err}`);
+		return -1;
+	}
+};
+
+/* Build the layer + server from the page's SAB.  Returns null (and says why,
+ * as a log message the page prints) for a page that shipped no buffer, a
+ * truncated buffer or a buffer whose header is not a GUI layout. */
+function startGui(message) {
+	if (!message || !message.guiSab) return null;
+	const width = Math.max(64, Math.round(message.guiWidth || 1280));
+	const height = Math.max(64, Math.round(message.guiHeight || 800));
+	try {
+		const views = attachGuiViews(message.guiSab);
+		/* The server samples its size from the same numbers the page sized its
+		 * canvases with, and the layer mirrors them into the header. */
+		const layer = createGuiLayer({
+			views,
+			width: views.geom.maxWidth,
+			height: views.geom.maxHeight,
+			post,
+			log,
+			now: () => Math.round(performance.now()),
+			/* W1's endpoint list: a client appears here the moment its
+			 * connect() lands.  A guest that hangs up only drops its own end of
+			 * the pair, so the entry survives with `peerOpen()` false and
+			 * `closed` still false (adapter.mjs _pairDestroy() is what prunes
+			 * this list, and it needs both ends released) — that is why the
+			 * pump, not this list, owns the death decision: it detaches an
+			 * endpoint once, and the ep.close() it issues is what finally takes
+			 * the entry out of here.  Reading this list every frame must stay
+			 * cheap, so a retired endpoint is skipped without a second look. */
+			discover: () => (rt && Array.isArray(rt.waylandEndpoints)
+				? rt.waylandEndpoints : []),
+		});
+		layer.setScreen(views.geom.maxWidth, views.geom.maxHeight);
+		const server = createWaylandServer({
+			width: views.geom.maxWidth,
+			height: views.geom.maxHeight,
+			now: () => Math.round(performance.now()),
+			/* W2's only pixel hook; the server itself reads no memory. */
+			onCommit: (info) => layer.onCommit(info),
+		});
+		layer.bindServer(server);
+		gui = layer;
+		guiServer = server;
+		post({
+			type: 'gui-ready',
+			slots: views.geom.slots,
+			frames: views.geom.frames,
+			maxWidth: views.geom.maxWidth,
+			maxHeight: views.geom.maxHeight,
+			width: server.width,
+			height: server.height,
+			sabBytes: message.guiSab.byteLength,
+		});
+		post({
+			type: 'log',
+			line: `gui: ${views.geom.slots} window slot(s) of ${views.geom.maxWidth}x` +
+				`${views.geom.maxHeight}, server ${server.width}x${server.height}`,
+		});
+		return layer;
+	} catch (err) {
+		const error = String((err && err.message) || err);
+		post({ type: 'log', line: 'gui: disabled: ' + error });
+		return null;
+	}
+}
+
+/* A page input event that did not fit the ring (or a harness that posts one
+ * directly): route it through the same table the ring feeds.  Accepts both the
+ * ring's numeric shape {kind,win,a,b,c,d} and the DOM-ish one
+ * {kind:'motion',win,x,y} / {kind:'down',win,button} / {kind:'key',win,key,
+ * state} / {kind:'resize',win,width,height}. */
+const GUI_KIND = { motion: 1, down: 2, up: 3, key: 4, focus: 5, close: 6, resize: 7 };
+const guiNum = (v, dflt) => {
+	const n = Number(v);
+	return Number.isFinite(n) ? n : (dflt || 0);
+};
+function guiInput(message) {
+	if (!gui || !message) return false;
+	const ev = (message.ev && typeof message.ev === 'object') ? message.ev : message;
+	const kind = guiNum(ev.kind, -1) > 0 ? guiNum(ev.kind) | 0
+		: (GUI_KIND[String(ev.kind || '')] | 0);
+	const win = guiNum(ev.win) | 0;
+	if (kind === 1) {
+		return gui.input({ kind, win, a: Math.round(guiNum(ev.a, guiNum(ev.x))),
+			b: Math.round(guiNum(ev.b, guiNum(ev.y))) });
+	}
+	if (kind === 2 || kind === 3) {
+		return gui.input({ kind, win, a: guiNum(ev.a, guiNum(ev.button)),
+			b: Math.round(guiNum(ev.b, guiNum(ev.x))),
+			c: Math.round(guiNum(ev.c, guiNum(ev.y))) });
+	}
+	if (kind === 4) {
+		return gui.input({ kind, win, a: guiNum(ev.a, guiNum(ev.key)),
+			b: guiNum(ev.b, guiNum(ev.state)) });
+	}
+	if (kind === 5 || kind === 6) return gui.input({ kind, win });
+	if (kind === 7) {
+		return gui.input({ kind, win, a: Math.round(guiNum(ev.a, guiNum(ev.width))),
+			b: Math.round(guiNum(ev.b, guiNum(ev.height))) });
+	}
+	return false;
+}
+
+/* Tell the page what the layer knows: used by the harness and by a page that
+ * reconnects after a reload. */
+function guiSnapshot() {
+	if (!gui) return null;
+	const out = {
+		type: 'gui-status',
+		windows: gui.windows(),
+		stats: gui.snapshot(),
+	};
+	if (guiServer && typeof guiServer.windows === 'function') {
+		out.toplevels = guiServer.windows().map((w) => ({
+			clientId: w.clientId, surfaceId: w.surfaceId, toplevelId: w.toplevelId,
+			title: w.title, appId: w.appId, width: w.width, height: w.height,
+			mapped: !!w.mapped, focused: !!w.focused,
+		}));
+	}
+	return out;
+}
 
 /* Host-directory mount (page-granted FileSystemDirectoryHandle).
  *
@@ -914,6 +1067,20 @@ async function boot(message) {
 		attachHostChannel(message.hostSab, message.hostPayloadBytes, message.hostTimeoutMs);
 		tty.onIdle = pumpHostControl;
 	}
+	/* The page GUI rides the same idle hooks the hostdir mount pump does: the
+	 * layer is built before the guest exists, so `options.idle` below is in
+	 * place before the first connect() can land, and the tty hook is chained
+	 * (not replaced) so the hostdir pump keeps its frame slot. */
+	startGui(message);
+	if (gui) {
+		const chained = tty.onIdle || null;
+		tty.onIdle = () => {
+			if (chained) {
+				try { chained(); } catch { /* the tty host must keep working */ }
+			}
+			pumpGui();
+		};
+	}
 	Atomics.store(ctrl, I.GUEST_STATE, 0);
 	Atomics.store(ctrl, I.COLS, message.cols || 100);
 	Atomics.store(ctrl, I.ROWS, message.rows || 30);
@@ -943,6 +1110,51 @@ async function boot(message) {
 	const fwGuest = firmware && message.guestFromFirmware !== false
 		? firmwareGuestModule(firmware)
 		: null;
+	/* W4 distribution (docs/wasm-gui-w4-lift-findings.md §6, the "module store,
+	 * runtime install" route): a program the container does NOT carry, fetched
+	 * here and appended to the parsed firmware, so the guest shell can exec it.
+	 * The container itself stays byte-identical -- it is content-addressed and
+	 * the deploy gate pins its sha256 -- and a program still being iterated on
+	 * cannot be a row of it.  After this, `manifest.modules` has one more
+	 * kind:"program" row and `manifest.entries` a 0-byte 0755 file row, which is
+	 * exactly how the published container lists the ELF of a module it installs:
+	 * the name exists for `ls`/`stat`/ash's PATH search, and the bytes execve
+	 * runs come from the store (web/adapter.mjs `_installedProgramFor`).
+	 *
+	 * `message.extraPrograms` is absent for every boot this page has ever made,
+	 * so the tty route is untouched: no fetch, no VFS row, no store row. */
+	if (firmware && Array.isArray(message.extraPrograms)) {
+		for (const extra of message.extraPrograms) {
+			if (!extra || !extra.path || !extra.url) continue;
+			post({ type: 'stage', stage: 'fetch' });
+			let programBytes = null;
+			try {
+				const fetched = await streamFetchBytes(extra.url);
+				/* `inflateGzipBytes()` answers a measurement record
+				 * ({ bytes, total, declared, ms, rate }), not the bytes. */
+				programBytes = isGzipStream(fetched.bytes)
+					? (await inflateGzipBytes(fetched.bytes, {})).bytes
+					: fetched.bytes;
+				installExtraProgram(firmware, {
+					path: extra.path, bytes: programBytes, argv: extra.argv,
+				});
+				post({
+					type: 'log',
+					line: 'program: installed ' + extra.path + ' ('
+						+ programBytes.byteLength + ' B from ' + extra.url
+						+ (isGzipStream(fetched.bytes) ? ', gzip' : '')
+						+ '); execve resolves it from the module store',
+				});
+			} catch (err) {
+				post({
+					type: 'log',
+					line: 'program: ' + String((err && err.message) || err)
+						+ ' -- ' + extra.path + ' NOT installed; the shell will'
+						+ ' report command not found',
+				});
+			}
+		}
+	}
 	/* Set below when the container guest links no signal engine and the
 	 * legacy fallback guest does: both the boot guest and the execve
 	 * module store then see the fallback bytes. */
@@ -1287,6 +1499,12 @@ async function boot(message) {
 		 * and therefore no job control.  See adapter.mjs _installConsolePty. */
 		consolePty: true,
 		net: net || null,
+		/* The GUI pump needs a frame slot inside a blocking wait (a Wayland
+		 * client parks in recvfrom, and the Worker's message queue never runs
+		 * while rt.run() holds the thread).  Only installed when the page asked
+		 * for a GUI: without `guiSab` this object stays exactly the options the
+		 * terminal-only boot has always passed. */
+		...(gui ? { idle: pumpGui } : {}),
 		/* Opt-in enforcement: the page config `requireSoftMmu` turns a
 		 * non-MMU guest into a clean boot failure instead of silently
 		 * running with window range checks only.  Default false. */
@@ -1353,6 +1571,10 @@ async function boot(message) {
 	} catch (err) {
 		log(`pumpInput: ${err && err.message}`);
 	}
+	/* One last GUI pass: a client that exited mid-frame still has replies the
+	 * server owes it, and the page must see its window close rather than keep
+	 * a canvas up for a process that is gone. */
+	pumpGui();
 
 	const stats = rt.stats();
 	post({
@@ -1380,6 +1602,9 @@ async function boot(message) {
 		} catch (err) {
 			log(`pumpInput: ${err && err.message}`);
 		}
+		/* The GUI keeps its own pump here: with the guest gone this is what
+		 * detaches a dead endpoint and tells the page to drop the canvas. */
+		pumpGui();
 		post({ type: 'echo', sab: snapshot() });
 	}, 120);
 }
@@ -1405,9 +1630,28 @@ self.onmessage = async (event) => {
 		} else if (message.type === 'poke') {
 			if (!tty) return;
 			tty.pumpInput();
+			pumpGui();
 			post({ type: 'echo', sab: snapshot() });
 		} else if (message.type === 'hostdir-status') {
 			post({ type: 'hostdir-status', mounts: mountSummary() });
+		} else if (message.type === 'gui-input') {
+			/* Input bytes ride the SAB ring (a booted Worker does not drain its
+			 * message queue); this message is the wake-up, and — when the ring
+			 * was full, or a harness posts an event directly — the payload. */
+			if (!gui) return;
+			if (message.ev || message.kind) guiInput(message);
+			pumpGui();
+		} else if (message.type === 'gui-status') {
+			const snap = guiSnapshot();
+			if (snap) post(snap);
+		} else if (message.type === 'gui-close' || message.type === 'gui-focus') {
+			if (gui) {
+				gui.input({
+					kind: message.type === 'gui-close' ? 6 : 5,
+					win: message.win | 0,
+				});
+				pumpGui();
+			}
 		} else if (message.type === HOSTFS.MSG_MOUNT || message.type === HOSTFS.MSG_UNMOUNT) {
 			/* Kept only for a mount sent before the guest runs (boot order): the
 			 * page normally submits it through the SAB, because a booted Worker
@@ -1418,6 +1662,10 @@ self.onmessage = async (event) => {
 			if (hostBridge) { hostBridge.close('worker closed'); hostBridge = null; }
 			if (bridge) { bridge.terminate(); bridge = null; }
 			if (tty) tty.pageClosed();
+			/* The page is going away: stop pumping the GUI so the pixel ring is
+			 * never written again (the page's SAB dies with the tab anyway). */
+			gui = null;
+			guiServer = null;
 		}
 	} catch (err) {
 		console.error('[worker] fatal: ' + (err && err.stack ? err.stack : err));
