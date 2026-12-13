@@ -5,7 +5,7 @@
  *
  * WHY THIS FILE EXISTS
  *   image/image-uya.c6img.gz carries ten module rows.  The tenth is
- *   /usr/bin/git: 115,207,267 B of x64lang output lifted from a 4,097,368 B
+ *   /usr/bin/git: 110,870,549 B of x64lang output lifted from a 4,097,368 B
  *   stripped git-2.49.1 (recipe web/x64-alpine/image/git/build.sh — an
  *   upstream SOURCE build, because Alpine's own git cannot be lifted: its
  *   libpcre2-8 trips "unsupported two-byte opcode 0x0f c5" in
@@ -133,10 +133,10 @@ const CONTAINER_REL = 'image/image-uya.c6img.gz';
  * container without THIS row cannot pass, and neither can one that swapped it
  * for a different build: argv is baked into the module. */
 const GIT_PATH = '/usr/bin/git';
-const GIT_MODULE_BYTES = 115207267;
+const GIT_MODULE_BYTES = 110870549;
 const GIT_MODULE_SHA256
-	= '32b3dacbb71caee3a479235ca8fb8ea2209d5d6147eb1bff'
-	+ 'f6fa74a5daf62124';
+	= 'de1c9a2c46bf5ecea3d701d1aa7dbb0d69b84c4b3d61f1dc'
+	+ '5c200937a49889f8';
 const GIT_ELF_SHA256
 	= '55b835046cbb3b0762bb9287a036bcab4166e5cbd66c3c97'
 	+ 'baaf239e5fd4e12b';

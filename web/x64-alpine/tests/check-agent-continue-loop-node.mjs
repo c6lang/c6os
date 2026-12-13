@@ -986,7 +986,7 @@ async function main() {
 		 * (`git -C / worktree list --porcelain`, forked into
 		 * `[x4d] direct execve pid=3 path="/usr/bin/git"`).  That probe was
 		 * free while the container had no git; since the firmware grew its
-		 * 10th row, /usr/bin/git as an installed 115,207,267 B module, the
+		 * 10th row, /usr/bin/git as an installed 110,870,549 B module, the
 		 * probe loads that module and the TUI never gets going -- this case
 		 * then fails on a reply that never arrives.  With --no-worktree there
 		 * is no /usr/bin/git execve and the case passes (measured: PASS in

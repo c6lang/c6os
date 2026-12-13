@@ -29,7 +29,7 @@ Pages root page and is served under the repository project prefix:
     build/busybox-sh-uya.wasm           /1 fallback guest wasm, 48 applets, soft MMU (pinned in docs/PROVENANCE.md)
                                         -- NOT fetched by a default boot any more
     build/uya-agent-tui.wasm.gz         gzip-only uya-agent TUI, soft MMU (pinned in docs/PROVENANCE.md)
-    rootfs-version.json                 THE ROOTFS VERSION MANIFEST: 684 B, ONE `default` slot whose
+    rootfs-version.json                 THE ROOTFS VERSION MANIFEST: 683 B, ONE `default` slot whose
                                         urls[0] is the same-origin path ./image/image-uya.c6img.gz
                                         (tools/x64-rootfs-publish.mjs writes it; Pages ships both)
     web/rootfs-cache.mjs                manifest parse + version compare + atomic OPFS rootfs cache
@@ -104,7 +104,7 @@ executable the lifter can take today, and git:
 | 6 | `program` | `/sbin/apk` | 105,085,157 | `apk` (apk-tools 2.14.13) lifted direct with its `libcrypto.so.3`/`libz.so.1`/`libapk.so.2.14.10` closure, argv `["apk"]`, sha256 `9b10aa34…` |
 | 7 | `program` | `/usr/bin/wl-demo` | 9,189,719 | the Wayland demo client (`tests/linux/wl_demo.c`), a HOST build (`--program-elf`): it is not in the docker image. Empty DSO closure (static, no `PT_INTERP`); in the firmware so a plain page load opens a window with **no `?wlDemo=`** |
 | 8 | `program` | `/usr/bin/wl-input-demo` | 9,198,069 | the interactive Wayland client (`tests/linux/wl_input_demo.c`), same host-build route, empty DSO closure. Binds `wl_seat`, repaints at every `wl_pointer.motion`, exits 0 after three motions + a `wl_display.sync`; runs with **no `?wlInputDemo=`** |
-| 9 | `program` | `/usr/bin/git` | 115,207,267 | git 2.49.1 built FROM SOURCE (`build-git.sh`: `NO_CURL/NO_OPENSSL/NO_EXPAT/NO_GETTEXT/NO_TCLTK/NO_PERL/NO_PYTHON/NO_REGEX`, then `strip --strip-all` -> 4,097,368 B ELF — the lifter refuses an unsized `_start`, the opposite of the wl-demo rule) and lifted with its musl + libz closure folded in, `argv: ["git"]`. Ships so a guest shell can run `git` with nothing downloaded; the plumbing arrives as `/usr/libexec/git-core` symlinks and the templates as `/usr/share/git-core` files |
+| 9 | `program` | `/usr/bin/git` | 110,870,549 | git 2.49.1 built FROM SOURCE (`build-git.sh`: `NO_CURL/NO_OPENSSL/NO_EXPAT/NO_GETTEXT/NO_TCLTK/NO_PERL/NO_PYTHON/NO_REGEX`, then `strip --strip-all` -> 4,097,368 B ELF — the lifter refuses an unsized `_start`, the opposite of the wl-demo rule) and lifted with its musl + libz closure folded in, `argv: ["git"]`. Ships so a guest shell can run `git` with nothing downloaded; the plumbing arrives as `/usr/libexec/git-core` symlinks and the templates as `/usr/share/git-core` files |
 
 Row 0 is the image's own `/bin/busybox` with `libc.musl-x86_64.so.1` linked into
 the *same* wasm module (lifted by `tools/x64-docker-guest.mjs`, direct backend,
@@ -149,9 +149,9 @@ Recorded facts, pinned by `web/x64-alpine/tests/check-default-image-node.mjs`,
 | rows 2-6 | `getent` `b5da84d1…`, `iconv` `dafc4f9e…`, `getconf` `6ed2d7ea…`, `scanelf` `c2570176…`, `apk` `9b10aa34…` (`kind: program`, `argv: [basename]`; apk ELF `ada6a5f4…`) |
 | row 7 | `/usr/bin/wl-demo`, `kind: program`, 9,189,719 B, wasm sha256 `d748398b…`, lifted from the static ELF `bf80bce0…` (745,704 B), `argv: ["wl-demo"]`, and an **empty** DSO closure — a static binary has no `PT_INTERP` and no `DT_NEEDED`. It is not in `alpine:3.22-uya`, so `--program-elf` installs it (step 3b); this is what lets the page open a Wayland window with **no `?wlDemo=` parameter** |
 | row 8 | `/usr/bin/wl-input-demo`, `kind: program`, 9,198,069 B, wasm sha256 `786fffaf…`, lifted from the static ELF `4a9e2bcb…` (746,104 B, no `PT_INTERP`, no `.dynamic`), `argv: ["wl-input-demo"]`, **empty** DSO closure. Same route (row 7): `--program-elf` installs `tests/linux/wl_input_demo.c`'s build, so `wl-input-demo --socket=/run/user/0/wayland-0 --width=160 --height=160` runs with **no `?wlInputDemo=` parameter** |
-| modules blob | 409,515,743 B (all ten rows, the container's bulk) |
-| container | 417,035,917 B uncompressed (sha256 head `8fcc6e65…` / tail `300ecab0…`), 34,052,653 B gzip (sha256 `393771cd…`) |
-| version manifest | `rootfs-version.json`, 684 B, one slot, version `alpine3.22-uya-20261213-393771cd3c40b` |
+| modules blob | 405,179,025 B (all ten rows, the container's bulk) |
+| container | 412,699,199 B uncompressed (sha256 head `ce9a560b…` / tail `15c821f9…`), 33,822,260 B gzip (sha256 `eb6c3a2f…`) |
+| version manifest | `rootfs-version.json`, 683 B, one slot, version `alpine3.22-uya-20261213-eb6c3a2fc114` |
 
 The container digest is carried as **two 32-hex keys**,
 `containerSha256Head` + `containerSha256Tail`: one 64-hex `containerSha256`
@@ -189,8 +189,8 @@ X64LANG_BIN=/tmp/v6k/build/x64lang make wl-input-demo
 web/x64-alpine/image/git/build.sh build/git.elf    # -> 4,097,368 B ELF
 X64LANG_BIN=/tmp/v6k/build/x64lang make git
 #    lifts it TWICE with --argv git plus the musl + libz closure, requires the
-#    two modules to agree, and asserts the container's row: 115,207,267 B,
-#    sha256 32b3dacb…. Without build/git.elf the same target extracts the row
+#    two modules to agree, and asserts the container's row: 110,870,549 B,
+#    sha256 de1c9a2c…. Without build/git.elf the same target extracts the row
 #    out of the committed container and asserts the same pin, so `make git`
 #    needs no network in CI and still cannot drift.
 
@@ -214,7 +214,7 @@ node web/x64-alpine/image/build-uya-image.mjs \
 # 2. the version manifest, then the gate that re-checks both
 node tools/x64-rootfs-publish.mjs \
     --file web/x64-alpine/image/image-uya.c6img.gz --slot default \
-    --version alpine3.22-uya-20261213-393771cd3c40b \
+    --version alpine3.22-uya-20261213-eb6c3a2fc114 \
     --source alpine:3.22-uya --url ./image/image-uya.c6img.gz
 node tools/wasm-browser/build-x64-alpine.mjs --root web/dist
 
@@ -262,8 +262,8 @@ node web/x64-alpine/image/build-uya-image.mjs \
     --program-wasm /usr/bin/scanelf=/tmp/c6os-fw/scanelf.wasm \
     --program-wasm /sbin/apk=/tmp/c6os-fw/apk.wasm \
     --out /tmp/check/image-uya.c6img.gz --verify
-# verify  byte-identical to web/x64-alpine/image/image-uya.c6img.gz: 34052653 B
-#         sha 393771cd3c40bb81d0a258c93a70be3402e1ad4ab6c78cc04200d07804096720
+# verify  byte-identical to web/x64-alpine/image/image-uya.c6img.gz: 33822260 B
+#         sha eb6c3a2fc114f5d2eec8f69cc04264dd75acdeccba3b6da7dc798cae67763ebb
 ```
 
 (`--generated-at` is normalised through `new Date(...).toISOString()`, so the
@@ -282,18 +282,18 @@ available there).
 
 | transfer | before (`/1` pair + guest wasm + opt-in agent container) | after (one file) |
 | --- | ---: | ---: |
-| `rootfs-version.json` | 824 B | 684 B |
+| `rootfs-version.json` | 824 B | 683 B |
 | `c6os/build/wasm-load/c6os.wasm` | 556,732 B every boot | 557,467 B once, then **0 B** (OPFS, conditional 304) |
-| `image/image-uya.c6img.gz` | — | 34,052,653 B once, then 0 B (OPFS) |
+| `image/image-uya.c6img.gz` | — | 33,822,260 B once, then 0 B (OPFS) |
 | `image/image.c6img.gz` (the old default) | 6,456,775 B | 0 B (no longer booted) |
 | `build/busybox-sh-uya.wasm` | 11,346,777 B | 0 B (the `kind:"image"` row is the guest) |
 | `build/uya-agent-tui.wasm.gz` | 15,769,072 B | 0 B on the shell path (`uya-agent` is now the container's own row) |
 | **image + guest + agent** | **33.6 MB, plus a 14.9 MB opt-in** | **24.1 MB gz (287.7 MB raw), one container** |
 
-A cold boot pays exactly **25,790,839 B once** (manifest 684 B +
-kernel 557,467 B + container 34,052,653 B: 684 + 557,467 + 34,052,653).
-Approx. 24.6 MB; the exact sum above is the figure to quote.  Every later
-boot pays the **684 B** manifest alone: the kernel comes out of OPFS after one
+A cold boot pays exactly **34,380,411 B once** (manifest 683 B +
+kernel 557,467 B + container 33,822,260 B: 683 + 557,467 + 33,822,260).
+Approx. 32.8 MB; the exact sum above is the figure to quote.  Every later
+boot pays the **683 B** manifest alone: the kernel comes out of OPFS after one
 conditional request that answers `304` (zero body bytes), the container comes
 out of OPFS after the version compare, and the guest is a row *inside* those
 bytes, so nothing else is fetched at all.  The shell path no longer fetches the
@@ -321,7 +321,7 @@ why `worker.js` hands the guest
 ## The container and its manifest ship together (same origin)
 
 Nothing about the firmware comes from GitHub storage any more.  The Pages
-artifact carries the container itself, and `rootfs-version.json` (684 B)
+artifact carries the container itself, and `rootfs-version.json` (683 B)
 names it with a **same-origin relative path**:
 
     ./image/image-uya.c6img.gz
@@ -366,7 +366,7 @@ publish: write the bytes, verify them on disk, write `index.json` last) keeps
 - the probe itself fails (offline) → boot the digest-verified copy with a
   notice.
 
-A warm boot therefore transfers the 684 B manifest and nothing else: the kernel
+A warm boot therefore transfers the 683 B manifest and nothing else: the kernel
 row reports `cached: true, measured: false, transferBytes: 0` and the HUD says
 `内核 (c6os.wasm, OPFS 缓存)` with the restore time.  `LOAD_ASSETS` in
 `web/load-progress.mjs` lists only the four assets this page really requests
@@ -377,7 +377,7 @@ row reports `cached: true, measured: false, transferBytes: 0` and the HUD says
 ```sh
 node tools/x64-rootfs-publish.mjs \
     --file web/x64-alpine/image/image-uya.c6img.gz --slot default \
-    --version alpine3.22-uya-20261213-393771cd3c40b --source alpine:3.22-uya \
+    --version alpine3.22-uya-20261213-eb6c3a2fc114 --source alpine:3.22-uya \
     --url ./image/image-uya.c6img.gz
 node tools/wasm-browser/build-x64-alpine.mjs --root web/dist   # re-checks it
 node tools/ci/check-rootfs-manifest.mjs --dist web/dist        # the deploy gate
@@ -448,7 +448,7 @@ not cross-browser), so the commit is this two-step copy.  The copy deliberately
 writes the bytes it already holds rather than handing the staging handle to
 `write({data: fileHandle})`: headless Chromium **accepts** that call without
 throwing and stores a ~29-byte structured-clone stub instead of the
-34,052,653-byte file, which would publish garbage on every browser.  The Node
+33,822,260-byte file, which would publish garbage on every browser.  The Node
 fake OPFS models that behaviour, so a regression fails in the suite and not
 only in a browser.
 
@@ -1073,7 +1073,7 @@ node tools/ci/heavy-run.mjs --max 12G -- \
     node web/x64-alpine/tests/check-single-file-boot-node.mjs
 
 # Real-browser check for the tenth row: boots the staged deploy with NO git
-# parameter and types `git --version` at the shell — 115,207,267 B of module
+# parameter and types `git --version` at the shell — 110,870,549 B of module
 # instantiates in the browser and answers `git version 2.49.1` (exit 0).
 # KNOWN GAP, pinned verbatim on purpose: `git init /tmp/gap` fails with
 # `fatal: bad config line 1 in file /tmp/gap/.git/config` (exit 128), because

@@ -28,7 +28,7 @@
  *      9,198,069 B, empty DSO closure), each over a 0-byte 0755 rootfs file
  *      row.  The page's `?wlDemo=` / `?wlInputDemo=` installs stay overrides;
  *      the DEFAULT — no parameter at all — is these bytes;  and a row for
- *      `/usr/bin/git` (module 115,207,267 B), so a guest shell can init a repo,
+ *      `/usr/bin/git` (module 110,870,549 B), so a guest shell can init a repo,
  *      commit and read the log with nothing downloaded at runtime;
  *   2. that the default boot really works: the exact call worker.js makes —
  *      `ImageFs` + `createRuntime({guestWasm: module, modules, fs, tty})` with
@@ -281,7 +281,7 @@ check('wl-input-demo rootfs row keeps the exec bit (mode 0755)',
  * 2.49.1 (NO_CURL/NO_OPENSSL/NO_EXPAT/NO_GETTEXT/NO_TCLTK/NO_PERL/NO_PYTHON/
  * NO_REGEX, `strip --strip-all` because the lifter refuses an unsized `_start`)
  * with --program-elf: 4,097,368 B ELF -> x64lang direct lift with the musl +
- * libz closure folded in -> 115,207,267 B module, the largest row here.  This
+ * libz closure folded in -> 110,870,549 B module, the largest row here.  This
  * ELF is a DYNAMIC PIE, unlike the two static Wayland demos: the closure is
  * linked INTO the module, so the row still needs no separate DSO.  A rebuild
  * that drops the PROGRAMS entry, drops `--program-elf /usr/bin/git=...`, or
@@ -289,7 +289,7 @@ check('wl-input-demo rootfs row keeps the exec bit (mode 0755)',
  * runnable) fails HERE. */
 const GIT_PATH = '/usr/bin/git';
 const GIT_MODULE_SHA256 =
-	'32b3dacbb71caee3a479235ca8fb8ea2209d5d6147eb1bfff6fa74a5daf62124';
+	'de1c9a2c46bf5ecea3d701d1aa7dbb0d69b84c4b3d61f1dc5c200937a49889f8';
 const GIT_ELF_SHA256 =
 	'55b835046cbb3b0762bb9287a036bcab4166e5cbd66c3c97baaf239e5fd4e12b';
 const gitRow = (manifest.modules || []).find((m) => m.path === GIT_PATH);
@@ -301,7 +301,7 @@ eq('git row table index is 9 (the last PROGRAMS row)', manifest.modules
 	.findIndex((m) => m.path === GIT_PATH), 9);
 eq('git row tableBase is 40960 = 4096 * (9 + 1)', gitRow && gitRow.tableBase,
 	40960);
-eq('git row bytes are the lifted module', gitRow && gitRow.bytes, 115207267);
+eq('git row bytes are the lifted module', gitRow && gitRow.bytes, 110870549);
 check('git row sha256 is the lifted module digest',
 	gitRow && gitRow.sha256 === GIT_MODULE_SHA256, gitRow && gitRow.sha256);
 check('git row elfSha256 is the stripped git 2.49.1 source build',
@@ -742,9 +742,9 @@ check('the build REQUIRED list requires the single container and the manifest',
 	/'image\/image-uya\.c6img\.gz',\n\s*\/\*/.test(buildJs)
 	&& /'rootfs-version\.json',\n\]/.test(buildJs));
 const GZ_SHA_RE =
-	/393771cd3c40bb81d0a258c93a70be3402e1ad4ab6c78cc04200d07804096720/;
+	/eb6c3a2fc114f5d2eec8f69cc04264dd75acdeccba3b6da7dc798cae67763ebb/;
 check('the build pins the container by gz size + sha256',
-	/gzBytes:\s*34052653/.test(buildJs) && GZ_SHA_RE.test(buildJs));
+	/gzBytes:\s*33822260/.test(buildJs) && GZ_SHA_RE.test(buildJs));
 check('pages.yml requires the single container in both gates',
 	pagesYml.split('\n')
 		.filter((line) => /^\s+image\/image-uya\.c6img\.gz\s*\\?$/.test(line))

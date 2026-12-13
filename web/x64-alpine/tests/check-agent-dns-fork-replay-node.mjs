@@ -898,7 +898,7 @@ async function scenarioMain(name, statePath) {
 		 * (`git -C / worktree list --porcelain`, forked into
 		 * `[x4d] direct execve pid=3 path="/usr/bin/git"`).  That probe was
 		 * free while the container had no git; since the firmware grew its
-		 * 10th row, /usr/bin/git as an installed 115,207,267 B module, the
+		 * 10th row, /usr/bin/git as an installed 110,870,549 B module, the
 		 * probe loads that module and the guest never returns from rt.run():
 		 * both scenarios below died with "the scenario process produced no
 		 * verdict (SIGKILL after 90 s ... the parent spinning in wait4)".

@@ -804,13 +804,13 @@ if (process.argv[2] === '--case') {
 			 * web/adapter.mjs, just above planAgentModuleArgv).  One of those
 			 * switches is load bearing here, and typing the bare name instead
 			 * is what broke this case when the firmware grew its 10th row,
-			 * `/usr/bin/git` (115,207,267 B module):
+			 * `/usr/bin/git` (110,870,549 B module):
 			 *
 			 *   a bare `uya-agent` probes git worktrees at startup --
 			 *     [x4d] direct execve pid=3 path="/usr/bin/git"
 			 *           argv=["git","-C","/","worktree","list","--porcelain"]
 			 *     [x4d] exec pid=3 -> installed image /usr/bin/git
-			 *           (115207267 B module, sha256 32b3dacb...)
+			 *           (110870549 B module, sha256 de1c9a2c...)
 			 *   -- while the container had no git that probe failed
 			 *   immediately; now the probe forks a child whose image is that
 			 *   115 MB module, the runtime spins on it, and /tty never

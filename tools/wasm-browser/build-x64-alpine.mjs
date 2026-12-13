@@ -342,15 +342,15 @@ const PROGRAM_ROW_ARGV = ['uya-agent', '--version'];
  * expanded bytes match the expected size + sha256.  The uya-agent module is
  * gz-only: its 172.9 MB raw form exceeds GitHub's 100 MB per-file limit, so no
  * raw sibling exists (or is allowed) to compare against.  The container is
- * gz-only for the same reason: it inflates to 417,035,917 B (398 MiB). */
+ * gz-only for the same reason: it inflates to 412,699,199 B (394 MiB). */
 const GZIP_ASSETS = {
   'build/uya-agent-tui.wasm.gz': {
     minBytes: 1000000,
     expandedBytes: 172940902,
     expandedSha256: '5857692cb7732d476d92128a896abdd66f66bacbe10a04bd0619442ce5bf0067',
   },
-  /* THE SINGLE-FILE CONTAINER, pinned byte-for-byte: 34,052,653 B gz inflating
-   * to 417,035,917 B (ten rows: the apk row lifted 6x more).
+  /* THE SINGLE-FILE CONTAINER, pinned byte-for-byte: 33,822,260 B gz inflating
+   * to 412,699,199 B (ten rows: the apk row lifted 6x more).
    *  This is what the page downloads on a cold boot, so a
    * re-packed rootfs, a re-lifted module row or a truncated upload must fail
    * HERE instead of shipping bytes the manifest vouches for.  Re-baselining
@@ -365,21 +365,24 @@ const GZIP_ASSETS = {
    * .symtab kept) and lifted to 9,189,719 B.  +895,303 B over 24,337,385 B is
    * the same treatment for /usr/bin/wl-input-demo (746,104 B ELF -> 9,198,069 B
    * module), so the page runs either client with no query parameter.  The last
-   * +8,819,965 B over 25,232,688 B is /usr/bin/git: git 2.49.1 built from
+   * +8,819,965 B over 25,232,688 B was /usr/bin/git: git 2.49.1 built from
    * source with NO_CURL/NO_OPENSSL/NO_EXPAT/NO_REGEX/NO_GETTEXT/NO_TCLTK/
    * NO_PERL/NO_PYTHON and `strip --strip-all` (4,097,368 B ELF) lifted with
    * its musl+libz closure to 115,207,267 B -- so `git init/add/commit/log`
-   * works in the guest, and `git clone https://…` does not.  The other nine
-   * rows are byte-identical to the c66dadd1 container's: same offsets, same
-   * tableBase, same module digests, and 0 changed rootfs rows (208 added,
-   * 20 re-cut for their blob offset only). */
+   * works in the guest, and `git clone https://…` does not.  That row was then
+   * RE-LIFTED from the same ELF with the lifter's cold jump-table discovery and
+   * the direct backend's multi-module fix: 110,870,549 B instead of 115,207,267 B
+   * (row 10, offset unchanged because it is the last row).  The other nine
+   * rows are byte-identical to the 393771cd container's: same offsets, same
+   * tableBase, same module digests, and all 736 rootfs entries unchanged (the
+   * blob is the same byte string, so every entry's window is too). */
   'image/image-uya.c6img.gz': {
     minBytes: 1000000,
     /* 行宽豁免：sha256/字节数常量是单个不可断的字面量。 */
-    gzBytes: 34052653,
-    gzSha256: '393771cd3c40bb81d0a258c93a70be3402e1ad4ab6c78cc04200d07804096720',
-    expandedBytes: 417035917,
-    expandedSha256: '8fcc6e65d16d6d41a554fb3882e4218fe86d3618f3615be669b73174300ecab0',
+    gzBytes: 33822260,
+    gzSha256: 'eb6c3a2fc114f5d2eec8f69cc04264dd75acdeccba3b6da7dc798cae67763ebb',
+    expandedBytes: 412699199,
+    expandedSha256: 'ce9a560b3afacf9b1f9ef0c29a5f44169cf3caacc778be53ae5e8fa515c821f9',
   },
 };
 
