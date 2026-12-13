@@ -980,8 +980,21 @@ async function main() {
 
 		const BASE_URL = 'https://' + HOST + ':' + server.port + '/v1';
 		/* The full path: the single-file container installs the agent row at
-		 * /usr/local/bin/uya-agent and carries no /usr/bin symlink for it. */
-		const command = '/usr/local/bin/uya-agent --no-save --api-key sk-dummy ' +
+		 * /usr/local/bin/uya-agent and carries no /usr/bin symlink for it.
+		 *
+		 * --no-worktree: without it the agent probes git worktrees at startup
+		 * (`git -C / worktree list --porcelain`, forked into
+		 * `[x4d] direct execve pid=3 path="/usr/bin/git"`).  That probe was
+		 * free while the container had no git; since the firmware grew its
+		 * 10th row, /usr/bin/git as an installed 115,207,267 B module, the
+		 * probe loads that module and the TUI never gets going -- this case
+		 * then fails on a reply that never arrives.  With --no-worktree there
+		 * is no /usr/bin/git execve and the case passes (measured: PASS in
+		 * 23.9 s).  The page passes --no-worktree too (adapter.mjs
+		 * AGENT_LAUNCH_ARGS), so this is the production argv, not a test-only
+		 * switch. */
+		const command = '/usr/local/bin/uya-agent --no-worktree ' +
+			'--no-save --api-key sk-dummy ' +
 			'--tls-verify=tofu --timeout-ms 20000 --base-url ' + BASE_URL;
 
 		const fsObj = new vfs.ImageFs(parsed.manifest, parsed.blob);

@@ -795,7 +795,49 @@ if (process.argv[2] === '--case') {
 				await waitForIf(() => plainFrom(s).includes('# '), 30000);
 			}
 			const tuiStart = transcript.length;
-			push('uya-agent\r');
+			/* WHY THIS IS NOT A BARE `uya-agent` -------------------------
+			 * The page never starts the agent with a bare name: it passes
+			 * adapter.mjs's AGENT_LAUNCH_ARGS ('--tui', '--no-save',
+			 * '--no-dsh-config', '--no-mcp', '--no-sandbox',
+			 * '--no-worktree', '--agent-home', '/root/.uya-agent',
+			 * '--tls-verify=tofu', ...; see AGENT_LAUNCH_ARGS in
+			 * web/adapter.mjs, just above planAgentModuleArgv).  One of those
+			 * switches is load bearing here, and typing the bare name instead
+			 * is what broke this case when the firmware grew its 10th row,
+			 * `/usr/bin/git` (115,207,267 B module):
+			 *
+			 *   a bare `uya-agent` probes git worktrees at startup --
+			 *     [x4d] direct execve pid=3 path="/usr/bin/git"
+			 *           argv=["git","-C","/","worktree","list","--porcelain"]
+			 *     [x4d] exec pid=3 -> installed image /usr/bin/git
+			 *           (115207267 B module, sha256 32b3dacb...)
+			 *   -- while the container had no git that probe failed
+			 *   immediately; now the probe forks a child whose image is that
+			 *   115 MB module, the runtime spins on it, and /tty never
+			 *   answers (measured with this exact boot: no in-TUI answer for
+			 *   65 s, transcript tail "", 1,363 image setups against 20 on a
+			 *   launch that skips the probe).
+			 *
+			 * `--no-worktree` is the agent's own documented off switch --
+			 * its --help says "worktree mode is off (turned off with
+			 * --no-worktree or /worktree off)" -- and it is the only
+			 * AGENT_LAUNCH_ARGS member that removes the probe (measured one
+			 * flag at a time: --no-save, --no-dsh-config, --no-mcp,
+			 * --no-sandbox, --agent-home, --tls-verify=tofu,
+			 * --api-retry-max, --turn-retry-max, --color, --no-title all
+			 * still exec /usr/bin/git; --no-worktree does not, and the pane
+			 * then answers in ~280 ms).
+			 *
+			 * `--tui` is the other switch worth carrying: it is what the
+			 * page passes and it makes "start the TUI" explicit rather than
+			 * inferred from the terminal.  The rest of AGENT_LAUNCH_ARGS is
+			 * deliberately left out: typed as one console line they trip a
+			 * pre-existing container-route trap unrelated to this case
+			 * (`[x4d] pid=2 x64lang: bad guest address 0x0 width 0x8 ->
+			 * exit 134`, reproducible with --no-worktree, i.e. with no git
+			 * probe at all), and none of them touches /tty or the pty API
+			 * this case pins. */
+			push('uya-agent --tui --no-worktree\r');
 			wantTrue('the real TUI reached its first screen',
 				await waitForText('Ask anything', 180000, tuiStart),
 				'after=' + JSON.stringify(plain(transcript).slice(-300)));

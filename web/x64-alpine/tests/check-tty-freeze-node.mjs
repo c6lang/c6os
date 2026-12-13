@@ -8,7 +8,8 @@
  * (/bin/busybox, kind:"image"), modules:{manifest,modules} so the
  * agent is the container's kind:"program" row /usr/local/bin/uya-agent
  * reached by execve through PATH (manifest row 1, argv
- * ["uya-agent","--version"]), consolePty:true, argv ['/bin/sh'] and
+ * ["uya-agent","--tui","--no-worktree"] -- the page's own launch shape,
+ * see the note at the launch line), consolePty:true, argv ['/bin/sh'] and
  * worker.js's envp order with TERM=xterm-256color.  The dead offline
  * endpoint triple is exported in the shell first, the same way
  * check-single-file-boot-node.mjs §5 does it, so the TUI starts
@@ -341,7 +342,24 @@ if (isMainThread) {
 		}
 		const tuiStart = transcript.length;
 		const beforeTui = snapCounts();
-		await push('uya-agent\r');
+		/* Not a bare `uya-agent`: the page passes adapter.mjs's
+		 * AGENT_LAUNCH_ARGS, and `--no-worktree` is the switch that keeps the
+		 * agent from probing git worktrees at startup.  The probe is
+		 * `git -C / worktree list --porcelain` in a forked child
+		 * ([x4d] direct execve pid=3 path="/usr/bin/git" argv=["git","-C",
+		 * "/","worktree","list","--porcelain"]); it was free while the
+		 * container had no git, but once /usr/bin/git became an installed
+		 * 115,207,267 B module (firmware row 10) the probe loads that module
+		 * and the /tty pane that follows never answers -- the same regression
+		 * check-tty-nested-node.mjs documents at its launch line.  With
+		 * --no-worktree there is no /usr/bin/git execve at all and /tty opens
+		 * its pane in ~280 ms.  `--tui` is carried because the page passes it
+		 * and it makes "start the TUI" explicit; the rest of AGENT_LAUNCH_ARGS
+		 * is left out because, typed as one console line, it trips a
+		 * pre-existing container-route trap unrelated to this gate
+		 * (`[x4d] pid=2 x64lang: bad guest address 0x0 width 0x8 -> exit 134`,
+		 * reproducible with --no-worktree, i.e. with no git probe at all). */
+		await push('uya-agent --tui --no-worktree\r');
 		const tuiUp = await waitFor(
 			() => transcript.slice(tuiStart)
 				.includes('Ask anything'),
