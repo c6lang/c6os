@@ -355,6 +355,15 @@ export const DIRECT_REPLAY_ANSWERED = new Set([
 	115, 121, 124, 133, 160, 186, 199, 201, 213, 217, 228, 230, 235, 254, 257, 267,
 	258, 259, 260, 261, 263, 264, 265, 266, 268, 280, 288, 292, 293, 302, 316,
 	318,
+	/* getcwd(2): like the tty ioctls, its answer is host state a fork moves --
+	 * not the fork itself but the parent's own chdir(2) between the call and
+	 * it.  A shell that `cd`s after its startup getcwd prints a prompt of a
+	 * different length on replay (the record answered the parent's 7 bytes,
+	 * the live call filled today's 16), the stdio retry issues an extra
+	 * writev, and the replay diverges on the very next entry.  The record
+	 * carries the string (see filledBuffers), so the child sees exactly what
+	 * its parent saw. */
+	79,
 ]);
 /**
  * Descriptor numbers a recorded history closes at some point.
@@ -10198,6 +10207,12 @@ export class Runtime {
 			if (ret > 0 && (nr === 0 || nr === 17 || nr === 78 || nr === 217)) {
 				return [{ ptrRaw: a[1], len: ret }];
 			}
+			/* getcwd(2): the cwd is host state the parent moves with chdir(2),
+			 * and the string it filled is an input to a guest branch -- BusyBox
+			 * ash formats its prompt from it.  A replayed child that runs it
+			 * live gets the cwd of *today*, prints a prompt the parent never
+			 * printed, and diverges (see DIRECT_REPLAY_ANSWERED's 79). */
+			if (ret > 0 && nr === 79) return [{ ptrRaw: a[0], len: ret }];
 			/* recvfrom(2)/recvmsg(2): the datagram is *the* answer, and it is
 			 * the one buffer a replayed receive cannot rebuild.  The resolver
 			 * builds its query in the same buffer whose answer it reads back
