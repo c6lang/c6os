@@ -22,20 +22,37 @@
  *   + --program-elf).  ash finds the name on PATH, execve() resolves it to the
  *   container's module, the adapter swaps it in, and the client draws.
  *
+ *   LEG 2 (the interactive client) proves the same thing for
+ *   `/usr/bin/wl-input-demo` — the row is the ninth, 9,198,069 B, and the URL
+ *   carries no `wlInputDemo` either.  That client (tests/linux/wl_input_demo.c)
+ *   binds wl_seat, calls get_pointer, repaints its 160x160 buffer at every
+ *   wl_pointer.motion and exits 0 only after THREE motions plus a
+ *   wl_display.sync — so "it exited 0" is the statement "the app received the
+ *   input and the server answered its sync", not merely "a window appeared".
+ *   The leg therefore INJECTS the three pointermoves (window-local
+ *   [20,20]/[60,40]/[100,80], the same three check-gui-page-chromium.mjs
+ *   legD uses) and grades the exit code; without input the client would sit
+ *   in its event loop until the timeout, which is exactly what a firmware row
+ *   that cannot run would look like.
+ *
  * What it asserts, in order:
- *   1. preflight (no browser): the STAGED container in web/dist carries that
- *      row and that file row — read with the page's own container parser;
+ *   1. preflight (no browser): the STAGED container in web/dist carries both
+ *      rows and both file rows — read with the page's own container parser;
  *   2. the boot: cross-origin isolated Worker, guest prompt, GUI layer on;
  *   3. no runtime install happened: the Worker's log carries no
  *      `program: installed /usr/bin/wl-demo` line, and location.search has no
- *      wlDemo key (so a pass cannot be the old route in disguise);
+ *      wlDemo (or wlInputDemo) key — so a pass cannot be the old route in
+ *      disguise;
  *   4. the exec: `exec pid=N -> installed image /usr/bin/wl-demo` with the
  *      shell's OWN argv (1600x1200), and `wait4 ... exit=0`;
  *   5. the pixels: >=1 canvas at 1600x1200, three frames whose green square
  *      sits at x0 = 100 / 300 / 500 on a red field (tests/linux/wl_demo.c
  *      paints 120x120 at y0 = 250, which is inside a 1200-row buffer), and the
  *      window is gone after the client exits;
- *   6. page health: no uncaught exceptions.
+ *   6. LEG 2: the same for /usr/bin/wl-input-demo — the firmware row is what
+ *      execve() resolved, the canvas is 160x160, the block repainted at all
+ *      three injected pointer positions, and `wait4 exit=0`;
+ *   7. page health: no uncaught exceptions.
  *
  * Usage:
  *   node tools/wasm-browser/build-x64-alpine.mjs            # stage web/dist
@@ -43,6 +60,8 @@
  *
  * Success ends with exactly:
  * PASS: firmware wl-demo — no wlDemo parameter, one canvas, 3 frames, exit 0
+ * PASS: firmware wl-input-demo — no wlInputDemo parameter, one 160x160 canvas,
+ * 3 motions, exit 0
  */
 import { spawn } from 'node:child_process';
 import { promises as fsp } from 'node:fs';
@@ -73,12 +92,29 @@ const WL_ELF_SHA256 =
 	'bf80bce0c9c1488d2d185034b4caf7176cb4928ef6f8f7a570e344d62f96003f';
 const CMD = 'wl-demo --socket=/run/user/0/wayland-0 --width=1600'
 	+ ' --height=1200';
+/* LEG 2's program: the interactive client, the ninth row, measured the same
+ * way (tests/linux/wl_input_demo.c -> gcc -static -Os 746,104 B -> x64lang
+ * direct lift 9,198,069 B, empty closure). */
+const WLI_PATH = '/usr/bin/wl-input-demo';
+const WLI_MODULE_BYTES = 9198069;
+const WLI_MODULE_SHA256 =
+	'786fffaf09791d7b2e0a59183aa6d4bc275874b2dfe7863f93dccc72f3b86f36';
+const WLI_ELF_SHA256 =
+	'4a9e2bcb63f2a1bd0f1427bdba0a89f912cf9a168b47ba4be94964186b6e0023';
+const WLI_SIZE = 160;
+const WLI_CMD = 'wl-input-demo --socket=/run/user/0/wayland-0 --width=160'
+	+ ' --height=160';
+/* Three window-local points on the 160x160 canvas, far enough apart that one
+ * painted block cannot cover two of them (the same three legD injects). */
+const WLI_POINTS = [[20, 20], [60, 40], [100, 80]];
 /* The server's offer: 1600x1200 is both the size the command asks for and
  * tall enough to contain wl_demo's hard-coded y0 = 250 square. */
 const GUI_MAX_W = 1600;
 const GUI_MAX_H = 1200;
 const PASS_LINE = 'PASS: firmware wl-demo — no wlDemo parameter, one canvas,'
 	+ ' 3 frames, exit 0';
+const WLI_PASS_LINE = 'PASS: firmware wl-input-demo — no wlInputDemo parameter,'
+	+ ' one 160x160 canvas, 3 motions, exit 0';
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const log = (...a) => console.log('[check-fw-wl-demo]', ...a);
@@ -182,9 +218,10 @@ async function waitPageTarget(port, timeoutMs) {
 	throw new Error('no page target');
 }
 
-async function evalInPage(cdp, expression) {
+async function evalInPage(cdp, expression, opts = {}) {
 	const result = await cdp.send('Runtime.evaluate', {
-		expression, returnByValue: true, awaitPromise: false, userGesture: false,
+		expression, returnByValue: true, awaitPromise: !!opts.awaitPromise,
+		userGesture: false,
 	});
 	if (result && result.exceptionDetails) {
 		throw new Error('page exception: '
@@ -235,6 +272,13 @@ async function preflightContainer() {
 	const entry = (parsed.manifest.entries || [])
 		.find((r) => r.path === WL_DEMO_PATH);
 	const bytes = row ? parsed.modules.get(row.path) : null;
+	/* LEG 2's row, read the same way: a container that carries wl-demo but not
+	 * wl-input-demo has to fail HERE, before a browser is started. */
+	const wliRow = (parsed.manifest.modules || [])
+		.find((r) => r.path === WLI_PATH);
+	const wliEntry = (parsed.manifest.entries || [])
+		.find((r) => r.path === WLI_PATH);
+	const wliBytes = wliRow ? parsed.modules.get(wliRow.path) : null;
 	return {
 		gzBytes: gz.length,
 		rows: (parsed.manifest.modules || []).length,
@@ -244,6 +288,11 @@ async function preflightContainer() {
 		moduleBytes: bytes ? bytes.length : 0,
 		moduleSha: bytes
 			? createHash('sha256').update(bytes).digest('hex') : '',
+		wliRow: wliRow || null,
+		wliEntry: wliEntry || null,
+		wliModuleBytes: wliBytes ? wliBytes.length : 0,
+		wliModuleSha: wliBytes
+			? createHash('sha256').update(wliBytes).digest('hex') : '',
 	};
 }
 
@@ -406,6 +455,28 @@ async function main() {
 			pre.entry ? pre.entry.kind + ' size=' + pre.entry.size
 				+ ' mode=0' + (pre.entry.mode & 0o7777).toString(8)
 				: 'no entry in ' + pre.entries + ' entries');
+		/* LEG 2's row, before the browser starts: same four facts. */
+		record('container: ' + WLI_PATH + ' is a kind:"program" row',
+			!!pre.wliRow && pre.wliRow.kind === 'program',
+			pre.wliRow ? pre.wliRow.kind + ' argv='
+				+ JSON.stringify(pre.wliRow.argv)
+				: 'no row in ' + pre.rows + ' rows');
+		record('container: its module is the lifted wl_input_demo ('
+			+ WLI_MODULE_BYTES + ' B)',
+			pre.wliModuleBytes === WLI_MODULE_BYTES
+			&& pre.wliModuleSha === WLI_MODULE_SHA256,
+			pre.wliModuleBytes + ' B sha ' + pre.wliModuleSha.slice(0, 16));
+		record('container: the wl-input-demo row names the static ELF it was'
+			+ ' lifted from',
+			!!pre.wliRow && pre.wliRow.elfSha256 === WLI_ELF_SHA256,
+			pre.wliRow ? String(pre.wliRow.elfSha256).slice(0, 16) : 'no row');
+		record('container: wl-input-demo keeps a 0-byte 0755 rootfs file row',
+			!!pre.wliEntry && pre.wliEntry.kind === 'file'
+			&& pre.wliEntry.size === 0
+			&& ((pre.wliEntry.mode & 0o111) === 0o111),
+			pre.wliEntry ? pre.wliEntry.kind + ' size=' + pre.wliEntry.size
+				+ ' mode=0' + (pre.wliEntry.mode & 0o7777).toString(8)
+				: 'no entry in ' + pre.entries + ' entries');
 
 		/* ---- 2. boot the DEFAULT page: no wlDemo parameter -------------- */
 		server = await startPagesServer({ port: 0, root: DIST,
@@ -478,11 +549,17 @@ async function main() {
 		/* ---- 3. nothing was installed at runtime ------------------------ */
 		const probe = await evalInPage(cdp,
 			'({ href: location.href, wlDemo: new URLSearchParams('
-			+ 'location.search).get("wlDemo"), keys: Array.from('
+			+ 'location.search).get("wlDemo"), wlInputDemo: new URLSearchParams('
+			+ 'location.search).get("wlInputDemo"), keys: Array.from('
 			+ 'new URLSearchParams(location.search).keys()) })');
 		record('url: this boot carries NO wlDemo parameter',
 			probe && probe.wlDemo === null
 			&& !String(probe.href).includes('wlDemo'),
+			JSON.stringify(probe && probe.keys));
+		record('url: and NO wlInputDemo parameter either (leg 2 runs the'
+			+ ' firmware row)',
+			probe && probe.wlInputDemo === null
+			&& !String(probe.href).includes('wlInputDemo'),
 			JSON.stringify(probe && probe.keys));
 		const bootLog = await readWorkerLog();
 		record('install: the page installed no extra program (the row is the '
@@ -567,6 +644,132 @@ async function main() {
 		record('teardown: the window went away when the program exited',
 			Number(await evalInPage(cdp,
 				'window.__C6OS.gui().windows.length')) === 0, 'no windows left');
+
+		/* ---- 6. LEG 2: the interactive client, same default path -------- *
+		 * tests/linux/wl_input_demo.c exits 0 only after it has CONSUMED three
+		 * wl_pointer.motion events and had its wl_display.sync answered, so
+		 * this leg injects the three (window-local [20,20]/[60,40]/[100,80])
+		 * and grades the exit code — the alternative, "assert it is still
+		 * running", would pass for a client that never received anything.  The
+		 * injection is the page's own path (a DOM PointerEvent on the canvas,
+		 * which guiLocalPoint() maps to window pixels), the same one
+		 * check-gui-page-chromium.mjs legD uses. */
+		await evalInPage(cdp, 'window.__C6OS.type('
+			+ JSON.stringify(WLI_CMD + '\r') + ')');
+		const injectWli = await evalInPage(cdp, `(async () => {
+			const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+			const all = () => [...document.querySelectorAll("canvas")];
+			const pick = () => all().find((el) => el.width === ${WLI_SIZE}
+				&& el.height === ${WLI_SIZE});
+			const box = (el) => {
+				const d = el.getContext("2d").getImageData(0, 0, ${WLI_SIZE},
+					${WLI_SIZE}).data;
+				let n = 0, x0 = -1, y0 = -1, x1 = -1, y1 = -1;
+				for (let yy = 0; yy < ${WLI_SIZE}; yy++) {
+					for (let xx = 0; xx < ${WLI_SIZE}; xx++) {
+						const j = (yy * ${WLI_SIZE} + xx) * 4;
+						if (d[j + 1] > 200 && d[j] < 60 && d[j + 2] < 60) {
+							n++;
+							if (x0 < 0) { x0 = xx; y0 = yy; }
+							x1 = xx; y1 = yy;
+						}
+					}
+				}
+				return { green: n, x0: x0, y0: y0, x1: x1, y1: y1 };
+			};
+			const hist = [];
+			const t0 = Date.now();
+			let c = null;
+			while (Date.now() - t0 < 120000) {
+				const k = all().map((x) => x.width + "x" + x.height).join(",");
+				if (hist[hist.length - 1] !== k) hist.push(k);
+				c = pick();
+				if (c) break;
+				await sleep(60);
+			}
+			if (!c) {
+				return { ok: false, why: "no ${WLI_SIZE}x${WLI_SIZE} canvas"
+					+ " within 120 s", hist: hist,
+					canvases: all().map((x) => x.width + "x" + x.height) };
+			}
+			const atMap = { w: c.width, h: c.height, box: box(c) };
+			const r0 = c.getBoundingClientRect();
+			const kx = r0.width > 0 ? c.width / r0.width : 1;
+			const ky = r0.height > 0 ? c.height / r0.height : 1;
+			const sent = [];
+			for (const p of ${JSON.stringify(WLI_POINTS)}) {
+				const ev = new PointerEvent("pointermove", {
+					bubbles: true, cancelable: true, pointerId: 1,
+					pointerType: "mouse", isPrimary: true,
+					clientX: r0.left + p[0] / kx, clientY: r0.top + p[1] / ky,
+				});
+				const hit = c.dispatchEvent(ev);
+				await sleep(700);
+				sent.push({ p: p, hit: hit, box: box(c) });
+			}
+			return { ok: true, atMap: atMap, sent: sent, hist: hist,
+				rect: [r0.left, r0.top, r0.width, r0.height] };
+		})()`, { awaitPromise: true }).catch((e) => ({ ok: false,
+			why: String(e && e.message) }));
+		log('leg2 inject: ' + JSON.stringify(injectWli));
+		/* The exit line, correlated by pid: the Worker logs
+		 * `exec pid=N -> installed image <path>` and `wait4 ... child=N ...`. */
+		const wliExit = await waitFor(cdp, `(() => {
+			const log = (window.__C6OS.status().workerLog || [])
+				.filter((l) => /\\[x4d\\]/.test(l));
+			const ex = log.filter((l) => l.indexOf('installed image '
+				+ ${JSON.stringify(WLI_PATH)}) > 0);
+			if (!ex.length) return null;
+			const pid = (/exec pid=(\\d+)/.exec(ex[ex.length - 1]) || [])[1];
+			if (!pid) return null;
+			const w = log.filter((l) => (' ' + l).indexOf(' child=' + pid + ' ') > 0);
+			if (!w.length) return { pid: pid, exit: null };
+			const line = w[w.length - 1];
+			return { pid: pid, line: line,
+				exit: Number((/exit=(\\d+)/.exec(line) || [])[1]) };
+		})()`, (v) => !!(v && Number.isFinite(v.exit)), RUN_TIMEOUT_MS,
+		'leg 2: wl-input-demo exit code').catch(() => null);
+		const wliLog = (await readWorkerLog()).filter((l) => /\[x4d\]/.test(l))
+			.slice(-14);
+		const wliExec = wliLog.find((l) => /exec pid=\d+ -> installed image/
+			.test(l) && l.includes(WLI_PATH));
+		const wliWantArgv = 'argv=["wl-input-demo",'
+			+ '"--socket=/run/user/0/wayland-0","--width=160","--height=160"]';
+		const wliArgv = wliLog.find((l) => l.includes(wliWantArgv));
+		const wliGeom = injectWli && injectWli.atMap
+			? injectWli.atMap.w + 'x' + injectWli.atMap.h : 'none';
+		record('leg2 exec: the shell resolved wl-input-demo to the firmware'
+			+ ' module row', !!wliExec, wliExec || ('no exec line; tail '
+				+ JSON.stringify(wliLog.slice(-4))));
+		record('leg2 argv: the guest got the shell\'s own 160x160 argv',
+			!!wliArgv, wliArgv || 'no argv line; tail '
+				+ JSON.stringify(wliLog.slice(-4)));
+		record('leg2 window: exactly one canvas, mapped at 160x160',
+			!!injectWli && injectWli.ok === true
+			&& wliGeom === (WLI_SIZE + 'x' + WLI_SIZE),
+			'canvas ' + wliGeom + ', canvas history '
+			+ JSON.stringify(injectWli && injectWli.hist) + ', why '
+			+ JSON.stringify(injectWli && injectWli.why));
+		const wliByPage = !!injectWli && injectWli.ok === true
+			&& WLI_POINTS.every((p) => (injectWli.sent || []).some((x) =>
+				x.p[0] === p[0] && x.p[1] === p[1] && x.box
+				&& x.box.x0 === p[0] && x.box.y0 === p[1]));
+		record('leg2 input: the app repainted at all three injected pointer'
+			+ ' positions', wliByPage,
+			'injected ' + JSON.stringify(WLI_POINTS) + ', canvas read back '
+			+ JSON.stringify(injectWli && injectWli.sent));
+		record('leg2 exit: the guest exited 0 after 3 motions + a sync',
+			!!wliExit && wliExit.exit === 0,
+			JSON.stringify(wliExit) + ', tail ' + JSON.stringify(wliLog.slice(-3)));
+		const wliTranscript = stripAnsi(await evalInPage(cdp,
+			'window.__C6OS.termText()'));
+		record('leg2 shell: nothing answered "not found" for wl-input-demo',
+			!/wl-input-demo: not found/i.test(wliTranscript),
+			JSON.stringify(wliTranscript.trim().split('\n').slice(-4)));
+		record('leg2 teardown: the window went away when the program exited',
+			Number(await evalInPage(cdp,
+				'window.__C6OS.gui().windows.length')) === 0, 'no windows left');
+
 		record('page: no uncaught exceptions', pageErrors.length === 0,
 			pageErrors.slice(0, 3).join(' | '));
 
@@ -585,6 +788,20 @@ async function main() {
 		}, null, 2));
 		console.log('--- guest transcript tail ---');
 		console.log(transcript.trim().split('\n').slice(-12).join('\n'));
+		console.log('--- firmware wl-input-demo (leg 2) ---');
+		console.log(JSON.stringify({
+			container: { rows: pre.rows, row: pre.wliRow, entry: pre.wliEntry
+				? { path: pre.wliEntry.path, kind: pre.wliEntry.kind,
+					size: pre.wliEntry.size,
+					mode: '0' + (pre.wliEntry.mode & 0o7777).toString(8) }
+				: null },
+			url: probe && probe.href,
+			canvas: wliGeom, injected: WLI_POINTS,
+			blocks: (injectWli && injectWli.sent || []).map((s) => s.box),
+			exit: wliExit && wliExit.exit, exec: wliExec || null,
+		}, null, 2));
+		console.log('--- guest transcript tail (leg 2) ---');
+		console.log(wliTranscript.trim().split('\n').slice(-12).join('\n'));
 		if (failures.length) {
 			throw new Error(failures.length + ' graded assertion(s) failed:\n  - '
 				+ failures.join('\n  - '));
@@ -600,14 +817,27 @@ async function main() {
 			'canvas=' + geom + ' blits=' + sample.maxBlits
 				+ ' seq=' + sample.maxSeq + ' green x0=' + JSON.stringify(xs),
 			'exit=' + exitCode,
+			'leg2 command=' + WLI_CMD,
+			'leg2 container row=' + (pre.wliRow
+				? pre.wliRow.path + ' ' + pre.wliRow.bytes + ' B sha '
+					+ String(pre.wliRow.sha256).slice(0, 16) : 'MISSING'),
+			'leg2 canvas=' + wliGeom + ' injected='
+				+ JSON.stringify(WLI_POINTS) + ' blocks='
+				+ JSON.stringify((injectWli && injectWli.sent || [])
+					.map((s) => s.box)),
+			'leg2 exit=' + (wliExit && wliExit.exit),
 			'--- transcript ---',
 			transcript,
 			PASS_LINE,
+			'--- transcript (leg 2) ---',
+			wliTranscript,
+			WLI_PASS_LINE,
 		].join('\n') + '\n');
 		console.log(PASS_LINE);
+		console.log(WLI_PASS_LINE);
 	} catch (err) {
-		console.error('FAIL: firmware wl-demo — no wlDemo parameter, one '
-			+ 'canvas, 3 frames, exit 0');
+		console.error('FAIL: firmware wl-demo / wl-input-demo — no wlDemo (or '
+			+ 'wlInputDemo) parameter, one canvas each, exit 0');
 		console.error(String(err && err.stack ? err.stack : err));
 		try {
 			const diag = await evalInPage(cdp,

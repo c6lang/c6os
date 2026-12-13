@@ -342,15 +342,15 @@ const PROGRAM_ROW_ARGV = ['uya-agent', '--version'];
  * expanded bytes match the expected size + sha256.  The uya-agent module is
  * gz-only: its 172.9 MB raw form exceeds GitHub's 100 MB per-file limit, so no
  * raw sibling exists (or is allowed) to compare against.  The container is
- * gz-only for the same reason: it inflates to 292,465,378 B (279 MiB). */
+ * gz-only for the same reason: it inflates to 301,663,909 B (288 MiB). */
 const GZIP_ASSETS = {
   'build/uya-agent-tui.wasm.gz': {
     minBytes: 1000000,
     expandedBytes: 172940902,
     expandedSha256: '5857692cb7732d476d92128a896abdd66f66bacbe10a04bd0619442ce5bf0067',
   },
-  /* THE SINGLE-FILE CONTAINER, pinned byte-for-byte: 24,337,385 B gz inflating
-   * to 292,465,378 B (eight rows: the apk row lifted 6x more).
+  /* THE SINGLE-FILE CONTAINER, pinned byte-for-byte: 25,232,688 B gz inflating
+   * to 301,663,909 B (nine rows: the apk row lifted 6x more).
    *  This is what the page downloads on a cold boot, so a
    * re-packed rootfs, a re-lifted module row or a truncated upload must fail
    * HERE instead of shipping bytes the manifest vouches for.  Re-baselining
@@ -359,18 +359,20 @@ const GZIP_ASSETS = {
    * (The drop from 18,843,293 B is the rootfs no longer carrying a second copy
    * of every module's ELF: those rows are 0-byte file rows now; the later
    * growth is the /sbin/apk program row, ELF 69,648 B lifted with its
-   * libcrypto/libz/libapk closure into a 105,085,157 B module.  The last
-   * +893,180 B over 23,444,205 B is the /usr/bin/wl-demo program row: the
-   * Wayland demo client, tests/linux/wl_demo.c built `gcc -static -Os`
-   * (745,704 B, no PT_INTERP, .symtab kept) and lifted to 9,189,719 B, is now
-   * IN the firmware, so the page runs it with no query parameter.) */
+   * libcrypto/libz/libapk closure into a 105,085,157 B module.  +893,180 B over
+   * 23,444,205 B is the /usr/bin/wl-demo program row: the Wayland demo client,
+   * tests/linux/wl_demo.c built `gcc -static -Os` (745,704 B, no PT_INTERP,
+   * .symtab kept) and lifted to 9,189,719 B.  The last +895,303 B over
+   * 24,337,385 B is the same treatment for /usr/bin/wl-input-demo
+   * (tests/linux/wl_input_demo.c, 746,104 B ELF -> 9,198,069 B module), so the
+   * page runs either client with no query parameter.) */
   'image/image-uya.c6img.gz': {
     minBytes: 1000000,
     /* 行宽豁免：sha256/字节数常量是单个不可断的字面量。 */
-    gzBytes: 24337385,
-    gzSha256: 'c7dfb85e7dc78c5dd151ec953e4afcc2600ea918ebe40fb191791068dfb86be2',
-    expandedBytes: 292465378,
-    expandedSha256: 'edcb1cb7df452e9262560a285a843191aa7b12dc19846757cc879388940433ba',
+    gzBytes: 25232688,
+    gzSha256: 'c66dadd1c60f9decaca37a723f04ffead97310857204e2d72e868cee813c7ef9',
+    expandedBytes: 301663909,
+    expandedSha256: '85b314d7cd8066c14d51c412b8b4dde18bcf0a9e2cfd37a83c1251fd704bce17',
   },
 };
 

@@ -603,22 +603,23 @@ committed.
 
 | 项 | 值 |
 |---|---:|
-| `image-uya.c6img.gz` | 24,337,385 B，sha256 `c7dfb85e…6be2`（全值见下） |
-| 容器（gunzip 后） | 292,465,378 B，sha256 `edcb1cb7…33ba` |
-| `entries` | 527 行（100 dir + 92 file + 335 symlink），rootfs blob 7,296,349 B |
-| `modules` | 8 行，合计 285,110,407 B |
+| `image-uya.c6img.gz` | 25,232,688 B，sha256 `c66dadd1…7ef9`（全值见下） |
+| 容器（gunzip 后） | 301,663,909 B，sha256 `85b314d7…ce17` |
+| `entries` | 528 行（100 dir + 93 file + 335 symlink），rootfs blob 7,296,349 B |
+| `modules` | 9 行，合计 294,308,476 B |
 | `/bin/busybox`（`kind:"image"`） | 33,377,673 B，sha256 `1927207c…`；`carries` = `/bin/busybox` + `/lib/c6os/libc.musl-x86_64.so.1.c6wasm` |
 | `/usr/local/bin/uya-agent`（`kind:"program"`） | 100,203,406 B，sha256 `67d1e9b5…`，`argv` = `["uya-agent","--version"]` |
 | `/sbin/apk`（`kind:"program"`） | 105,085,157 B，sha256 `9b10aa34…`，ELF `ada6a5f4…`（69,648 B），`argv` = `["apk"]`，闭包 `libcrypto.so.3`/`libz.so.1`/`libapk.so.2.14.10`+musl，已 lift 入模块 (unsupported_insns=0) |
 | `/usr/bin/wl-demo`（`kind:"program"`） | 9,189,719 B，sha256 `d748398b…`，ELF `bf80bce0…`（745,704 B，`gcc -static -Os`，**无 `-s`**、无 PT_INTERP），`argv` = `["wl-demo"]`，闭包为空（静态）；`tests/linux/wl_demo.c` 的产物，由 `--program-elf` 装进 rootfs 树，所以页面无需 `?wlDemo=` 就能开窗口 |
+| `/usr/bin/wl-input-demo`（`kind:"program"`） | 9,198,069 B，sha256 `786fffaf…`，ELF `4a9e2bcb…`（746,104 B，`gcc -static -Os`，无 `-s`、无 PT_INTERP、无 `.dynamic`），`argv` = `["wl-input-demo"]`，闭包为空（静态）；`tests/linux/wl_input_demo.c` 的产物，同样由 `--program-elf` 装进 rootfs 树，所以页面无需 `?wlInputDemo=` 就能跑交互式客户端 |
 | `manifest.generatedAt` | `2026-12-08T04:06:58.329Z`（镜像的 `Created`） |
 | `manifest.sourceSha256` | `617b834a…`（镜像 id，不是 tar 的 sha） |
 
 <!-- 行宽豁免：下面块里的 sha256 全值与对齐的模块行都是不可断的字面量。 -->
 
 ```
-image-uya.c6img.gz  c7dfb85e7dc78c5dd151ec953e4afcc2600ea918ebe40fb191791068dfb86be2
-container (raw)     edcb1cb7df452e9262560a285a843191aa7b12dc19846757cc879388940433ba
+image-uya.c6img.gz  c66dadd1c60f9decaca37a723f04ffead97310857204e2d72e868cee813c7ef9
+container (raw)     85b314d7cd8066c14d51c412b8b4dde18bcf0a9e2cfd37a83c1251fd704bce17
 module /bin/busybox               1927207c9b3da1996faf4744f304dc983a914a4f06b9626a736d8a88aebe8abd
   elf (pre-lift)                  6dcd5f0190e8f4b055c2823b3d97660704b97d70c60cd3d3cf9805922fde1302
 module /usr/local/bin/uya-agent   67d1e9b558fd61c1263da35616c44e7d8a0493f4b5f246c05ce1824fa92464a6
@@ -627,6 +628,9 @@ module /sbin/apk                   9b10aa3429a484b531c9c8cc5134c3b1210a85dd0e547
 module /usr/bin/wl-demo            d748398b3b17b04664a8dc57e955396e493d8d4a892a717b645daca87ea0dfd2
   elf (static, unstripped, 745,704 B)
                                   bf80bce0c9c1488d2d185034b4caf7176cb4928ef6f8f7a570e344d62f96003f
+module /usr/bin/wl-input-demo      786fffaf09791d7b2e0a59183aa6d4bc275874b2dfe7863f93dccc72f3b86f36
+  elf (static, unstripped, 746,104 B)
+                                  4a9e2bcb63f2a1bd0f1427bdba0a89f912cf9a168b47ba4be94964186b6e0023
 image id (sourceSha256)           617b834ae828d6c5225817b48411e32987a78531ef8a5a8e17aa08559b993938
 ```
 
@@ -689,8 +693,8 @@ node web/x64-alpine/image/build-uya-image.mjs \
   重新 `docker export` + 解包会重新盖 11 条导出时才产生的目录/文件的
   mtime（`/`、`/dev`、`/dev/console`、`/dev/pts`、`/dev/shm`、`/.dockerenv`
   …），gzip 会随之差十几个字节。上表这组数字就是这样来的：从另一次
-  导出的树重打，与提交的 `c7dfb85e…` 的差别**只有那 11 条 mtime**（raw 大小、
-  manifest 长度、blob 与八个 module 行都逐字节相同）。`--verify` 把这种差别
+  导出的树重打，与提交的 `c66dadd1…` 的差别**只有那 11 条 mtime**（raw 大小、
+  manifest 长度、blob 与九个 module 行都逐字节相同）。`--verify` 把这种差别
   变成硬失败，而不是悄悄换掉发布文件。
 - **历史（保留，但不再代表当前发布物）**：本文件 `guest-x64-alpine-agent-gz`
   那条记录的 `uya-agent-tui.wasm.gz`（15,769,072 B，膨胀后 **172,940,902 B**）

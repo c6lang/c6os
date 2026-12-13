@@ -20,12 +20,14 @@
  *      built from (a REFERENCE, never a /tmp path), the entry count, and the
  *      single module row (`/bin/busybox`, needed libc, module bytes, module
  *      sha256, and the sha256 of the native ELF it was lifted from);
- *   1b. that the firmware carries the Wayland demo client INSTEAD of asking
- *      for it at runtime: a `kind:"program"` row for `/usr/bin/wl-demo` (the
+ *   1b. that the firmware carries the Wayland clients INSTEAD of asking for
+ *      them at runtime: a `kind:"program"` row for `/usr/bin/wl-demo` (the
  *      direct lift of the static `gcc -static -Os` build of
- *      tests/linux/wl_demo.c, module 9,189,719 B, empty DSO closure) over a
- *      0-byte 0755 rootfs file row.  The page's `?wlDemo=` install stays an
- *      override; the DEFAULT — no parameter at all — is these bytes;
+ *      tests/linux/wl_demo.c, module 9,189,719 B, empty DSO closure) and one
+ *      for `/usr/bin/wl-input-demo` (tests/linux/wl_input_demo.c, module
+ *      9,198,069 B, empty DSO closure), each over a 0-byte 0755 rootfs file
+ *      row.  The page's `?wlDemo=` / `?wlInputDemo=` installs stay overrides;
+ *      the DEFAULT — no parameter at all — is these bytes;
  *   2. that the default boot really works: the exact call worker.js makes —
  *      `ImageFs` + `createRuntime({guestWasm: module, modules, fs, tty})` with
  *      NO upload and NO /1 pair — runs `busybox --list` byte-identically to
@@ -126,13 +128,13 @@ check('container records the docker image reference as its source',
 check('container source names the alpine:3.22-uya image',
 	manifest.source.startsWith('alpine:3.22-uya'),
 	JSON.stringify(manifest.source));
-eq('container rootfs entry count (527 files/symlinks: the docker tree'
-	+ ' plus the installed /usr/bin/wl-demo)',
-	manifest.entries.length, 527);
+eq('container rootfs entry count (528 files/symlinks: the docker tree'
+	+ ' plus the installed /usr/bin/wl-demo and /usr/bin/wl-input-demo)',
+	manifest.entries.length, 528);
 check('the blob is exactly manifest.blobBytes', parsed.blob.length === manifest.blobBytes,
 	parsed.blob.length + ' B');
 eq('container is /2 with one image row + one row per promoted executable',
-	Array.isArray(manifest.modules) && manifest.modules.length, 8);
+	Array.isArray(manifest.modules) && manifest.modules.length, 9);
 const row = (manifest.modules || [])[0] || {};
 const agentRow = (manifest.modules || [])[1] || {};
 const AGENT_WASM_SHA256 =
@@ -187,7 +189,7 @@ check('the firmware carries a ' + WL_PATH + ' module row', !!wlRow,
 	wlRow ? wlRow.kind : 'none of ' + manifest.modules.length + ' rows');
 eq('wl-demo row kind is "program" (execve swaps it in)', wlRow && wlRow.kind,
 	'program');
-eq('wl-demo row is the last table index (7)', manifest.modules
+eq('wl-demo row table index is 7 (PROGRAMS order, after the agent)', manifest.modules
 	.findIndex((m) => m.path === WL_PATH), 7);
 eq('wl-demo row bytes are the lifted module', wlRow && wlRow.bytes, 9189719);
 check('wl-demo row sha256 is the lifted module digest',
@@ -220,6 +222,56 @@ eq('wl-demo rootfs row is 0 bytes (no second copy of the ELF)',
 check('wl-demo rootfs row keeps the exec bit (mode 0755)',
 	!!wlEntry && (wlEntry.mode & 0o7777) === 0o755,
 	wlEntry ? '0' + (wlEntry.mode & 0o7777).toString(8) : 'no entry');
+
+/* THE INTERACTIVE CLIENT, IN THE FIRMWARE, for the same reason: the page must
+ * run `wl-input-demo --socket=/run/user/0/wayland-0 --width=160 --height=160`
+ * with NO query parameter.  Same shape as the wl-demo guard above — a
+ * kind:"program" row with an empty closure over a 0-byte 0755 rootfs file row —
+ * and the same measured numbers: gcc -static -Os (no -s!) -> 746,104 B ELF ->
+ * x64lang direct lift -> 9,198,069 B module.  A rebuild that drops the PROGRAMS
+ * entry, drops `--program-elf /usr/bin/wl-input-demo=...`, or ships the ELF as a
+ * rootfs file with no row (present but NOT runnable) fails HERE. */
+const WLI_PATH = '/usr/bin/wl-input-demo';
+const WLI_MODULE_SHA256 =
+	'786fffaf09791d7b2e0a59183aa6d4bc275874b2dfe7863f93dccc72f3b86f36';
+const WLI_ELF_SHA256 =
+	'4a9e2bcb63f2a1bd0f1427bdba0a89f912cf9a168b47ba4be94964186b6e0023';
+const wliRow = (manifest.modules || []).find((m) => m.path === WLI_PATH);
+check('the firmware carries a ' + WLI_PATH + ' module row', !!wliRow,
+	wliRow ? wliRow.kind : 'none of ' + manifest.modules.length + ' rows');
+eq('wl-input-demo row kind is "program" (execve swaps it in)',
+	wliRow && wliRow.kind, 'program');
+eq('wl-input-demo row table index is 8 (the last row)', manifest.modules
+	.findIndex((m) => m.path === WLI_PATH), 8);
+eq('wl-input-demo row bytes are the lifted module', wliRow && wliRow.bytes,
+	9198069);
+check('wl-input-demo row sha256 is the lifted module digest',
+	wliRow && wliRow.sha256 === WLI_MODULE_SHA256, wliRow && wliRow.sha256);
+check('wl-input-demo row elfSha256 is the static build of'
+	+ ' tests/linux/wl_input_demo.c', wliRow && wliRow.elfSha256 === WLI_ELF_SHA256,
+	wliRow && wliRow.elfSha256);
+eq('wl-input-demo row argv is the fallback name the shell replaces',
+	wliRow && JSON.stringify(wliRow.argv), JSON.stringify(['wl-input-demo']));
+eq('wl-input-demo row declares no soname', wliRow && wliRow.soname, null);
+eq('wl-input-demo row declares no DSOs (a static ELF)',
+	wliRow && Array.isArray(wliRow.needed) && wliRow.needed.length, 0);
+const wliBytes = wliRow ? parsed.modules.get(WLI_PATH) : null;
+check('the wl-input-demo module bytes are in the container and match the row',
+	!!wliBytes && wliBytes.length === wliRow.bytes
+	&& sha256(wliBytes) === wliRow.sha256,
+	wliBytes ? wliBytes.length + ' B' : 'missing');
+check('the wl-input-demo module is a wasm module',
+	!!wliBytes && wliBytes.subarray(0, 4).toString('hex') === '0061736d',
+	wliBytes ? wliBytes.subarray(0, 4).toString('hex') : 'no bytes');
+const wliEntry = manifest.entries.find((e) => e.path === WLI_PATH);
+check('the rootfs has a ' + WLI_PATH + ' file row (the path must resolve)',
+	!!wliEntry && wliEntry.kind === 'file',
+	wliEntry ? wliEntry.kind : 'no entry');
+eq('wl-input-demo rootfs row is 0 bytes (no second copy of the ELF)',
+	wliEntry && wliEntry.size, 0);
+check('wl-input-demo rootfs row keeps the exec bit (mode 0755)',
+	!!wliEntry && (wliEntry.mode & 0o7777) === 0o755,
+	wliEntry ? '0' + (wliEntry.mode & 0o7777).toString(8) : 'no entry');
 const guest = firmware.firmwareGuestModule(parsed);
 check('firmwareGuestModule() finds the container guest', !!guest, guest ? guest.path : 'none');
 if (!guest) {
@@ -614,9 +666,9 @@ check('the build REQUIRED list requires the single container and the manifest',
 	/'image\/image-uya\.c6img\.gz',\n\s*\/\*/.test(buildJs)
 	&& /'rootfs-version\.json',\n\]/.test(buildJs));
 const GZ_SHA_RE =
-	/c7dfb85e7dc78c5dd151ec953e4afcc2600ea918ebe40fb191791068dfb86be2/;
+	/c66dadd1c60f9decaca37a723f04ffead97310857204e2d72e868cee813c7ef9/;
 check('the build pins the container by gz size + sha256',
-	/gzBytes:\s*24337385/.test(buildJs) && GZ_SHA_RE.test(buildJs));
+	/gzBytes:\s*25232688/.test(buildJs) && GZ_SHA_RE.test(buildJs));
 check('pages.yml requires the single container in both gates',
 	pagesYml.split('\n')
 		.filter((line) => /^\s+image\/image-uya\.c6img\.gz\s*\\?$/.test(line))
@@ -654,7 +706,8 @@ console.log('\ncontainer: ' + containerRel + ' ' + gz.length + ' B gz -> ' +
 	raw.length + ' B, ' + manifest.format + ', ' + manifest.entries.length +
 	' entries, ' + manifest.modules.length + ' module rows (' + row.path + ' ' +
 	row.bytes + ' B + ' + agentRow.path + ' ' + agentRow.bytes + ' B + '
-	+ (wlRow ? wlRow.path + ' ' + wlRow.bytes + ' B' : 'NO wl-demo row')
+	+ (wlRow ? wlRow.path + ' ' + wlRow.bytes + ' B' : 'NO wl-demo row') + ' + '
+	+ (wliRow ? wliRow.path + ' ' + wliRow.bytes + ' B' : 'NO wl-input-demo row')
 	+ ')');
 console.log('guest:     /bin/busybox ' + guest.bytes.length + ' B, module sha256 ' +
 	row.sha256.slice(0, 16) + '…, ELF sha256 ' + row.elfSha256.slice(0, 16) +

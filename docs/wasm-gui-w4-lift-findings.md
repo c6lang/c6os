@@ -283,7 +283,8 @@ argv 是 artifact 的一部分，所以固件采用的 `--width=320 --height=200
 **9,189,719 B，sha256 `d748398b…`**（ELF `bf80bce0…`，745,704 B）。它经
 `build-uya-image.mjs` 的新 `--program-elf` 装进 rootfs（`/usr/bin/wl-demo`，
 0755、mtime=generatedAt，模块行 `kind:"program"`、闭包为空），容器随之
-23,444,205 → 24,337,385 B gz（+893,180 B）。**页面默认路径不再需要
+23,444,205 → 24,337,385 B gz（+893,180 B；下一个提交把 `wl-input-demo` 也
+打进固件，又 +895,303 B → 25,232,688 B）。**页面默认路径不再需要
 `?wlDemo=`**：容器自带该行，`?wlDemo=` 降为覆盖手段；无参数的真浏览器证据见
 `web/x64-alpine/tests/check-firmware-wl-demo-chromium.mjs`（1600×1200、3 帧、
 exit 0），pin 记录见 `tools/wasm-browser/build-x64-alpine.mjs` 的

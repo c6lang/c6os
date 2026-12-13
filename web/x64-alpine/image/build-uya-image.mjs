@@ -5,7 +5,7 @@
  *
  * WHAT IT IS
  *   web/x64-alpine/image/image-uya.c6img.gz — ONE file, the whole page
- *   firmware: the `alpine:3.22-uya` rootfs (526 entries) plus one module row
+ *   firmware: the `alpine:3.22-uya` rootfs (528 entries) plus one module row
  *   per promoted executable:
  *
  *     /bin/busybox             kind "image"    the guest entry row, reused
@@ -23,7 +23,7 @@
  *   guest wasm (web/worker.js firmwareGuestModule()), and because the program
  *   rows are in the same container, a name typed at the prompt resolves to the
  *   image's own file: `uya-agent`, `getent`, `iconv`, `getconf`, `scanelf`,
- *   `apk`, `wl-demo`.
+ *   `apk`, `wl-demo`, `wl-input-demo`.
  *   A module-row path therefore ships its ELF ONCE, inside that row: the
  *   rootfs table keeps the path as a `kind:"file"` row with `size:0` and an
  *   empty window (step 6), because execve() resolves the name to the module
@@ -49,8 +49,9 @@
  *       0755, mtime = manifest.generatedAt, so a repack of the same inputs
  *       stays byte-identical) after proving it is a static, unstripped
  *       x86-64 EXEC — the shape the direct backend needs.  This is how
- *       /usr/bin/wl-demo, which alpine:3.22-uya does not ship, joins the
- *       image: one gcc build, one flag, and a `kind:"program"` row.
+ *       /usr/bin/wl-demo and /usr/bin/wl-input-demo, which alpine:3.22-uya
+ *       does not ship, join the image: one gcc build each, one flag each, and
+ *       a `kind:"program"` row.
  *   4. lifts the agent with the direct backend, exactly:
  *        x64lang <rootfs>/usr/local/bin/uya-agent --backend=direct --soft-mmu \
  *                --lift-all --argv uya-agent,--version -o agent.wasm --stats
@@ -94,14 +95,25 @@
  *   silently re-cutting the shipped file.  Keep the extracted tree, not the
  *   tar, to reproduce bytes.
  *
+ *   The SECOND measured exception is step 3b's own: `--program-elf` sets the
+ *   installed FILE's mtime to manifest.generatedAt (deterministic), but the
+ *   first build that puts a NEW name into a directory also re-stamps that
+ *   directory's mtime with the wall clock of the install (`/usr/bin`'s
+ *   mtimeMs is the one such entry in the committed container).  Later builds
+ *   only overwrite the existing name, so they do not touch it again — which is
+ *   why the pin is recorded from the build that added the row.
+ *
  * USAGE
  *   node web/x64-alpine/image/build-uya-image.mjs \
  *     --agent ~/.local/bin/uya-agent \
- *     --program-elf /usr/bin/wl-demo=/tmp/c6os-fw/wl-demo.elf
+ *     --program-elf /usr/bin/wl-demo=/tmp/c6os-fw/wl-demo.elf \
+ *     --program-elf /usr/bin/wl-input-demo=/tmp/c6os-fw/wl-input-demo.elf
  *   node web/x64-alpine/image/build-uya-image.mjs \
  *     --rootfs /tmp/rootfs --agent-wasm /tmp/uya-agent.wasm \
  *     --program-elf /usr/bin/wl-demo=/tmp/c6os-fw/wl-demo.elf \
+ *     --program-elf /usr/bin/wl-input-demo=/tmp/c6os-fw/wl-input-demo.elf \
  *     --program-wasm /usr/bin/wl-demo=/tmp/c6os-fw/wl-demo.wasm \
+ *     --program-wasm /usr/bin/wl-input-demo=/tmp/c6os-fw/wl-input-demo.wasm \
  *     --generated-at 2026-12-08T12:06:58.329666033+08:00 --verify
  *
  * OPTIONS
@@ -214,6 +226,19 @@ const PROGRAMS = [
 	 * execve() reads. */
 	{
 		path: '/usr/bin/wl-demo', argv: ['wl-demo'], libs: 'auto',
+		fromHost: true,
+	},
+	/* The interactive Wayland client (tests/linux/wl_input_demo.c), same
+	 * treatment as wl-demo: a host build, a static ELF with no PT_INTERP and
+	 * no DT_NEEDED (measured: readelf shows no PT_INTERP and no .dynamic), so
+	 * `libs:'auto'` resolves to the empty closure.  It binds wl_seat and calls
+	 * get_pointer/get_keyboard, repaints its 160x160 buffer at every
+	 * wl_pointer.motion and exits 0 after three motions + a wl_display.sync —
+	 * which is what the default-path browser leg grades.  In the firmware so a
+	 * page with NO query parameter can run it: `wl-input-demo
+	 * --socket=/run/user/0/wayland-0 --width=160 --height=160`. */
+	{
+		path: '/usr/bin/wl-input-demo', argv: ['wl-input-demo'], libs: 'auto',
 		fromHost: true,
 	},
 ];

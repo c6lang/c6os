@@ -1722,8 +1722,8 @@ WL_LIFT       := web/x64-alpine/image/build-wl-demo.mjs
 # 基准字节 = 固件容器里那条 kind:"program" /usr/bin/wl-demo 行（9 189 719 B,
 # sha256 d748398b…，记录于提交 42ea3fba）：`make wl-demo` 必须逐字节复现它，
 # 否则"make 出来的模块"和"固件里的模块"就是两份，以后没人知道该信哪个。
-# 注意本机 web/x64-alpine/image/image-uya.c6img.gz 只有七行 module 行、没有
-# wl-demo 行，所以基准是记录下来的常量（下面两个 PIN_*），不是当场从容器里读。
+# 基准是记录下来的常量（下面两个 PIN_*），不是当场从容器里读——容器是二进制
+# 产物，读它一次要解压 300 MB；常量 + 下面这条断言就是同一件事的可检查形式。
 # 提升参数（尤其 --argv）也是配方的一部分：argv 烧进模块，换一串就换字节。
 # 容器里那串 argv 是 fallback——shell execve 时用自己的 argv——所以对齐它不改变
 # 运行行为，只保证字节一致。
@@ -1731,6 +1731,10 @@ WL_DEMO_ARGV  := wl-demo,--socket=/run/user/0/wayland-0,--width=320,--height=200
 WL_DEMO_PIN_SHA   := d748398b3b17b04664a8dc57e955396e493d8d4a892a717b645daca87ea0dfd2
 WL_DEMO_PIN_BYTES := 9189719
 WL_INPUT_ARGV := wl-input-demo,--socket=/run/user/0/wayland-0,--width=160,--height=160
+# 同一个道理：固件第 9 行 /usr/bin/wl-input-demo（9 198 069 B，sha256 786fffaf…）
+# 是 `make wl-input-demo` 的唯一基准。argv 也照抄容器里那串（fallback）。
+WL_INPUT_PIN_SHA   := 786fffaf09791d7b2e0a59183aa6d4bc275874b2dfe7863f93dccc72f3b86f36
+WL_INPUT_PIN_BYTES := 9198069
 
 .PHONY: wl-demo wl-input-demo gui-demo
 # 提升一律经 build-wl-demo.mjs，参数口径只有一处；--name 决定烧进模块的 argv[0]。
@@ -1785,6 +1789,17 @@ wl-demo: $(WL_DEMO_ELF) $(WL_DEMO_WASM) $(WL_DEMO_GZ)
 
 wl-input-demo: $(WL_INPUT_ELF) $(WL_INPUT_WASM) $(WL_INPUT_GZ)
 	$(call wl_report,$(WL_INPUT_ELF),$(WL_INPUT_WASM),$(WL_INPUT_GZ))
+	@sha=$$(sha256sum $(WL_INPUT_WASM) | cut -d' ' -f1); \
+	bytes=$$(wc -c < $(WL_INPUT_WASM)); \
+	if [ "$$sha" != "$(WL_INPUT_PIN_SHA)" ] || \
+	   [ "$$bytes" != "$(WL_INPUT_PIN_BYTES)" ]; then \
+		echo "wl-input-demo: $(WL_INPUT_WASM) does NOT reproduce the firmware row" >&2; \
+		echo "  want $(WL_INPUT_PIN_BYTES) B  sha256 $(WL_INPUT_PIN_SHA)" >&2; \
+		echo "  got  $$bytes B  sha256 $$sha" >&2; \
+		echo "  firmware recipe: --argv $(WL_INPUT_ARGV)" >&2; \
+		exit 1; \
+	fi; \
+	echo "wl-input-demo: reproduces the firmware row byte for byte ($$bytes B, sha256 $$sha)"
 
 gui-demo: wl-demo wl-input-demo
 

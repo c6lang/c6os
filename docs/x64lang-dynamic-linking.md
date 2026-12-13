@@ -684,4 +684,5 @@ manifest 71,879）降到 **8,983,878 B**，少 ~10.73 MB，请求数从 3 个降
 以及 `index.html`/`worker.js`/`build-x64-alpine.mjs`/`pages.yml` 的接线。部署侧
 `tools/wasm-browser/build-x64-alpine.mjs` 会展开并解析这个容器（格式必须是 `/2`、`source`
 非空且不是本地路径、入口行存在、wasm magic、`GZIP_ASSETS` 的展开 sha 对得上），
-`GZIP_ASSETS` 钉住 292,465,378 B / `edcb1cb7…`（八行容器，含 `/sbin/apk` 与 `/usr/bin/wl-demo` 行）。§12.6.6 列出的那些测试仍然全绿。
+`GZIP_ASSETS` 钉住 301,663,909 B / `85b314d7…`（九行容器，含 `/sbin/apk`、`/usr/bin/wl-demo`
+与 `/usr/bin/wl-input-demo` 行）。§12.6.6 列出的那些测试仍然全绿。

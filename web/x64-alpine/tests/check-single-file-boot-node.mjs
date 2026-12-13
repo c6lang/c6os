@@ -14,6 +14,9 @@
  *        host build (`--program-elf`): alpine:3.22-uya does not ship it, and
  *        its static ELF (745,704 B, no PT_INTERP) lifts to 9,189,719 B with
  *        an EMPTY DSO closure.
+ *   /usr/bin/wl-input-demo  kind:"program"  -> the interactive Wayland client,
+ *        same treatment: tests/linux/wl_input_demo.c, static ELF 746,104 B (no
+ *        PT_INTERP, no .dynamic) lifted to 9,198,069 B, empty closure.
  *
  * Four claims are checked here, all through the same `createRuntime()` the
  * page's Worker calls, with no browser and no network:
@@ -73,9 +76,9 @@ const fakeOpfs = await load(path.join(HERE, 'fake-opfs.mjs'));
 /* ---- 0. the container, as committed ------------------------------------ */
 const CONTAINER_REL = 'image/image-uya.c6img.gz';
 const CONTAINER_GZ = path.join(PAGE, CONTAINER_REL);
-const GZ_BYTES = 24337385;
+const GZ_BYTES = 25232688;
 const GZ_SHA256 =
-	'c7dfb85e7dc78c5dd151ec953e4afcc2600ea918ebe40fb191791068dfb86be2';
+	'c66dadd1c60f9decaca37a723f04ffead97310857204e2d72e868cee813c7ef9';
 const IMAGE_ROW = '/bin/busybox';
 const PROGRAM_ROW = '/usr/local/bin/uya-agent';
 /* Every other `kind:"program"` row: the rootfs executables the container
@@ -93,6 +96,9 @@ const PROMOTED = [
 	 * tests/linux/wl_demo.c into the tree, so the row (and the 0-byte file
 	 * row below it) is this build's own doing. */
 	'/usr/bin/wl-demo',
+	/* Same for the interactive client (tests/linux/wl_input_demo.c): the page
+	 * runs it with no query parameter, so the row has to be in the firmware. */
+	'/usr/bin/wl-input-demo',
 ];
 const ROW_COUNT = 2 + PROMOTED.length;
 const TABLE_STRIDE = 4096;
@@ -390,7 +396,7 @@ const nonModuleBlob = manifest.entries
 	.reduce((sum, row) => sum + Number(row.bytes || 0), 0);
 eq('2b: the rootfs blob is exactly the bytes of the non-module files',
 	manifest.blobBytes, nonModuleBlob);
-/* The guest's own view: `ls -l` on the seven paths prints an executable,
+/* The guest's own view: `ls -l` on the nine paths prints an executable,
  * 0-byte file.  `ls` is an applet of the guest, which re-execs /proc/self/exe,
  * so this is also the re-entry check -- dispatching an applet after the
  * busybox ELF stopped being in the rootfs. */
