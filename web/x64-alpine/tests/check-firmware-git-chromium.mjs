@@ -80,14 +80,17 @@
  *   forms (`update-index --add`, `-c core.preloadIndex=0 add`) that used to be
  *   attribution probes.  Nothing here is graded against a crash code.
  *
- * WHAT STILL DOES NOT WORK (graded as gaps, not hidden)
+ * WHAT IS MEASURED, NOT ASSERTED (graded as a gap only if it really fails)
  *   `git status` with the untracked-file scan ON (i.e. plain `git status`,
- *   `--porcelain`, `-uall`) dies with `guest trap … reason 4` and exit 132:
- *   x64lang's direct backend has no lifted target for a control-flow edge in
- *   git's untracked path.  That is a lifting gap in the module, not the write
- *   path, so the graded step runs `git -c status.showUntrackedFiles=no
- *   --no-pager status --short`, which does work, and check 8 says out loud
- *   that the plain form is still red.
+ *   `--porcelain`, `-uall`) used to die with `guest trap … reason 4` and exit
+ *   132: x64lang's direct backend had no lifted target for a control-flow edge
+ *   in git's untracked path.  The cold-jump-table fix (x64lang b5b035f) makes
+ *   that an open question, so check 8 no longer hard-codes it: it runs
+ *   `git status --porcelain` for real in /tmp/gitchain and grades the shell's
+ *   own exit code -- exit 0 is recorded green, any other code is reported as a
+ *   gap carrying the code and trap line actually observed.  Either way the
+ *   graded chain step runs the switched-off form `git -c
+ *   status.showUntrackedFiles=no --no-pager status --short`, which works.
  *
  *   `git commit` forks a child (its own auto-maintenance/gc hook) and that
  *   CHILD dies: the adapter's fork replay diverges ("fork replay pid=N
@@ -225,9 +228,10 @@ const CHAIN = [
 			'status', '--short'],
 		wants: ['M  a.txt'], re: '^M  a\\.txt$', forbid: [' M a.txt'] },
 ];
-/* Said out loud in check 8, never run: with the untracked-file scan ON,
- * `git status` dies on a guest trap (x64lang has no lifted control-flow target
- * in that path) instead of printing.  The graded step runs it switched off. */
+/* Run for real in check 8 (no longer a hardcoded claim): the plain `git status`
+ * form with the untracked-file scan ON.  It used to die on a guest trap (exit
+ * 132, x64lang had no lifted control-flow target for that path); check 8 now
+ * measures the shell's exit code and only calls it a gap if it still fails. */
 const STATUS_GAP_CMD = 'git status --porcelain';
 /* The sibling row: /usr/bin/iconv (module row 3 of the same container), whose
  * only missing piece was readv(2). */
@@ -826,12 +830,55 @@ async function main() {
 		record('no-regression: no adapter-side host fault (fake SIGSEGV)',
 			hostFaults.length === 0, JSON.stringify(hostFaults.slice(-2)));
 
-		/* ---- 8. the gaps, said out loud ---------------------------------- */
-		noteGap('git status with the untracked-file scan ON still traps',
-			'`' + STATUS_GAP_CMD + '` dies with a guest trap (x64lang has no'
-			+ ' lifted control-flow target for that path), exit 132; the graded'
-			+ ' step runs `git -c status.showUntrackedFiles=no status --short`,'
-			+ ' which works. Not a write-path or syscall problem.');
+		/* ---- 8. the gaps, measured not asserted -------------------------- *
+		 * `git status --porcelain` (the plain form, untracked-file scan ON) used
+		 * to die on a guest trap, exit 132: x64lang had no lifted control-flow
+		 * target for that path.  Whether that is STILL true after the
+		 * cold-jump-table fix is a measurement, so run the exact command for real
+		 * in the repository the chain just built, read the shell's own exit code
+		 * (and the guest's wait4 exit / trap line), and grade it: exit 0 is a
+		 * green record with no gap; any other code keeps the gap note but states
+		 * what was actually observed.  The snapshot for check 7's no-regression
+		 * scan was taken before this line, so a trap here is reported as a gap,
+		 * never counted as a regression of the graded chain — same treatment the
+		 * fork-replay child death gets below. */
+		let statusGap = null;
+		const porcArgv = ['git', 'status', '--porcelain'];
+		await evalInPage(cdp, 'window.__C6OS.type('
+			+ JSON.stringify('cd ' + REPO_DIR + '; ' + STATUS_GAP_CMD
+				+ '; echo c6os-porc=$?\r') + ')');
+		const porcAll = await waitFor(cdp, TRANSCRIPT_EXPR,
+			(t) => /c6os-porc=\d/.test(String(t)), RUN_TIMEOUT_MS,
+			'`' + STATUS_GAP_CMD + '` to finish').catch(() => transcript());
+		const porcText = stripAnsi(String(porcAll || '')).replace(/\r/g, '');
+		const porcRc = Number((/c6os-porc=(\d+)/.exec(porcText) || [])[1]);
+		const porcRows = (await evalInPage(cdp, X4D_EXPR).catch(() => [])) || [];
+		const porcExec = execFor(porcRows, GIT_PATH, 'argv='
+			+ JSON.stringify(porcArgv));
+		const porcExit = exitForPid(porcRows, porcExec && porcExec.pid);
+		const porcPid = porcExec && porcExec.pid;
+		const porcTrapRe = /x64lang:[^\n]*|guest trap[^\n]*|bad guest address[^\n]*|Illegal instruction[^\n]*|Segmentation fault[^\n]*|Bus error[^\n]*/;
+		const porcScopedTrap = (porcPid
+			? porcRows.filter((l) => new RegExp('(?:pid|child)=' + porcPid
+				+ '\\b').test(l))
+			: []).map((l) => (l.match(porcTrapRe) || [])[0]).filter(Boolean);
+		const porcTrap = porcScopedTrap.slice(-1)[0]
+			|| (porcText.match(porcTrapRe) || [])[0] || '';
+		if (porcRc === 0) {
+			record('git status --porcelain works with the untracked scan ON',
+				true, 'shell $?=' + porcRc + '; guest '
+				+ (porcExit ? porcExit.line : 'no wait4 line for pid ' + porcPid)
+				+ '; exec ' + (porcExec ? porcExec.line : 'no exec line'));
+		} else {
+			statusGap = '`' + STATUS_GAP_CMD + '` measured in ' + REPO_DIR
+				+ ': shell $?=' + porcRc + ', guest '
+				+ (porcExit ? 'exit=' + porcExit.exit : 'no wait4 line')
+				+ (porcTrap ? ' — trap `' + porcTrap + '`' : ' — no trap line')
+				+ '; the graded step runs `git -c status.showUntrackedFiles=no'
+				+ ' --no-pager status --short`, which works.';
+			noteGap('git status with the untracked-file scan ON still fails',
+				statusGap);
+		}
 		const divergedLines = allLog.filter((l) => /fork replay pid=\d+ diverged/
 			.test(l));
 		if (divergedLines.length) {
@@ -863,9 +910,9 @@ async function main() {
 			url: probe && probe.href,
 			version: { exec: verExec || null, exit: verExit && verExit.exit },
 			chain: steps,
-			statusGap: 'with the untracked-file scan ON, `' + STATUS_GAP_CMD
-				+ '` still dies on a guest trap (exit 132) — an x64lang'
-				+ ' control-flow gap, not a write-path or syscall one',
+			// null when `git status --porcelain` measured exit 0 in check 8, the
+			// observed failure text otherwise; the key always exists for consumers.
+			statusGap,
 			https: 'NO_CURL=1 NO_OPENSSL=1: clone/fetch/push over https cannot'
 				+ ' work by construction (docs/PROVENANCE.md)',
 		}, null, 2));
