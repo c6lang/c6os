@@ -15,6 +15,16 @@
  * reported (not silently skipped) on every run.  They are excluded from the
  * required gate until they are green; `--include-known-red` runs them anyway.
  *
+ * A suite may also carry `timeoutMs` to raise the per-suite limit for work
+ * that is legitimately slow (a headless browser); the default is --timeout-ms.
+ *
+ * A suite in SUITES may carry a `precheck`: it returns null to run, or one
+ * line saying what is missing.  That is how a suite whose prerequisites are
+ * external (a headless browser, a staged deploy, a lifted build artifact)
+ * joins the gate without turning it red on a machine that has none of them:
+ * the skip reason is printed on EVERY run, a skipped suite is never counted as
+ * a pass, and where the prerequisites exist the suite really runs.
+ *
  * Usage:
  *   node tools/ci/run-node-suites.mjs [--list] [--only id[,id]] [--verbose]
  *                                     [--include-known-red] [--fail-fast]
@@ -60,10 +70,11 @@ const SUITES = [
 		args: [],
 		why: 'the published page\'s DEFAULT image is ONE /2 container ' +
 			'(image/image-uya.c6img.gz) built from the alpine:3.22-uya docker ' +
-			'image\'s own rootfs: 526 entries and exactly two module rows — the ' +
+			'image\'s own rootfs: 526 entries and seven module rows — the ' +
 			'image\'s own /bin/busybox as kind:"image" (that row is the guest, ' +
-			'so no separate wasm is downloaded) and the prebuilt agent as ' +
-			'kind:"program" at /usr/local/bin/uya-agent — and ImageFs + ' +
+			'so no separate wasm is downloaded), the prebuilt agent as ' +
+			'kind:"program" at /usr/local/bin/uya-agent and the five lifted ' +
+			'util rows (getent, iconv, getconf, scanelf, apk) — and ImageFs + ' +
 			'createRuntime({modules}) boots it with no upload (busybox --list ' +
 			'is byte-identical to the image\'s own output, echo hello exits 0); ' +
 			'a bad container is refused with a typed code, the priority is ' +
@@ -869,6 +880,66 @@ const SUITES = [
 			'layout itself are untouched (no adapter boot, no browser, DOM stubbed ' +
 			'out)',
 	},
+	{
+		id: 'chromium-gui-page',
+		file: 'web/x64-alpine/tests/check-gui-page-chromium.mjs',
+		args: [],
+		env: {},
+		/* IN the gate when the three external things it needs are present:
+		 * a headless Chromium, a staged deploy (web/dist) and the two lifted
+		 * clients (`make wl-demo`, `make wl-input-demo`).  Without them it is
+		 * SKIPPED with the command that builds the missing piece, so a tree
+		 * with no browser stays green and a tree with one gets the real run.
+		 * The candidate lists mirror that test's DEMO_PROGRAMS. */
+		/* Boot (~40 s on this machine) + four legs + a browser start; 300 s is
+		 * not enough on a loaded box and a TIMEOUT would say nothing. */
+		timeoutMs: 900000,
+		precheck: () => {
+			const chromium = process.env.CHROMIUM || '/usr/bin/chromium';
+			if (!fs.existsSync(chromium)) {
+				return 'no headless Chromium at ' + chromium + ' (set $CHROMIUM)';
+			}
+			const dist = process.env.C6OS_DIST
+				? path.resolve(process.env.C6OS_DIST)
+				: path.join(REPO, 'web', 'dist');
+			if (!fs.existsSync(path.join(dist, 'web', 'worker.js'))) {
+				return 'no staged deploy at ' + path.relative(REPO, dist) +
+					' (run: node tools/wasm-browser/build-x64-alpine.mjs)';
+			}
+			const programs = [
+				{ name: 'wl-demo', env: 'C6OS_WL_DEMO_GZ',
+					paths: [path.join(REPO, 'build', 'wl-demo.wasm.gz'),
+						path.join(REPO, 'build', 'x64lang-wl-demo', 'wl-demo.wasm.gz'),
+						'/tmp/c6os-w4/wl-demo.wasm.gz'] },
+				{ name: 'wl-input-demo', env: 'C6OS_WL_INPUT_DEMO_GZ',
+					paths: [path.join(REPO, 'build', 'wl-input-demo.wasm.gz'),
+						'/tmp/c6os-w4/wl-input-demo.wasm.gz'] },
+			];
+			for (const prog of programs) {
+				const staged = path.join(dist, 'build', prog.name + '.wasm.gz');
+				const candidates = [process.env[prog.env], staged,
+					...prog.paths].filter(Boolean);
+				if (!candidates.some((file) => fs.existsSync(file))) {
+					return 'no lifted ' + prog.name + ' gz (run: make ' + prog.name + ')';
+				}
+			}
+			return null;
+		},
+		why: 'milestone W4 acceptance in a real browser, over the deployed tree ' +
+			'(web/dist): the Worker boots from exactly the files a Pages publish ' +
+			'serves (wayland-server.mjs + gui-layout.mjs are part of its module ' +
+			'graph), the lifted wl_demo runs from the execve module store and maps ' +
+			'one <canvas> per xdg_toplevel, legB reads three 1600x1200 frames out of ' +
+			'the canvas (green square at x0 = 100/300/500, y0 = 250, on the ' +
+			'0x00ff0000 field) and proves the argv the shell passed replaced the baked one, ' +
+			'legC pushes three encoded pointer/key events through page -> Worker -> ' +
+			'layer (the transport), and legD runs the interactive client ' +
+			'(wl_input_demo: real wl_seat.get_pointer/get_keyboard) at the same time ' +
+			'as wl_demo — two apps, two canvases — injects three DOM pointermove ' +
+			'events on its canvas and reads the block back at the injected ' +
+			'coordinates, then grades its exit 0 after three motions and a ' +
+			'wl_display.sync round trip (no browser-less path can prove this)',
+	},
 ];
 
 /* Explicit known-red list: a TODO comment, not a silent skip.  These are
@@ -890,16 +961,6 @@ const KNOWN_RED = [
 		env: {},
 		todo: 'NOT IN THE GATE: needs a staged web/dist with the /full/ arm and headless Chromium. ' +
 			'The chromium job is added once check-shell-agent.mjs is green too.',
-	},
-	{
-		id: 'chromium-gui-page',
-		file: 'web/x64-alpine/tests/check-gui-page-chromium.mjs',
-		args: [],
-		env: {},
-		todo: 'NOT IN THE GATE (milestone W4): needs a staged web/dist (node tools/wasm-browser/' +
-			'build-x64-alpine.mjs), a lifted wl-demo (web/x64-alpine/image/build-wl-demo.mjs, ' +
-			'~0.9 MiB gzipped build artifact, never a repository file) and headless Chromium. ' +
-			'Run it by hand after the stager until a chromium CI job exists.',
 	},
 ];
 
@@ -961,6 +1022,16 @@ if (listOnly) {
 	for (const k of KNOWN_RED) {
 		process.stdout.write('known-red\t' + k.id + '\t' + k.file + '\t' + k.todo + '\n');
 	}
+	for (const s of SUITES) {
+		if (typeof s.precheck !== 'function') continue;
+		let reason = null;
+		try {
+			reason = s.precheck();
+		} catch (err) {
+			reason = 'precheck threw: ' + ((err && err.message) || err);
+		}
+		if (reason) process.stdout.write('skip-if-missing\t' + s.id + '\t' + reason + '\n');
+	}
 	process.exit(0);
 }
 
@@ -991,10 +1062,15 @@ function runOne(suite) {
 		});
 		let timedOut = false;
 		let spawnError = null;
+		/* A suite may raise its own limit (`timeoutMs`): a browser suite that
+		 * boots a Worker, lifts two 9 MB modules and drives a headless
+		 * Chromium does not fit the 300 s the deterministic suites get, and a
+		 * TIMEOUT there reports nothing about the code under test. */
+		const limit = Number.isFinite(suite.timeoutMs) ? suite.timeoutMs : timeoutMs;
 		const timer = setTimeout(() => {
 			timedOut = true;
 			child.kill('SIGKILL');
-		}, timeoutMs);
+		}, limit);
 		child.stdout.pipe(out, { end: false });
 		child.stderr.pipe(out, { end: false });
 		child.on('error', (err) => { spawnError = err; });
@@ -1034,7 +1110,28 @@ for (const k of KNOWN_RED) {
 	process.stdout.write('[suites] SKIP(todo) ' + k.id + ' — ' + k.todo + '\n');
 }
 
+/* `precheck` -> null means run, a string is the reason to skip.  Evaluated for
+ * every planned suite, so `--only` cannot pass by not running, and a skip is
+ * printed on every run instead of looking like a green suite. */
+const skipped = [];
+const runnable = [];
 for (const suite of planned) {
+	let reason = null;
+	if (typeof suite.precheck === 'function') {
+		try {
+			reason = suite.precheck();
+		} catch (err) {
+			reason = 'precheck threw: ' + ((err && err.message) || err);
+		}
+	}
+	if (reason) skipped.push({ suite, reason });
+	else runnable.push(suite);
+}
+for (const s of skipped) {
+	process.stdout.write('[suites] SKIP(prereq) ' + s.suite.id + ' — ' + s.reason + '\n');
+}
+
+for (const suite of runnable) {
 	process.stdout.write('[suites] RUN  ' + suite.id + ' (' + suite.file + ')\n');
 	const r = await runOne(suite);
 	results.push(r);
@@ -1068,9 +1165,12 @@ for (const r of results) {
 }
 process.stdout.write('[suites] ' + (results.length - failed.length) + '/' +
 	results.length + ' passed' + (failed.length ? '; FAILED: ' +
-	failed.map((r) => r.suite.id).join(', ') : '') + '; total ' +
-	total.toFixed(1) + ' s\n');
+	failed.map((r) => r.suite.id).join(', ') : '') +
+	(skipped.length ? '; ' + skipped.length + ' skipped (prerequisites absent: ' +
+		skipped.map((s) => s.suite.id).join(', ') + ')' : '') +
+	'; total ' + total.toFixed(1) + ' s\n');
 if (!failed.length) process.stdout.write('[suites] PASS: ' + results.length +
-	' deterministic Node suite(s)\n');
+	' deterministic Node suite(s)' + (skipped.length ? ' (' + skipped.length +
+	' skipped, prerequisites absent)' : '') + '\n');
 else process.stdout.write('[suites] FAIL: ' + failed.length + ' suite(s) need attention\n');
 process.exit(failed.length ? 1 : 0);

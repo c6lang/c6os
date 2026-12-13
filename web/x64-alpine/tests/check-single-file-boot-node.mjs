@@ -10,6 +10,10 @@
  *   /bin/busybox            kind:"image"    -> THE guest (no separate wasm)
  *   /usr/local/bin/uya-agent kind:"program" -> swapped in on execve()
  *   /usr/bin/{getent,iconv,getconf,scanelf}  kind:"program"
+ *   /usr/bin/wl-demo        kind:"program"  -> the Wayland demo client, a
+ *        host build (`--program-elf`): alpine:3.22-uya does not ship it, and
+ *        its static ELF (745,704 B, no PT_INTERP) lifts to 9,189,719 B with
+ *        an EMPTY DSO closure.
  *
  * Four claims are checked here, all through the same `createRuntime()` the
  * page's Worker calls, with no browser and no network:
@@ -69,9 +73,9 @@ const fakeOpfs = await load(path.join(HERE, 'fake-opfs.mjs'));
 /* ---- 0. the container, as committed ------------------------------------ */
 const CONTAINER_REL = 'image/image-uya.c6img.gz';
 const CONTAINER_GZ = path.join(PAGE, CONTAINER_REL);
-const GZ_BYTES = 23444205;
+const GZ_BYTES = 24337385;
 const GZ_SHA256 =
-	'38a15dddd4ec0c10e2a6d91aa128472430759608510492785b2c8e7b2c52dd14';
+	'c7dfb85e7dc78c5dd151ec953e4afcc2600ea918ebe40fb191791068dfb86be2';
 const IMAGE_ROW = '/bin/busybox';
 const PROGRAM_ROW = '/usr/local/bin/uya-agent';
 /* Every other `kind:"program"` row: the rootfs executables the container
@@ -85,6 +89,10 @@ const PROMOTED = [
 	'/usr/bin/getconf',
 	'/usr/bin/scanelf',
 	'/sbin/apk',
+	/* Not a docker executable: --program-elf puts the static build of
+	 * tests/linux/wl_demo.c into the tree, so the row (and the 0-byte file
+	 * row below it) is this build's own doing. */
+	'/usr/bin/wl-demo',
 ];
 const ROW_COUNT = 2 + PROMOTED.length;
 const TABLE_STRIDE = 4096;

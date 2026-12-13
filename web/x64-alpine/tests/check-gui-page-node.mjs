@@ -41,7 +41,10 @@
  *   8. the page-side pure helpers the DOM glue calls (keys, buttons, local
  *      coordinates, on-screen placement);
  *   9. the wiring itself, in the two browser files, and that the tty messages
- *      the terminal depends on are all still there.
+ *      the terminal depends on are all still there;
+ *  10. the endpoint lifecycle: a client that hangs up is detached ONCE (its
+ *      slot freed, its adapter half released) and then skipped, so a dead
+ *      endpoint cannot buy an attach + detach on every pump forever.
  */
 import fs from 'node:fs';
 import path from 'node:path';
@@ -378,6 +381,7 @@ function makeLayer(opts = {}) {
 		views,
 		post: (m) => posts.push(m),
 		log: opts.log || (() => {}),
+		trace: opts.trace === true,
 		discover: opts.discover,
 	});
 	layer.bindServer(server);
@@ -906,6 +910,276 @@ function paintXrgb(mem, width, height, x0, y0, size) {
 		'gui-layout.mjs resolves to web/gui-layout.mjs (an import-map entry is ' +
 		'only cache-busting, not a 404)',
 		/src="\.\/web\/page\.js\?v=/.test(fs.readFileSync(path.join(PKG, 'index.html'), 'utf8')) && /from '\.\/gui-layout\.mjs'/.test(page));
+}
+
+/* ---- 10. a dead endpoint is retired once, not re-attached every pump --
+ * The adapter keeps a peer-gone endpoint in `rt.waylandEndpoints`: end 1 of the
+ * pair is held by the endpoint itself, so `_pairDestroy()` (the only thing that
+ * calls `_forgetWaylandEndpoint`) cannot run while the endpoint lives, and
+ * `ep.closed` stays false — only `peerOpen()` flips to false.  `discover()` is
+ * that same array in worker.js, so the pump saw the corpse again on every
+ * frame: attach a fresh server client, notice the peer is gone, detach.  Six
+ * pumps bought six attaches, six detaches and twelve generation bumps for a
+ * client that had been dead the whole time.  The counters below pin the
+ * one-shot rule, not just the end state. */
+{
+	const geom = guiGeometry({ slots: 2, frames: 2, maxWidth: 64, maxHeight: 64 });
+	const mem = new Uint8Array(64 * 64 * 4);
+	const logs = [];
+	let found = [];
+	/* trace: true — the two counters below count the layer's `gui: timeline`
+	 * lines, which are a diagnostic and off by default (syncWindows runs on
+	 * every pump, so an unmapped-forever client would flood the Worker log
+	 * ring).  Turning them on here is what keeps "counted at the call" an
+	 * assertion about the layer's own events rather than about the counters. */
+	const L = makeLayer({ geom, log: (l) => logs.push(l), discover: () => found,
+		trace: true });
+	const ctrl = (i) => Atomics.load(L.views.ctrl, i);
+	const attachLogs = () =>
+		logs.filter((l) => /timeline attach client=\d+/.test(l)).length;
+	const detachLogs = () =>
+		logs.filter((l) => /timeline detach client=\d+/.test(l)).length;
+	const unmaps = () => L.posts.filter((p) => p.op === 'unmap').length;
+	const ep = fakeEndpoint({ memory: mem, pid: 42, fd: 5,
+		window: { va: 0x70000000, len: mem.length, off: 0 } });
+	let closes = 0;
+	const realClose = ep.close;
+	ep.close = () => { closes += 1; return realClose(); };
+	found = [ep];
+
+	/* The live path first: discover() finds the endpoint, the pump attaches it
+	 * by itself (worker.js never calls attachEndpoint), and wl_demo's prologue
+	 * puts one toplevel on slot 0. */
+	L.layer.pump();
+	eq('10: the discover hook attaches a live endpoint', ctrl(GUI_INDEX.ENDPOINTS), 1);
+	eq('10: ... exactly once', L.layer.stats.attaches, 1);
+	const g = makeGuest(ep, L.layer);
+	demoPrologue(g, { width: 64, height: 64, memfd: 12 });
+	eq('10: the client owns one window', L.layer.windows().length, 1);
+	const win = L.layer.windows()[0];
+	eq('10: ... on a live slot', Atomics.load(L.views.slots[win.slot].ctrl,
+		SLOT_INDEX.CLOSED), 0);
+	eq('10: one attach, no detach yet', L.layer.stats.detaches, 0);
+
+	/* The guest hangs up.  Its descriptor is gone, so peerOpen() is false while
+	 * `closed` stays false and the endpoint is STILL in the discover list —
+	 * which is the whole trap. */
+	ep.peerClosed = true;
+	const PUMPS = 6;			/* >= 5: the old code grew by one per pump */
+	for (let i = 0; i < PUMPS; i += 1) L.layer.pump();
+	eq('10: a dead endpoint is detached exactly once', L.layer.stats.detaches, 1);
+	eq('10: ... and never re-attached', L.layer.stats.attaches, 1);
+	eq('10: ... one generation bump per lifecycle event',
+		ctrl(GUI_INDEX.GENERATION), 2);
+	eq('10: ... one attach and one detach, counted at the call',
+		attachLogs() + '/' + detachLogs(), '1/1');
+	eq('10: the window left the page', L.layer.windows().length, 0);
+	eq('10: ... with exactly one unmap', unmaps(), 1);
+	eq('10: ... its slot marked closed',
+		Atomics.load(L.views.slots[win.slot].ctrl, SLOT_INDEX.CLOSED), 1);
+	eq('10: ... and the SAB endpoint count back to zero',
+		ctrl(GUI_INDEX.ENDPOINTS), 0);
+	/* Releasing the adapter's half is what stops discover() handing the corpse
+	 * back at all: ep.close() drops the endpoint's reference on end 1, the pair
+	 * reaches refs [0,0] and _pairDestroy() prunes rt.waylandEndpoints. */
+	eq('10: the adapter endpoint is hung up, once', closes, 1);
+	eq('10: ... so the endpoint reports itself closed', ep.closed, true);
+	eq('10: ... and nothing is served afterwards', L.layer.pump().served, 0);
+
+	/* The steady state: the corpse is still in `found` (a fake has no adapter
+	 * to prune it) and five more pumps must cost nothing at all. */
+	const before = { ...L.layer.stats, pumps: ctrl(GUI_INDEX.PUMPS) };
+	for (let i = 0; i < 5; i += 1) L.layer.pump();
+	eq('10: five more pumps detach nothing', L.layer.stats.detaches, 1);
+	eq('10: ... attach nothing', L.layer.stats.attaches, 1);
+	eq('10: ... bump no generation', ctrl(GUI_INDEX.GENERATION), 2);
+	eq('10: ... close the endpoint no further', closes, 1);
+	eq('10: ... post no further unmap', unmaps(), 1);
+	eq('10: ... and move no other counter',
+		JSON.stringify({ ...L.layer.stats, pumps: ctrl(GUI_INDEX.PUMPS) }),
+		JSON.stringify({ ...before, pumps: before.pumps + 5 }));
+	eq('10: the pump still counts itself', ctrl(GUI_INDEX.PUMPS),
+		before.pumps + 5);
+	eq('10: the freed slot is reusable',
+		L.layer.table.add({ clientId: 99, surfaceId: 1, width: 8, height: 8 }).slot,
+		win.slot);
+
+	/* A client that connects and dies between two pumps must never be attached
+	 * at all: there is no window to free and no client to talk to. */
+	const ep2 = fakeEndpoint({ memory: mem, pid: 43, fd: 6,
+		window: { va: 0x70000000, len: mem.length, off: 0 } });
+	let closes2 = 0;
+	const realClose2 = ep2.close;
+	ep2.close = () => { closes2 += 1; return realClose2(); };
+	ep2.peerClosed = true;
+	found = [ep, ep2];
+	L.layer.pump();
+	eq('10: an endpoint already dead is never attached', L.layer.stats.attaches, 1);
+	eq('10: ... it opens no client', attachLogs(), 1);
+	eq('10: ... it frees no window', L.layer.stats.detaches, 1);
+	eq('10: ... it is released once anyway', closes2, 1);
+	L.layer.pump();
+	eq('10: ... and stays retired on the next pump', closes2, 1);
+	eq('10: the endpoint counter is still zero', ctrl(GUI_INDEX.ENDPOINTS), 0);
+	eq('10: ... with the window table empty', L.layer.table.count(), 0);
+}
+
+/* ---- 11. the lifted client, really running: it consumes the pointer ----
+ *
+ * Sections 4-6 script the client (fakeEndpoint + a hand-written request
+ * sequence).  This section runs the REAL thing: `make wl-input-demo` lifts
+ * tests/linux/wl_input_demo.c into build/wl-input-demo.wasm, and the adapter
+ * boots that module in Node the same way the page boots it in its Worker.  So
+ * the pixels asserted below come out of compiled C that called socket(2),
+ * connect(2), memfd_create(2), mmap(2), sendmsg(2) with SCM_RIGHTS, decoded
+ * 16.16 fixed-point coordinates and repainted its own buffer.
+ *
+ * Why this is the strongest form of the claim: nothing here reads a browser
+ * canvas.  The guest blocks, the idle hook is the only thing that can drive the
+ * JS server (see the adapter's _idleOnce), each round the layer pumps the
+ * endpoint, and once the window is mapped the test injects three motions
+ * through the layer's own input path.  The block inside the published frame can
+ * then only be where the pointer was put.  The guest exiting 0 is the client's
+ * own contract: it does that after three motions AND its wl_display.sync
+ * callback came back.
+ *
+ * Without the build artifacts this is a todo line, not a failure: the lifted
+ * module is ~9 MB and lives in build/, which is git-ignored. */
+{
+	const KERNEL = path.join(PKG, 'c6os', 'build', 'wasm-load', 'c6os.wasm');
+	const GUEST_RAW = path.join(ROOT, 'build', 'wl-input-demo.wasm');
+	const GUEST_GZ = path.join(ROOT, 'web', 'dist', 'build', 'wl-input-demo.wasm.gz');
+	const haveKernel = fs.existsSync(KERNEL);
+	const guestPath = fs.existsSync(GUEST_RAW) ? GUEST_RAW
+		: (fs.existsSync(GUEST_GZ) ? GUEST_GZ : null);
+	if (!haveKernel || !guestPath) {
+		todo('11: the lifted wl-input-demo runs in Node and moves its block to ' +
+			'three injected pointer positions', false,
+			'needs ' + KERNEL + ' and build/wl-input-demo.wasm (make wl-input-demo)');
+	} else {
+		const zlib = await import('node:zlib');
+		const { createRuntime } = await import(path.join(WEB, 'adapter.mjs'));
+		const { ImageFs } = await import(path.join(WEB, 'vfs.mjs'));
+		const { SabTty } = await import(path.join(WEB, 'tty-host.mjs'));
+		const { createTtySab } = await import(path.join(WEB, 'tty-layout.mjs'));
+		const manifest = JSON.parse(fs.readFileSync(
+			path.join(PKG, 'image', 'manifest.json'), 'utf8'));
+		const blob = fs.readFileSync(path.join(PKG, 'image',
+			manifest.blob || 'image.bin'));
+		const image = { manifest, blob, fs: new ImageFs(manifest, blob) };
+		const guestWasm = guestPath.endsWith('.gz')
+			? zlib.gunzipSync(fs.readFileSync(guestPath))
+			: fs.readFileSync(guestPath);
+		const sha256 = (await import('node:crypto')).createHash('sha256')
+			.update(guestWasm).digest('hex');
+		console.log('     [11] guest=' + guestPath + ' (' + guestWasm.length
+			+ ' B wasm, sha256 ' + sha256 + ')');
+
+		/* The same layer + server the Worker builds, with a real geometry. */
+		const geom = guiGeometry({ maxWidth: 1600, maxHeight: 1200, slots: 2,
+			frames: 2 });
+		const views = attachGuiViews(createGuiSab(geom), geom);
+		const posts = [];
+		const layerLogs = [];
+		let layer;
+		const server = createWaylandServer({
+			width: geom.maxWidth, height: geom.maxHeight, now: () => 0,
+			onCommit: (info) => layer.onCommit(info),
+		});
+		layer = createGuiLayer({
+			views, post: (m) => posts.push(m), log: (l) => layerLogs.push(String(l)),
+			trace: true,	/* the timeline lines below are the evidence */
+			discover: () => (rt && Array.isArray(rt.waylandEndpoints)
+				? rt.waylandEndpoints : []),
+		});
+		layer.bindServer(server);
+
+		const POINTS = [[20, 20], [60, 40], [100, 80]];
+		/* Green block on the client's own background: the block is 20x20 and the
+		 * only green thing in the frame, so its bounding box IS the pointer. */
+		const blockBox = (fr) => {
+			const w = fr.width, h = fr.height, d = fr.pixels;
+			let x0 = -1, y0 = -1, x1 = -1, y1 = -1, n = 0;
+			for (let yy = 0; yy < h; yy += 1) {
+				for (let xx = 0; xx < w; xx += 1) {
+					const j = (yy * w + xx) * 4;
+					if (d[j + 1] > 200 && d[j] < 60 && d[j + 2] < 60) {
+						n += 1;
+						if (x0 < 0) { x0 = xx; y0 = yy; }
+						x1 = xx; y1 = yy;
+					}
+				}
+			}
+			return { green: n, x0: x0, y0: y0, x1: x1, y1: y1, w: w, h: h };
+		};
+		let rounds = 0, injected = 0, maxWindows = 0, lastSeq = 0;
+		const frames = [];
+		const tty = new SabTty(createTtySab(), { log: () => {} });
+		const rt = await createRuntime({
+			c6osWasm: fs.readFileSync(KERNEL),
+			guestWasm, image, fs: image.fs, tty,
+			argv: ['wl-input-demo', '--socket=/run/user/0/wayland-0',
+				'--width=160', '--height=160'],
+			log: () => {},
+			/* The one thing the page also does: while the guest blocks, pump the
+			 * layer, which is the only way the JS server is ever driven. */
+			idle: () => {
+				rounds += 1;
+				layer.pump();
+				const ws = layer.windows();
+				if (ws.length > maxWindows) maxWindows = ws.length;
+				if (!ws.length) return;
+				const w = ws[0];
+				const fr = takeFrame(views.slots[w.slot]);
+				if (fr && fr.seq !== lastSeq) {
+					lastSeq = fr.seq;
+					frames.push({ seq: fr.seq, at: rounds, box: blockBox(fr) });
+				}
+				/* One motion per ~60 rounds, so each repaint is published and
+				 * read back before the next pointer event arrives. */
+				if (injected < POINTS.length && rounds > 40 + injected * 60) {
+					layer.input({ kind: GUI_INPUT.MOTION, win: w.win,
+						a: POINTS[injected][0], b: POINTS[injected][1] });
+					injected += 1;
+				}
+			},
+		});
+		const result = rt.run();
+		const moved = POINTS.map((pt) => frames.find((f) => f.box.x0 === pt[0]
+			&& f.box.y0 === pt[1] && f.box.x1 - f.box.x0 === 19
+			&& f.box.y1 - f.box.y0 === 19));
+		check('11: the adapter handed the lifted client a Wayland endpoint',
+			Array.isArray(rt.waylandEndpoints) && rt.waylandEndpoints.length === 1,
+			'endpoints ' + JSON.stringify((rt.waylandEndpoints || [])
+				.map((e) => e.path)));
+		check('11: the client mapped a window of its own (it got a configure, ' +
+			'acked it and committed a 160x160 buffer)', maxWindows === 1 &&
+			frames.length > 0, 'windows ' + maxWindows + ', frames '
+			+ frames.length + ' at rounds ' + JSON.stringify(frames.map((f) => f.at)));
+		eq('11: the layer published exactly the three injected motions to the app',
+			layer.stats.inputs, 3);
+		check('11: after each injected pointer position the repainted block sits ' +
+			'at that position (block read out of the published frame)',
+			moved.every(Boolean),
+			'want ' + JSON.stringify(POINTS) + ', frames seen '
+			+ JSON.stringify(frames.map((f) => [f.box.x0, f.box.y0, f.box.x1,
+				f.box.y1, f.box.green])));
+		check('11: the published buffer stayed 160x160, the size of the client own' +
+			' buffer, not the 1600x1200 it was configured with',
+			frames.every((f) => f.box.w === 160 && f.box.h === 160),
+			JSON.stringify(frames.map((f) => f.box.w + 'x' + f.box.h)));
+		eq('11: the lifted client exited 0 (3 motions consumed + sync done)',
+			result.exitCode, 0);
+		check('11: nothing trapped and no endpoint was retired under it',
+			(result.traps || []).length === 0 && layer.stats.detaches === 0,
+			'traps ' + JSON.stringify((result.traps || []).slice(0, 2))
+			+ ' detaches ' + layer.stats.detaches);
+		console.log('     [11] rounds=' + rounds + ' guestMs='
+			+ ' exit=' + result.exitCode + ' frames=' + frames.length
+			+ ' -> ' + JSON.stringify(frames.map((f) => f.box.x0 + ',' + f.box.y0))
+			+ ' timeline=' + JSON.stringify(layerLogs.filter((l) => /timeline/.test(l))
+				.map((l) => l.replace('gui: timeline ', ''))));
+	}
 }
 
 console.log(failures === 0

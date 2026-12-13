@@ -695,6 +695,13 @@ export function createGuiLayer(opts = {}) {
 	const S = SLOT_INDEX;
 	const post = typeof opts.post === 'function' ? opts.post : () => {};
 	const log = typeof opts.log === 'function' ? opts.log : () => {};
+	/* `timeline` lines say who was attached, mapped, resized, unmapped or retired.
+	 * They are a diagnostic for a test that needs the ordering, not page chatter:
+	 * syncWindows runs on every pump, so an unmapped-forever client or a window
+	 * whose size alternates would print one line per frame and push the Worker log
+	 * ring full of duplicates.  Off unless createGuiLayer({ trace: true }). */
+	const trace = opts.trace === true;
+	const tlog = trace ? log : () => {};
 	const chunkMax = Math.max(1024, opts.chunkBytes || 65536);
 	let server = opts.server || null;	/* bindServer() when the Worker has one */
 	const discover = typeof opts.discover === 'function' ? opts.discover : () => [];
@@ -705,9 +712,14 @@ export function createGuiLayer(opts = {}) {
 	});
 	const tokens = createFdTokenTable();
 	const links = new Map();			/* endpoint -> link */
+	/* Endpoints that already cost their one frame.  Weak on purpose: an
+	 * endpoint is the adapter's object, and this layer must not keep a dead
+	 * client's pair alive just to remember that it is dead. */
+	const retired = new WeakSet();
 	const stats = {
 		bytesIn: 0, bytesOut: 0, frames: 0, inputs: 0, commits: 0,
-		pixelBytes: 0, noToken: 0, shortRead: 0, noSlot: 0, detaches: 0,
+		pixelBytes: 0, noToken: 0, shortRead: 0, noSlot: 0,
+		attaches: 0, detaches: 0,
 	};
 
 	function bindServer(srv) {
@@ -724,33 +736,80 @@ export function createGuiLayer(opts = {}) {
 	}
 
 	/* ---- endpoints ----------------------------------------------------- */
+	/* An endpoint is dead once the guest's half of the pair is gone
+	 * (`peerOpen()` false: every descriptor on end 0 is closed) or the server
+	 * half was closed (`closed`).  Both are terminal — refs[0] cannot rise from
+	 * 0 again, nothing re-opens a closed endpoint — so "dead" is a decision the
+	 * pump may make once and keep. */
+	const isDead = (ep) => !!ep.closed ||
+		(typeof ep.peerOpen === 'function' && !ep.peerOpen());
+
 	function attachEndpoint(ep) {
-		if (!ep || links.has(ep)) return null;
+		if (!ep || links.has(ep) || retired.has(ep)) return null;
 		if (!server) throw new Error('bindServer before attachEndpoint');
 		const client = server.attachClient();
 		const link = { ep, client, pending: [] };
 		links.set(ep, link);
+		stats.attaches += 1;
 		Atomics.store(views.ctrl, G.ENDPOINTS, links.size);
 		Atomics.add(views.ctrl, G.GENERATION, 1);
-		log(`gui: endpoint ${ep.path} -> client ${client.id}`);
+		tlog(`gui: timeline attach client=${client.id} ep=${ep.path}`
+			+ ` pid=${ep.proc && ep.proc.pid !== undefined ? ep.proc.pid : '?'}`
+			+ ` refs=${typeof ep.peerOpen === 'function' ? ep.peerOpen() : '?'}`);
 		return link;
 	}
 
+	/* Retire an endpoint for good: free its windows/slot, drop its server
+	 * client, and hang up the adapter's half.  Exactly one call per endpoint
+	 * does anything — a peer-gone endpoint STAYS in the adapter's
+	 * `rt.waylandEndpoints` until the endpoint's own reference on the pair is
+	 * released (adapter.mjs _pairDestroy() is the only thing that calls
+	 * _forgetWaylandEndpoint(), and it runs only when BOTH refs reach 0), so
+	 * `discover()` hands the corpse back on every frame.  Re-attaching it there
+	 * cost one server client, one log line, one unmap pass and two generation
+	 * bumps per pump, forever.  `retired` makes every later pump free; the
+	 * `ep.close()` below is what lets the endpoint leave the adapter's list and
+	 * the pair be freed instead of being skipped forever. */
 	function detachEndpoint(ep, why) {
+		if (!ep || retired.has(ep)) return false;
+		retired.add(ep);
 		const link = links.get(ep);
-		if (!link) return false;
-		links.delete(ep);
-		link.client.close();
-		for (const w of [...table.list()]) {
-			if (w.clientId === link.client.id) {
-				freeWindow(w, 'endpoint ' + (why || 'gone'));
+		if (link) {
+			links.delete(ep);
+			link.client.close();
+			for (const w of [...table.list()]) {
+				if (w.clientId === link.client.id) {
+					freeWindow(w, 'endpoint ' + (why || 'gone'));
+				}
+			}
+			Atomics.store(views.ctrl, G.ENDPOINTS, links.size);
+			Atomics.add(views.ctrl, G.GENERATION, 1);
+			stats.detaches += 1;
+		}
+		/* The timeline line is evidence about the decision, so it is written
+		 * before the release below flips `ep.closed`.  A never-attached corpse
+		 * still gets one (main's "never attached" branch): the pump found it and
+		 * retired it without ever opening a client. */
+		tlog(link
+			? `gui: timeline detach client=${link.client.id} ep=${ep.path}`
+				+ ` pid=${ep.proc && ep.proc.pid !== undefined ? ep.proc.pid : '?'}`
+				+ ` why=${why || 'gone'} closed=${!!ep.closed}`
+				+ ` peerOpen=${typeof ep.peerOpen === 'function' ? ep.peerOpen() : '?'}`
+				+ ` links=${links.size}`
+			: `gui: timeline never-attached ep=${ep.path} why=${why || 'gone'}`
+				+ ` closed=${!!ep.closed} links=${links.size}`);
+		/* Release end 1.  For a peer that hung up this changes nothing it could
+		 * observe (it is gone); it is the only way the pair, its endpoint
+		 * record and the host fd numbers ever come back.  An endpoint the
+		 * adapter already closed has released it — never release twice. */
+		if (!ep.closed && typeof ep.close === 'function') {
+			try {
+				ep.close();
+			} catch (err) {
+				log(`gui: endpoint ${ep.path} close failed: ${(err && err.message) || err}`);
 			}
 		}
-		Atomics.store(views.ctrl, G.ENDPOINTS, links.size);
-		Atomics.add(views.ctrl, G.GENERATION, 1);
-		stats.detaches += 1;
-		log(`gui: endpoint ${ep.path} detached (${why || 'gone'})`);
-		return true;
+		return !!link;
 	}
 
 		/* ---- windows ------------------------------------------------------- */
@@ -800,6 +859,9 @@ export function createGuiLayer(opts = {}) {
 			Atomics.store(sv.ctrl, S.WRITES, 0);
 			setTitle(sv, w.title);
 		}
+		tlog(`gui: timeline map win=${w.win} slot=${w.slot}`
+			+ ` client=${w.clientId} surface=${w.surfaceId}`
+			+ ` ${w.w}x${w.h} title=${JSON.stringify(w.title || '')}`);
 		/* The page must know the window before it hears about its focus, so
 		 * `map` always precedes `focus` for a given win id. */
 		postWindow('map', w);
@@ -809,6 +871,9 @@ export function createGuiLayer(opts = {}) {
 
 	function freeWindow(w, why) {
 		const sv = views.slots[w.slot];
+		tlog(`gui: timeline unmap win=${w.win} slot=${w.slot}`
+			+ ` client=${w.clientId} surface=${w.surfaceId} ${w.w}x${w.h}`
+			+ ` why=${why || 'destroyed'}`);
 		if (sv) Atomics.store(sv.ctrl, S.CLOSED, 1);
 		table.remove(w);
 		postWindow('unmap', w, { reason: why || 'destroyed' });
@@ -870,6 +935,15 @@ export function createGuiLayer(opts = {}) {
 			width: info.width, height: info.height, stride, format: info.format,
 		}, src);
 		if (!seq) return false;
+		/* The published buffer *is* the window geometry from here on: record it so
+		 * syncWindows stops dragging the row back to the configured size.  A
+		 * client that lets the compositor choose its size (xdg_toplevel.configure
+		 * with the screen dimensions, which is what wl-input-demo does with its
+		 * 160x160 buffer) otherwise alternates 160x160 <-> 1600x1200 once per
+		 * pump, and every one of those resizes clears the page's canvas — the
+		 * frame is erased as fast as it is blitted. */
+		w.pubW = info.width;
+		w.pubH = info.height;
 		table.size(w, info.width, info.height);
 		w.mapped = true;
 		stats.frames += 1;
@@ -955,8 +1029,16 @@ export function createGuiLayer(opts = {}) {
 				setTitle(views.slots[w.slot], w.title);
 				postWindow('title', w);
 			}
-			if (w.w !== s.width || w.h !== s.height) {
-				table.size(w, s.width, s.height);
+			/* Prefer the size of the last published buffer; the server's own
+			 * width/height is the configured size, and switching the canvas
+			 * between the two on alternate pumps is what erased the frame. */
+			const wantW = w.pubW > 0 ? w.pubW : s.width;
+			const wantH = w.pubH > 0 ? w.pubH : s.height;
+			if (w.w !== wantW || w.h !== wantH) {
+				tlog(`gui: timeline resize win=${w.win} slot=${w.slot}`
+					+ ` client=${w.clientId} ${w.w}x${w.h} ->`
+					+ ` ${wantW}x${wantH} (configured ${s.width}x${s.height})`);
+				table.size(w, wantW, wantH);
 				postWindow('resize', w);
 			}
 			if (s.mapped && !w.mapped) postWindow('map', w, { mapped: true });
@@ -1017,11 +1099,20 @@ export function createGuiLayer(opts = {}) {
 		if (!server) return { served: 0, inputs: 0, windows: 0 };
 		const found = discover() || [];
 		for (const ep of found) {
-			if (!links.has(ep) && !ep.closed) attachEndpoint(ep);
+			/* One look per endpoint per pump, and a retired one is not even
+			 * looked at: a corpse in the discover list must cost nothing. */
+			if (retired.has(ep)) continue;
+			if (isDead(ep)) {
+				/* Dead before it ever had a client (a guest that connects and
+				 * exits between two frames): release it, attach nothing. */
+				detachEndpoint(ep, ep.closed ? 'closed' : 'peer gone');
+				continue;
+			}
+			if (!links.has(ep)) attachEndpoint(ep);
 		}
 		for (const link of [...links.values()]) {
 			const ep = link.ep;
-			if (ep.closed || (typeof ep.peerOpen === 'function' && !ep.peerOpen())) {
+			if (isDead(ep)) {
 				detachEndpoint(ep, ep.closed ? 'closed' : 'peer gone');
 				continue;
 			}

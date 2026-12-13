@@ -43,15 +43,27 @@
  *   to copy an over-gate artifact into the repo (--out inside the tree is an
  *   error, `EFIXTURE`), rather than silently shrinking the promise.
  *
+ *   ONE EXCEPTION, and it is why `make wl-demo` can exist: `<repo>/build/` is
+ *   git-ignored, so an artifact written there is a build product, never a
+ *   repository file.  The gate is about tracked locations (a `tests/fixtures/`
+ *   blob that a reader would have to download); `build/wl-demo.wasm` is what
+ *   the stager and the page tests read, exactly like `build/x64lang`.  The
+ *   manifest beside it is the pinned fact (both shas + byte counts).
+ *
  * USAGE
  *   node web/x64-alpine/image/build-wl-demo.mjs
  *   node web/x64-alpine/image/build-wl-demo.mjs --stripped --json
  *   node web/x64-alpine/image/build-wl-demo.mjs \
  *     --out /tmp/wl-demo/wl-demo.wasm --width 64 --height 64
+ *   make wl-demo            # the shipped route: build/wl-demo.{elf,wasm,gz}
+ *   make wl-input-demo      # same three files for tests/linux/wl_input_demo.c
  *
  * OPTIONS
  *   --src <file>       the client source
  *                      (default tests/linux/wl_demo.c; never modified)
+ *   --name <name>      the program name baked as argv[0] (default: `wl-demo`
+ *                      for the default source, else the source's basename with
+ *                      `.c` dropped and `_` -> `-`, e.g. wl-input-demo)
  *   --out <file>       module to write
  *                      (default /tmp/c6os-wl-demo-lift/wl-demo.wasm)
  *   --manifest <file>  JSON manifest (default <out>.json)
@@ -120,6 +132,7 @@ function parseArgs(argv) {
 		out: path.join(STAGE_ROOT, 'wl-demo.wasm'),
 		manifest: null,
 		elf: null,
+		name: null,
 		x64lang: process.env.X64LANG_BIN || null,
 		socket: '/run/user/0/wayland-0',
 		width: 64,
@@ -137,10 +150,11 @@ function parseArgs(argv) {
 	for (let i = 0; i < argv.length; i++) {
 		const arg = argv[i];
 		switch (arg) {
-			case '--src': opts.src = path.resolve(need(i, arg)); i++; break;
+			case '--src': opts.src = path.resolve(need(i, arg)); opts.srcExplicit = true; i++; break;
 			case '--out': opts.out = path.resolve(need(i, arg)); i++; break;
 			case '--manifest': opts.manifest = path.resolve(need(i, arg)); i++; break;
 			case '--elf': opts.elf = path.resolve(need(i, arg)); i++; break;
+			case '--name': opts.name = need(i, arg); i++; break;
 			case '--x64lang': opts.x64lang = need(i, arg); i++; break;
 			case '--socket': opts.socket = need(i, arg); i++; break;
 			case '--width': opts.width = Number(need(i, arg)); i++; break;
@@ -162,14 +176,31 @@ function parseArgs(argv) {
 	if (!Number.isInteger(opts.height) || opts.height <= 0) {
 		throw fail('EUSAGE', '--height must be a positive integer');
 	}
+	/* The program name: argv[0] is baked into the artifact (see below), and it
+	 * is what the guest sees in `ps`.  Derived from the source so a second
+	 * client (tests/linux/wl_input_demo.c -> wl-input-demo) needs no new flag,
+	 * while the default source keeps the historical `wl-demo`. */
+	if (!opts.name) {
+		opts.name = opts.src === DEFAULT_SRC
+			? 'wl-demo'
+			: path.basename(opts.src).replace(/\.c$/, '').replace(/_/g, '-');
+	}
+	if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(opts.name)) {
+		throw fail('EUSAGE', '--name must be a plain program name, got '
+			+ JSON.stringify(opts.name));
+	}
 	/* The argv is part of the artifact: the same ELF with a different baked
-	 * argv lifts to a different size, so it is recorded verbatim.  `wl-demo`
+	 * argv lifts to a different size, so it is recorded verbatim.  `opts.name`
 	 * is the name the guest sees as argv[0]. */
 	if (!opts.argv) {
-		opts.argv = ['wl-demo', '--socket=' + opts.socket,
+		opts.argv = [opts.name, '--socket=' + opts.socket,
 			'--width=' + opts.width, '--height=' + opts.height];
 	}
 	if (!opts.manifest) opts.manifest = opts.out + '.json';
+	/* `--elf` lifts bytes that are already compiled; without an explicit
+	 * `--src` there is no source to claim, and the manifest says so instead of
+	 * recording the default client's file against a different program. */
+	if (opts.elf && !opts.srcExplicit) opts.src = null;
 	return opts;
 }
 
@@ -356,6 +387,10 @@ const stage = path.join(STAGE_ROOT, 'stage-' + process.pid);
 fs.mkdirSync(stage, { recursive: true });
 const outAbs = path.resolve(opts.out);
 const intoRepo = outAbs === REPO || outAbs.startsWith(REPO + path.sep);
+/* `<repo>/build/` is git-ignored, so an artifact there is a build product and
+ * not a repository file: that is the one in-tree location the gate lets
+ * through (`make wl-demo`).  Everything else inside the tree is a fixture. */
+const inBuildDir = outAbs.startsWith(path.join(REPO, 'build') + path.sep);
 
 let elfInfo;
 if (opts.elf) {
@@ -373,8 +408,10 @@ if (opts.elf) {
 		{ strip: false });
 }
 
-log('src     ' + path.relative(REPO, opts.src) + '  sha '
-	+ sha256(fs.readFileSync(opts.src)).slice(0, 16));
+log('src     ' + (opts.src
+	? path.relative(REPO, opts.src) + '  sha '
+		+ sha256(fs.readFileSync(opts.src)).slice(0, 16)
+	: '(not compiled: --elf without --src)'));
 log('elf     ' + elfInfo.bytes + ' B  sha ' + elfInfo.sha256.slice(0, 16));
 log('lift    ' + x64lang + ' <elf> --backend=direct --soft-mmu --lift-all '
 	+ '--argv ' + opts.argv.join(',') + ' -o <out> --stats');
@@ -392,8 +429,10 @@ if (done.refusal) {
 const wasm = done.wasm;
 const gz = zlib.gzipSync(wasm, { level: GZIP_LEVEL }).length;
 
-/* The 4 MiB fixture gate, enforced on the artifact rather than promised. */
-if (intoRepo && wasm.length > MAX_FIXTURE_BYTES) {
+/* The 4 MiB fixture gate, enforced on the artifact rather than promised.
+ * `build/` is exempt on purpose: it is git-ignored, and the module the page
+ * tests load has to be a reproducible build product, not a tracked blob. */
+if (intoRepo && !inBuildDir && wasm.length > MAX_FIXTURE_BYTES) {
 	fs.rmSync(stage, { recursive: true, force: true });
 	throw fail('EFIXTURE', 'refusing to put a ' + wasm.length
 		+ ' B module inside the repo (fixture gate is '
@@ -437,15 +476,19 @@ const deterministic = !again.refusal
 
 const manifest = {
 	kind: 'c6os.wl-demo-lift/1',
+	/* Which guest program this module is: the name the shell execve()s and the
+	 * argv baked into the lift.  `make wl-demo` / `make wl-input-demo` write
+	 * one manifest each, and the page tests read the pair (name -> path). */
+	program: { name: opts.name, argv: opts.argv },
 	toolchain: {
 		x64lang: toolVersion(['--version'], x64lang),
 		gcc: toolVersion(['--version'], 'gcc'),
 	},
-	source: {
+	source: opts.src ? {
 		path: path.relative(REPO, opts.src),
 		bytes: fs.statSync(opts.src).size,
 		sha256: sha256(fs.readFileSync(opts.src)),
-	},
+	} : null,
 	elf: elfInfo,
 	lift: {
 		command: done.command.replace(elfInfo.path, '<elf>')

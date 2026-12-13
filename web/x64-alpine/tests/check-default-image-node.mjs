@@ -20,6 +20,12 @@
  *      built from (a REFERENCE, never a /tmp path), the entry count, and the
  *      single module row (`/bin/busybox`, needed libc, module bytes, module
  *      sha256, and the sha256 of the native ELF it was lifted from);
+ *   1b. that the firmware carries the Wayland demo client INSTEAD of asking
+ *      for it at runtime: a `kind:"program"` row for `/usr/bin/wl-demo` (the
+ *      direct lift of the static `gcc -static -Os` build of
+ *      tests/linux/wl_demo.c, module 9,189,719 B, empty DSO closure) over a
+ *      0-byte 0755 rootfs file row.  The page's `?wlDemo=` install stays an
+ *      override; the DEFAULT — no parameter at all — is these bytes;
  *   2. that the default boot really works: the exact call worker.js makes —
  *      `ImageFs` + `createRuntime({guestWasm: module, modules, fs, tty})` with
  *      NO upload and NO /1 pair — runs `busybox --list` byte-identically to
@@ -120,12 +126,13 @@ check('container records the docker image reference as its source',
 check('container source names the alpine:3.22-uya image',
 	manifest.source.startsWith('alpine:3.22-uya'),
 	JSON.stringify(manifest.source));
-eq('container rootfs entry count (526 files/symlinks)',
-	manifest.entries.length, 526);
+eq('container rootfs entry count (527 files/symlinks: the docker tree'
+	+ ' plus the installed /usr/bin/wl-demo)',
+	manifest.entries.length, 527);
 check('the blob is exactly manifest.blobBytes', parsed.blob.length === manifest.blobBytes,
 	parsed.blob.length + ' B');
 eq('container is /2 with one image row + one row per promoted executable',
-	Array.isArray(manifest.modules) && manifest.modules.length, 7);
+	Array.isArray(manifest.modules) && manifest.modules.length, 8);
 const row = (manifest.modules || [])[0] || {};
 const agentRow = (manifest.modules || [])[1] || {};
 const AGENT_WASM_SHA256 =
@@ -159,6 +166,60 @@ check('the program row bytes are in the container',
 	!!agentBytes && agentBytes.length === agentRow.bytes &&
 	sha256(agentBytes) === agentRow.sha256,
 	agentBytes ? agentBytes.length + ' B' : 'missing');
+
+/* THE WAYLAND DEMO CLIENT, IN THE FIRMWARE.  This is the guard for "the page
+ * needs no ?wlDemo= to open a window": web/x64-alpine/image/build-uya-image.mjs
+ * puts /usr/bin/wl-demo in PROGRAMS and installs the static build of
+ * tests/linux/wl_demo.c with --program-elf, so the container itself carries
+ * the row a shell's execve() swaps in.  A rebuild that drops the flag, drops
+ * the PROGRAMS entry, or ships the ELF as a rootfs file with no row (present
+ * but NOT runnable) fails HERE, in the suite the CI already runs.  The numbers
+ * are measured, from `node web/x64-alpine/image/build-uya-image.mjs --help`'s
+ * own recipe: gcc -static -Os (no -s!) -> 745,704 B ELF -> x64lang direct
+ * lift -> 9,189,719 B module. */
+const WL_PATH = '/usr/bin/wl-demo';
+const WL_MODULE_SHA256 =
+	'd748398b3b17b04664a8dc57e955396e493d8d4a892a717b645daca87ea0dfd2';
+const WL_ELF_SHA256 =
+	'bf80bce0c9c1488d2d185034b4caf7176cb4928ef6f8f7a570e344d62f96003f';
+const wlRow = (manifest.modules || []).find((m) => m.path === WL_PATH);
+check('the firmware carries a ' + WL_PATH + ' module row', !!wlRow,
+	wlRow ? wlRow.kind : 'none of ' + manifest.modules.length + ' rows');
+eq('wl-demo row kind is "program" (execve swaps it in)', wlRow && wlRow.kind,
+	'program');
+eq('wl-demo row is the last table index (7)', manifest.modules
+	.findIndex((m) => m.path === WL_PATH), 7);
+eq('wl-demo row bytes are the lifted module', wlRow && wlRow.bytes, 9189719);
+check('wl-demo row sha256 is the lifted module digest',
+	wlRow && wlRow.sha256 === WL_MODULE_SHA256, wlRow && wlRow.sha256);
+check('wl-demo row elfSha256 is the static build of tests/linux/wl_demo.c',
+	wlRow && wlRow.elfSha256 === WL_ELF_SHA256, wlRow && wlRow.elfSha256);
+eq('wl-demo row argv is the fallback name the shell replaces',
+	wlRow && JSON.stringify(wlRow.argv), JSON.stringify(['wl-demo']));
+/* A static ELF has no PT_INTERP and no DT_NEEDED: the closure is EMPTY, so
+ * the program is its own artifact (build-uya-image.mjs logs `libs [none]`). */
+eq('wl-demo row declares no soname', wlRow && wlRow.soname, null);
+eq('wl-demo row declares no DSOs (a static ELF)',
+	wlRow && Array.isArray(wlRow.needed) && wlRow.needed.length, 0);
+const wlBytes = wlRow ? parsed.modules.get(WL_PATH) : null;
+check('the wl-demo module bytes are in the container and match the row',
+	!!wlBytes && wlBytes.length === wlRow.bytes
+	&& sha256(wlBytes) === wlRow.sha256,
+	wlBytes ? wlBytes.length + ' B' : 'missing');
+check('the wl-demo module is a wasm module',
+	!!wlBytes && wlBytes.subarray(0, 4).toString('hex') === '0061736d',
+	wlBytes ? wlBytes.subarray(0, 4).toString('hex') : 'no bytes');
+/* The ELF ships ONCE: the rootfs keeps a 0-byte, executable file row so
+ * `ls`/`stat`/access(2) resolve the path, and only the module can run it. */
+const wlEntry = manifest.entries.find((e) => e.path === WL_PATH);
+check('the rootfs has a ' + WL_PATH + ' file row (the path must resolve)',
+	!!wlEntry && wlEntry.kind === 'file',
+	wlEntry ? wlEntry.kind : 'no entry');
+eq('wl-demo rootfs row is 0 bytes (no second copy of the ELF)',
+	wlEntry && wlEntry.size, 0);
+check('wl-demo rootfs row keeps the exec bit (mode 0755)',
+	!!wlEntry && (wlEntry.mode & 0o7777) === 0o755,
+	wlEntry ? '0' + (wlEntry.mode & 0o7777).toString(8) : 'no entry');
 const guest = firmware.firmwareGuestModule(parsed);
 check('firmwareGuestModule() finds the container guest', !!guest, guest ? guest.path : 'none');
 if (!guest) {
@@ -553,9 +614,9 @@ check('the build REQUIRED list requires the single container and the manifest',
 	/'image\/image-uya\.c6img\.gz',\n\s*\/\*/.test(buildJs)
 	&& /'rootfs-version\.json',\n\]/.test(buildJs));
 const GZ_SHA_RE =
-	/38a15dddd4ec0c10e2a6d91aa128472430759608510492785b2c8e7b2c52dd14/;
+	/c7dfb85e7dc78c5dd151ec953e4afcc2600ea918ebe40fb191791068dfb86be2/;
 check('the build pins the container by gz size + sha256',
-	/gzBytes:\s*23444205/.test(buildJs) && GZ_SHA_RE.test(buildJs));
+	/gzBytes:\s*24337385/.test(buildJs) && GZ_SHA_RE.test(buildJs));
 check('pages.yml requires the single container in both gates',
 	pagesYml.split('\n')
 		.filter((line) => /^\s+image\/image-uya\.c6img\.gz\s*\\?$/.test(line))
@@ -592,7 +653,9 @@ if (failures.length) {
 console.log('\ncontainer: ' + containerRel + ' ' + gz.length + ' B gz -> ' +
 	raw.length + ' B, ' + manifest.format + ', ' + manifest.entries.length +
 	' entries, ' + manifest.modules.length + ' module rows (' + row.path + ' ' +
-	row.bytes + ' B + ' + agentRow.path + ' ' + agentRow.bytes + ' B)');
+	row.bytes + ' B + ' + agentRow.path + ' ' + agentRow.bytes + ' B + '
+	+ (wlRow ? wlRow.path + ' ' + wlRow.bytes + ' B' : 'NO wl-demo row')
+	+ ')');
 console.log('guest:     /bin/busybox ' + guest.bytes.length + ' B, module sha256 ' +
 	row.sha256.slice(0, 16) + '…, ELF sha256 ' + row.elfSha256.slice(0, 16) +
 	'… (image ' + manifest.source + ')');
