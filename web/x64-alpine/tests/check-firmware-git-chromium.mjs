@@ -130,6 +130,11 @@ const CHROMIUM = process.env.CHROMIUM || '/usr/bin/chromium';
  * timeouts are larger than the wl-demo suite's on purpose. */
 const BOOT_TIMEOUT_MS = Number(process.env.C6OS_BOOT_TIMEOUT_MS || 420000);
 const RUN_TIMEOUT_MS = Number(process.env.C6OS_RUN_TIMEOUT_MS || 240000);
+/* The guest's `wait4` line reaches the Worker log a beat AFTER the terminal
+ * shows the command's answer, so every exit assertion POLLS for it (see
+ * waitExitRows).  Bounded on purpose: a wait4 that never arrives still has to
+ * end in a FAIL, so this is a capture grace period, not a second run timeout. */
+const WAIT4_TIMEOUT_MS = Number(process.env.C6OS_WAIT4_TIMEOUT_MS || 8000);
 const CONTAINER_REL = 'image/image-uya.c6img.gz';
 
 /* The tenth row, measured (web/x64-alpine/image/build-uya-image.mjs).  A
@@ -462,6 +467,37 @@ function exitForPid(lines, pid) {
 	return { line, exit: Number((/exit=(\d+)/.exec(line) || [])[1]) };
 }
 
+/** Poll the Worker log until the exec line for this argv AND its `wait4` line
+ * are BOTH in, and hand back those rows.
+ *
+ * WHY A POLL AND NOT ONE SNAPSHOT: every wait that precedes these snapshots is
+ * a wait on the TERMINAL text, and the two channels are not ordered against
+ * each other.  The child writes its answer to the pty first; only then does its
+ * parent reap it and the adapter append `[x4d] wait4 parent=1 child=N ...
+ * exit=0` to the Worker log.  So that line lands a beat late, and a snapshot
+ * taken the instant the transcript matched can hold the exec line but no wait4
+ * yet.  Grading such a snapshot printed "version: the guest exited 0 — no
+ * wait4 line for pid 2" for a process that really did exit 0: a log-capture
+ * race (it hit roughly one run in three), never a guest defect.
+ *
+ * Nothing is loosened: the wait is bounded, and on timeout the LAST snapshot
+ * actually read is returned so the existing assertions grade it unchanged.  A
+ * wait4 line that truly never arrives still records a FAIL. */
+async function waitExitRows(cdp, wantPath, argvText, label) {
+	let rows = [];
+	try {
+		rows = await waitFor(cdp, X4D_EXPR, (seen) => {
+			const exec = execFor(seen, wantPath, argvText);
+			return !!exec && !!exitForPid(seen, exec.pid);
+		}, WAIT4_TIMEOUT_MS, 'wait4 line for ' + label);
+	} catch (err) {
+		/* waitFor's only throw is its timeout, which carries the last value it
+		 * read; a dead execution context leaves nothing to grade. */
+		rows = Array.isArray(err && err.last) ? err.last : [];
+	}
+	return rows;
+}
+
 async function main() {
 	let server = null;
 	let child = null;
@@ -638,9 +674,15 @@ async function main() {
 			(t) => String(t).includes(VERSION_TEXT), RUN_TIMEOUT_MS,
 			'`' + VERSION_TEXT + '` in the transcript')
 			.catch(() => null);
-		const verLog = (await evalInPage(cdp, X4D_EXPR).catch(() => [])) || [];
-		const verExec = execFor(verLog, GIT_PATH,
-			'argv=["git","--version"]');
+		/* The terminal wait above resolves BEFORE the guest's wait4 line lands
+		 * in the Worker log (the parent reaps the child after the child's last
+		 * pty write), so a one-shot snapshot here raced it and lost about one
+		 * run in three.  waitExitRows polls instead, bounded, and on timeout
+		 * still grades the last real snapshot — a missing wait4 stays a FAIL. */
+		const verArgvText = 'argv=["git","--version"]';
+		const verLog = await waitExitRows(cdp, GIT_PATH, verArgvText,
+			'`' + VERSION_CMD + '`');
+		const verExec = execFor(verLog, GIT_PATH, verArgvText);
 		const verExit = exitForPid(verLog, verExec && verExec.pid);
 		record('exec: ash resolved `git` to the firmware module row',
 			!!verExec && String(verExec && verExec.line).includes(GIT_PATH),
@@ -703,10 +745,19 @@ async function main() {
 				: text.slice(Math.max(0, endIdx - 6000), endIdx))
 				.replace(/\r/g, '');
 			prevTag = tag;
-			const rows = (await evalInPage(cdp, X4D_EXPR).catch(() => []))
-				|| [];
+			/* Same race as the version check: the `wait4` line trails the
+			 * terminal marker this step just matched, so poll the log for the
+			 * exec line plus its wait4 rather than grading one snapshot.  A
+			 * step with no `argv` has no exec of the row to wait for, and keeps
+			 * the plain snapshot. */
+			const stepArgvText = step.argv
+				? 'argv=' + JSON.stringify(step.argv) : null;
+			const rows = step.argv
+				? await waitExitRows(cdp, GIT_PATH, stepArgvText,
+					'`' + step.argv.join(' ') + '`')
+				: ((await evalInPage(cdp, X4D_EXPR).catch(() => [])) || []);
 			const exec = step.argv ? execFor(rows, GIT_PATH,
-				'argv=' + JSON.stringify(step.argv)) : null;
+				stepArgvText) : null;
 			const exit = step.argv ? exitForPid(rows, exec && exec.pid) : null;
 			const rc = Number((done.exec(text) || [])[1]);
 			const row = { name: step.name,
@@ -852,9 +903,15 @@ async function main() {
 			'`' + STATUS_GAP_CMD + '` to finish').catch(() => transcript());
 		const porcText = stripAnsi(String(porcAll || '')).replace(/\r/g, '');
 		const porcRc = Number((/c6os-porc=(\d+)/.exec(porcText) || [])[1]);
-		const porcRows = (await evalInPage(cdp, X4D_EXPR).catch(() => [])) || [];
-		const porcExec = execFor(porcRows, GIT_PATH, 'argv='
-			+ JSON.stringify(porcArgv));
+		/* Polled for the same reason as checks 4 and 5: this `wait4` (and the
+		 * trap line that check 8 quotes next to it) lands after the
+		 * `c6os-porc=` marker the transcript wait matched.  The gap note and the
+		 * exit grade both read the polled rows, and both still say "no wait4
+		 * line" honestly if the line never shows up. */
+		const porcArgvText = 'argv=' + JSON.stringify(porcArgv);
+		const porcRows = await waitExitRows(cdp, GIT_PATH, porcArgvText,
+			'`' + STATUS_GAP_CMD + '`');
+		const porcExec = execFor(porcRows, GIT_PATH, porcArgvText);
 		const porcExit = exitForPid(porcRows, porcExec && porcExec.pid);
 		const porcPid = porcExec && porcExec.pid;
 		const porcTrapRe = /x64lang:[^\n]*|guest trap[^\n]*|bad guest address[^\n]*|Illegal instruction[^\n]*|Segmentation fault[^\n]*|Bus error[^\n]*/;
