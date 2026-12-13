@@ -1636,3 +1636,53 @@ TLS 1.2/HTTPS 客户端，见 docs/wifi-plan.md §1063 起）。发布分支已�
 - `web/x64-alpine/web/image-extra.mjs`：synthetic read-only VFS nodes。
 - `web/x64-alpine/web/tty-layout.mjs`：SAB ring 布局。
 - `tools/ci/run-node-suites.mjs`：SUITES[] 注册（`{ id, file }`）。
+
+## 固件 git 现状（2026-12-13，x64lang 收口后）
+
+第 10 行 `/usr/bin/git` 已用修好的 lifter 重新 lift 并换进容器：
+
+| | 旧 | 新 |
+|---|---|---|
+| 模块 | 115,207,267 B / `32b3dacb…` | **110,870,549 B / `de1c9a2c…89f8`** |
+| 容器 gz | 34,052,653 B / `393771cd…` | **33,822,260 B / `eb6c3a2f…`** |
+| 解开 | 417,035,917 B / `8fcc6e65…` | **412,699,199 B / `ce9a560b…`** |
+
+替换是外科式的：736 个文件条目 0 变，10 个模块行只有第 10 行变（用
+`image-firmware.mjs` 解析两个容器逐行 diff 得到）。原因：`web/x64-alpine/image/rootfs`
+不在仓库里（builder 用 docker 抽出），全量重建既不可复现也不更安全。
+
+### 已关闭：`git status --porcelain`
+
+之前记的"`git status --porcelain` 仍 trap，exit 132"**是陈旧文案**：
+`check-firmware-git-chromium.mjs` 里那条是 `noteGap(...)` 无条件硬编码，从未真跑过该命令。
+改成活断言后实测：
+
+    ok - git status --porcelain works with the untracked scan ON
+         (shell $?=0; guest [x4d] wait4 parent=1 child=19 status=0 exit=0;
+          exec [x4d] exec pid=19 -> installed image /usr/bin/git (110870549 B module))
+
+关掉它的是 x64lang `b5b035f`（合成 body 在跳转表的 case 标签处不再提前收尾）。
+
+### 仍开：`git commit` 的 fork replay 发散
+
+    [x4d] fork replay pid=8 diverged at 79: recorded nr 6, replayed nr 2
+    -> x64lang: bad guest address ... width 0x8   (exit 134)
+
+`git commit` fork 出的 auto-maintenance 子进程在 replay 时发散（真错位在 79 之前：
+父进程记的是 lseek(6)，子进程做的是 open(2)）。**父进程的 commit 本身 exit 0，
+objects/ref 都写对**，所以不影响功能，但它是固件 git 唯一剩下的缺口。
+
+### 记录（不修）：裸 `uya-agent` 在装了 git 的固件上仍会 livelock
+
+agent 启动时探测 `git -C / worktree list --porcelain`；在装上第 10 行（一百多 MB 的
+git 模块）之后，这个探测会加载整个模块，`/tty` 预算被吃光。页面不会这样启动
+（`AGENT_LAUNCH_ARGS` 带 `--no-worktree`），六条测试套件也已改成同样的 argv
+（`15925362` + `dcd22817`）。但**直接手敲裸 `uya-agent` 仍会踩到**——属于 adapter 的
+fork 调度，禁碰区，仅记录。
+
+### 顺带修好的 CI 缺陷
+
+`tools/ci/run-node-suites.mjs` 在某个套件挂住后会**永久挂死**（今天两次）：套件 fork 出的
+`--serve` 子进程继承了 runner 的 stdout 管道写端，管道永远等不到 EOF。现在每个套件跑在
+自己的进程组里（`detached`）、日志直接写 fd（不经管道）、超时 `kill(-pgid)` 整组杀。
+实测 `--only single-file-boot --timeout-ms 1000` → 记 TIMEOUT 1.11 s、runner 正常收尾、无残留。
